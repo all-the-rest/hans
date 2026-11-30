@@ -4,7 +4,7 @@ Multi-user-fähiger, OpenCode-V2-kompatibler Agent mit **gemeinsamer Session-Dat
 
 > Status: Design und Entscheidungen abgeschlossen. Implementierung noch nicht begonnen.
 > Kommission: GitHub-Issue #1.
-> Repo: https://github.com/all-the-rest/hans (privat)
+> Repo: https://github.com/all-the-rest/hans (öffentlich)
 
 ## Ziel
 
