@@ -524,6 +524,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "ui-blocks",
  "ureq",
 ]
 
@@ -1861,6 +1862,14 @@ name = "tz-rs"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4fc6c929ffa10fb34f4a3c7e9a73620a83ef2e85e47f9ec3381b8289e6762f42"
+
+[[package]]
+name = "ui-blocks"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "unicode-bidi"

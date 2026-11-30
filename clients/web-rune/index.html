@@ -27,6 +27,9 @@
   }
   try {
     const app = await import('./app.js');
+    // wasm-bindgen's `--target web` exports an async initializer as the
+    // default export. Without it `wasm` is undefined and `start` throws.
+    await app.default();
     app.start(password);
     status.remove();
   } catch (error) {

@@ -16,6 +16,7 @@ import {
   createCliRenderer,
 } from "@opentui/core";
 import { HansClient, describeEvent, resolveConfig, sessionLabel, sessionRows, statusText } from "./api.js";
+import { actionTarget, applyEvent, blocksFromMessages, planTranscript } from "./blocks.js";
 
 const COLORS = {
   bg: "#0d1117",
@@ -42,6 +43,8 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     rows: [],
     session: null,
     messages: [],
+    blocks: [],
+    actionWidgets: [],
     busy: false,
     status: "",
   };
@@ -151,6 +154,17 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
   });
   transcript.add(transcriptText);
 
+  // Typed blocks are real widgets (cards, progress, buttons), not one text blob.
+  const blockLayer = new BoxRenderable(renderer, {
+    id: "block-layer",
+    width: "100%",
+    flexDirection: "column",
+    gap: 1,
+  });
+  transcript.add(blockLayer);
+  let blockWidgets = [];
+  let widgetNumber = 0;
+
   const composer = new BoxRenderable(renderer, {
     id: "composer-box",
     height: 3,
@@ -188,10 +202,163 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     statusLine.content = text;
   };
 
+  const clearBlockWidgets = () => {
+    for (const widget of blockWidgets) {
+      blockLayer.remove(widget);
+      widget.destroy();
+    }
+    blockWidgets = [];
+    state.actionWidgets = [];
+  };
+
+  const makeText = (id, content, fg = COLORS.text) => {
+    const widget = new TextRenderable(renderer, {
+      id,
+      content,
+      fg,
+      width: "100%",
+    });
+    blockLayer.add(widget);
+    blockWidgets.push(widget);
+    return widget;
+  };
+
+  const activate = (item) => {
+    const target = actionTarget(item.block, item.option);
+    if (!target) return;
+    if (target.type === "message") {
+      sendValue(target.value).catch((error) => setStatus(`error: ${error.message}`));
+    } else {
+      // The TUI has no OS link launcher; surface the URL and copy it so the
+      // user can paste it. Rune's desktop/web cards open it directly.
+      renderer.copyToClipboardOSC52(target.url);
+      setStatus(`link copied: ${target.url}`);
+    }
+  };
+
+  const addCard = (item) => {
+    const tone = item.tone === "error" ? COLORS.error
+      : item.tone === "done" ? COLORS.note
+        : item.tone === "running" ? COLORS.accent : COLORS.line;
+    const card = new BoxRenderable(renderer, {
+      id: item.key,
+      width: "100%",
+      flexDirection: "column",
+      border: true,
+      borderColor: tone,
+      backgroundColor: COLORS.panel,
+      padding: 1,
+      focusable: Boolean(item.action),
+      focusedBorderColor: COLORS.accent,
+    });
+    card.add(new TextRenderable(renderer, {
+      id: `${item.key}-title`,
+      content: item.title,
+      fg: tone,
+      width: "100%",
+    }));
+    for (const line of item.lines || []) {
+      card.add(new TextRenderable(renderer, {
+        id: `${item.key}-line-${widgetNumber++}`,
+        content: line,
+        fg: COLORS.muted,
+        width: "100%",
+      }));
+    }
+    if (item.action?.type === "session") {
+      card.onKeyDown = (key) => {
+        if (key.name === "return" || key.name === "linefeed") {
+          openSession(item.action.session_id).catch((error) => setStatus(`error: ${error.message}`));
+          return true;
+        }
+        return false;
+      };
+      card.onMouseUp = () => {
+        openSession(item.action.session_id).catch((error) => setStatus(`error: ${error.message}`));
+      };
+      state.actionWidgets.push(card);
+    } else if (item.action?.type === "url") {
+      card.onMouseUp = () => {
+        renderer.copyToClipboardOSC52(item.action.url);
+        setStatus(`link copied: ${item.action.url}`);
+      };
+    }
+    blockLayer.add(card);
+    blockWidgets.push(card);
+  };
+
   const renderTranscript = () => {
-    transcriptText.content = state.messages
-      .map((line) => (line.kind === "user" ? `you · ${line.text}` : line.text))
-      .join("\n");
+    clearBlockWidgets();
+    if (!state.blocks.length) {
+      transcriptText.content = state.messages
+        .map((line) => (line.kind === "user" ? `you · ${line.text}` : line.text))
+        .join("\n");
+    } else {
+      transcriptText.content = "";
+      for (const item of planTranscript(state.blocks)) {
+        if (item.widget === "text") {
+          makeText(item.key, item.text);
+          for (const [index, source] of item.sources.entries()) {
+            makeText(`${item.key}-source-${index}`, `  [${index + 1}] ${source.label} · ${source.url}`, COLORS.accent);
+          }
+        } else if (item.widget === "progress") {
+          const ratio = item.total > 0 ? Math.min(1, item.current / item.total) : 0;
+          const filled = Math.round(ratio * 24);
+          addCard({
+            ...item,
+            widget: "card",
+            title: `${item.label} · ${item.current}/${item.total}`,
+            lines: [`[${"█".repeat(filled)}${"░".repeat(24 - filled)}]`, ...item.steps.map((step) => `${step.status} ${step.label}`)],
+          });
+        } else if (item.widget === "actions") {
+          const card = new BoxRenderable(renderer, {
+            id: item.key,
+            width: "100%",
+            flexDirection: "column",
+            border: true,
+            borderColor: COLORS.accent,
+            backgroundColor: COLORS.panel,
+            padding: 1,
+          });
+          card.add(new TextRenderable(renderer, {
+            id: `${item.key}-prompt`,
+            content: item.prompt,
+            fg: COLORS.text,
+            width: "100%",
+          }));
+          for (const option of item.options) {
+            const button = new BoxRenderable(renderer, {
+              id: `${item.key}-${option.id}`,
+              height: 1,
+              focusable: true,
+              focusedBorderColor: COLORS.accent,
+              border: true,
+              borderColor: option.style === "danger" ? COLORS.error : COLORS.accent,
+              backgroundColor: COLORS.panel,
+            });
+            button.add(new TextRenderable(renderer, {
+              id: `${item.key}-${option.id}-label`,
+              content: ` ${option.label} `,
+              fg: option.style === "danger" ? COLORS.error : COLORS.accent,
+            }));
+            button.onKeyDown = (key) => {
+              if (key.name === "return" || key.name === "linefeed") {
+                activate({ block: item.source, option });
+                return true;
+              }
+              return false;
+            };
+            button.onMouseUp = () => activate({ block: item.source, option });
+            card.add(button);
+            state.actionWidgets.push(button);
+          }
+          blockLayer.add(card);
+          blockWidgets.push(card);
+        } else {
+          addCard(item);
+        }
+      }
+    }
     transcript.scrollTo(Number.MAX_SAFE_INTEGER);
   };
 
@@ -200,6 +367,34 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     state.messages.push(line);
     renderTranscript();
   };
+
+  async function sendValue(text) {
+    if (state.busy || !text) return;
+    if (!state.session) await newSession();
+    state.busy = true;
+    append({ kind: "user", text });
+    renderHeader();
+    setStatus("working…");
+    try {
+      await client.sendMessage(state.session.id, text, (event) => {
+        state.blocks = applyEvent(state.blocks, event);
+        append(describeEvent(event));
+        const status = statusText(event);
+        if (status !== "") setStatus(status);
+        if (event.type === "done") setStatus("");
+      });
+      await refresh();
+      await openSession(state.session.id);
+      setStatus("");
+    } catch (error) {
+      append({ kind: "error", text: `error: ${error.message}` });
+      setStatus("");
+    } finally {
+      state.busy = false;
+      renderHeader();
+      input.focus();
+    }
+  }
 
   const renderAgents = () => {
     const agent = state.agents[state.agentIndex];
@@ -239,33 +434,16 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     const session = await client.getSession(id);
     state.session = session;
     state.messages = [];
-    for (const message of session.messages || []) {
-      if (message.role === "user") {
-        state.messages.push({ kind: "user", text: message.content });
-      } else if (message.role === "assistant") {
-        if (message.content) state.messages.push({ kind: "assistant", text: message.content });
-        for (const call of message.tool_calls || []) {
-          state.messages.push({
-            kind: "tool",
-            text: `⚙ ${call.name} ${JSON.stringify(call.arguments || {})}`,
-          });
-        }
-      } else if (message.role === "tool") {
-        state.messages.push({
-          kind: /^Error:/.test(message.content) ? "error" : "tool",
-          text: `↳ ${message.name || "tool"}: ${message.content}`,
-        });
-      }
-    }
+    state.blocks = blocksFromMessages(session.messages || []);
     const children = await client.children(id);
-    if (children.length) {
-      state.messages.push({
-        kind: "note",
-        text:
-          "subagents: " +
-          children
-            .map((child) => `${child.title || child.id} [${child.agent}] (${child.id})`)
-            .join(", "),
+    for (const child of children) {
+      state.blocks.push({
+        kind: "subagent",
+        session_id: child.id,
+        agent: child.agent || "general",
+        description: child.title || child.id,
+        status: "done",
+        depth: 1,
       });
     }
     renderTranscript();
@@ -296,35 +474,10 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
   };
 
   const send = async () => {
-    if (state.busy) return;
     const text = input.value.trim();
     if (!text) return;
-    if (!state.session) {
-      await newSession();
-    }
     input.value = "";
-    state.busy = true;
-    append({ kind: "user", text });
-    renderHeader();
-    setStatus("working…");
-    try {
-      await client.sendMessage(state.session.id, text, (event) => {
-        append(describeEvent(event));
-        const status = statusText(event);
-        if (status !== "") setStatus(status);
-        if (event.type === "done") setStatus("");
-      });
-      await refresh();
-      await openSession(state.session.id);
-      setStatus("");
-    } catch (error) {
-      append({ kind: "error", text: `error: ${error.message}` });
-      setStatus("");
-    } finally {
-      state.busy = false;
-      renderHeader();
-      input.focus();
-    }
+    await sendValue(text);
   };
 
   sessionSelect.on(SelectRenderableEvents.ITEM_SELECTED, (_index, option) => {
@@ -348,11 +501,9 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     } else if (key.ctrl && name === "r") {
       refresh().catch((error) => append({ kind: "error", text: error.message }));
     } else if (name === "tab" || name === "escape") {
-      if (input.focused) {
-        sessionSelect.focus();
-      } else {
-        input.focus();
-      }
+      const ring = [input, sessionSelect, ...state.actionWidgets];
+      const current = ring.findIndex((widget) => widget.focused || widget.hasFocusedDescendant);
+      ring[(current + 1) % ring.length].focus();
     }
   };
   renderer.keyInput.on("keypress", keyHandler);

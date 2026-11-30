@@ -100,6 +100,25 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "ui",
+                "description": "Show typed interactive widgets in every Hans client (desktop, web, TUI). Pass an array of blocks; each has a `kind`: text (with optional sources), tool, subagent, progress, actions (buttons that send a user message or open a link), or applet (an interactive program opened by its URL). This tool never touches the sandbox. Use it to make results easy to explore and to ask the user a question with buttons.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "blocks": {
+                            "type": "array",
+                            "description": "1..64 typed blocks, e.g. [{\"kind\":\"actions\",\"id\":\"next\",\"prompt\":\"Continue?\",\"options\":[{\"id\":\"yes\",\"label\":\"Yes\",\"value\":\"yes\"}]}].",
+                            "items": {"type": "object"}
+                        }
+                    },
+                    "required": ["blocks"],
+                    "additionalProperties": false
+                }
+            }
+        }),
     ]
 }
 
@@ -316,6 +335,9 @@ mod tests {
         assert!(definitions
             .iter()
             .any(|definition| { definition["function"]["name"] == "shell" }));
+        assert!(definitions
+            .iter()
+            .any(|definition| { definition["function"]["name"] == "ui" }));
     }
 
     #[test]

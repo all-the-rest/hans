@@ -1169,6 +1169,7 @@ dependencies = [
  "rune",
  "serde",
  "serde_json",
+ "ui-blocks",
  "ureq",
 ]
 
@@ -3712,6 +3713,14 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ui-blocks"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

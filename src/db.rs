@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
+use ui_blocks::{Block, ToolCallRef};
 
 /// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, created_at)`.
 type MessageRow = (
@@ -35,7 +36,32 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Typed widgets derived from the row (or stored verbatim for `role: "ui"`).
+    /// Serialized into `GET /api/sessions/:id`; no new database column needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<Block>>,
     pub created_at: i64,
+}
+
+fn derive_blocks(
+    role: &str,
+    content: &str,
+    calls: Option<&[ToolCall]>,
+    tool_call_id: Option<&str>,
+    name: Option<&str>,
+) -> Option<Vec<Block>> {
+    let references: Vec<ToolCallRef<'_>> = calls
+        .into_iter()
+        .flatten()
+        .map(|call| ToolCallRef {
+            id: &call.id,
+            name: &call.name,
+            arguments: &call.arguments,
+        })
+        .collect();
+    let mut blocks = ui_blocks::blocks_for_message(role, content, &references, tool_call_id, name)?;
+    ui_blocks::finalize_blocks(&mut blocks);
+    Some(blocks)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -390,6 +416,7 @@ impl Store {
             tool_call_id,
             name,
         } = message;
+        let blocks = derive_blocks(role, content, tool_calls, tool_call_id, name);
         let content = self.crypto.encrypt(username, content)?;
         let calls_text = match tool_calls {
             Some(calls) => Some(self.crypto.encrypt(
@@ -432,6 +459,7 @@ impl Store {
             tool_calls: tool_calls.map(<[ToolCall]>::to_vec),
             tool_call_id: tool_call_id.map(str::to_string),
             name: name.map(str::to_string),
+            blocks,
             created_at: now,
         })
     }
@@ -480,6 +508,13 @@ impl Store {
                 }
                 None => None,
             };
+            let blocks = derive_blocks(
+                &role,
+                &content,
+                calls.as_deref(),
+                tool_call_id.as_deref(),
+                name.as_deref(),
+            );
             messages.push(Message {
                 id,
                 role,
@@ -487,6 +522,7 @@ impl Store {
                 tool_calls: calls,
                 tool_call_id,
                 name,
+                blocks,
                 created_at,
             });
         }
@@ -784,6 +820,69 @@ mod tests {
         );
         assert!(!store.delete_session(&alice.id, "bob").unwrap());
         assert!(store.delete_session(&alice.id, "alice").unwrap());
+    }
+
+    #[test]
+    fn messages_carry_typed_blocks() {
+        let store = store();
+        let session = store.create_session("alice", "widgets").unwrap();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        };
+        let assistant = store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "assistant",
+                    content: "see [docs](https://example.test)",
+                    tool_calls: Some(std::slice::from_ref(&call)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(assistant.blocks.as_ref().unwrap().len(), 2);
+        store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "tool",
+                    content: "file body",
+                    tool_call_id: Some("c1"),
+                    name: Some("read_file"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ui = r#"[{"kind":"actions","id":"a1","prompt":"Next?","options":[{"id":"go","label":"Go","value":"go"}]}]"#;
+        store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "ui",
+                    content: ui,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let messages = store.list_messages(&session.id, "alice", 100).unwrap();
+        assert!(matches!(
+            messages[1].blocks.as_ref().unwrap()[0],
+            Block::Tool {
+                status: ui_blocks::Status::Done,
+                ..
+            }
+        ));
+        assert!(matches!(
+            messages[2].blocks.as_ref().unwrap()[0],
+            Block::Actions { .. }
+        ));
+        let json = serde_json::to_value(&messages[2]).unwrap();
+        assert_eq!(json["blocks"][0]["kind"], "actions");
     }
 
     fn encrypted_store() -> (Store, std::path::PathBuf, Crypto) {

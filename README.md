@@ -276,7 +276,7 @@ Environment overrides: `HANS_CONFIG`, `HANS_SECRET`, `HANS_HOST`, `HANS_PORT`, `
 | `landlock` | Require Landlock; refuse to start otherwise. **Docker image default.** |
 | `local` | Filesystem-only fallback for development; refuses to run as root. **Not a security boundary.** |
 
-Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `none` (no model; the UI still works for session management), and `fake` (deterministic provider used by the tests; understands `shell:`, `write:` and `code:` messages).
+Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthropic` (Messages `/v1/messages` with content blocks), and `system-one`/`jev` (TypeSafe decision models: `state` + typed `questions` → typed `answers` with confidence). Jev is a decision model, not a chat model: its answer cannot bypass the agent's tool policy. `none` disables the model (the UI still works for session management), and `fake` is the deterministic provider used by the tests (it understands `shell:`, `write:` and `code:` messages). Wire formats, config examples and key handling: `docs/provider-formats.md`.
 
 ## Web UI and API
 
@@ -296,7 +296,7 @@ DELETE /api/sessions/:id                 also deletes subagent sessions
 POST   /api/sessions/:id/messages        { "content": "..." }  -> SSE stream
 ```
 
-The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `subagent`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
+The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `subagent`, `ui`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
 
 The same API is used by three optional clients:
 
@@ -316,12 +316,37 @@ The same API is used by three optional clients:
   transcript and supports headless `--snap`/`--tree` verification. See its
   README for the pinned revision and the software-Vulkan setup used on
   GPU-less hosts.
+- `clients/tunnel` — an optional OpenTunnel sidecar. It exposes a local
+  `hans serve` through a blind TLS tunnel (TLS terminates in the client, the
+  relay sees no plaintext). Basic Auth and per-user isolation remain in force.
+  Live use needs a tunnel profile; see its README and issue #14.
+
+User data is scoped to its owner in the store, the API and the sandbox;
+`docs/privacy.md` maps the negative tests to each property.
+
+### Typed UI blocks in every client
+
+Transcripts are structured, not just text. `GET /api/sessions/:id` returns a
+`blocks` array per message, and the `ui` tool lets an agent emit interactive
+widgets during a run (delivered as an SSE `ui` event). The canonical schema
+lives in `ui-blocks/` and is documented in [docs/ui-blocks.md](docs/ui-blocks.md).
+All three clients render the same six kinds — prose with source chips, tool
+cards, subagent cards, progress, action buttons and applet links — using native
+widgets: Rune cards on desktop/web and OpenTUI renderables in the terminal.
+Choosing an action sends an ordinary user message, so auth, ownership, rate
+limits and the audit log are unchanged.
+
+To explore it, start a session and ask for a widget, e.g. “show progress and
+ask me what to do next”; then press the button in the TUI or click it in the
+Rune client. See [docs/ui-blocks.md](docs/ui-blocks.md) for payload examples
+and the limits of applet support.
 
 ## Development
 
 ```sh
 cargo test --all-targets           # unit + isolation + HTTP + features + CLI
 (cd clients/tui && pnpm install --frozen-lockfile && pnpm test)  # OpenTUI client
+(cd clients/tunnel && pnpm install --frozen-lockfile && pnpm test)  # tunnel adapter
 (cd e2e && pnpm install --frozen-lockfile && pnpm exec playwright test)  # browser E2E
 ratchet check --no-ratchet          # 400-line and unverified-commit gates
 cargo clippy --all-targets -- -D warnings

@@ -1,6 +1,7 @@
 # Status v0.4.0 — Agenten, Subagenten und Clients
 
-Stand: 2026-11-30, Branch `main`, Welle 1 nach Review-Fixes, noch nicht gepusht. Dieses Dokument beschreibt nur, was im Arbeitsbaum
+Stand: 2026-11-30, Branch `main`, Welle 1 gepusht und CI-grün, Welle 2 im
+Build-Verify-Flow. Dieses Dokument beschreibt nur, was im Arbeitsbaum
 tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 „Offen“.
 
@@ -16,13 +17,15 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#7](https://github.com/all-the-rest/hans/issues/7) | Doku, v0.4.0-Release und CI für die Clients | **implementiert**, Gates grün; CI-Jobs `tui` + `rune-clients` |
 | [#8](https://github.com/all-the-rest/hans/issues/8) | Traceability der Ausgangsanforderungen | Übersicht |
 | [#9](https://github.com/all-the-rest/hans/issues/9) | MCP-Unterstützung (stdio + HTTP/SSE) | **implementiert, Unit- + Ende-zu-Ende-Test** |
-| [#10](https://github.com/all-the-rest/hans/issues/10) | Web-Client als Rune-Web-Port (Code-Sharing) | **implementiert**, wasm32-Check + gemeinsamer Runtime-Test grün; Browser-Smoke offen |
-| [#11](https://github.com/all-the-rest/hans/issues/11) | TUI an `anomalyco/opentui` ausrichten | **implementiert**, 9/9 Tests, Pin 0.9.10 bestätigt |
-| [#12](https://github.com/all-the-rest/hans/issues/12) | Browser-/WebGPU-Smoke des Rune-Web-Clients | offen (hier: kein CLI, kein WebGPU-Harness) |
-| [#13](https://github.com/all-the-rest/hans/issues/13) | Unit-/E2E-Tests in CI und Ratchet-Gates | **implementiert**, Playwright 3/3, Ratchet 3/3 |
-| [#14](https://github.com/all-the-rest/hans/issues/14) | OpenTunnel-SDK für Remote-Zugriff | offen (Welle 2) |
-| [#15](https://github.com/all-the-rest/hans/issues/15) | Mobile- und Mehrserver-Design für alle Clients | offen (Welle 2) |
-| [#16](https://github.com/all-the-rest/hans/issues/16) | Privatsphäre der User-Daten nachweisen | offen (Welle 2) |
+| [#10](https://github.com/all-the-rest/hans/issues/10) | Web-Client als Rune-Web-Port (Code-Sharing) | **implementiert**, wasm32-Check + gemeinsamer Runtime-Test + Browser-Smoke grün |
+| [#11](https://github.com/all-the-rest/hans/issues/11) | TUI an `anomalyco/opentui` ausrichten | **implementiert**, 17/17 Tests, Pin 0.9.10 bestätigt |
+| [#12](https://github.com/all-the-rest/hans/issues/12) | Browser-/WebGPU-Smoke des Rune-Web-Clients | **implementiert**, wasm-Bundle + Chromium/WebGPU-Smoke grün |
+| [#13](https://github.com/all-the-rest/hans/issues/13) | Unit-/E2E-Tests in CI und Ratchet-Gates | **implementiert**, Playwright 5/5, Ratchet 3/3 |
+| [#14](https://github.com/all-the-rest/hans/issues/14) | OpenTunnel-SDK für Remote-Zugriff | **implementiert**, 5/5 Adapter-Tests; Live-Smoke ohne Credentials offen |
+| [#15](https://github.com/all-the-rest/hans/issues/15) | Mobile- und Mehrserver-Design für alle Clients | **implementiert**, 390px-Playwright grün; Store-Signierung offen |
+| [#16](https://github.com/all-the-rest/hans/issues/16) | Privatsphäre der User-Daten nachweisen | **implementiert**, `docs/privacy.md` + Negativtests |
+| [#17](https://github.com/all-the-rest/hans/issues/17) | Prompt-Injection-Simulation gegen Ausbruch/fremde Daten | **implementiert**, 2 Rust-Tests + 1 Playwright-Test |
+| [#18](https://github.com/all-the-rest/hans/issues/18) | Provider-Formate OpenAI/Anthropic/Jev | **implementiert**, 9 Protokoll-Tests + 3 Provider-Unit-Tests |
 
 ## Umgesetzt in #2 — Agenten
 
@@ -254,13 +257,13 @@ Der Tree enthält die Keys `session-ses_69ec6c7ac99e8c1faabe31ad`
 `⚙ task(…)`, `↳ task: …`, `child answer`, `parent done`) und `reload`; das
 Snapshot liegt unter `/tmp/hans-web-shared.png`.
 
-**Offenes Gate:** Der `wasm-bindgen`-CLI ist auf diesem Host nicht installiert
-(`$ command -v wasm-bindgen; echo EXIT=$?` → `EXIT=1`), daher wurde kein
-vollständiges wasm-Bundle erzeugt. Der Browser-Smoke mit
-WebGPU (Chrome/Edge oder Playwright) gegen `hans serve` ist hier nicht
-testbar; an seine Stelle treten der grüne wasm32-Check, der gemeinsame
-Runtime-Test und der Headless-Snapshot/-Tree des gemeinsamen Views. Das
-Bundleskript und die Voraussetzungen stehen in `clients/web-rune/README.md`.
+**Erledigt:** `wasm-bindgen` 0.2.130 ist installiert; das Bundle wird mit
+`clients/web-rune/scripts/build-web.sh` gebaut und in Chromium/WebGPU gegen
+`hans serve` geprüft. Der Lauf rendert zwei Canvases ohne Konsolenfehler und
+entfernt das Passwort aus der Adresse; Evidenz:
+`docs/evidence/rune-webgpu-smoke.json`. Das Bundleskript kopiert inzwischen
+auch die `Inter-*.ttf` des gepinnten Rune-Reviews (sonst 404s). Offen bleiben
+echte Geräte/WKWebView/Android WebView und Store-Signierung (#15).
 CORS: `src/http.rs` ergänzt `Access-Control-Allow-Origin` nur für exakt in
 `web.corsOrigins` gelistete Origins und beantwortet `OPTIONS` vor der Auth.
 Ohne Eintrag werden keine CORS-Header gesendet; Wildcards sind in der
@@ -269,20 +272,79 @@ Konfigurationsvalidierung verboten. Test: `cors_is_opt_in_and_exact`
 
 ## E2E und Ratchet (#13)
 
-- E2E (pnpm, `@playwright/test` 1.63, `fullyParallel`, benannter Lock): 3/3
-  grün gegen `hans serve` mit fake provider; CI-Job `e2e` mit 2 Workern.
+- E2E (pnpm, `@playwright/test` 1.63, `fullyParallel`, benannter Lock): 5/5
+  grün gegen `hans serve` mit fake provider (Agenten, Subagenten, Chat,
+  390px-Drawer, Injection); CI-Job `e2e` mit 2 Workern.
 - `ratchet check --no-ratchet`: 3/3 grün (`no-ignored-e2e-tests` 0 ≤ 0,
   `source-file-max-lines` 1427 ≤ 1427, `unverified-commits` 0 ≤ 5). Regeln und
   offene Flächen: `docs/gates.md`.
 
-## Offen
+## Typed UI Blocks in allen Clients (Folge von #10)
 
-- #12: vollständiges wasm-Bundle und Browser-/WebGPU-Smoke (auf diesem Host
-  nicht testbar).
-- #14–#16: Remote-Tunnel, Mobil-/Mehrserver-Design, Privacy-Audit (Welle 2).
+Der Transkript-View ist jetzt strukturiert. `ui-blocks` definiert sechs
+Blockarten (`text`, `tool`, `subagent`, `progress`, `actions`, `applet`); der
+Server leitet Blöcke aus Nachrichten/Tool-Calls ab (`Message.blocks`, kein neues
+DB-Feld) und das neue Tool `ui` speichert modell gelieferte Blöcke als
+`role: "ui"`-Nachricht und sendet ein SSE-`ui`-Event. Rune-Desktop/-Web rendern
+Karten mit echten Buttons, Fortschrittsbalken und Quellen-Chips; die TUI baut
+dieselben Blöcke aus `clients/tui/src/blocks.js` mit OpenTUI-Renderables
+(`tab`/`enter` für Aktionen). Aktionen laufen über die bestehende
+Nachrichten-API. Schema und Beispiele: `docs/ui-blocks.md`.
+
+Evidenz:
+
+```text
+$ cd ui-blocks && cargo test -j 2
+test result: ok. 4 passed; 0 failed
+
+$ cd clients/tui && npm test
+tests 17, pass 17, fail 0
+$ node --check src/tui.js && node --check src/blocks.js   # ok
+
+$ cd clients/desktop-rune && RUSTFLAGS="-L /tmp/rune-libs" cargo test -j 2
+test result: ok. 8 passed; 0 failed   (inkl. renders_interactive_block_widgets)
+
+$ cd clients/web-rune && RUSTFLAGS="-L /tmp/rune-libs" cargo check --target wasm32-unknown-unknown -j 2
+Finished `dev` profile
+
+$ curl -sS -N -u alice:test-password -H 'content-type: application/json' \
+    -d '{"content":"zeige widgets"}' http://127.0.0.1:8909/api/sessions/<id>/messages
+data: {"type":"ui","message":{"role":"ui", ... "blocks":[{"kind":"text",...},{"kind":"progress",...},{"kind":"actions",...}]}}
+```
+
+Der Headless-Snapshot des gemeinsamen Views gegen diesen Server zeigt die
+Karten (`/tmp/hans-ui-blocks.png`, `/tmp/hans-ui-blocks.tree`). Der
+Browser-Smoke des Rune-Web-Clients ist mit
+`docs/evidence/rune-webgpu-smoke.json` grün; Applet-Blöcke öffnen in Rune einen
+Link und werden in der TUI in die Zwischenablage kopiert — eingebettetes JS
+wird bewusst nicht ausgeführt.
+
+## Welle 2 und Browser-Smoke
+
+[Stand der Welle-2-Gates: `FMT_OK`, `CLIPPY_OK`, `TEST_OK`, `DIFFCHECK_OK`, Ratchet `COHERENT 3/3`.]
+
+- Wasm-Bundle: `clients/web-rune/scripts/build-web.sh` (mit `wasm-bindgen`
+  0.2.130) erzeugt `app.js`, `app_bg.wasm`, `index.html`; die Seite ruft
+  `await app.default()` vor `start(password)` — ohne diese Initialisierung
+  schlug der Smoke mit `__wbindgen_malloc` fehl.
+- Browser-/WebGPU-Smoke: Chromium mit `--enable-unsafe-webgpu`,
+  `--use-angle=vulkan` und Lavapipe lädt das Bundle von `127.0.0.1:8903`,
+  verbindet sich mit `hans serve` auf `:8902` (exakter CORS-Origin), rendert
+  zwei Canvases, entfernt das Passwort aus der Adresse und meldet **keine**
+  Page-/Console-Fehler. Evidenz: `docs/evidence/rune-webgpu-smoke.json`.
+- `#14`: `clients/tunnel` mit 5/5 Node-Tests; Live-Tunnel bleibt ohne
+  Profil-Credentials offen.
+- `#15`: geteiltes `ServerProfile` in `hans_rune_ui`, 390px-Drawer in
+  `assets/ui.html`, Playwright-Mobile-Test; iOS/Android laut
+  `docs/mobile-design.md` über WKWebView/Android WebView ohne zweiten View.
+- `#17`: `tests/fixtures/injections.json` als offener Katalog; 2 Rust-Tests
+  (5 Injection-Fälle, 4 strukturierte Tool-Versuche) und 1 Browser-Test.
+- `#18`: OpenAI/Anthropic/Jev-Adapter, 9 Protokoll-Tests; siehe
+  `docs/provider-formats.md`.
 
 Die letzten Server-Gates (`cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` mit
-62 Unit-, 14 Feature-, 6 HTTP- und 8 Isolationstests, `git diff --check`,
-`ratchet check --no-ratchet`) waren grün; TUI `pnpm test` 9/9, Desktop-Client
-3/3, wasm32-Check und Playwright-E2E 3/3 ebenfalls.
+63 Unit-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-, 2 Injection- und
+9 Provider-Format-Tests, `git diff --check`, `ratchet check --no-ratchet`)
+sind grün; TUI `pnpm test` 17/17, Tunnel-Adapter 5/5, Desktop-Rune 8/8,
+wasm32-Check und Playwright-E2E 5/5 ebenfalls.

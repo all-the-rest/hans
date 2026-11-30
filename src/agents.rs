@@ -18,6 +18,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "edit_file",
     "list_files",
     "code",
+    // No-op tool that renders typed widgets in every client. No sandbox access.
+    "ui",
 ];
 
 #[derive(Clone, Copy, Debug, Serialize)]

@@ -1,18 +1,19 @@
 # Gates und Ratchets
 
 Stand: 2026-11-30. Die mechanischen Gates laufen in `.github/workflows/ci.yml`
-(Jobs `test`, `tui`, `rune-clients`, `e2e`, `ratchet`). Dieses Dokument benennt
+(Jobs `test`, `tui`, `tunnel`, `rune-clients`, `e2e`, `ratchet`). Dieses Dokument benennt
 die Defektklassen, die der Standard-Stack nicht sieht, und die offenen Flächen.
 
 ## Zwei Tiers
 
 | Tier | Befehl | Was es beantwortet |
 |---|---|---|
-| fast | `cargo test --all-targets`, `clients/tui: pnpm test`, `clients/desktop-rune: cargo test`, `clients/web-rune: cargo check --target wasm32-unknown-unknown`, `ratchet check --no-ratchet` | „Kann ich weiterarbeiten?“ – Sekunden bis wenige Minuten, kein Browser nötig. |
+| fast | `cargo test --all-targets`, `clients/tui: pnpm test`, `clients/tunnel: pnpm test`, `clients/desktop-rune: cargo test`, `clients/web-rune: cargo check --target wasm32-unknown-unknown`, `ratchet check --no-ratchet` | „Kann ich weiterarbeiten?“ – Sekunden bis wenige Minuten, kein Browser nötig. |
 | slow | `e2e: pnpm exec playwright test` mit echtem `hans serve` und Chromium | „Kann das in die Release?“ – echter HTTP-/SSE-/DOM-Pfad, Browser-Infrastruktur nötig. |
 
-Beide Tiers sind lokal reproduzierbar. Der Browser-Smoke des Rune-Web-Bundles mit
-WebGPU ist langsamer und hier nicht ausführbar (siehe Gate-Liste).
+Beide Tiers sind lokal reproduzierbar. Der Browser-Smoke des Rune-Web-Bundles
+mit WebGPU läuft zusätzlich mit Chromium/Lavapipe; seine Evidenz liegt in
+`docs/evidence/rune-webgpu-smoke.json`. Echte Geräte fehlen (siehe Gate-Liste).
 
 ## Ratchet-Regeln (`ratchet.config.jsonc` / `ratchet.baseline.json`)
 
@@ -48,12 +49,17 @@ den globalen Fake-Provider-Skript-Queue verbraucht, hält den benannten Lock
 `fake-provider-script`; die übrigen Tests erzeugen eigene Sessions und laufen
 parallel. Kein `--workers=1`, kein `mode: 'serial'`.
 
+Geschlossen: Browser-/WebGPU-Smoke des Rune-Web-Bundles (#12) mit reproduzierbarem
+Skript `e2e/rune-webgpu-smoke.mjs`; Evidenz `docs/evidence/rune-webgpu-smoke.json`.
+Offen bleibt nur der Smoke auf echten Geräten (#15).
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |
 |---|---|---|---|
-| Browser-/WebGPU-Smoke des Rune-Web-Bundles | Kein `wasm-bindgen`-CLI und kein WebGPU-Harness auf diesem Host; Ersatzevidenz: wasm32-Check, geteilter Runtime-Test, Headless-Snapshot/-Tree | #12 | Hans Maintainers |
 | 400-Zeilen-Paydown in `src/sandbox.rs`, `src/config.rs`, `src/http.rs`, `src/db.rs`, `src/mcp.rs`, Rune-Lib | Bestandsschuld, Baseline sinkt nur | #13 | Hans Maintainers |
-| OpenTunnel-SDK-Smoke mit echtem Token | Tunnel-Credentials sind nicht im Repository; Mock-Tests ohne Token | #14 | Hans Maintainers |
-| Mobile/iOS/Android-Release und App-Store-Signierung | Rune-Web-PHASE vorhanden, Store-Builds nicht Teil dieses Laufs | #15 | Hans Maintainers |
-| Privacy-Audit-Abschluss | Negativtests geplant, Dokumentation `docs/privacy.md` folgt in Welle 2 | #16 | Hans Maintainers |
+| OpenTunnel-SDK-Smoke mit echtem Token | Tunnel-Credentials sind nicht im Repository; 5/5 Mock-Tests ohne Token | #14 | Hans Maintainers |
+| Mobile/iOS/Android-Release und App-Store-Signierung | Rune-Web-Basis und 390px-Test vorhanden, Store-Builds nicht Teil dieses Laufs | #15 | Hans Maintainers |
+| Privacy-Audit-Abschluss | `docs/privacy.md` mit Test→Eigenschaft-Tabelle und Prompt-Injection-Negativtests umgesetzt; Live-Smokes mit echten Credentials offen | #16 | Hans Maintainers |
+| Prompt-Injection-Simulation | Fake-Modell darf nicht ausbrechen; Katalog `tests/fixtures/injections.json` offen für neue Fälle | #17 | Hans Maintainers |
+| Provider-Formate OpenAI/Anthropic/Jev | Neue Protokolle brauchen eigene Request/Response-Tests und Review | #18 | Hans Maintainers |

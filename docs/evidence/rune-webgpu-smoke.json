@@ -1,0 +1,13 @@
+{
+  "command": "cd e2e && node rune-webgpu-smoke.mjs (Chromium headless, lavapipe)",
+  "bundle": "clients/web-rune/scripts/build-web.sh (wasm-bindgen 0.2.130)",
+  "state": {
+    "status": null,
+    "canvases": 2,
+    "text": "Hans\n\nReload\n\nHans\n\nSubagents are indented in the list; select one to talk to it directly. Reload re-reads the server.",
+    "address": "http://127.0.0.1:8903/?server=http%3A%2F%2F127.0.0.1%3A8902&user=admin",
+    "webgpu": true
+  },
+  "errors": [],
+  "passed": true
+}

@@ -347,6 +347,40 @@ impl Agent {
                     } else {
                         self.run_subagent(session, username, &call.arguments, emit, cancel, depth)
                     }
+                } else if call.name == "ui" {
+                    // Typed widgets: validate, persist as a `role: "ui"` message
+                    // and stream an event so buttons/progress appear immediately.
+                    // This branch precedes the generic fallback, so enforce the
+                    // agent allowlist here as well: `plan` must stay read-only.
+                    if !spec.tools.contains(&"ui") {
+                        Err(format!(
+                            "tool 'ui' is not available to the {} agent",
+                            spec.id
+                        ))
+                    } else {
+                        match ui_blocks::parse_blocks(
+                            call.arguments.get("blocks").unwrap_or(&Value::Null),
+                        ) {
+                            Ok(blocks) => {
+                                let text = serde_json::to_string(&blocks)
+                                    .map_err(|error| error.to_string())?;
+                                let ui_message = self.store.add_message(
+                                    &session.id,
+                                    username,
+                                    NewMessage {
+                                        role: "ui",
+                                        content: &text,
+                                        ..Default::default()
+                                    },
+                                )?;
+                                if !emit(&json!({"type": "ui", "message": ui_message})) {
+                                    return Err("client disconnected".to_string());
+                                }
+                                Ok("Widgets displayed in all connected clients.".to_string())
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 } else if call.name.starts_with(crate::mcp::PREFIX) {
                     // MCP tools are admin-configured helpers outside the sandbox.
                     // The manager enforces the per-agent server allowlist.
@@ -553,6 +587,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                blocks: None,
                 created_at: 0,
             },
             Message {
@@ -566,6 +601,7 @@ mod tests {
                 }]),
                 tool_call_id: None,
                 name: None,
+                blocks: None,
                 created_at: 0,
             },
             Message {
@@ -575,6 +611,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_1".to_string()),
                 name: Some("shell".to_string()),
+                blocks: None,
                 created_at: 0,
             },
         ];

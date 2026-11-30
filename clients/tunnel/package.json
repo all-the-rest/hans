@@ -1,0 +1,16 @@
+{
+  "name": "hans-tunnel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional OpenTunnel sidecar that exposes a local Hans server through a blind TLS tunnel",
+  "scripts": {
+    "start": "node src/cli.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@opentunnel/client": "0.7.0",
+    "effect": "^4.0.0",
+    "undici": "^7.0.0"
+  }
+}

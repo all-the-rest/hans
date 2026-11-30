@@ -76,6 +76,23 @@ impl HansApi for Api {
     fn take(&self) -> Option<ApiUpdate> {
         self.queue.take_one()
     }
+
+    fn send(&self, session_id: &str, content: &str) {
+        let base_url = self.base_url.clone();
+        let auth = self.auth.clone();
+        let agent = self.agent.clone();
+        let id = session_id.to_string();
+        let body = serde_json::json!({ "content": content }).to_string();
+        // The messages endpoint streams until the agent finishes; fire it off
+        // so a button press never blocks the UI thread. The poll refetches.
+        std::thread::spawn(move || {
+            let _ = agent
+                .post(&format!("{base_url}/api/sessions/{id}/messages"))
+                .set("authorization", &auth)
+                .set("content-type", "application/json")
+                .send_string(&body);
+        });
+    }
 }
 
 fn init() -> State {

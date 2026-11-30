@@ -16,6 +16,7 @@ path = "src/main.rs"
 # Confined JavaScript VM for Code Mode: no filesystem, network, process or
 # timers; programs only reach the host functions Hans gives them.
 psychoscript = { path = "vendor/psychoscript" }
+ui-blocks = { path = "ui-blocks" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -40,4 +41,4 @@ strip = "symbols"
 
 [workspace]
 members = ["."]
-exclude = ["vendor/psychoscript", "legacy"]
+exclude = ["vendor/psychoscript", "legacy", "ui-blocks"]

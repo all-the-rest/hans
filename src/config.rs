@@ -58,6 +58,8 @@ pub struct ProviderConfig {
     pub max_tokens: Option<u64>,
     pub timeout_ms: u64,
     pub script: Vec<Value>,
+    /// Typed System One questions; only accepted for `system-one`/`jev`.
+    pub questions: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -393,8 +395,11 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "none".to_string());
-    if !matches!(kind.as_str(), "none" | "openai" | "fake") {
-        return fail("provider.type must be \"none\", \"openai\" or \"fake\"");
+    if !matches!(
+        kind.as_str(),
+        "none" | "openai" | "fake" | "anthropic" | "system-one" | "jev"
+    ) {
+        return fail("provider.type must be \"none\", \"openai\", \"anthropic\", \"system-one\", \"jev\" or \"fake\"");
     }
     let base_url = env_string("HANS_PROVIDER_BASE_URL").or_else(|| {
         provider_input
@@ -414,7 +419,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    if kind == "openai" {
+    if matches!(kind.as_str(), "openai" | "anthropic" | "system-one" | "jev") {
         let url = base_url.as_deref().unwrap_or("");
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return fail("provider.baseUrl must be an http(s) URL");
@@ -424,6 +429,18 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         }
         if api_key.as_deref().unwrap_or("").is_empty() {
             return fail("provider.apiKey is required (or set HANS_API_KEY)");
+        }
+    }
+    let questions = provider_input
+        .and_then(|provider| provider.get("questions"))
+        .filter(|value| !value.is_null())
+        .cloned();
+    if let Some(questions) = &questions {
+        if !questions.is_object() {
+            return fail("provider.questions must be a JSON object");
+        }
+        if !matches!(kind.as_str(), "system-one" | "jev") {
+            return fail("provider.questions is only supported for \"system-one\"/\"jev\"");
         }
     }
     let temperature = number(provider_input.and_then(|p| p.get("temperature"))).unwrap_or(0.2);
@@ -739,6 +756,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             max_tokens,
             timeout_ms: provider_timeout_ms as u64,
             script,
+            questions,
         },
         agent: AgentConfig {
             max_steps: max_steps as u32,

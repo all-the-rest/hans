@@ -28,6 +28,12 @@ wasm-bindgen --target web --out-name app --out-dir "$OUT" \
   "$TARGET/release/hans_web_rune.wasm"
 cp index.html "$OUT/index.html"
 
-echo "Static site written to $OUT (app.js, app_bg.wasm, index.html)."
+# Rune's web text backend requests Inter-*.ttf relative to the page. A bundle
+# without them renders but logs 404s; copy the pinned revision's assets.
+RUNE_MANIFEST=$(cargo metadata --format-version 1 2>/dev/null |
+  python3 -c 'import json,sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rune" and p["source"]))')
+cp "$(dirname "$RUNE_MANIFEST")/assets/web"/Inter-*.ttf "$OUT/"
+
+echo "Static site written to $OUT (app.js, app_bg.wasm, index.html, Inter-*.ttf)."
 echo "Serve it over HTTP on localhost/127.0.0.1 (or HTTPS elsewhere);"
 echo "open /?server=http://127.0.0.1:8787&user=alice&password=… (see README)."

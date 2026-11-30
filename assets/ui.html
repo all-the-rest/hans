@@ -19,7 +19,7 @@
     --ok: #3fb950;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body { height: 100%; margin: 0; max-width: 100%; }
   body {
     background: var(--bg);
     color: var(--text);
@@ -110,6 +110,8 @@
   }
   header h1 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #status { color: var(--muted); font-size: 12px; }
+  #menu { display: none; }
+  #scrim { display: none; }
   #messages { flex: 1; overflow-y: auto; padding: 24px 22px; min-height: 0; }
   .wrap { max-width: 860px; margin: 0 auto; display: grid; gap: 14px; }
   .msg { display: grid; gap: 4px; }
@@ -132,7 +134,7 @@
   .empty code { background: var(--panel-2); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; color: var(--text); }
   form#composer { display: flex; gap: 10px; align-items: flex-end; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
-    flex: 1; resize: none; min-height: 46px; max-height: 210px;
+    flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
     padding: 11px 13px; border-radius: 9px; border: 1px solid var(--line);
     background: var(--bg); color: var(--text); font: inherit;
   }
@@ -142,17 +144,36 @@
     background: var(--accent-2); color: #fff; font: inherit; font-weight: 600; cursor: pointer;
   }
   #send:disabled { opacity: 0.5; cursor: default; }
-  @media (max-width: 760px) {
-    aside { width: 100%; flex: 0 0 42%; border-right: 0; border-bottom: 1px solid var(--line); }
-    #app { flex-direction: column; }
-    #messages { padding: 16px 14px; }
-    form#composer { padding: 12px 14px 16px; }
+  /* Narrow screens: the session list is a drawer, not a column that steals
+     width from the transcript. Desktop layout above is untouched. */
+  @media (max-width: 767px) {
+    #app { position: relative; width: 100%; }
+    aside {
+      position: fixed; top: 0; bottom: 0; left: 0; z-index: 20;
+      width: min(86vw, 320px); flex-basis: auto;
+      transform: translateX(-105%); transition: transform 160ms ease;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    aside.open { transform: translateX(0); }
+    #scrim.open { display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, 0.55); }
+    header { padding: 10px 12px; gap: 8px; }
+    #menu {
+      display: inline-flex; align-items: center; justify-content: center;
+      flex: 0 0 auto; width: 40px; height: 38px;
+      border: 1px solid var(--line); border-radius: 8px;
+      background: var(--panel-2); color: var(--text); font: inherit; font-size: 18px; cursor: pointer;
+    }
+    #menu[aria-expanded="true"] { border-color: var(--accent); }
+    #messages { padding: 14px; }
+    #subagents { padding: 8px 14px 0; }
+    form#composer { padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); gap: 8px; }
+    #send { padding: 0 14px; }
   }
 </style>
 </head>
 <body>
 <div id="app">
-  <aside>
+  <aside id="sessions-panel" aria-label="Sessions">
     <div class="brand">Hans <small id="version"></small></div>
     <div class="newrow">
       <select id="agent" title="Agent for the next session"></select>
@@ -164,8 +185,12 @@
       <div id="sandbox"></div>
     </div>
   </aside>
+  <div id="scrim" aria-hidden="true"></div>
   <main>
-    <header><h1 id="title">Hans</h1><span id="status"></span></header>
+    <header>
+      <button id="menu" type="button" aria-label="Toggle session list" aria-controls="sessions-panel" aria-expanded="false">☰</button>
+      <h1 id="title">Hans</h1><span id="status"></span>
+    </header>
     <div id="subagents"></div>
     <section id="messages"></section>
     <form id="composer">
@@ -184,6 +209,25 @@
   var sendEl = $("send");
   var statusEl = $("status");
   var agentEl = $("agent");
+  var panelEl = $("sessions-panel");
+  var menuEl = $("menu");
+  var scrimEl = $("scrim");
+
+  function setDrawer(open) {
+    panelEl.classList.toggle("open", open);
+    scrimEl.classList.toggle("open", open);
+    menuEl.setAttribute("aria-expanded", String(open));
+  }
+  menuEl.addEventListener("click", function () {
+    setDrawer(!panelEl.classList.contains("open"));
+  });
+  scrimEl.addEventListener("click", function () { setDrawer(false); });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") setDrawer(false);
+  });
+  window.addEventListener("resize", function () {
+    if (window.innerWidth >= 768) setDrawer(false);
+  });
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -430,6 +474,7 @@
 
   function openSession(id) {
     if (state.busy) return;
+    setDrawer(false);
     return api("/api/sessions/" + encodeURIComponent(id)).then(function (session) {
       state.session = session;
       $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");

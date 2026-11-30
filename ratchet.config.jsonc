@@ -15,7 +15,7 @@
         "description": "Largest .rs/.js source file (tests included, lockfiles excluded). The 400-line target is a paydown goal: this baseline may only sink, never rise. Split a file to move it; never raise the baseline.",
         "count": {
           "file_metrics": {
-            "files": ["src/**/*.rs", "tests/**/*.rs", "clients/**/*.rs", "clients/**/*.js"],
+            "files": ["src/**/*.rs", "tests/**/*.rs", "clients/**/*.rs", "clients/**/*.js", "ui-blocks/**/*.rs"],
             "metric": "line_count"
           }
         }

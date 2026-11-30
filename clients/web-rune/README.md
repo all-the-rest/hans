@@ -54,9 +54,10 @@ target/web` from `localhost`); the host must serve `.wasm` as
 `application/wasm`. The output is entirely static — the Rust server binary
 needs no Node and keeps its embedded `assets/ui.html` as a fallback.
 
-On this host the `wasm-bindgen` CLI is not installed, so only the compile gate
-below was run; the bundle/browser smoke remains an open gate (see
-`../../docs/status-v0.4.0.md`).
+With `wasm-bindgen` installed the full bundle was built and smoke-tested in
+Chromium/WebGPU against `hans serve`; evidence:
+`../../docs/evidence/rune-webgpu-smoke.json`. Without the CLI the compile gate
+below still works.
 
 ## Verification
 
