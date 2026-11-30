@@ -44,6 +44,7 @@ Usage:
   hans update apply --yes          download, verify and replace this binary
   hans update sign --key <key> <tar> write a detached .sig for a release tarball
   hans doctor                      check config, sandbox, database and provider
+  hans mcp-echo                    internal stdio MCP server (tests)
   hans version                     print the version
 
 Environment:
@@ -130,7 +131,7 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "codeMaxHeapBytes": 134217728
         },
         "provider": {"type": "none"},
-        "agent": {"maxSteps": 16, "historyMessages": 40},
+        "agent": {"maxSteps": 16, "historyMessages": 40, "maxSubagentDepth": 2},
         "encryption": {"required": false},
         "limits": {
             "loginPerMinute": 10,
@@ -147,6 +148,11 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "enabled": true,
             "repository": "all-the-rest/hans",
             "apiBase": "https://api.github.com"
+        },
+        "mcp": {
+            "timeoutMs": 30000,
+            "servers": [],
+            "agents": {}
         }
     });
     std::fs::create_dir_all(base_dir)
@@ -372,6 +378,10 @@ fn main() {
     if command == "sandbox-exec" {
         let code = sandbox_exec_main(&args[2..]);
         std::process::exit(code);
+    }
+    // Internal helper used by the test suite as a stdio MCP server.
+    if command == "mcp-echo" {
+        std::process::exit(hans::mcp::echo_server());
     }
     if command == "version" || command == "--version" || command == "-v" {
         println!("hans {VERSION}");

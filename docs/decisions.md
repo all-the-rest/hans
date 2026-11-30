@@ -1,6 +1,6 @@
 # Entscheidungen
 
-Stand: v0.3.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
+Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
 
 ## Übersicht
 
@@ -99,6 +99,26 @@ Die DB liegt mit `0600` beim Dienstkonto und ist aus der Sandbox nicht erreichba
 ### 11. Root-Supervisor mit UID-Trennung als Docker-Default
 
 Der Image-Supervisor läuft als root, damit der Helper jedes Kommando auf eine eigene, unprivilegierte UID setzen kann; die Kommandos selbst laufen nie als root. Mit `--user 1000` entfällt die UID-Trennung: Landlock isoliert weiterhin die Dateien, aber alle Kommandos teilen eine UID und können den Server signalisieren. Rootless Docker bzw. User-Namespace-Remapping ist der empfohlene Weg, Container-Root vom Host fernzuhalten.
+
+### 20. Warum benannte Agenten statt eines Prompts
+
+Ein einzelner System-Prompt kann nicht gleichzeitig vorsichtig planen und entschlossen implementieren. Die Registry (`general`, `build`, `plan`) trennt Prompt **und** Tool-Allowlist; die Session speichert nur die ID. Damit ist die Policy code-seitig prüfbar (auch bei halluzinierten Tool-Namen), und bestehende Sessions bleiben ohne Migration als `general` lesbar. Eine frei editierbare Prompt-Datenbank pro Benutzer wäre mächtiger, aber auch ein Rechteleck und deutlich schwerer zu testen.
+
+### 21. Warum Subagenten normale Sessions sind
+
+Ein Subagent bekommt eine eigene Session mit `parent_id`, nicht nur einen flüchtigen Kontext. Dadurch kann der Benutzer den Verlauf lesen, direkt mit dem Subagenten sprechen und ihn wie jede andere Session löschen; das Audit-Log und die Verschlüsselung gelten unverändert. Der Preis ist eine Zeile mehr in der Session-Liste. Die Alternative — ein unsichtbarer Nebenläufer — hätte für Debugging und Vertrauen keinen Zugriff bedeutet.
+
+### 22. Warum getrennte Clients statt Node im Server
+
+Die Web-UI bleibt eine eingebettete HTML-Datei ohne Build-Schritt. TUI (OpenTUI/Node) und Desktop-GUI (Rune) sind eigenständige Clients unter `clients/`, mit eigenem Workspace bzw. eigener `package.json`. So bleibt das Server-Image ein Rust-Binary ohne Node, und ein Client-Ausfall kann den Server nicht beeinflussen. Die gemeinsame Schnittstelle ist die HTTP-/SSE-API.
+
+### 23. Warum MCP-Server außerhalb der Sandbox laufen
+
+Ein MCP-Server ist kein Benutzercode, sondern ein vom Betreiber installierter Helfer (Dateien, Ticketsystem, Datenbank). Ihn in die per-User-Sandbox zu zwingen, würde seinen Zweck zerstören und die Angriffsfläche im Sandbox-Helper vergrößern. Deshalb startet Hans ihn beim Serverstart — als stdio-Prozess mit den Rechten des Dienstkontos oder als HTTP-Server über `url`, in beiden Fällen außerhalb der per-User-Sandbox — und schützt ihn durch zwei Regeln: nur explizit in `mcp.agents` freigegebene Agenten sehen seine Tools, und jeder Aufruf landet im Audit-Log. `plan` bekommt standardmäßig keine MCP-Tools. Wer einem Benutzer MCP-Zugriff gibt, gibt ihm damit bewusst mehr Rechte als `shell` im Workspace.
+
+### 24. Warum die TUI-Tasten direkt und nicht über `@opentui/keymap` laufen
+
+Die OpenTUI-Taste-Leiste (`ctrl+n`, `ctrl+a`, `ctrl+r`, `tab`) ist fest und kurz; vier Handler in `src/tui.js` sind nachvollziehbarer als eine zusätzliche Routing-Schicht mit eigener State-Machine. `@opentui/keymap` wird erst sinnvoll, wenn der Client viele kontextabhängige Bindungen oder Command-Paletten bekommt. Die Version ist mit dem veröffentlichten `@opentui/core` (0.9.10) gepinnt; `anomalyco/opentui` auf `main` ist der Referenz-Pfad, aber keine Release-Abhängigkeit.
 
 ## Verworfene Alternativen
 

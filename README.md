@@ -3,7 +3,7 @@
 Multi-user coding agent: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent agent — not a fork and not a wrapper around OpenCode.
 
 - Repo: <https://github.com/all-the-rest/hans> (public)
-- Status: **v0.3.0** — Rust implementation; APIs may still change
+- Status: **v0.4.0** — Rust implementation; APIs may still change
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) remains in `legacy/node` for reference
 
@@ -16,6 +16,7 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
   - a **seccomp** filter (only `AF_UNIX` sockets may be created; `mount`, `unshare`, `ptrace`, `bpf`, `io_uring`, … are denied),
   - a **dedicated UID per user** when the supervisor has the capability to switch UIDs (the Docker image does),
   - resource limits (2 GiB address space, 256 MiB file size, 300 s CPU, 1024 files, 512 processes) and a hard command timeout.
+- **Agents and subagents:** sessions run as `general`, `build` or `plan`; `plan` is read-only and cannot delegate. An agent can delegate a self-contained task with the `task` tool. The subagent gets its own session (visible to the user, with its own history and agent policy) and its final answer is returned as the tool result. Depth is capped by `agent.maxSubagentDepth`.
 - **Code Mode:** model-written programs run in a **psychoscript** VM with no filesystem, network, process or timer access. The only way out is the schema-described host functions `shell`, `read_file`, `write_file`, `edit_file`, `list_files`.
 - **No per-user containers:** one Hans container hosts all users. Running 100 containers is explicitly out of scope.
 - **Encryption at rest:** session titles, message content and tool-call payloads are stored with ChaCha20-Poly1305 under a per-user key derived from the master key. Each ciphertext is bound to its owner, so a copied row fails to decrypt. `hans keys rotate` re-encrypts the whole database.
@@ -29,8 +30,8 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 ## Quick start (standalone binary)
 
 ```sh
-tar xzf hans-0.3.0-linux-x86_64.tar.gz
-cd hans-0.3.0-linux-x86_64
+tar xzf hans-0.4.0-linux-x86_64.tar.gz
+cd hans-0.4.0-linux-x86_64
 ./hans init 'choose-a-password'      # writes hans.json + data paths
 ./hans sandbox probe                 # JSON; requires "ok": true and "abi" >= 1
 ./hans keys generate                 # optional: explicit encryption master key
@@ -53,7 +54,7 @@ docker run -d --name hans \
   -e HANS_PROVIDER_MODEL='your-model' \
   -e HANS_API_KEY='sk-...' \
   --memory 4g --pids-limit 1024 \
-  ghcr.io/all-the-rest/hans:0.3.0
+  ghcr.io/all-the-rest/hans:0.4.0
 ```
 
 On first boot the entrypoint creates `/data/hans.json` with the `admin` account. The supervisor runs as root **inside the container** only so every command gets its own unprivileged UID; agent commands never run as root, and `/proc` is not exposed to them. Use rootless Docker or user-namespace remapping so container root is not host root.
@@ -61,6 +62,58 @@ On first boot the entrypoint creates `/data/hans.json` with the `admin` account.
 To run without container root, add `--user 1000`. Landlock and seccomp still isolate the filesystem and network, but all commands share one UID and a command can signal the server (a service-wide DoS). Keep the same mode on a given volume: a root-mode database/workspace is not readable by a later non-root run, and vice versa.
 
 Recommended for production: rootless Docker (or user-namespace remapping), a read-only root filesystem with a writable `/data` volume, and `--pids-limit`/`--memory` as a container-wide backstop. The per-user boundary is Landlock + seccomp + UID, not the container.
+
+## Agents and subagents
+
+Every session stores an agent id; the prompt and tool allowlist live in
+`src/agents.rs` so a database row can never grant itself more rights.
+
+| Agent | Tools | Purpose |
+|---|---|---|
+| `general` (default) | shell, read/write/edit/list, code, task | general work |
+| `build` | same | implementation-focused prompt |
+| `plan` | read_file, list_files (no `task`) | inspect and propose, never modify |
+
+The `task` tool creates a child session with `parentId`, runs it with the same
+cancellation flag and a separate history, and returns its final message as the
+tool result. Child sessions appear in the normal session list and can be opened
+and messaged directly; deleting a parent deletes its descendants. The depth
+limit (`agent.maxSubagentDepth`, default 2, `0` disables subagents) is enforced
+both by not offering the tool and by rejecting a hallucinated call. `plan` cannot spawn at all, so it cannot reach a more privileged agent (or its MCP servers) through `task`.
+
+## MCP servers
+
+Hans can attach [Model Context Protocol](https://modelcontextprotocol.io) tools
+to agents. Servers are configured by the operator and started with the server
+process; their tools appear to the model as `mcp__<server>__<tool>`. Only the
+agents listed in `mcp.agents` get a server, so `plan` stays read-only by
+default (no entry means no MCP tools).
+
+```json
+"mcp": {
+  "timeoutMs": 30000,
+  "servers": [
+    {"name": "echo", "command": "hans", "args": ["mcp-echo"]}
+  ],
+  "agents": {"general": ["echo"]}
+}
+```
+
+Each server has exactly one transport: `command`/`args`/`env` for stdio, or
+`url` for HTTP (JSON-RPC POST answered with JSON or SSE `data:` frames). Both
+speak `initialize`, `tools/list` and `tools/call`. Configured servers are
+started with Hans; a failure is logged once, the server backs off exponentially
+(500 ms → 30 s) and its tools are absent until a restart succeeds. An agent call
+after a crash drops the dead connection and triggers that retry.
+
+MCP servers run **outside** the per-user sandbox: they are admin-configured,
+trusted helper processes, not user code. They inherit the server process
+environment (including `HANS_SECRET`, `HANS_API_KEY` and `HANS_ENCRYPTION_KEY`),
+so treat them as fully trusted — do not install an untrusted MCP server or point
+one at another user's workspace. Every call is written to the audit log with
+server, tool, duration and success, never with payloads.
+
+`hans mcp-echo` is a tiny built-in MCP server used by the test suite.
 
 ## Code Mode (psychoscript)
 
@@ -185,7 +238,7 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "model": "your-model",
     "apiKey": "sk-..."
   },
-  "agent": { "maxSteps": 16, "historyMessages": 40 },
+  "agent": { "maxSteps": 16, "historyMessages": 40, "maxSubagentDepth": 2 },
   "encryption": { "key": null, "required": false },
   "limits": { "loginPerMinute": 10, "messagesPerMinute": 60, "toolCallsPerMinute": 240 },
   "sso": {
@@ -199,6 +252,16 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "repository": "all-the-rest/hans",
     "apiBase": "https://api.github.com",
     "publicKey": null
+  },
+  "mcp": {
+    "timeoutMs": 30000,
+    "servers": [
+      { "name": "files", "command": "mcp-files", "args": ["--root", "/srv/shared"], "env": {} }
+    ],
+    "agents": { "general": ["files"], "build": ["files"] }
+  },
+  "web": {
+    "corsOrigins": ["http://localhost:8790"]
   }
 }
 ```
@@ -223,20 +286,44 @@ The single-page UI at `/` uses HTTP Basic auth (the browser prompts) and then a 
 GET    /api/health
 GET    /api/me
 GET    /api/audit                        admin only, ?limit=1..1000
+GET    /api/agents                       agent registry, default id
 GET    /api/sessions
-POST   /api/sessions                     { "title": "optional" }
-GET    /api/sessions/:id                 session + messages
+POST   /api/sessions                     { "title": "optional", "agent": "general" }
+GET    /api/sessions/:id                 session + messages (agent, parentId)
+GET    /api/sessions/:id/children        subagent sessions of this session
 PATCH  /api/sessions/:id                 { "title": "..." }
-DELETE /api/sessions/:id
+DELETE /api/sessions/:id                 also deletes subagent sessions
 POST   /api/sessions/:id/messages        { "content": "..." }  -> SSE stream
 ```
 
-The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
+The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `subagent`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
+
+The same API is used by three optional clients:
+
+- `clients/tui` — an OpenTUI terminal client (`@opentui/core`, Node 26.4+ with
+  `--experimental-ffi`). Sessions are shown with subagents indented; `ctrl+n`
+  creates a session, `ctrl+a` cycles the agent, `ctrl+r` reloads, `tab` moves
+  focus. Hans itself stays a Rust binary without Node.
+- `clients/web-rune` — the browser port of the same Rune view (`wasm32` +
+  WebGPU, `fetch`/Basic auth). It shares all model/view code with the desktop
+  client via the `hans_rune_ui` library. A page on a different origin needs its
+  exact address in `web.corsOrigins`; no wildcard is accepted. The original
+  embedded HTML UI remains as a fallback.
+- `clients/desktop-rune` — a native GUI built with
+  [Rune](https://github.com/anomalyco/rune), its own Cargo workspace. Its
+  `hans_rune_ui` library owns the model and view shared with the web client;
+  the binary only supplies `ureq`/Basic auth. Renders the same session tree and
+  transcript and supports headless `--snap`/`--tree` verification. See its
+  README for the pinned revision and the software-Vulkan setup used on
+  GPU-less hosts.
 
 ## Development
 
 ```sh
 cargo test --all-targets           # unit + isolation + HTTP + features + CLI
+(cd clients/tui && pnpm install --frozen-lockfile && pnpm test)  # OpenTUI client
+(cd e2e && pnpm install --frozen-lockfile && pnpm exec playwright test)  # browser E2E
+ratchet check --no-ratchet          # 400-line and unverified-commit gates
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo build --release --locked
@@ -270,6 +357,10 @@ src/                 Rust implementation (single binary)
   sso.rs             trusted-proxy header adapter and CIDR matching
   update.rs          release feed, checksum/signature verification, atomic replace
   cgroup.rs          optional per-user cgroup v2 limits
+  agents.rs          built-in agent registry (prompt, tools, spawn policy)
+clients/tui          OpenTUI terminal client (separate Node package)
+clients/desktop-rune native Rune desktop client + shared `hans_rune_ui` library
+clients/web-rune     wasm32/WebGPU web port of the shared Rune UI
 vendor/psychoscript  vendored confined JavaScript VM (MIT)
 assets/ui.html       bundled web UI
 legacy/node          v0.1.0 Node.js implementation

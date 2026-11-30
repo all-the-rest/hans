@@ -2,6 +2,7 @@
 //! a confined JavaScript Code Mode.
 
 pub mod agent;
+pub mod agents;
 pub mod auth;
 pub mod cgroup;
 pub mod codemode;
@@ -9,6 +10,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod http;
+pub mod mcp;
 pub mod provider;
 pub mod ratelimit;
 pub mod sandbox;

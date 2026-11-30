@@ -1,0 +1,37 @@
+[package]
+name = "hans-desktop-rune"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Native Rune desktop client for the Hans multi-user agent server"
+license = "MIT"
+
+# Own workspace: the server stays a small single-binary crate and this client
+# pulls the Rune UI stack (wgpu, parley, winit) without touching its build.
+[workspace]
+
+[lib]
+name = "hans_rune_ui"
+path = "src/lib.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The web client compiles this crate as a library only; the native binary's
+# HTTP stack stays behind a target gate so wasm32 never sees ureq.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+base64 = "0.22"
+
+# Rune pins patched copies of these crates; apps must use the same revision.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }

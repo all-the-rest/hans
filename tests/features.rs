@@ -1,5 +1,5 @@
-//! HTTP-level tests for the v0.3 features: encryption at rest, rate limiting,
-//! the audit log and the trusted-proxy SSO adapter.
+//! HTTP-level tests for the v0.3/v0.4 features: encryption at rest, rate
+//! limiting, the audit log, SSO, agents, subagents, MCP and CORS.
 
 use base64::Engine;
 use hans::auth::hash_password;
@@ -466,5 +466,453 @@ fn tool_rate_limit_is_a_failed_tool_result() {
             .contains("rate limit"),
         "{limited}"
     );
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn agents_are_listed_and_sessions_bind_an_agent() {
+    let server = start("agents", json!({}));
+    let auth = basic("alice", "alice-password");
+
+    let (status, body, _) = request(server.port, "GET", "/api/agents", Some(&auth), None);
+    assert_eq!(status, 200, "{body}");
+    let payload = json_body(&body);
+    let agents = payload["data"].as_array().unwrap();
+    for id in ["general", "build", "plan"] {
+        assert!(agents.iter().any(|agent| agent["id"] == id), "{agents:?}");
+    }
+    assert_eq!(payload["default"], "general");
+    let plan = agents.iter().find(|agent| agent["id"] == "plan").unwrap();
+    assert!(!plan["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool == "write_file"));
+
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&auth),
+        Some(&json!({"agent": "plan", "title": "planning"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let session = json_body(&body);
+    assert_eq!(session["agent"], "plan");
+    assert!(session.get("parentId").is_none());
+    let session_id = session["id"].as_str().unwrap().to_string();
+
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&auth),
+        Some(&json!({"agent": "root"}).to_string()),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("unknown agent"));
+
+    // A plan session may not write even when the model calls write_file.
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{session_id}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "write: notes.txt | must not exist"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let events = events(&body);
+    let result = events
+        .iter()
+        .find(|event| event["type"] == "tool_result")
+        .expect("tool result");
+    assert_eq!(result["ok"], false);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not available"),
+        "{result}"
+    );
+    assert!(!server
+        .dir
+        .join("sandboxes/alice/workspace/notes.txt")
+        .exists());
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn a_task_call_creates_a_child_session_and_returns_its_answer() {
+    let server = start(
+        "subagent",
+        json!({
+            "provider": {"type": "fake", "script": [
+                {"tool": "task", "args": {
+                    "description": "inspect the workspace",
+                    "prompt": "report what you see",
+                    "agent": "build"
+                }},
+                {"content": "child answer 42"},
+                {"content": "parent done"}
+            ]}
+        }),
+    );
+    let auth = basic("alice", "alice-password");
+    let parent = create_session(&server, &auth);
+
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{parent}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "delegate this"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let stream = events(&body);
+    assert!(
+        stream
+            .iter()
+            .any(|event| event["type"] == "assistant"
+                && event["message"]["content"] == "parent done"),
+        "{stream:?}"
+    );
+    let finish = stream
+        .iter()
+        .find(|event| event["type"] == "subagent" && event["action"] == "finish")
+        .expect("subagent finish event");
+    assert_eq!(finish["ok"], true);
+    assert_eq!(finish["agent"], "build");
+    let child = finish["sessionId"].as_str().unwrap().to_string();
+
+    let tool_result = stream
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "task")
+        .expect("task result");
+    assert_eq!(tool_result["ok"], true);
+    assert!(
+        tool_result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("child answer 42"),
+        "{tool_result}"
+    );
+
+    let (status, body, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{child}"),
+        Some(&auth),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let child_session = json_body(&body);
+    assert_eq!(child_session["agent"], "build");
+    assert_eq!(child_session["parentId"], parent.as_str());
+    let messages = child_session["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message["role"] == "user" && message["content"] == "report what you see"));
+    assert!(messages
+        .iter()
+        .any(|message| message["role"] == "assistant" && message["content"] == "child answer 42"));
+
+    let (status, body, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{parent}/children"),
+        Some(&auth),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let children = json_body(&body);
+    assert_eq!(children["data"][0]["id"], child.as_str());
+
+    // The user can talk to the subagent directly; it is a normal session.
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{child}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "follow up"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let stream = events(&body);
+    assert!(stream.iter().any(|event| event["type"] == "assistant"
+        && event["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("follow up")));
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn subagent_depth_limit_is_enforced() {
+    let server = start(
+        "subagent-depth",
+        json!({
+            "agent": {"maxSteps": 4, "historyMessages": 20, "maxSubagentDepth": 0},
+            "provider": {"type": "fake", "script": [
+                {"tool": "task", "args": {"description": "x", "prompt": "y"}},
+                {"content": "stopped"}
+            ]}
+        }),
+    );
+    let auth = basic("alice", "alice-password");
+    let session = create_session(&server, &auth);
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{session}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "try to delegate"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let events = events(&body);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["type"] == "subagent" && event["action"] == "start"),
+        "{events:?}"
+    );
+    let result = events
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "task")
+        .expect("task result");
+    assert_eq!(result["ok"], false);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("depth limit"),
+        "{result}"
+    );
+    let children = server.dir.join("hans.db");
+    assert!(children.exists());
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn the_web_ui_exposes_agents_and_subagents() {
+    let server = start("web-ui", json!({}));
+    let auth = basic("alice", "alice-password");
+    let (status, body, _) = request(server.port, "GET", "/", Some(&auth), None);
+    assert_eq!(status, 200);
+    for marker in ["/api/agents", "/api/sessions/", "subagent", "id=\"agent\""] {
+        assert!(body.contains(marker), "UI is missing {marker}");
+    }
+    assert!(body.contains("renderSessions"), "UI script is missing");
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn mcp_tools_are_scoped_to_the_agents_that_may_use_them() {
+    let server = start(
+        "mcp",
+        json!({
+            "provider": {"type": "fake", "script": [
+                {"tool": "mcp__echo__add", "args": {"a": 19, "b": 23}},
+                {"content": "mcp done"},
+                {"tool": "mcp__echo__add", "args": {"a": 1, "b": 2}},
+                {"content": "plan done"}
+            ]},
+            "mcp": {
+                "timeoutMs": 10000,
+                "servers": [{
+                    "name": "echo",
+                    "command": env!("CARGO_BIN_EXE_hans"),
+                    "args": ["mcp-echo"]
+                }],
+                "agents": {"general": ["echo"]}
+            }
+        }),
+    );
+    let auth = basic("alice", "alice-password");
+
+    // `general` may use the configured server: the child process answers over
+    // stdio JSON-RPC and the result reaches the model as a tool result.
+    let session = create_session(&server, &auth);
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{session}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "add 19 and 23"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let stream = events(&body);
+    let result = stream
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "mcp__echo__add")
+        .expect("MCP tool result");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["output"], "42");
+
+    // `plan` has no MCP server, so a hallucinated MCP call is rejected even
+    // though the server is configured globally.
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&auth),
+        Some(&json!({"agent": "plan"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let plan = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{plan}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "try an MCP tool"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let stream = events(&body);
+    let result = stream
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "mcp__echo__add")
+        .expect("rejected MCP call");
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not available to the plan agent"),
+        "{result}"
+    );
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn cors_is_opt_in_and_exact() {
+    let server = start(
+        "cors",
+        json!({
+            "web": {"corsOrigins": ["http://localhost:8790"]}
+        }),
+    );
+    let auth = basic("alice", "alice-password");
+
+    let (status, body, headers) = request_with(
+        server.port,
+        "GET",
+        "/api/sessions",
+        &[
+            ("Authorization".to_string(), auth.clone()),
+            ("Origin".to_string(), "http://localhost:8790".to_string()),
+        ],
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "access-control-allow-origin"
+                && value == "http://localhost:8790"),
+        "{headers:?}"
+    );
+
+    let (status, _, headers) = request_with(
+        server.port,
+        "OPTIONS",
+        "/api/sessions",
+        &[
+            ("Origin".to_string(), "http://localhost:8790".to_string()),
+            (
+                "Access-Control-Request-Headers".to_string(),
+                "authorization".to_string(),
+            ),
+        ],
+        None,
+    );
+    assert_eq!(status, 204, "{headers:?}");
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "access-control-allow-headers"
+                && value.contains("authorization")),
+        "{headers:?}"
+    );
+
+    // An unlisted origin gets no CORS headers and cannot preflight.
+    let (status, _, headers) = request_with(
+        server.port,
+        "GET",
+        "/api/sessions",
+        &[
+            ("Authorization".to_string(), auth),
+            ("Origin".to_string(), "https://evil.example".to_string()),
+        ],
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        !headers
+            .iter()
+            .any(|(name, _)| name == "access-control-allow-origin"),
+        "{headers:?}"
+    );
+    let (status, _, _) = request_with(
+        server.port,
+        "OPTIONS",
+        "/api/sessions",
+        &[("Origin".to_string(), "https://evil.example".to_string())],
+        None,
+    );
+    assert_eq!(status, 403);
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn plan_cannot_delegate_write_work() {
+    let server = start(
+        "plan-no-spawn",
+        json!({
+            "provider": {"type": "fake", "script": [
+                {"tool": "task", "args": {"description": "write", "prompt": "edit a file", "agent": "general"}},
+                {"content": "plan done"}
+            ]}
+        }),
+    );
+    let auth = basic("alice", "alice-password");
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&auth),
+        Some(&json!({"agent": "plan"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let session = json_body(&body)["id"].as_str().unwrap().to_string();
+
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{session}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "try to delegate an edit"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let stream = events(&body);
+    let result = stream
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "task")
+        .expect("rejected task result");
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot spawn subagents"),
+        "{result}"
+    );
+    let (status, body, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{session}/children"),
+        Some(&auth),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["data"].as_array().unwrap().len(), 0);
     let _ = std::fs::remove_dir_all(&server.dir);
 }

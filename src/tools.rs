@@ -103,6 +103,46 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// The subset of tool definitions an agent may call, plus `task` when the
+/// subagent depth limit allows spawning.
+pub fn tool_definitions_for(allowed: &[&str], include_task: bool) -> Vec<Value> {
+    let mut definitions: Vec<Value> = tool_definitions()
+        .into_iter()
+        .filter(|definition| {
+            definition["function"]["name"]
+                .as_str()
+                .map(|name| allowed.contains(&name))
+                .unwrap_or(false)
+        })
+        .collect();
+    if include_task {
+        definitions.push(task_definition());
+    }
+    definitions
+}
+
+/// Schema for delegating a self-contained subtask to a subagent.
+pub fn task_definition() -> Value {
+    let agents: Vec<&str> = crate::agents::AGENTS.iter().map(|agent| agent.id).collect();
+    json!({
+        "type": "function",
+        "function": {
+            "name": "task",
+            "description": "Delegate a self-contained subtask to a subagent. The subagent runs in its own session with its own history and returns its final answer. Use it for independent research or a focused change; the subagent cannot see this conversation, so put every needed detail in `prompt`. Subagent sessions are visible to the user.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Short label for the subtask, used as the session title."},
+                    "prompt": {"type": "string", "description": "Complete instructions for the subagent, including relevant paths and expected output."},
+                    "agent": {"type": "string", "enum": agents, "description": "Agent that should handle the subtask. Defaults to `general`."}
+                },
+                "required": ["description", "prompt"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
 fn require_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -276,5 +316,32 @@ mod tests {
         assert!(definitions
             .iter()
             .any(|definition| { definition["function"]["name"] == "shell" }));
+    }
+
+    #[test]
+    fn agent_policy_filters_tools_and_hides_task_without_depth() {
+        let read_only = tool_definitions_for(crate::agents::READ_TOOLS, false);
+        let names: Vec<&str> = read_only
+            .iter()
+            .filter_map(|definition| definition["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["read_file", "list_files"]);
+
+        let with_task = tool_definitions_for(crate::agents::READ_TOOLS, true);
+        assert!(with_task
+            .iter()
+            .any(|definition| definition["function"]["name"] == "task"));
+        assert_eq!(with_task.len(), read_only.len() + 1);
+    }
+
+    #[test]
+    fn task_schema_lists_the_agents() {
+        let definition = task_definition();
+        let agents = definition["function"]["parameters"]["properties"]["agent"]["enum"]
+            .as_array()
+            .unwrap();
+        for agent in crate::agents::AGENTS {
+            assert!(agents.iter().any(|value| value == agent.id));
+        }
     }
 }

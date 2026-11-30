@@ -1,6 +1,6 @@
 # Architektur
 
-Stand: **v0.3.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
+Stand: **v0.4.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
 
 Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisions.md), die Voranalyse in [analysis.md](analysis.md).
 
@@ -10,10 +10,12 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 |---|---|
 | `src/main.rs` | CLI: `init`, `serve`, `hash`, `doctor`, `sandbox probe`, `version`; interner Helper `sandbox-exec`. |
 | `src/http.rs` | HTTP-/SSE-Server, Basic-Auth, Cookie, Ownership-Prüfungen, Web-UI. |
-| `src/agent.rs` | Agent-Schleife: Nachricht speichern, Provider aufrufen, Tool-Calls ausführen, Ergebnis speichern, bis zur Antwort oder `maxSteps`. |
+| `src/agent.rs` | Agent-Schleife: Nachricht speichern, Provider aufrufen, Tool-Calls ausführen, Ergebnis speichern, bis zur Antwort oder `maxSteps`; `task` startet Subagenten-Sessions. |
+| `src/agents.rs` | Registry `general`/`build`/`plan`: Prompt, Tool-Allowlist, Spawn-Erlaubnis. |
 | `src/provider.rs` | OpenAI-kompatibler Client, deterministischer `fake`-Provider, `none` ohne Modell. |
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
 | `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `code`. |
+| `src/mcp.rs` | MCP-Client (stdio und HTTP/SSE, JSON-RPC): Server-Lebenszyklus mit Backoff, `tools/list`, `tools/call`, Allowlist pro Agent. |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
 | `src/crypto.rs` | Per-User-Schlüssel (HKDF), ChaCha20-Poly1305, Schlüsselrotation. |
@@ -22,6 +24,9 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/cgroup.rs` | Optionale cgroup-v2-Limits pro Sandbox-UID. |
 | `src/update.rs` | Release-Feed, SHA-256-/Ed25519-Prüfung, atomarer Binary-Tausch. |
 | `vendor/psychoscript` | Konfinierte JavaScript-VM (MIT, gepinnt); keine Ambient-Authority. |
+| `clients/tui` | OpenTUI-Terminal-Client (eigenes Node-Paket, nicht im Server-Image). |
+| `clients/desktop-rune` | Nativer Rune-Desktop-Client und geteiltes `hans_rune_ui`-Crate (eigenes Cargo-Workspace). |
+| `clients/web-rune` | wasm32/WebGPU-Port desselben Rune-Views mit `fetch`/Basic Auth. |
 | `Dockerfile` | Rust-Multi-Stage-Build; ein Multi-User-Image ohne Node. |
 
 Der Server ist die vertrauenswürdige Komponente. Alles, was ein Agent ausführt, gilt als nicht vertrauenswürdig und läuft ausschließlich durch den Sandbox-Helper.
@@ -42,7 +47,9 @@ Der Server ist die vertrauenswürdige Komponente. Alles, was ein Agent ausführt
 Eine SQLite-Datei (`rusqlite`, gebündeltes SQLite):
 
 ```sql
-sessions(id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT, created_at, updated_at)
+sessions(id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT,
+         agent TEXT NOT NULL DEFAULT 'general', parent_id TEXT,
+         created_at, updated_at)
 messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT, content TEXT,
          tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at)
 sandbox_uids(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE, created_at)
@@ -55,6 +62,7 @@ audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
 - `sandbox_uids` vergibt einmalig eine stabile UID ab `sandbox.uidBase` (Default 20000). Die `UNIQUE`-Bedingung verhindert, dass zwei Benutzer dieselbe UID erhalten.
 - Die DB-Datei wird mit `0600` angelegt; WAL und SHM erben diesen Modus. Ein **neu angelegtes** State-Verzeichnis erhält `0711` (durchquerbar, nicht listbar), damit dedizierte Sandbox-UIDs ihre Workspaces erreichen. Ein bestehendes Verzeichnis wird nicht umgebaut; der Operator kontrolliert die darüberliegenden Pfade.
 - Titel, Nachrichtentext und Tool-Call-Payloads werden mit ChaCha20-Poly1305 verschlüsselt (`hans1:<nonce>:<ciphertext>`). Der Per-User-Schlüssel entsteht per HKDF-SHA256 aus dem Master-Key (`encryption.key`, sonst deterministisch aus `secret`); der Benutzername ist AEAD-AAD, sodass eine kopierte Zeile nicht entschlüsselt. Klartext-Bestände aus v0.1/v0.2 bleiben lesbar; `hans keys rotate` verschlüsselt sie mit um.
+- `sessions.agent` wählt die Policy aus `src/agents.rs`; `parent_id` verweist auf die Eltern-Session eines Subagenten. Beide Spalten werden bei alten Datenbanken per `ALTER TABLE` ergänzt (`agent` = `general`, `parent_id` = NULL). Ein rekursives `DELETE` entfernt Kind-Sessions mit der Eltern-Session.
 - `sandbox_bindings` bindet einen Benutzernamen an UID und Workspace-Inode. Weicht die UID oder der Inode ab, verweigert `ensure` das Übernehmen des Verzeichnisses, statt fremde Dateien umzubenennen; `hans sandbox rebind` ist der bewusste Operator-Override.
 
 ## 4. Sandbox
@@ -125,12 +133,16 @@ Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/ha
 - Ein Client-Disconnect bricht den Lauf ab: Der Monitor-Thread erkennt das geschlossene Socket, das laufende Kommando wird samt Prozessgruppe beendet und die Session-Reservierung freigegeben.
 - Das System-Prompt sagt dem Modell, dass es in einem privaten Arbeitsverzeichnis arbeitet, relative Pfade verwenden soll und keinen Netzwerkzugriff hat; es weist auf Code Mode zum Bündeln von Tool-Aufrufen hin.
 - Tool-Ausgaben werden auf `maxOutputBytes` gekürzt; Kommandos werden nach `commandTimeoutMs` samt Prozessgruppe beendet.
+- MCP-Tools erscheinen als `mcp__<server>__<tool>`. Ein Server wird beim Hans-Start gestartet (`initialize`, `notifications/initialized`, `tools/list`); stdio nutzt newline-delimited JSON-RPC, HTTP einen JSON-POST (Antwort JSON oder SSE). Nach Fehlern wird die Verbindung verworfen und mit exponentiellem Backoff (500 ms bis 30 s) neu gestartet. Die Allowlist `mcp.agents` wird sowohl beim Anbieten der Schemata als auch vor jedem Aufruf geprüft; `plan` erhält standardmäßig keine MCP-Tools. Ein nicht startbarer Server wird einmal geloggt und seine Tools fehlen, ohne den Serverlauf zu blockieren. MCP-Prozesse laufen bewusst außerhalb der per-User-Sandbox, erben die Server-Umgebung und sind Admin-konfigurierte, vollständig vertrauenswürdige Helfer.
 
 ## 7. HTTP und Streaming
 
 - `POST /api/sessions/:id/messages` antwortet mit `text/event-stream`. Ereignisse: `user`, `step`, `assistant`, `tool_call`, `tool_result`, `done`, `error`.
 - Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
 - `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
+- `GET /api/agents` liefert die Agenten-Registry. `POST /api/sessions` akzeptiert `agent`; `GET /api/sessions/:id/children` listet die Subagenten einer Session.
+- Die SSE-Ereignisse umfassen zusätzlich `subagent` (Start, Schritt, Tool, Ergebnis, Ende).
+- `web.corsOrigins` erlaubt exakt genannte Browser-Origins für den Rune-Web-Client; `OPTIONS`-Preflight wird vor der Authentifizierung beantwortet, ohne CORS-Header bleiben Browser-Aufrufe von anderen Origins blockiert.
 - Sicherheits-Header: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP ohne externe Quellen.
 - Die Web-UI ist eine einzelne HTML-Seite ohne Build-Schritt und ohne externe Assets; sie wird per `include_str!` in das Binary eingebettet.
 
@@ -171,6 +183,11 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | cgroup-Limits | `memory.max`/`pids.max` geschrieben, fehlende Datei schlägt fehl | `src/cgroup.rs` |
 | Update-Kanal | Feed, SHA-256, Ed25519, Tarball-Extraktion, atomarer Tausch | `src/update.rs` |
 | Workspace-Bindung | UID-/Inode-Wechsel verweigert, Rebind löscht Bindung | `src/db.rs`, `tests/cli_features.rs` |
+| Agenten | Registry, `plan` ohne Schreibrechte, API-Validierung | `src/agents.rs`, `tests/features.rs` |
+| Subagenten | `task` erzeugt Kind-Session, Antwort, Tiefenlimit, direkte Nachricht | `src/agent.rs`, `tests/features.rs` |
+| Migration v0.3→v0.4 | alte Sessions lesen als `general`, `parent_id` NULL | `src/db.rs` |
+| Clients | TUI-Helfer (SSE, Baum, Auth), Rune-Runtime-Elementbaum | `clients/tui/test`, `clients/desktop-rune` |
+| MCP | Namens-Parsing, Ergebnis-Flattening, Schema, Allowlist, stdio-Ende-zu-Ende mit `hans mcp-echo` | `src/mcp.rs`, `tests/features.rs` |
 
 
 Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Trennung und `--user 1000`), Helper-Probe im Container, Landlock außerhalb des Workspace (`EACCES`), Code Mode über die HTTP-API.
@@ -178,6 +195,8 @@ Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Tre
 ## 10. Umsetzungsstand und Restpunkte
 
 Umgesetzt in v0.3.0: Verschlüsselung at rest mit Rotation, SSO-Adapter, Update-Kanal mit Prüfsumme und optionaler Signatur, Per-User-cgroup-Limits, Workspace-Bindungshärtung, Rate-Limiting und Audit-Log.
+
+Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE).
 
 Weiterhin offen:
 

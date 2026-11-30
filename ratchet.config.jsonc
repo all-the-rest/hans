@@ -1,0 +1,54 @@
+// Ratchet gates for Hans — see docs/gates.md.
+// The project owns the counting; ratchet owns baselines, direction and drift.
+[
+  {
+    "name": "hans",
+    "rules": {
+      "source-file-max-lines": {
+        "class": "a source file that outgrows reviewable size",
+        "incident": "the v0.4.0 change added a 645-line Rune lib and grew src/mcp.rs; the requested ceiling is 400 lines",
+        "unit": "lines in the longest source file",
+        "direction": "ceiling",
+        "baseline": "auto",
+        "tier": "fast",
+        "aggregate": "max",
+        "description": "Largest .rs/.js source file (tests included, lockfiles excluded). The 400-line target is a paydown goal: this baseline may only sink, never rise. Split a file to move it; never raise the baseline.",
+        "count": {
+          "file_metrics": {
+            "files": ["src/**/*.rs", "tests/**/*.rs", "clients/**/*.rs", "clients/**/*.js"],
+            "metric": "line_count"
+          }
+        }
+      },
+      "unverified-commits": {
+        "class": "a commit with no verification evidence",
+        "incident": "a release range may contain commits whose Verify footer was never written",
+        "unit": "commits without a Verify: footer",
+        "direction": "ceiling",
+        "baseline": "fixed",
+        "tier": "fast",
+        "description": "Commits since 2026-11-29 without a Verify: footer; the release ceiling is 5.",
+        "count": {
+          "agent_rule": "unverified-commits",
+          "since": "2026-11-29"
+        }
+      },
+      "no-ignored-e2e-tests": {
+        "class": "an e2e test that is silently skipped",
+        "incident": "a skipped browser test makes the CI gate green without checking the UI",
+        "unit": "skipped Playwright tests",
+        "direction": "ceiling",
+        "baseline": "fixed",
+        "tier": "fast",
+        "description": "Counts `.skip`/`.fixme` declarations in the Playwright suite; the ceiling is 0.",
+        "count": {
+          "command": [
+            "sh",
+            "-c",
+            "grep -Eo '\\.(skip|fixme)\\b' e2e/tests/*.js e2e/*.js 2>/dev/null | wc -l | tr -d '[:space:]'"
+          ]
+        }
+      }
+    }
+  }
+]

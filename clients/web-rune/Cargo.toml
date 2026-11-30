@@ -1,0 +1,46 @@
+[package]
+name = "hans-web-rune"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Browser (wasm32/WebGPU) entry for the shared Hans Rune UI"
+license = "MIT"
+
+# Own workspace: the server and the desktop client keep their own lockfiles.
+[workspace]
+
+[lib]
+name = "hans_web_rune"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same crate as the desktop binary: model, view, poll and AppSpec.
+hans-rune-ui = { package = "hans-desktop-rune", path = "../desktop-rune" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Headers",
+    "Location",
+    "Request",
+    "RequestInit",
+    "Response",
+    "UrlSearchParams",
+    "Window",
+] }
+serde_json = "1"
+base64 = "0.22"
+
+# Rune pins patched copies of these crates; every workspace using it must use
+# the same revision in its patch block.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }

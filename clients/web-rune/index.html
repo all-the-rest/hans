@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Hans (Rune)</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #111; }
+  body { font: 13px/18px system-ui, sans-serif; }
+  #status { position: fixed; inset: 0; display: grid; place-content: center; color: #bbb; }
+</style>
+</head>
+<body>
+<div id="status">Loading Hans…</div>
+<script type="module">
+  const status = document.querySelector('#status');
+  const params = new URLSearchParams(location.search);
+  // Keep the password out of the address, the history and referrers before any
+  // module runs. It lives only in this page's memory and the Authorization
+  // header of its fetches. `?auth_token=` is accepted as an alias.
+  const password = params.get('password') ?? params.get('auth_token') ?? undefined;
+  if (params.has('password') || params.has('auth_token')) {
+    params.delete('password');
+    params.delete('auth_token');
+    history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : '') + location.hash);
+  }
+  try {
+    const app = await import('./app.js');
+    app.start(password);
+    status.remove();
+  } catch (error) {
+    status.textContent = error instanceof Error ? error.message : String(error);
+    console.error(error);
+  }
+</script>
+</body>
+</html>

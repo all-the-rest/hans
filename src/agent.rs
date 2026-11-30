@@ -1,9 +1,10 @@
+use crate::agents::{self, AgentSpec};
 use crate::config::{AgentConfig, LimitsConfig};
 use crate::db::{now_ms, Message, NewMessage, Session, Store};
 use crate::provider::Provider;
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
-use crate::tools::{execute_tool, tool_definitions};
+use crate::tools::{execute_tool, tool_definitions_for};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +86,24 @@ fn title_from(text: &str) -> String {
         .collect()
 }
 
+fn system_prompt(spec: &AgentSpec, username: &str, depth: u32, max_depth: u32) -> String {
+    let mut prompt = format!(
+        "{SYSTEM_PROMPT}\n\n{}\n\nSandbox user: {username}\nWorkspace: the current working directory",
+        spec.prompt
+    );
+    if depth > 0 {
+        prompt.push_str(
+            "\n\nYou are a subagent working for a parent agent. Work only on the delegated \
+             task, do not ask the user questions, and finish with a concise report of what you \
+             did and observed. Your final message is returned to the parent agent.",
+        );
+    }
+    if !spec.can_spawn || depth >= max_depth {
+        prompt.push_str("\n\nYou cannot delegate to further subagents.");
+    }
+    prompt
+}
+
 pub struct Agent {
     store: Arc<Store>,
     sandbox: Arc<Sandbox>,
@@ -94,6 +113,7 @@ pub struct Agent {
     next_token: AtomicU64,
     limits: LimitsConfig,
     limiter: Arc<RateLimiter>,
+    mcp: Arc<crate::mcp::McpManager>,
 }
 
 impl Agent {
@@ -104,6 +124,7 @@ impl Agent {
         config: AgentConfig,
         limits: LimitsConfig,
         limiter: Arc<RateLimiter>,
+        mcp: Arc<crate::mcp::McpManager>,
     ) -> Self {
         Self {
             store,
@@ -114,6 +135,7 @@ impl Agent {
             next_token: AtomicU64::new(1),
             limits,
             limiter,
+            mcp,
         }
     }
 
@@ -158,13 +180,14 @@ impl Agent {
                 None => return Err("session is already running".to_string()),
             },
         };
-        let result = self.run_unlocked(session, username, text, emit, cancel);
+        let result = self.run_unlocked(session, username, text, emit, cancel, 0);
         if owned {
             self.release(&session.id, token);
         }
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_unlocked(
         &self,
         session: &Session,
@@ -172,6 +195,7 @@ impl Agent {
         text: &str,
         emit: &mut dyn FnMut(&Value) -> bool,
         cancel: &Arc<AtomicBool>,
+        depth: u32,
     ) -> Result<Message, String> {
         let content = text.trim();
         if content.is_empty() {
@@ -200,11 +224,17 @@ impl Agent {
 
         let system_message = json!({
             "role": "system",
-            "content": format!(
-                "{SYSTEM_PROMPT}\n\nSandbox user: {username}\nWorkspace: the current working directory"
+            "content": system_prompt(
+                agents::find(&session.agent).unwrap_or_else(agents::default_agent),
+                username,
+                depth,
+                self.config.max_subagent_depth,
             ),
         });
-        let tools = tool_definitions();
+        let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
+        let can_spawn = spec.can_spawn && depth < self.config.max_subagent_depth;
+        let mut tools = tool_definitions_for(spec.tools, can_spawn);
+        tools.extend(self.mcp.tool_definitions(spec.id));
 
         for step in 1..=self.config.max_steps {
             if cancel.load(Ordering::Relaxed) {
@@ -306,18 +336,47 @@ impl Agent {
                     continue;
                 }
                 let started = Instant::now();
-                let result =
-                    execute_tool(&self.sandbox, username, &call.name, &call.arguments, cancel);
+                let result = if call.name == "task" {
+                    if !spec.can_spawn {
+                        Err(format!("the {} agent cannot spawn subagents", spec.id))
+                    } else if depth >= self.config.max_subagent_depth {
+                        Err(format!(
+                            "subagent depth limit reached (agent.maxSubagentDepth = {})",
+                            self.config.max_subagent_depth
+                        ))
+                    } else {
+                        self.run_subagent(session, username, &call.arguments, emit, cancel, depth)
+                    }
+                } else if call.name.starts_with(crate::mcp::PREFIX) {
+                    // MCP tools are admin-configured helpers outside the sandbox.
+                    // The manager enforces the per-agent server allowlist.
+                    self.mcp.call(spec.id, &call.name, &call.arguments, cancel)
+                } else if !spec.tools.contains(&call.name.as_str()) {
+                    // The model can hallucinate a tool that was not offered.
+                    // Enforce the agent policy here as well, otherwise `plan`
+                    // would still be able to write by naming `write_file`.
+                    Err(format!(
+                        "tool '{}' is not available to the {} agent",
+                        call.name, spec.id
+                    ))
+                } else {
+                    execute_tool(&self.sandbox, username, &call.name, &call.arguments, cancel)
+                };
                 let (ok, output) = match result {
                     Ok(output) => (true, output),
                     Err(error) => (false, format!("Error: {error}")),
                 };
-                self.store.audit_best_effort(
-                    username,
-                    "tool",
-                    &format!("{} ok={ok} {}ms", call.name, started.elapsed().as_millis()),
-                    None,
-                );
+                let audit_detail =
+                    if let Some((server, tool)) = crate::mcp::parse_full_name(&call.name) {
+                        format!(
+                            "mcp server={server} tool={tool} ok={ok} {}ms",
+                            started.elapsed().as_millis()
+                        )
+                    } else {
+                        format!("{} ok={ok} {}ms", call.name, started.elapsed().as_millis())
+                    };
+                self.store
+                    .audit_best_effort(username, "tool", &audit_detail, None);
                 let tool_message = self.store.add_message(
                     &session.id,
                     username,
@@ -359,6 +418,123 @@ impl Agent {
         }
         emit(&json!({"type": "done", "steps": self.config.max_steps}));
         Ok(limit_message)
+    }
+
+    /// Run a child session to completion and return its final answer as the
+    /// `task` tool result. The child shares the user's workspace and the
+    /// parent's cancellation flag, but has its own history and agent policy.
+    #[allow(clippy::too_many_arguments)]
+    fn run_subagent(
+        &self,
+        parent: &Session,
+        username: &str,
+        args: &Value,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        cancel: &Arc<AtomicBool>,
+        depth: u32,
+    ) -> Result<String, String> {
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if prompt.is_empty() {
+            return Err("task.prompt must not be empty".to_string());
+        }
+        if prompt.len() > 128 * 1024 {
+            return Err("task.prompt exceeds 128 KiB".to_string());
+        }
+        let agent_id = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or("general");
+        let spec = agents::find(agent_id).ok_or_else(|| format!("unknown agent: {agent_id}"))?;
+        let title = if description.is_empty() {
+            title_from(prompt)
+        } else {
+            description.chars().take(80).collect()
+        };
+        let child = self
+            .store
+            .create_agent_session(username, &title, spec.id, Some(&parent.id))?;
+        if !emit(&json!({
+            "type": "subagent",
+            "action": "start",
+            "sessionId": child.id,
+            "agent": spec.id,
+            "description": title,
+        })) {
+            return Err("client disconnected".to_string());
+        }
+        let Some(lock) = self.reserve(&child.id) else {
+            let _ = emit(&json!({
+                "type": "subagent",
+                "action": "finish",
+                "sessionId": child.id,
+                "agent": spec.id,
+                "ok": false,
+            }));
+            return Err("subagent session is already running".to_string());
+        };
+
+        let child_id = child.id.clone();
+        // Forward only lightweight progress. The child's user/assistant
+        // messages would otherwise leak into the parent's transcript twice.
+        let mut forward = |event: &Value| match event.get("type").and_then(Value::as_str) {
+            Some("step") => emit(&json!({
+                "type": "subagent",
+                "action": "step",
+                "sessionId": child_id,
+                "step": event.get("step"),
+            })),
+            Some("tool_call") => emit(&json!({
+                "type": "subagent",
+                "action": "tool",
+                "sessionId": child_id,
+                "name": event.get("name"),
+            })),
+            Some("tool_result") => emit(&json!({
+                "type": "subagent",
+                "action": "tool_result",
+                "sessionId": child_id,
+                "name": event.get("name"),
+                "ok": event.get("ok"),
+            })),
+            _ => true,
+        };
+        let result = self.run_unlocked(&child, username, prompt, &mut forward, cancel, depth + 1);
+        self.release(&child.id, lock);
+
+        match result {
+            Ok(message) => {
+                let _ = emit(&json!({
+                    "type": "subagent",
+                    "action": "finish",
+                    "sessionId": child.id,
+                    "agent": spec.id,
+                    "ok": true,
+                }));
+                Ok(format!(
+                    "Subagent '{}' ({}) finished in session {}.\n\n{}",
+                    title, spec.id, child.id, message.content
+                ))
+            }
+            Err(error) => {
+                let _ = emit(&json!({
+                    "type": "subagent",
+                    "action": "finish",
+                    "sessionId": child.id,
+                    "agent": spec.id,
+                    "ok": false,
+                }));
+                Err(format!("subagent failed: {error}"))
+            }
+        }
     }
 }
 

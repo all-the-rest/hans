@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "rules": {
+    "no-ignored-e2e-tests": {
+      "value": 0
+    },
+    "source-file-max-lines": {
+      "value": 1427
+    },
+    "unverified-commits": {
+      "value": 5,
+      "reason": "release ceiling requested by user"
+    }
+  }
+}

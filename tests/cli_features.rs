@@ -345,7 +345,7 @@ fn update_check_json_reads_the_configured_feed() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["current"], "0.3.0");
+    assert_eq!(report["current"], hans::VERSION);
     assert_eq!(report["latest"], "9.9.9");
     assert_eq!(report["updateAvailable"], true);
     assert!(report["asset"]

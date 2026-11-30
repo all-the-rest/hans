@@ -1,4 +1,5 @@
 use crate::agent::Agent;
+use crate::agents;
 use crate::auth::{authenticate, parse_basic, Auth, AuthError, COOKIE_NAME, COOKIE_TTL_SECONDS};
 use crate::config::Config;
 use crate::crypto::Crypto;
@@ -8,6 +9,7 @@ use crate::ratelimit::RateLimiter;
 use crate::sandbox::{Sandbox, UidResolver};
 use crate::VERSION;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -51,6 +53,7 @@ impl App {
         let sandbox = Arc::new(sandbox);
         let provider = create_provider(&config.provider);
         let limiter = Arc::new(RateLimiter::new());
+        let mcp = Arc::new(crate::mcp::McpManager::new(&config.mcp));
         let agent = Arc::new(Agent::new(
             store.clone(),
             sandbox.clone(),
@@ -58,6 +61,7 @@ impl App {
             config.agent.clone(),
             config.limits.clone(),
             limiter.clone(),
+            mcp,
         ));
         Ok(Self {
             config: Arc::new(config),
@@ -236,6 +240,37 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+thread_local! {
+    /// CORS headers for the current connection, computed once from the request
+    /// `Origin` and the operator's allowlist. Each connection has its own
+    /// thread, so this stays independent of the other clients.
+    static CORS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn origin_allowed(config: &crate::config::Config, origin: Option<&str>) -> bool {
+    origin.is_some_and(|origin| {
+        config
+            .web
+            .cors_origins
+            .iter()
+            .any(|allowed| allowed == origin)
+    })
+}
+
+/// Only an explicitly configured, exact origin gets CORS headers. No wildcard
+/// and no credentialed requests: the web client sends Basic auth explicitly.
+fn prepare_cors(app: &App, request: &Request) {
+    let headers = if origin_allowed(&app.config, request.header("origin")) {
+        let origin = request.header("origin").unwrap_or_default();
+        format!(
+            "access-control-allow-origin: {origin}\r\naccess-control-allow-headers: authorization, content-type\r\naccess-control-allow-methods: GET, POST, PATCH, DELETE, OPTIONS\r\naccess-control-expose-headers: retry-after\r\nvary: origin\r\n"
+        )
+    } else {
+        String::new()
+    };
+    CORS.with(|cell| *cell.borrow_mut() = headers);
+}
+
 fn response_headers(
     status: u16,
     content_type: &str,
@@ -255,6 +290,7 @@ fn response_headers(
     if let Some(cookie) = cookie {
         headers.push_str(&format!("set-cookie: {cookie}\r\n"));
     }
+    headers.push_str(&CORS.with(|cell| cell.borrow().clone()));
     headers.push_str("\r\n");
     headers
 }
@@ -364,6 +400,7 @@ fn handle_connection(app: &App, mut stream: TcpStream) {
             return;
         }
     };
+    prepare_cors(app, &request);
     if let Err(error) = route(app, &request, &mut stream, peer) {
         send_error(&mut stream, error.status, &error.message);
     }
@@ -380,6 +417,19 @@ fn route(
     } else {
         request.path.as_str()
     };
+
+    // Browser preflight for the optional Rune web client. Answer before auth:
+    // an OPTIONS request carries no credentials and must not consume the
+    // login rate limit. Origins are only accepted when explicitly configured.
+    if request.method == "OPTIONS" {
+        if origin_allowed(&app.config, request.header("origin")) {
+            let headers = response_headers(204, "text/plain", 0, None);
+            let _ = stream.write_all(headers.as_bytes());
+        } else {
+            send_error(stream, 403, "origin not allowed");
+        }
+        return Ok(());
+    }
 
     if path == "/api/health" && request.method == "GET" {
         return json_response(
@@ -508,6 +558,15 @@ fn route(
                 .map_err(|e| HttpError::new(500, e))?;
             json_response(stream, 200, &json!({"data": entries}), cookie.as_deref())
         }
+        "/api/agents" if request.method == "GET" => json_response(
+            stream,
+            200,
+            &json!({
+                "data": agents::AGENTS,
+                "default": agents::default_agent().id,
+            }),
+            cookie.as_deref(),
+        ),
         "/api/sessions" if request.method == "GET" => {
             let sessions = app
                 .store
@@ -518,9 +577,26 @@ fn route(
         "/api/sessions" if request.method == "POST" => {
             let body = request.json()?;
             let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+            let agent = body
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or(agents::default_agent().id);
+            if !agents::is_valid(agent) {
+                let valid: Vec<&str> = agents::AGENTS.iter().map(|spec| spec.id).collect();
+                return json_response(
+                    stream,
+                    400,
+                    &json!({
+                        "_tag": "BadRequest",
+                        "message": format!("unknown agent: {agent}"),
+                        "agents": valid,
+                    }),
+                    cookie.as_deref(),
+                );
+            }
             let session = app
                 .store
-                .create_session(&username, title)
+                .create_agent_session(&username, title, agent, None)
                 .map_err(|e| HttpError::new(500, e))?;
             app.store.audit_best_effort(
                 &username,
@@ -563,6 +639,20 @@ fn route(
                     let mut body = serde_json::to_value(session).unwrap_or(Value::Null);
                     body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
                     json_response(stream, 200, &body, cookie.as_deref())
+                }
+                (Some("children"), "GET") => {
+                    let Some(_session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let children = app
+                        .store
+                        .child_sessions(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    json_response(stream, 200, &json!({"data": children}), cookie.as_deref())
                 }
                 (None, "PATCH") => {
                     let Some(_session) = app
@@ -759,6 +849,7 @@ fn stream_messages(
     if let Some(cookie) = cookie {
         headers.push_str(&format!("set-cookie: {cookie}\r\n"));
     }
+    headers.push_str(&CORS.with(|cell| cell.borrow().clone()));
     headers.push_str("\r\n: hans stream\n\n");
     out.write_all(headers.as_bytes())
         .map_err(|e| HttpError::new(500, e.to_string()))?;

@@ -1,5 +1,6 @@
 use crate::sso::IpNet;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 
@@ -63,6 +64,8 @@ pub struct ProviderConfig {
 pub struct AgentConfig {
     pub max_steps: u32,
     pub history_messages: u32,
+    /// How deep `task` may nest. 0 disables subagents, 1 allows one level.
+    pub max_subagent_depth: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +98,32 @@ pub struct UpdateConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct McpServerConfig {
+    pub name: String,
+    /// Stdio transport: executable to spawn.
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// HTTP transport: JSON-RPC endpoint (response may be JSON or SSE).
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct McpConfig {
+    pub servers: Vec<McpServerConfig>,
+    /// Agent id -> MCP server names. No entry means no MCP tools for that agent.
+    pub agents: BTreeMap<String, Vec<String>>,
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WebConfig {
+    /// Exact browser origins allowed to call the API cross-origin (e.g. the
+    /// origin serving the optional Rune web client). Empty disables CORS.
+    pub cors_origins: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub secret: String,
     pub host: String,
@@ -108,6 +137,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub sso: SsoConfig,
     pub update: UpdateConfig,
+    pub mcp: McpConfig,
+    pub web: WebConfig,
     pub source: String,
 }
 
@@ -423,6 +454,11 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     if history_messages < 2 {
         return fail("agent.historyMessages must be >= 2");
     }
+    let max_subagent_depth =
+        integer(agent_input.and_then(|a| a.get("maxSubagentDepth"))).unwrap_or(2);
+    if !(0..=8).contains(&max_subagent_depth) {
+        return fail("agent.maxSubagentDepth must be between 0 and 8");
+    }
 
     let encryption_input = root.get("encryption").and_then(Value::as_object);
     let encryption_key = env_string("HANS_ENCRYPTION_KEY").or_else(|| {
@@ -533,6 +569,148 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         crate::update::validate_public_key(key)?;
     }
 
+    let mcp_input = root.get("mcp").and_then(Value::as_object);
+    let mcp_timeout_ms = integer(mcp_input.and_then(|m| m.get("timeoutMs"))).unwrap_or(30_000);
+    if !(1000..=600_000).contains(&mcp_timeout_ms) {
+        return fail("mcp.timeoutMs must be between 1000 and 600000");
+    }
+    let mut servers = Vec::new();
+    for entry in mcp_input
+        .and_then(|m| m.get("servers"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            return fail("mcp server needs a name");
+        };
+        if name.is_empty()
+            || name.contains("__")
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return fail(format!(
+                "invalid MCP server name: {name} (double underscore is reserved)"
+            ));
+        }
+        if servers
+            .iter()
+            .any(|server: &McpServerConfig| server.name == name)
+        {
+            return fail(format!("duplicate MCP server: {name}"));
+        }
+        let command = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let url = entry.get("url").and_then(Value::as_str).map(str::to_string);
+        match (&command, &url) {
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => {
+                return fail(format!(
+                    "mcp server {name} needs exactly one of command or url"
+                ))
+            }
+        }
+        if command
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return fail(format!("mcp server {name} has an empty command"));
+        }
+        if let Some(url) = &url {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return fail(format!("mcp server {name} url must be http(s)"));
+            }
+        }
+        let args = entry
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|arg| arg.as_str().map(str::to_string))
+            .collect();
+        let mut env = BTreeMap::new();
+        for (key, value) in entry
+            .get("env")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let Some(value) = value.as_str() else {
+                return fail(format!("mcp server {name} env {key} must be a string"));
+            };
+            env.insert(key.clone(), value.to_string());
+        }
+        servers.push(McpServerConfig {
+            name: name.to_string(),
+            command,
+            args,
+            env,
+            url,
+        });
+    }
+    let mut mcp_agents = BTreeMap::new();
+    for (agent, value) in mcp_input
+        .and_then(|m| m.get("agents"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if !crate::agents::is_valid(agent) {
+            return fail(format!("mcp.agents refers to unknown agent: {agent}"));
+        }
+        let Some(list) = value.as_array() else {
+            return fail(format!("mcp.agents.{agent} must be an array"));
+        };
+        let mut allowed = Vec::new();
+        for entry in list {
+            let Some(server) = entry.as_str() else {
+                return fail(format!("mcp.agents.{agent} must contain server names"));
+            };
+            if !servers.iter().any(|configured| configured.name == server) {
+                return fail(format!(
+                    "mcp.agents.{agent} refers to unknown server: {server}"
+                ));
+            }
+            allowed.push(server.to_string());
+        }
+        mcp_agents.insert(agent.clone(), allowed);
+    }
+    let mcp = McpConfig {
+        servers,
+        agents: mcp_agents,
+        timeout_ms: mcp_timeout_ms as u64,
+    };
+
+    let cors_origins = root
+        .get("web")
+        .and_then(Value::as_object)
+        .and_then(|web| web.get("corsOrigins"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    for origin in &cors_origins {
+        let valid = (origin.starts_with("http://") || origin.starts_with("https://"))
+            && !origin.contains('*')
+            && !origin.chars().any(char::is_whitespace)
+            && origin
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .chars()
+                .all(|c| c != '/' && c != '?' && c != '#');
+        if !valid {
+            return fail(format!(
+                "web.corsOrigins entry must be an exact http(s) origin: {origin}"
+            ));
+        }
+    }
+    let web = WebConfig { cors_origins };
+
     Ok(Config {
         secret,
         host,
@@ -565,6 +743,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         agent: AgentConfig {
             max_steps: max_steps as u32,
             history_messages: history_messages as u32,
+            max_subagent_depth: max_subagent_depth as u32,
         },
         encryption: EncryptionConfig {
             key: encryption_key,
@@ -583,6 +762,8 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             api_base,
             public_key,
         },
+        mcp,
+        web,
         source: source.to_string(),
     })
 }
@@ -620,6 +801,82 @@ mod tests {
         assert_eq!(config.update.repository, "all-the-rest/hans");
         assert!(config.update.enabled);
         assert!(config.sandbox.cgroup_root.is_none());
+        assert!(config.mcp.servers.is_empty());
+        assert!(config.mcp.agents.is_empty());
+        assert_eq!(config.mcp.timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn validates_mcp_servers_and_allowlists() {
+        let mut value = base_config();
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "echo", "command": "hans", "args": ["mcp-echo"]}],
+            "agents": {"general": ["echo"]}
+        });
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(config.mcp.servers[0].name, "echo");
+        assert_eq!(config.mcp.servers[0].args, vec!["mcp-echo".to_string()]);
+        assert_eq!(config.mcp.agents["general"], vec!["echo".to_string()]);
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "remote", "url": "http://127.0.0.1:9000/mcp"}]
+        });
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(
+            config.mcp.servers[0].url.as_deref(),
+            Some("http://127.0.0.1:9000/mcp")
+        );
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "both", "command": "x", "url": "http://x"}]
+        });
+        assert!(
+            validate_config(&value, "test").is_err(),
+            "one transport only"
+        );
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "bad name", "command": "x"}]
+        });
+        assert!(validate_config(&value, "test").is_err(), "invalid name");
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "a__b", "command": "x"}]
+        });
+        assert!(
+            validate_config(&value, "test").is_err(),
+            "reserved separator"
+        );
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "echo", "command": " "}]
+        });
+        assert!(validate_config(&value, "test").is_err(), "empty command");
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "echo", "command": "hans"}],
+            "agents": {"plan": ["missing"]}
+        });
+        assert!(validate_config(&value, "test").is_err(), "unknown server");
+
+        value["mcp"] = serde_json::json!({
+            "servers": [{"name": "echo", "command": "hans"}],
+            "agents": {"root": []}
+        });
+        assert!(validate_config(&value, "test").is_err(), "unknown agent");
+    }
+
+    #[test]
+    fn validates_web_cors_origins() {
+        let mut value = base_config();
+        value["web"] = serde_json::json!({"corsOrigins": ["http://localhost:8790"]});
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(config.web.cors_origins, vec!["http://localhost:8790"]);
+
+        value["web"] = serde_json::json!({"corsOrigins": ["*"]});
+        assert!(validate_config(&value, "test").is_err(), "no wildcard");
+        value["web"] = serde_json::json!({"corsOrigins": ["http://x/y"]});
+        assert!(validate_config(&value, "test").is_err(), "origin only");
     }
 
     #[test]

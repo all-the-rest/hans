@@ -38,7 +38,6 @@
   .brand { display: flex; align-items: baseline; gap: 8px; padding: 18px 18px 10px; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
   .brand small { color: var(--muted); font-size: 11px; font-weight: 500; }
   #new {
-    margin: 8px 14px 12px;
     padding: 9px 12px;
     border: 1px solid var(--line);
     border-radius: 8px;
@@ -47,8 +46,34 @@
     font: inherit;
     font-weight: 600;
     cursor: pointer;
+    white-space: nowrap;
   }
   #new:hover { border-color: var(--accent); }
+  .newrow { display: flex; gap: 8px; margin: 8px 14px 12px; }
+  .newrow select {
+    flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    font: inherit;
+  }
+  .session.child { padding-left: 26px; }
+  .session .agent {
+    flex: 0 0 auto; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+    padding: 1px 6px;
+  }
+  #subagents { display: none; gap: 8px; flex-wrap: wrap; padding: 10px 22px 0; }
+  #subagents.has { display: flex; }
+  .subagent-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2);
+    color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .subagent-chip:hover { border-color: var(--accent); }
+  .subagent-chip.done { color: var(--ok); }
+  .subagent-chip.failed { color: var(--danger); }
+  .subagent-chip .agent { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .msg.note .who { color: var(--muted); }
+  .msg.note .bubble { background: transparent; border-style: dashed; color: var(--muted); }
   #sessions { flex: 1; overflow-y: auto; padding: 0 8px 12px; min-height: 0; }
   .session {
     display: flex;
@@ -129,7 +154,10 @@
 <div id="app">
   <aside>
     <div class="brand">Hans <small id="version"></small></div>
-    <button id="new" type="button">+ New session</button>
+    <div class="newrow">
+      <select id="agent" title="Agent for the next session"></select>
+      <button id="new" type="button">+ New</button>
+    </div>
     <div id="sessions"></div>
     <div class="foot">
       <div><b id="user">…</b></div>
@@ -138,6 +166,7 @@
   </aside>
   <main>
     <header><h1 id="title">Hans</h1><span id="status"></span></header>
+    <div id="subagents"></div>
     <section id="messages"></section>
     <form id="composer">
       <textarea id="input" placeholder="Ask Hans to inspect, build or change something in your workspace…"></textarea>
@@ -148,12 +177,13 @@
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {} };
+  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {}, agents: [], subagents: [], subagentStatus: {} };
   var $ = function (id) { return document.getElementById(id); };
   var messagesEl = $("messages");
   var inputEl = $("input");
   var sendEl = $("send");
   var statusEl = $("status");
+  var agentEl = $("agent");
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -206,7 +236,7 @@
 
   function addMessage(role, text) {
     var node = el("div", "msg " + role);
-    node.appendChild(el("div", "who", role === "user" ? "you" : role === "error" ? "error" : "hans"));
+    node.appendChild(el("div", "who", role === "user" ? "you" : role === "error" ? "error" : role === "note" ? "info" : "hans"));
     node.appendChild(el("div", "bubble", text));
     wrapEl().appendChild(node);
     scrollDown();
@@ -248,10 +278,17 @@
   function renderSessions() {
     var list = $("sessions");
     list.textContent = "";
+    var byParent = {};
     state.sessions.forEach(function (session) {
-      var button = el("button", "session" + (state.session && state.session.id === session.id ? " active" : ""));
+      if (session.parentId) {
+        (byParent[session.parentId] = byParent[session.parentId] || []).push(session);
+      }
+    });
+    var renderOne = function (session, child) {
+      var button = el("button", "session" + (child ? " child" : "") + (state.session && state.session.id === session.id ? " active" : ""));
       button.type = "button";
-      button.appendChild(el("span", "label", session.title || "Untitled session"));
+      button.appendChild(el("span", "label", (child ? "↳ " : "") + (session.title || "Untitled session")));
+      button.appendChild(el("span", "agent", session.agent || "general"));
       button.appendChild(el("span", "when", relative(session.updated_at)));
       var del = el("button", "del", "×");
       del.type = "button";
@@ -271,6 +308,24 @@
       button.appendChild(del);
       button.addEventListener("click", function () { openSession(session.id); });
       list.appendChild(button);
+    };
+    var rendered = {};
+    var renderTree = function (session, child) {
+      if (rendered[session.id]) return;
+      rendered[session.id] = true;
+      renderOne(session, child);
+      (byParent[session.id] || []).forEach(function (descendant) {
+        renderTree(descendant, true);
+      });
+    };
+    state.sessions.forEach(function (session) {
+      if (session.parentId && byParent[session.parentId]) return;
+      renderTree(session, false);
+    });
+    // A child whose parent is not in this list (deleted or filtered) is shown
+    // as its own root rather than disappearing.
+    state.sessions.forEach(function (session) {
+      if (!rendered[session.id]) renderTree(session, !!session.parentId);
     });
   }
 
@@ -279,6 +334,56 @@
       state.sessions = result.data || [];
       renderSessions();
     }).catch(showError);
+  }
+
+  function loadAgents() {
+    return api("/api/agents").then(function (result) {
+      state.agents = result.data || [];
+      agentEl.textContent = "";
+      state.agents.forEach(function (agent) {
+        var option = el("option", "", agent.id + " — " + agent.description);
+        option.value = agent.id;
+        if (agent.id === (result.default || "general")) option.selected = true;
+        agentEl.appendChild(option);
+      });
+    }).catch(function () {});
+  }
+
+  function renderSubagents() {
+    var box = $("subagents");
+    box.textContent = "";
+    box.classList.toggle("has", state.subagents.length > 0);
+    state.subagents.forEach(function (child) {
+      var status = state.subagentStatus[child.id] || { state: "", text: "" };
+      var chip = el("button", "subagent-chip" + (status.state ? " " + status.state : ""));
+      chip.type = "button";
+      chip.title = "Open the subagent's own session";
+      chip.appendChild(el("span", "", "↳ " + (child.title || "Subagent")));
+      chip.appendChild(el("span", "agent", child.agent || "general"));
+      if (status.text) chip.appendChild(el("span", "", status.text));
+      chip.addEventListener("click", function () { openSession(child.id); });
+      box.appendChild(chip);
+    });
+  }
+
+  function loadSubagents(id) {
+    if (!id) { state.subagents = []; renderSubagents(); return Promise.resolve(); }
+    return api("/api/sessions/" + encodeURIComponent(id) + "/children").then(function (result) {
+      if (!state.session || state.session.id !== id) return;
+      state.subagents = result.data || [];
+      renderSubagents();
+    }).catch(function () {});
+  }
+
+  function setSubagentStatus(sessionID, action, name, ok, step) {
+    var current = state.subagentStatus[sessionID] || { state: "", text: "" };
+    if (action === "start") current = { state: "", text: "starting…" };
+    else if (action === "step") current = { state: "", text: "step " + (step || "?") };
+    else if (action === "tool") current = { state: "", text: name || "tool" };
+    else if (action === "tool_result") current = { state: "", text: name || "tool" };
+    else if (action === "finish") current = { state: ok ? "done" : "failed", text: ok ? "done" : "failed" };
+    state.subagentStatus[sessionID] = current;
+    renderSubagents();
   }
 
   function showError(error) {
@@ -327,18 +432,22 @@
     if (state.busy) return;
     return api("/api/sessions/" + encodeURIComponent(id)).then(function (session) {
       state.session = session;
-      $("title").textContent = session.title || "Untitled session";
+      $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
       renderSessions();
       renderStored(session.messages || []);
+      loadSubagents(session.id);
       inputEl.focus();
     }).catch(showError);
   }
 
   function newSession() {
     if (state.busy) return;
-    api("/api/sessions", { method: "POST", body: {} }).then(function (session) {
+    var agent = agentEl.value || "general";
+    api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
       state.session = session;
-      $("title").textContent = session.title || "New session";
+      $("title").textContent = (session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "New session");
+      state.subagents = [];
+      renderSubagents();
       return loadSessions().then(function () {
         showEmpty();
         inputEl.focus();
@@ -356,6 +465,16 @@
       finishToolCall(event.id, event.ok !== false, event.output || "");
     } else if (event.type === "step") {
       setStatus("working · step " + event.step);
+    } else if (event.type === "subagent") {
+      setSubagentStatus(event.sessionId, event.action, event.name, event.ok, event.step);
+      if (event.action === "start") {
+        addMessage("note", "subagent " + (event.description || "task") + " (" + (event.agent || "general") + ") started — open it from the list above to talk to it directly");
+        if (state.session) loadSubagents(state.session.id);
+      } else if (event.action === "finish") {
+        addMessage("note", "subagent " + (event.agent || "general") + " " + (event.ok ? "finished" : "failed"));
+        if (state.session) loadSubagents(state.session.id);
+        loadSessions();
+      }
     } else if (event.type === "done") {
       setStatus("");
       state.busy = false;
@@ -364,8 +483,9 @@
         if (state.session) {
           return api("/api/sessions/" + encodeURIComponent(state.session.id)).then(function (session) {
             state.session = session;
-            $("title").textContent = session.title || "Untitled session";
+            $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
             renderSessions();
+            loadSubagents(session.id);
           });
         }
       }).catch(function () {});
@@ -383,9 +503,10 @@
     var text = inputEl.value.trim();
     if (!text) return;
     if (!state.session) {
-      api("/api/sessions", { method: "POST", body: {} }).then(function (session) {
+      var agent = agentEl.value || "general";
+      api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
         state.session = session;
-        $("title").textContent = session.title || "New session";
+        $("title").textContent = (session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "New session");
         return loadSessions();
       }).then(function () { submitText(text); }).catch(showError);
       return;
@@ -465,6 +586,8 @@
       ? "Every command runs with a private UID, Landlock filesystem rules and a seccomp filter. No network, no access to other users' workspaces."
       : "Filesystem-only fallback: separate directories per user, but no kernel isolation.";
     return loadSessions();
+  }).then(function () {
+    return loadAgents();
   }).then(function () {
     if (state.sessions.length > 0) return openSession(state.sessions[0].id);
     showEmpty();
