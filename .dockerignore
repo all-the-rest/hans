@@ -1,0 +1,13 @@
+node_modules
+dist
+data
+*.db
+*.db-wal
+*.db-shm
+hans.json
+.git
+.gitignore
+docs
+test
+README.md
+LICENSE

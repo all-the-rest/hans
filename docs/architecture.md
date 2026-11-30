@@ -1,85 +1,147 @@
-# Zielarchitektur: Hans (Fork von OpenCode V2)
+# Architektur
 
-Grundsatz: **Der Benutzer ist eine Dimension der Daten**, nicht eine Instanz des Servers. Alle Zugriffe laufen über einen authentifizierten Request-Kontext und werden gegen die Datenbank erzwungen. Die OpenCode Web UI soll ohne eigenen Frontend-Fork weiterverwendet werden; sie sieht nur, was die API ihr für den angemeldeten Benutzer zurückgibt. Ob der geänderte Login-Flow kleine UI-Anpassungen braucht, ist eine zu prüfende Annahme (Testmatrix in Abschnitt 6).
+Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
 
-Die getroffenen Entscheidungen stehen in [decisions.md](decisions.md).
+Die getroffenen Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisions.md), die Voranalyse in [analysis.md](analysis.md).
 
-## 0. Bedrohungsmodell / Vertrauensgrenze
+## 1. Komponenten
 
-- **Regelfall:** Benutzer greifen ausschließlich über den authentifizierten HTTP-Dienst zu; sie haben weder Host- noch DB-Konto. Die SQLite-Datei gehört nur dem Dienstkonto.
-- **Zusätzliche Härtung:** Falls Benutzer doch Host-/Container-Zugriff oder gemountete Volumes haben, dürfen sie weder DB-Datei noch Konfiguration mit Secrets sehen (kein DB-Mount in User-Container, `chmod 0600` als lokale Barriere).
-- **Härtestes Ziel:** Selbst bei einem Kopieren der DB-Datei bleiben fremde Session-Inhalte unlesbar (per-User-Verschlüsselung, Abschnitt 3).
-
-## 1. Identität und Login
-
-- Der Fork erweitert die **bestehende Basic-Auth** in `ServerAuth.Config` (`packages/server/src/auth.ts`) von einem gemeinsamen Passwort auf eine **Liste von Usern in der Konfiguration** (pro User: Username, Passwort-Hash, Rolle und ein eigener zufälliger Schlüssel — verbindlich). Kein zusätzlicher Dienst, keine externe Datenbank für Identitäten.
-- Die Konfiguration unterstützt weiterhin `{env:...}`-Referenzen, damit Secrets nicht im Repo liegen. Passwörter werden gespeichert wie bisher, mindestens aber mit einer KDF gehashed (nicht schlechter als die aktuelle Basic-Auth).
-- **SSO nur als Adapter:** Eine kleine Schnittstelle (`AuthAdapter`) erlaubt OIDC/Keycloak/Authentik als *optionale* Erweiterung. Der Standardbetrieb bleibt Basic-Auth; ein Adapter übersetzt ein verifiziertes Token in dieselbe `userID`. Token-Signatur/Audience/Ablauf werden im Adapter geprüft; `user` aus Headers allein wird nie vertraut.
-- Der Pairing-/Cookie-Flow bleibt, aber der Pairing-Code wird **an einen Benutzer gebunden** und das Cookie enthält eine signierte User-ID (HMAC mit Server-Schlüssel, Ablauf, Rotation).
-- Die Web UI soll den geänderten `/auth`-Flow des Servers nutzen und damit **keinen eigenen Login-Code** brauchen. Das ist eine Annahme, kein Ist-Zustand: Der Basic-/Pairing-Flow muss in der Web-UI explizit getestet werden (Abschnitt 6).
-
-## 2. Request-Kontext und Ownership
-
-- Die Auth-Middleware (`packages/server/src/middleware/authorization.ts`) legt pro Request einen `UserContext` in den Effect-Kontext (minimal: `userID`, Rollen).
-- Alle Session-Routen (`packages/server/src/handlers/session.ts`, API-Gruppe `session`) erhalten vor der Ausführung eine Ownership-Prüfung: `session.user_id == request.userID`. Bei Fremdzugriff **404** (nicht 403), damit die Existenz fremder Sessions nicht verraten wird.
-- `GET /api/session` filtert nach `user_id`; `session.list`, `ctx.session.*` und Plugin-RPC laufen ebenfalls im User-Kontext. Plugins erhalten keinen Zugriff auf den ungefilterten DB-Client.
-- Ausnahmen der aktuellen Middleware (Pairing, PTY-/MCP-Tickets, Machine-Link, Browser-Tunnel) werden einzeln auf Benutzerbindung geprüft; `$auth_token` und Session-Cookie bleiben, sind aber an den User gebunden.
-
-## 3. Bestehende SQLite-DB mit erzwungener Trennung
-
-### Schema
-
-- Die bestehende SQLite-DB wird erweitert: neue Spalte `user_id` in `session` und allen abhängigen Tabellen (Messages, Parts, Blobs, Inbox, Instruction-Entries, Stats, …). Bestehende Sessions wandern einmalig in einen Default-User (Abschnitt 7).
-- Indizes auf `(user_id, id)` / `(user_id, created_at)`, damit List-Abfragen auch bei 100+ Usern effizient bleiben.
-
-### Durchsetzung
-
-1. **Zentraler tenant-scoped Client (Pflicht):** Ein Wrapper um `Database.Service`/`SqlClient` (`packages/core/src/database/database.ts`, `layerFromClient`) stellt nur tabellen-/viewartige Zugriffe mit festem `user_id`-Prädikat bereit. Rohes SQL ist ausschließlich der Migration/Administration vorbehalten; jeder andere Codepfad bekommt nur den gebundenen Client. SQLite hat **kein RLS** — dieser zentrale Client ist daher die tragende Schicht, nicht optional.
-2. **Verschlüsselung (Pflicht):** Session-Inhalte werden pro User verschlüsselt. Der DEK wird aus einem eigenen, zufälligen User-Key aus der Konfiguration abgeleitet (HKDF), nicht direkt aus dem Login-Passwort. Damit ist ein DB-Dump ohne die Konfigurationssecrets wertlos. Key-Rotation erfordert eine einmalige Re-Verschlüsselung der eigenen Zeilen.
-
-Die Anwendungsschicht verhindert fremde Lesevorgänge im Normalpfad; die Verschlüsselung schützt zusätzlich vor einem DB-Dump oder versehentlichem Retrieve außerhalb des Clients. Da SQLite keine datenbankseitige RLS bietet, ist die Testmatrix (Abschnitt 6) hier besonders wichtig: Jeder neue Query-Pfad muss gegen Cross-User-Zugriff geprüft werden.
-
-### Schutz vor direktem DB-Lesen
-
-- Die DB-Datei gehört ausschließlich dem Dienstkonto (upstream setzt bereits `chmod 0600`; kein DB-Zugang für Benutzerkonten, kein Mount in User-Container).
-- Secrets liegen in der Dienstkonfiguration bzw. werden über `{env:...}` injiziert; Config-Datei `0600`, keine Secrets in Sessions, Logs oder Backups.
-
-## 4. Temporäre Pfade und Tool-Sandbox
-
-- `TMPDIR` des Serverprozesses zeigt auf einen service-eigenen Pfad, nicht in Benutzerverzeichnisse. Pro Session wird ein Verzeichnis `<tmp>/<userID>/<sessionID>/` mit Modus `0700` angelegt und nach Sessionende entfernt.
-- Tool-Berechtigungen (`permissions`, `ctx.permission.assert`) werden so gesetzt, dass `read`/`write`/`edit`/`patch` außerhalb erlaubter Wurzeln verweigert werden; `shell` läuft in einer Sandbox (z. B. Bubblewrap/Landlock/Namespace) mit nur dem Session-Temp-Verzeichnis und dem freigegebenen Projekt.
-- `ctx.worktree`, Snapshots, Blobs und Uploads werden auf denselben User-/Session-Pfad begrenzt. Kein Pfad darf aus einer User-Session in eine andere oder in das Datenverzeichnis des Dienstes zeigen (symlink-/`..`-Prüfung inklusive).
-
-## 5. Kompatibilität, Update-Strategie und Vertrieb
-
-- Upstream `anomalyco/opencode` (`dev`) als `upstream`-Remote; eigene Arbeit auf `main` im Fork als kleines Patch-Set **im Core**: Auth-Middleware, tenant-bewusster DB-Client und Session-Handler. Konfigurierbare Plugin-Hooks reichen dafür nicht aus (siehe `analysis.md`).
-- Keine Änderung an der öffentlichen API-Form: gleiche Endpunkte und Schemas, nur zusätzliche Filterung. Web UI und Client bleiben nutzbar, sofern der geänderte Login-Flow in der UI funktioniert (siehe Abschnitt 6).
-- **Auto-Update:** Der Upstream-Updater darf **nicht** auf `anomalyco/opencode` zeigen — das würde die Fork-Patches überschreiben. Der Update-Kanal wird auf Hans-Releases umgestellt (`update: notify|auto` bleibt die Konfigurationsoberfläche).
-- **Vertrieb:** Minimum sind Docker-Image und eigenständiges Binary (wie upstream). Weitere Kanäle (Installationsskript, npm, Desktop-App) folgen dem Upstream-Vorbild, sobald die Isolations-Gates stehen.
-- Monatlicher Rebase auf `upstream/dev`, sofort bei sicherheitsrelevanten Upstream-Fixes; nach jedem Rebase ist die Isolations-Testmatrix Pflicht.
-- MIT-Lizenz und Notices von Upstream beibehalten.
-
-## 6. Testmatrix (Pflicht-Gates)
-
-| Test | Erwartung |
+| Komponente | Aufgabe |
 |---|---|
-| User A listet Sessions | Nur eigene |
-| User A liest Session-ID von B (GET, context, message, export, diff, log, prompt) | 404, kein Inhalt, kein Timing-/Existenz-Hinweis |
-| User A nutzt `sessionID` von B via Plugin-RPC / Command / Worktree | Verweigert |
-| User B nutzt einen Query ohne `user_id`-Bindung | Verweigert (kein Roh-SQL-Zugriff) |
-| Kopie der DB-Datei ohne Konfigurationssecrets | Keine lesbaren Session-Inhalte |
-| Zwei User mit identischem Login-Passwort | Getrennte zufällige User-Keys und DEKs, keine gegenseitige Entschlüsselung |
-| Agent schreibt außerhalb `<tmp>/<user>/<session>/` | Verweigert (Permission + Sandbox) |
-| Agent folgt Symlink aus Session-Temp in Dienstpfad | Verweigert |
-| Basic-Auth-/Pairing-Login in der Web UI | Anmeldung als A funktioniert ohne Frontend-Fork; Session-Cookie ist an A gebunden |
-| Optionaler OIDC-Adapter | Verifiziertes Token wird auf dieselbe `userID` abgebildet; ungültiges Token wird abgewiesen |
-| Web UI als A | Zeigt ausschließlich A |
-| 100 parallele User-Sessions | Korrekte Trennung, akzeptable Latenz |
+| `bin/hans.js` | CLI: `init`, `serve`, `hash`, `doctor`, `sandbox probe`, `version`. Auch als Single-Executable-Binary verfügbar. |
+| `src/server.js` | HTTP- und SSE-Server, Basic-Auth, Cookie, Ownership-Prüfungen, Web-UI. |
+| `src/agent.js` | Agent-Schleife: Nachricht speichern, Provider aufrufen, Tool-Calls ausführen, Ergebnis speichern, bis zur Antwort oder `maxSteps`. |
+| `src/provider.js` | OpenAI-kompatibler Client, deterministischer `fake`-Provider für Tests, `none` ohne Modell. |
+| `src/sandbox.js` | Workspace-Verwaltung, `LandlockSandbox`, `LocalSandbox`, Auswahl über `auto`/`landlock`/`local`. |
+| `src/tools.js` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`. |
+| `src/db.js` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe. |
+| `sandbox/exec.c` | `hans-sandbox`: Landlock-Regeln, Seccomp-Filter, optionale UID-Trennung, Ressourcenlimits. |
+| `Dockerfile` | Ein Multi-User-Image; baut den Helper statisch und kopiert ihn ins Laufzeit-Image. |
 
-## 7. Implementierungsreihenfolge
+Der Server ist die vertrauenswürdige Komponente. Alles, was ein Agent ausführt, gilt als nicht vertrauenswürdig und läuft ausschließlich durch den Helper.
 
-1. SQLite-Schema um `user_id` erweitern + tenant-scoped `SqlClient` mit Isolations-Tests und Verschlüsselung.
-2. Basic-Auth-Multi-User inkl. Web-Login, Ownership-404 und AuthAdapter-Schnittstelle.
-3. Temp-/Sandbox-Patches.
-4. Isolations-Testmatrix als CI-Gate; Migration bestehender Sessions in einen Default-User.
-5. Release-Bau (Docker + Binary) und Update-Kanal auf Hans umstellen.
+## 2. Identität und Zugriff
+
+- Benutzer stehen in `hans.json` mit `username`, `passwordHash` (scrypt) und `role` (`user`/`admin`).
+- HTTP Basic Auth ist der Standard. Nach erfolgreicher Anmeldung setzt der Server ein signiertes, `HttpOnly`-Cookie (`SameSite=Lax`, HMAC mit `config.secret`, Ablaufzeit). Das Cookie enthält nur den Benutzernamen, keinen Rollen- oder Rechte-Cache.
+- Jede Session-Route prüft vor dem Lesen/Schreiben `session.username == request.username`. Bei fremden IDs antwortet der Server **404**, nicht 403.
+- Alle Listenabfragen filtern in SQL nach `username`; es gibt keinen Codepfad, der Sessions ohne Benutzerprädikat liest.
+- `secret`, Passwort-Hashes und die Datenbank liegen außerhalb aller Sandbox-Pfade und sind für Kommandos nicht lesbar.
+
+## 3. Datenmodell
+
+Eine SQLite-Datei (`node:sqlite`, `DatabaseSync`):
+
+```sql
+sessions(id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT, created_at, updated_at)
+messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT, content TEXT,
+         tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at)
+sandbox_uids(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE, created_at)
+```
+
+- `sessions.username` ist die Mandantengrenze. Indizes auf `(username, updated_at)` und `(session_id, id)` halten Listen und Verläufe auch bei vielen Benutzern schnell.
+- `sandbox_uids` vergibt einmalig eine stabile UID ab `sandbox.uidBase` (Default 20000). Die `UNIQUE`-Bedingung verhindert, dass zwei Benutzer dieselbe UID erhalten.
+- Die DB-Datei gehört dem Dienstkonto und wird mit `0600` angelegt. Benutzerprozesse können sie nicht öffnen, weil ihr Pfad nicht in den Landlock-Regeln liegt.
+- Verschlüsselung at rest ist für v0.1.0 nicht implementiert; der Schutz ist die Dateiberechtigung plus die Sandbox.
+
+## 4. Sandbox
+
+### 4.1 Workspace
+
+Pro Benutzer:
+
+```
+<dataDir>/<username>/workspace   persistent, Arbeitsverzeichnis
+<dataDir>/<username>/tmp         TMPDIR, privat (nicht automatisch geleert)
+```
+
+Beide Verzeichnisse werden mit Modus `0700` angelegt. Läuft der Server als root, wird der gesamte Benutzerbaum der dedizierten UID übergeben (rekursiv, ohne Symlinks zu folgen) und der Helper bekommt `--uid/--gid`. Das repariert auch Bestände aus einem früheren Non-root-Lauf. Ohne root bleiben die Dateien beim Dienstkonto; die Trennung erzwingt dann allein Landlock, und ein Moduswechsel von root zu non-root wird mit einer klaren Fehlermeldung abgelehnt, statt still falsche Ownership zu verwenden. Symlinks anstelle von `workspace`/`tmp` werden per `O_NOFOLLOW` verweigert.
+
+Datei-Tools (`read_file`, `write_file`, `edit_file`, `list_files`) laufen bewusst **nicht** über die Node-Dateisystem-API, sondern über `sh` im Helper. Dadurch gelten für sie dieselben Kernel-Regeln wie für `shell` und Dateien erhalten die richtige UID.
+
+### 4.2 `hans-sandbox`
+
+Der Helper ist ein statisch gelinktes C-Programm (x86_64/aarch64). Ablauf pro Kommando:
+
+1. Optionen lesen (`--workspace`, `--tmp`, optional `--uid/--gid`, `--probe`).
+2. Ressourcenlimits setzen: Core 0, NOFILE 1024, FSIZE 256 MiB, CPU 300 s, Adressraum 2 GiB; bei dedizierter UID zusätzlich `RLIMIT_NPROC 512`.
+3. Bei `--uid`: `setgroups(0)`, `setgid`, `setuid` — ab hier läuft das Kommando unprivilegiert.
+4. `chdir(workspace)`, `TMPDIR`/`HOME` setzen.
+5. **Landlock**: Regelsatz mit Schreibrechten nur für Workspace und tmp; Lesezugriff auf Systempfade (`/usr`, `/bin`, `/sbin`, `/lib*`, `/opt`, Loader-/NSS-/TLS-Konfiguration, Terminfo, ausgewählte `/etc`-Dateien) und Geräte (`/dev/null`, `zero`, `random`, `urandom`, `tty`). `/proc` wird **nie** freigegeben: dessen weltlesbare `cmdline`/`status` würden Kommandozeilen zwischen Mandanten leaken. Danach `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self`.
+6. **Seccomp**: erlaubt von allen Socket-Familien nur `AF_UNIX`; `AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_NETLINK`, `AF_VSOCK`, `AF_BLUETOOTH` und jede unbekannte Familie erhalten `EPERM`. Zusätzlich blockiert u. a. `mount`, `umount2`, `pivot_root`, `chroot`, `unshare`, `setns`, `ptrace`, `process_vm_*`, `bpf`, `perf_event_open`, `kexec_*`, `reboot`, `swapon/off`, `init_module`, `open_by_handle_at`, `keyctl`, `userfaultfd`, `io_uring_*`, `syslog`, `acct`, Zeit-/Hostnamen-Änderungen.
+7. `PR_SET_DUMPABLE=0`, `PR_SET_PDEATHSIG=SIGKILL`, dann `execvp` des Kommandos.
+
+Landlock wird über `fork`/`exec` vererbt und kann nicht entfernt werden; Kindprozesse eines Kommandos bleiben in derselben Domäne.
+
+### 4.3 Modi
+
+| Modus | Verhalten |
+|---|---|
+| `auto` (CLI-Default) | Helper probieren; bei Erfolg Landlock, sonst `local` mit deutlicher Warnung. |
+| `landlock` | Start abbrechen, wenn der Helper fehlt oder der Probe fehlschlägt. **Default im Docker-Image.** |
+| `local` | Nur getrennte Verzeichnisse, keine Kernel-Isolation. Entwicklung/Notfall, **keine Sicherheitsgrenze**. |
+
+`hans doctor` und `hans sandbox probe` zeigen ABI, Helper-Pfad und aktiven Modus. Der Server-Log und `/api/me` nennen den aktiven Sandbox-Typ.
+
+### 4.4 Grenzen
+
+- Ohne UID-Trennung teilen sich alle Kommandos eine UID. Landlock verhindert fremde Dateizugriffe, aber ein Kommando kann den Server per `kill` beenden (serviceweiter DoS). Das Docker-Image läuft deshalb standardmäßig mit UID-Trennung.
+- `/proc` ist auch mit UID-Trennung nicht freigegeben; sonst wären `cmdline`/`status` fremder Kommandos lesbar.
+- Es gibt kein Memory-Cgroup pro Benutzer. `RLIMIT_AS` (2 GiB) begrenzt einzelne Prozesse; `--memory` und `--pids-limit` auf Container-Ebene sind der Backstop.
+- Seccomp erlaubt nur `AF_UNIX`-Sockets (lokale IPC). Alle Netzwerk- und sonstigen Socket-Familien sind blockiert; Modellaufrufe macht ausschließlich der Serverprozess.
+- Landlock muss im Kernel aktiv sein (ABI ≥ 1; getestet mit ABI 6). In Umgebungen ohne Landlock bleibt nur der ausdrücklich unsichere `local`-Modus.
+- Hans nutzt selbst keine Namespaces; `unshare`/`setns` sind blockiert. `clone`/`clone3` mit Namespace-Flags sind nicht separat gefiltert, heben Landlock und Seccomp aber nicht auf.
+
+## 5. Agent und Tools
+
+- Der Agent speichert jede Benutzer-, Assistent- und Tool-Nachricht in der gemeinsamen DB. `maxSteps` begrenzt Tool-Schleifen, `historyMessages` den Kontext.
+- Tool-Calls werden sequenziell ausgeführt; ein Fehler wird als Tool-Ergebnis (`Error: …`) gespeichert und beendet die Schleife nicht.
+- Pro Session existiert eine atomare Reservierung: parallele Nachrichten auf derselben Session liefern `409`, bevor der SSE-Stream beginnt.
+- Ein Client-Disconnect bricht den Lauf ab: das laufende Kommando wird samt Prozessgruppe beendet und die Session-Reservierung freigegeben.
+- Das System-Prompt sagt dem Modell, dass es in einem privaten Arbeitsverzeichnis arbeitet, relative Pfade verwenden soll und keinen Netzwerkzugriff hat.
+- Tool-Ausgaben werden auf `maxOutputBytes` gekürzt; Kommandos werden nach `commandTimeoutMs` samt Prozessgruppe beendet.
+
+## 6. HTTP und Streaming
+
+- `POST /api/sessions/:id/messages` antwortet mit `text/event-stream`. Ereignisse: `user`, `step`, `assistant`, `tool_call`, `tool_result`, `done`, `error`.
+- Ein abgebrochener Client-Request bricht den Agent-Lauf über `AbortController` ab.
+- Sicherheits-Header: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP ohne externe Quellen.
+- Die Web-UI ist eine einzelne, servergerenderte HTML-Seite ohne Build-Schritt und ohne externe Assets.
+
+## 7. Betrieb und Vertrieb
+
+- **Docker:** ein Image, ein Volume `/data`, Standardport 8787. Erster Start legt mit `HANS_ADMIN_PASSWORD` die Admin-Konfiguration an; ohne Passwort startet der Container nicht. Das Image setzt `sandbox.runtime=landlock` und startet bei fehlendem Helper nicht.
+- **Standalone:** `hans` (Node-SEA-Binary) plus `hans-sandbox` im Tarball. Kein Node auf dem Zielsystem nötig, aber eine kompatible glibc. Der CLI-Default `auto` fällt ohne Helper auf `local` zurück; für Produktion `landlock` setzen.
+- **Rootless/UID:** Der Supervisor läuft im Container als root, damit der Helper jedes Kommando auf eine eigene UID setzen kann. Kommandos selbst laufen unprivilegiert. Rootless Docker bzw. User-Namespace-Remapping hält Container-Root vom Host fern. Mit `--user 1000` entfällt die UID-Trennung; Landlock bleibt aktiv.
+- **TLS:** Endet an einem Reverse Proxy; das Cookie wird bei `X-Forwarded-Proto: https` mit `Secure` gesetzt.
+- **Auto-Update:** noch nicht implementiert. Künftige Updates zeigen ausschließlich auf Hans-Releases.
+
+## 8. Testmatrix (v0.1.0)
+
+Automatisiert in `test/`:
+
+| Test | Erwartung | Datei |
+|---|---|---|
+| Passwort-Hash, Cookie-Signatur, Basic-Parsing | korrekt/abweisend | `core.test.mjs` |
+| Konfigurationsdefaults und ungültige Werte | validiert | `core.test.mjs` |
+| Fremde Session lesen/löschen | `404`, kein Inhalt | `core.test.mjs`, `http.test.mjs` |
+| SQLite-Abfragen und UID-Vergabe | benutzergebunden, stabil, eindeutig | `core.test.mjs` |
+| Pfad-Escape (`..`, absolut) | verweigert | `core.test.mjs`, `sandbox.test.mjs` |
+| Eigener Workspace lesen/schreiben | erlaubt | `sandbox.test.mjs`, `http.test.mjs` |
+| Fremder Workspace, relativ und absolut | `EACCES`/kein Inhalt | `sandbox.test.mjs`, `http.test.mjs` |
+| Symlink in fremden Workspace | `EACCES` | `sandbox.test.mjs` |
+| `/etc/hostname`, Schreiben nach `/tmp` | `EACCES` | `sandbox.test.mjs` |
+| Netzwerk-Socket | blockiert | `sandbox.test.mjs` |
+| Timeout | Kommando wird beendet, Code 124 | `sandbox.test.mjs` |
+| Zwei Benutzer über HTTP | getrennte Listen, getrennte Workspaces | `http.test.mjs` |
+
+Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Trennung und `--user 1000`), Helper-Probe im Container (`landlock_abi=6`), Landlock außerhalb des Workspace (`EACCES`).
+
+## 9. Offene Punkte
+
+- Per-User-Verschlüsselung der Session-Inhalte und Key-Rotation.
+- SSO-Adapter (OIDC/Keycloak/Authentik) auf dieselbe `username`-Identität.
+- Auto-Update-Kanal und signierte Releases.
+- Memory-/CPU-Cgroup pro Benutzer statt nur pro Prozess.
+- UID-Bindung härten: `sandbox_uids` ist die einzige Quelle der UID. Wird die DB ohne `<dataDir>` wiederhergestellt oder ein Benutzername neu vergeben, kann eine neue UID auf einen bestehenden `0700`-Workspace treffen. DB und Sandbox-Verzeichnis gemeinsam sichern und UIDs nicht recyceln.
+- Echtes Rate-Limiting und Audit-Log für Auth- und Tool-Aufrufe.

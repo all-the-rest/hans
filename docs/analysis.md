@@ -1,50 +1,65 @@
-# Analyse: Plugin, Fork oder eigener Agent?
+# Analyse: Plugin, Fork, Wrapper oder eigener Agent?
 
-Stand: OpenCode v2.4.3 (lokal installiert), Upstream `anomalyco/opencode`, Branch `dev`, MIT-Lizenz.
+Stand: v0.1.0. Dieses Dokument hält die Untersuchung fest, die zur Architektur in [architecture.md](architecture.md) geführt hat. Die erste Runde entschied sich für einen OpenCode-Fork; nach Bewertung von Wartbarkeit und Sandbox-Anforderungen wurde diese Entscheidung zugunsten eines eigenständigen Agenten verworfen ([decisions.md](decisions.md)).
 
 ## Anforderungen
 
 1. Mehrere Benutzer auf **einem** Dienst, Zielgröße 100+.
 2. **Eine gemeinsame** Session-Datenbank — ausdrücklich *keine* DB pro Benutzer.
-3. Benutzer dürfen fremde Sessions **weder lesen noch aus der DB auslesen können**; der DB-Zugriff (Datei oder Verbindung) ist für Benutzer nicht möglich.
-4. Nur sessionsspezifische, damit benutzerspezifische temporäre Pfade sind beschreibbar.
-5. OpenCode Web soll weiterverwendet werden, zeigt aber nur die Sessions des angemeldeten Benutzers.
+3. Benutzer dürfen fremde Sessions und Dateien **nicht** lesen; DB-Zugriff ist für Benutzer nicht möglich.
+4. Jedes Kommando läuft in einer Sandbox; keine Container-pro-Benutzer-Lösung.
+5. Verteilbar als Docker-Image und eigenständiges Artefakt; Repo öffentlich.
 
-## Befunde aus OpenCode
+## Befunde zu OpenCode (v2.4.3)
 
-### Authentifizierung (Server)
-
-- `packages/server/src/auth.ts`: genau **ein** Passwort, Benutzername fest auf `"opencode"` gesetzt. Session-Tokens werden mit einem aus diesem Passwort abgeleiteten HMAC signiert, 30 Tage gültig; Cookie-Name enthält den Port.
-- `packages/server/src/middleware/authorization.ts`: globale Basic-Auth-Middleware vor allen Routen, mit wenigen bewussten Ausnahmen (Pairing-Link, PTY-/MCP-Tickets, Machine-Link, Browser-Tunnel). Es gibt **keine Benutzeridentität pro Request** und **keine Ownership-Prüfung pro Session**.
-- Die API adressiert Sessions direkt über `sessionID` (`GET /api/session/:sessionID`, `/context`, `/message`, `/prompt`, …) und listet sie ohne Benutzerfilter (`GET /api/session`). Die Web-UI nutzt genau diese Endpunkte — sie zeigt folglich alles, was der Server hergibt.
-
-### Datenhaltung
-
-- `packages/core/src/database/database.ts`: SQLite über einen Effect-`SqlClient` mit einem eigenen Drizzle-SQLite-Adapter (`packages/core/src/database/drizzle/`). Die Datei wird mit `chmod 0600` auf den Prozessbesitzer beschränkt (plus `-wal`/`-shm`). `OPENCODE_DB` überschreibt den Dateipfad, `XDG_*` rootet Daten/Cache/Config/State, `TMPDIR` das Temp-Verzeichnis.
-- Es gibt eine `layerFromClient`-Variante für injizierte `SqlClient`s (Durable Objects). Das ist ein sinnvoller Ankerpunkt für einen gemeinsamen, tenant-bewussten DB-Client — aber **ohne** jegliche Mandanten-Spalte oder -Durchsetzung im Core.
-- Alle Session-/Message-/Part-Tabellen sind bisher nicht nach Benutzer getrennt; ein `user_id` existiert nicht.
-
-### Plugin-API
-
-- Server-Plugins laufen **innerhalb** des Servers, also nach dessen Authentifizierung. Die Hooks (`prompt`, `context`, `compaction`, `model.request`, `http.request`, `retry`, …) betreffen Prompt-/Modell-/Tool-Abläufe; `http.request` ist ein **ausgehender** Provider-Request, keine eingehende API-Auth.
-- `ctx.session.get/list/context/prompt/...` ist nicht auf einen Benutzer begrenzt; `ctx.location` beschreibt nur Verzeichnis/Projekt.
-- Es gibt keinen Hook oder Middleware-Punkt, um die REST-Antworten von `GET /api/session` zu filtern oder die DB-Abfragen des Cores zu erzwingen.
+- **Auth:** ein gemeinsames Passwort, Benutzername fest `"opencode"`; keine Benutzeridentität pro Request, keine Ownership-Prüfung pro Session.
+- **API:** Sessions werden direkt über `sessionID` adressiert und ungefiltert gelistet. Die Web-UI zeigt alles, was der Server liefert.
+- **DB:** SQLite über einen Effect-`SqlClient`; keine `user_id`-Spalte, keine Mandantentrennung im Core. `chmod 0600` schützt die Datei, nicht die Zeilen.
+- **Plugins:** laufen innerhalb des Servers nach dessen Auth. Die Hooks betreffen Prompt-/Modell-/Tool-Abläufe, nicht eingehende HTTP-Authentifizierung oder DB-Abfragen. Ein Plugin kann die notwendige Bedingung „dieser Request gehört zu Benutzer X" nicht herstellen.
+- **Prozessmodell:** ein Serverprozess mit Sessions im Speicher; eine Isolation pro Kommando ist nicht vorgesehen.
 
 ## Optionen
 
-| Option | Auth pro User | Fremde Sessions unmöglich | Gemeinsame DB | Web-UI | Bewertung |
+| Option | Auth pro User | Fremde Sessions unmöglich | Gemeinsame DB | Sandbox pro Kommando | Bewertung |
 |---|---|---|---|---|---|
-| **Nur Plugin** | Nein | Nein | Ja | Ja | **Scheidet aus.** Kein Auth-Hook, keine User-Identität, keine DB-/HTTP-Schicht. |
-| **Gateway + N Server-Instanzen** (je User eigene `XDG_DATA_HOME`, `OPENCODE_DB`, `TMPDIR`, Passwort) | Ja | Ja (Prozessgrenze) | **Nein** | Ja | Technisch sauber, aber vom Nutzer ausdrücklich abgelehnt (keine DB pro User). |
-| **Komplett eigener Agent** | Ja | Ja | Ja | Nein | Maximale Kontrolle, aber Verlust der OpenCode-Kompatibilität und hoher Neubauaufwand. |
-| **Fork von OpenCode** | Ja (Patch Auth) | Ja (Patch DB + Routes) | Ja | **Ja** | **Gewählt.** Erhält API-/Web-Kompatibilität und erlaubt echte Mandantentrennung im Kern. |
+| **Nur Plugin** | Nein | Nein | Ja | Nein | Scheidet aus: kein Auth-/DB-Hook. |
+| **Gateway + Instanz pro Benutzer** | Ja | Ja (Prozessgrenze) | **Nein** | Ja | Vom Auftraggeber ausdrücklich abgelehnt. |
+| **Fork von OpenCode** | Ja (Patch) | Ja (Patch) | Ja | Nur mit eigenem Umbau | Sehr großes, dauerhaftes Patch-Set; Sandbox-Modell passt nicht. |
+| **Eigener Agent** | Ja | Ja | Ja | Ja | **Gewählt.** Kleiner, kontrollierbar, keine Upstream-Rebases. |
 
-## Warum Fork statt Plugin — kurz
+## Warum der eigene Agent gewonnen hat
 
-Die Trennung muss an der Stelle erzwungen werden, an der Daten gelesen werden: im authentifizierten Request-Kontext und im DB-Client. Beides liegt im Core, nicht im Plugin-System. Ein Plugin kann höchstens *zusätzliche* Guardrails setzen (z. B. Tool-Berechtigungen), aber niemals die notwendige Bedingung „dieser Request gehört zu Benutzer X" herstellen.
+Die Trennung muss an der Stelle erzwungen werden, an der Daten gelesen und Kommandos ausgeführt werden. Beim Fork läge beides im Upstream-Code und müsste bei jedem Rebase erneut gepatcht werden. Beim eigenen Agenten sind Auth, Ownership, DB-Zugriff und Sandbox von Anfang an Teil des Designs.
+
+Der Preis ist die OpenCode-Kompatibilität: Hans hat eine eigene, kleine HTTP-API und Web-UI. Für Issue #1 ist das akzeptabel, weil Mehrbenutzerbetrieb und Isolation die treibenden Anforderungen sind.
+
+## Sandbox-Untersuchung auf dem Zielhost
+
+| Verfahren | Ergebnis |
+|---|---|
+| `unshare` (User-/Mount-Namespace) | `EPERM`; nicht verfügbar. |
+| `bubblewrap`, `podman`, `runc`, `crun`, `systemd-run`, `firejail` | nicht installiert. |
+| **Landlock** | **ABI 6**, funktioniert auf dem Host und in rootless Docker; Regeln werden über `fork`/`exec` vererbt. |
+| **Seccomp** | verfügbar; blockiert Netzwerk- und gefährliche Syscalls zuverlässig. |
+| Docker pro Benutzer | funktioniert technisch, skaliert aber nicht auf 100+ und wurde verworfen. |
+
+Damit ist Landlock + Seccomp + optionale per-User-UID die tragende Sandbox. Der Helper ist ein statisches C-Programm ohne Laufzeitabhängigkeiten.
+
+## Validierte Grenzen
+
+Manuell und in Tests geprüft:
+
+- eigener Workspace les-/schreibbar,
+- fremder Workspace über relativen Pfad, absoluten Pfad und Symlink → `EACCES`,
+- `/etc/hostname` und Schreiben nach `/tmp` → `EACCES`,
+- `/etc/passwd` read-only erlaubt,
+- IPv4/IPv6-Sockets → blockiert,
+- Timeout beendet die Prozessgruppe,
+- zwei Benutzer über HTTP sehen nur ihre eigenen Sessions und Workspaces.
 
 ## Nebenbefunde
 
-- Upstream ist MIT-lizenziert; ein Fork mit eigenen Patches ist rechtlich unproblematisch, Lizenz-/Notice-Pflichten beibehalten.
-- Upstream entwickelt schnell (`dev` ist Default-Branch). Der Fork sollte daher ein **minimales Patch-Set** auf einem Tracking-Branch sein, keine langfristig divergierende Codebasis.
-- `chmod 0600` schützt die DB-Datei bereits vor anderen lokalen Usern. Das Bedrohungsmodell in [architecture.md](architecture.md) geht im Regelfall davon aus, dass Benutzer nur über den Dienst zugreifen, härtet aber zusätzlich gegen Host-/Volume-Zugriff ab. Die Trennung wird durch den zentralen tenant-scoped Client **und** die verbindliche Verschlüsselung erzwungen; SQLite bietet kein RLS, das ist die bewusst gewählte Entscheidung ([decisions.md](decisions.md)).
+- Ein einzelner Node-Prozess mit `node:sqlite` reicht für die Zielgröße; keine externe DB nötig.
+- Die Sandbox braucht keine Namespaces. Dadurch funktioniert sie auch in rootless Docker und auf Hosts ohne `CAP_SYS_ADMIN`.
+- Das Docker-Image trennt standardmäßig per UID: der Supervisor läuft als root, jedes Kommando als eigene unprivilegierte UID. Ohne root (`--user 1000`) fehlt die UID-Trennung; Landlock bleibt die Grenze. Das ist dokumentiert und der bewusste Trade-off des Non-root-Betriebs.
+- Die Datenbank ist in v0.1.0 nicht verschlüsselt; Dateirechte und Sandbox sind die Schutzschicht. Per-User-Verschlüsselung ist der nächste Ausbau.
