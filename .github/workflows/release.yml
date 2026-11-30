@@ -1,0 +1,96 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    # Pin the runner: the standalone binary inherits this glibc floor.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Build the sandbox helper for the test suite
+        run: |
+          docker build -f sandbox/Dockerfile -t hans-sandbox-test sandbox
+          cid=$(docker create hans-sandbox-test)
+          mkdir -p "$RUNNER_TEMP/bin"
+          docker cp "$cid:/hans-sandbox" "$RUNNER_TEMP/bin/hans-sandbox"
+          docker rm "$cid"
+          chmod 0755 "$RUNNER_TEMP/bin/hans-sandbox"
+          "$RUNNER_TEMP/bin/hans-sandbox" --probe
+
+      - name: Test
+        run: HANS_SANDBOX_HELPER="$RUNNER_TEMP/bin/hans-sandbox" npm test
+
+      - name: Build tarball and Docker image
+        run: ./scripts/build-release.sh
+
+      - name: Smoke-test the tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/tarball"
+          tar xzf dist/hans-*.tar.gz -C "$RUNNER_TEMP/tarball"
+          cd "$RUNNER_TEMP"/tarball/hans-*-linux-*
+          ./hans version
+          ./hans init --password smoke-test
+          ./hans sandbox probe
+          ./hans doctor
+
+      - name: Smoke-test the Docker image
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          docker run -d --name hans-smoke -v hans-smoke:/data \
+            -e HANS_ADMIN_PASSWORD=smoke-test -e HANS_PROVIDER=fake \
+            "hans:$version"
+          trap 'docker rm -f hans-smoke >/dev/null 2>&1 || true; docker volume rm -f hans-smoke >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 60); do
+            if docker exec hans-smoke wget -qO- http://127.0.0.1:8787/api/health >/dev/null 2>&1; then
+              echo "image is healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "image did not become healthy" >&2
+          docker logs hans-smoke >&2 || true
+          exit 1
+
+      - name: Push the image to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "hans:$version" "$image:$version"
+          docker tag "hans:$version" "$image:latest"
+          docker push "$image:$version"
+          docker push "$image:latest"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(dist/hans-*.tar.gz dist/hans-*.tar.gz.sha256)
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+            if [ -f "$notes" ]; then
+              gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+            fi
+          elif [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "Hans ${GITHUB_REF_NAME}" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "Hans ${GITHUB_REF_NAME}" --generate-notes
+          fi
