@@ -1,0 +1,2101 @@
+{
+  "accessibility": {
+    "bounds": [
+      0.0,
+      0.0,
+      1100.0,
+      760.0
+    ],
+    "children": [
+      {
+        "bounds": [
+          12.0,
+          12.0,
+          296.0,
+          16.3
+        ],
+        "name": "Hans",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          12.0,
+          36.3,
+          296.0,
+          14.4
+        ],
+        "name": "1 sessions · 0 subagents",
+        "role": "label"
+      },
+      {
+        "actions": [
+          "scroll-up",
+          "scroll-down",
+          "set-scroll-offset"
+        ],
+        "bounds": [
+          12.0,
+          58.6,
+          296.0,
+          654.4
+        ],
+        "children": [
+          {
+            "actions": [
+              "click",
+              "scroll-into-view"
+            ],
+            "bounds": [
+              12.0,
+              58.6,
+              296.0,
+              27.0
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  18.0,
+                  64.6,
+                  90.8,
+                  15.0
+                ],
+                "name": "demo  [general]",
+                "role": "label"
+              }
+            ],
+            "key": "session-ses1",
+            "name": "demo  [general]",
+            "role": "button"
+          }
+        ],
+        "key": "sessions",
+        "role": "scroll-view",
+        "scroll": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "states": [
+          "clips"
+        ]
+      },
+      {
+        "actions": [
+          "click"
+        ],
+        "bounds": [
+          12.0,
+          721.0,
+          296.0,
+          27.0
+        ],
+        "children": [
+          {
+            "bounds": [
+              18.0,
+              727.0,
+              39.3,
+              15.0
+            ],
+            "name": "Reload",
+            "role": "label"
+          }
+        ],
+        "key": "reload",
+        "name": "Reload",
+        "role": "button"
+      },
+      {
+        "bounds": [
+          336.0,
+          16.0,
+          748.0,
+          16.3
+        ],
+        "name": "demo  ·  general",
+        "role": "label"
+      },
+      {
+        "actions": [
+          "scroll-up",
+          "scroll-down",
+          "set-scroll-offset"
+        ],
+        "bounds": [
+          336.0,
+          42.3,
+          748.0,
+          677.4
+        ],
+        "children": [
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              42.3,
+              748.0,
+              36.3
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  52.3,
+                  728.0,
+                  16.3
+                ],
+                "name": "agent: general · 1 messages",
+                "role": "label"
+              }
+            ],
+            "key": "block-text-0",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              82.5,
+              748.0,
+              36.3
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  92.5,
+                  728.0,
+                  16.3
+                ],
+                "name": "hello",
+                "role": "label"
+              }
+            ],
+            "key": "block-text-1",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              122.8,
+              748.0,
+              83.8
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  132.8,
+                  728.0,
+                  15.0
+                ],
+                "name": "⚙ shell · Done",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  153.8,
+                  728.0,
+                  14.4
+                ],
+                "name": "{}",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "click",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  174.1,
+                  728.0,
+                  22.4
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      350.0,
+                      178.1,
+                      70.3,
+                      14.4
+                    ],
+                    "name": "Show output",
+                    "role": "label"
+                  }
+                ],
+                "key": "block-tool-2/toggle",
+                "name": "Show output",
+                "role": "button"
+              }
+            ],
+            "key": "block-tool-2",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              210.5,
+              748.0,
+              66.0
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  220.5,
+                  728.0,
+                  15.0
+                ],
+                "name": "  ↳ inspect · [build] · Done",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "click",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  241.5,
+                  728.0,
+                  25.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      351.0,
+                      246.5,
+                      92.7,
+                      15.0
+                    ],
+                    "name": "Open session →",
+                    "role": "label"
+                  }
+                ],
+                "key": "block-subagent-3/open",
+                "name": "Open session →",
+                "role": "button"
+              }
+            ],
+            "key": "block-subagent-3",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              280.5,
+              748.0,
+              67.4
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  290.5,
+                  728.0,
+                  15.0
+                ],
+                "name": "Work · 1/1",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  311.5,
+                  240.0,
+                  6.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      346.0,
+                      311.5,
+                      240.0,
+                      6.0
+                    ],
+                    "key": "block-progress-4/fill",
+                    "role": "group"
+                  }
+                ],
+                "key": "block-progress-4/track",
+                "role": "group"
+              },
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  323.5,
+                  728.0,
+                  14.4
+                ],
+                "name": "● a",
+                "role": "label"
+              }
+            ],
+            "key": "block-progress-4",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              351.9,
+              748.0,
+              66.0
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  361.9,
+                  728.0,
+                  15.0
+                ],
+                "name": "?",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  382.9,
+                  728.0,
+                  25.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "click",
+                      "focus",
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      346.0,
+                      382.9,
+                      26.2,
+                      25.0
+                    ],
+                    "key": "block-actions-5/action-go",
+                    "name": "Go",
+                    "role": "button"
+                  }
+                ],
+                "key": "block-actions-5/options",
+                "role": "group"
+              }
+            ],
+            "key": "block-actions-5",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              421.9,
+              748.0,
+              181.4
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  431.9,
+                  728.0,
+                  14.4
+                ],
+                "name": "Vorgehen",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  452.3,
+                  728.0,
+                  15.0
+                ],
+                "name": "Welche Schritte?",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "click",
+                  "focus",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  473.3,
+                  728.0,
+                  25.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      351.0,
+                      478.3,
+                      44.8,
+                      15.0
+                    ],
+                    "name": "☐ Tests",
+                    "role": "label"
+                  }
+                ],
+                "key": "block-question-q/option-t",
+                "name": "Tests",
+                "role": "check-box",
+                "states": [
+                  "unchecked"
+                ]
+              },
+              {
+                "actions": [
+                  "click",
+                  "focus",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  504.3,
+                  728.0,
+                  25.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      351.0,
+                      509.3,
+                      38.4,
+                      15.0
+                    ],
+                    "name": "↗ Web",
+                    "role": "label"
+                  }
+                ],
+                "key": "block-question-q/option-web",
+                "name": "↗ Web",
+                "role": "link"
+              },
+              {
+                "actions": [
+                  "click",
+                  "focus",
+                  "set-value",
+                  "replace-selected-text",
+                  "set-text-selection",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  535.3,
+                  280.0,
+                  27.0
+                ],
+                "key": "block-question-q/freeform",
+                "name": "Free-form answer",
+                "placeholder": "Antwort…",
+                "role": "text-input",
+                "value": ""
+              },
+              {
+                "actions": [
+                  "click",
+                  "focus",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  568.3,
+                  728.0,
+                  25.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      351.0,
+                      573.3,
+                      74.6,
+                      15.0
+                    ],
+                    "name": "Send answer",
+                    "role": "label"
+                  }
+                ],
+                "key": "block-question-q/send",
+                "name": "Send answer",
+                "role": "button"
+              }
+            ],
+            "key": "block-question-q",
+            "role": "group"
+          },
+          {
+            "actions": [
+              "scroll-into-view"
+            ],
+            "bounds": [
+              336.0,
+              607.3,
+              748.0,
+              65.4
+            ],
+            "children": [
+              {
+                "actions": [
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  617.3,
+                  728.0,
+                  15.0
+                ],
+                "name": "▣ Explorer",
+                "role": "label"
+              },
+              {
+                "actions": [
+                  "click",
+                  "scroll-into-view"
+                ],
+                "bounds": [
+                  346.0,
+                  638.3,
+                  728.0,
+                  24.4
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "scroll-into-view"
+                    ],
+                    "bounds": [
+                      351.0,
+                      643.3,
+                      165.6,
+                      14.4
+                    ],
+                    "name": "https://example.test/app",
+                    "role": "label"
+                  }
+                ],
+                "key": "block-applet-7/open",
+                "name": "https://example.test/app",
+                "role": "link"
+              }
+            ],
+            "key": "block-applet-7",
+            "role": "group"
+          }
+        ],
+        "key": "transcript",
+        "role": "scroll-view",
+        "scroll": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "states": [
+          "clips"
+        ]
+      },
+      {
+        "bounds": [
+          336.0,
+          729.6,
+          748.0,
+          14.4
+        ],
+        "name": "Subagents are indented in the list; select one to talk to it directly. Reload re-reads the server.",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "role": "status",
+        "states": [
+          "live-polite"
+        ]
+      }
+    ],
+    "name": "Hans",
+    "role": "window"
+  },
+  "anim_t": 0.0,
+  "animating": false,
+  "dark_system": true,
+  "elements": [
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#121314ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0",
+      "radius": 0.0,
+      "rect": [
+        0.0,
+        0.0,
+        1100.0,
+        760.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0",
+      "radius": 0.0,
+      "rect": [
+        0.0,
+        0.0,
+        320.0,
+        760.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/#0",
+      "radius": 0.0,
+      "rect": [
+        12.0,
+        12.0,
+        296.0,
+        16.25
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Hans",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 16.25,
+        "size": 13.0,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#a2a5aaff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/#1",
+      "radius": 0.0,
+      "rect": [
+        12.0,
+        36.25,
+        296.0,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "1 sessions · 0 subagents",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "sessions",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/sessions",
+      "radius": 0.0,
+      "rect": [
+        12.0,
+        58.63,
+        296.0,
+        654.38
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#4392f7ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "session-ses1",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/sessions/session-ses1",
+      "radius": 6.0,
+      "rect": [
+        12.0,
+        58.63,
+        296.0,
+        27.0
+      ],
+      "role": "button",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#121314ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/sessions/session-ses1/#0",
+      "radius": 0.0,
+      "rect": [
+        18.0,
+        64.63,
+        90.76,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "demo  [general]",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "reload",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/reload",
+      "radius": 6.0,
+      "rect": [
+        12.0,
+        721.0,
+        296.0,
+        27.0
+      ],
+      "role": "button",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#0/reload/#0",
+      "radius": 0.0,
+      "rect": [
+        18.0,
+        727.0,
+        39.28,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Reload",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1",
+      "radius": 0.0,
+      "rect": [
+        320.0,
+        0.0,
+        780.0,
+        760.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/#0",
+      "radius": 0.0,
+      "rect": [
+        336.0,
+        16.0,
+        748.0,
+        16.25
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "demo  ·  general",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 16.25,
+        "size": 13.0,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "transcript",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript",
+      "radius": 0.0,
+      "rect": [
+        336.0,
+        42.25,
+        748.0,
+        677.38
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-text-0",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-text-0",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        42.25,
+        748.0,
+        36.25
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#bba3e8ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-text-0/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        52.25,
+        728.0,
+        16.25
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "agent: general · 1 messages",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 16.25,
+        "size": 13.0,
+        "tracking": 0.0,
+        "weight": 400.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-text-1",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-text-1",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        82.5,
+        748.0,
+        36.25
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#bba3e8ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-text-1/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        92.5,
+        728.0,
+        16.25
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "hello",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 16.25,
+        "size": 13.0,
+        "tracking": 0.0,
+        "weight": 400.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-tool-2",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-tool-2",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        122.75,
+        748.0,
+        83.75
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#5bbd74ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-tool-2/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        132.75,
+        728.0,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "⚙ shell · Done",
+      "textStyle": {
+        "family": "DejaVu Sans Mono",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#a2a5aaff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-tool-2/#1",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        153.75,
+        728.0,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "{}",
+      "textStyle": {
+        "family": "Noto Sans Mono",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-tool-2/toggle",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-tool-2/#!block-tool-2%2Ftoggle",
+      "radius": 4.0,
+      "rect": [
+        346.0,
+        174.13,
+        728.0,
+        22.38
+      ],
+      "role": "button",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-tool-2/#!block-tool-2%2Ftoggle/#0",
+      "radius": 0.0,
+      "rect": [
+        350.0,
+        178.13,
+        70.28,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Show output",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-subagent-3",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-subagent-3",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        210.5,
+        748.0,
+        66.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#5bbd74ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-subagent-3/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        220.5,
+        728.0,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "  ↳ inspect · [build] · Done",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#4392f7ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-subagent-3/open",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-subagent-3/#!block-subagent-3%2Fopen",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        241.5,
+        728.0,
+        25.0
+      ],
+      "role": "button",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#121314ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-subagent-3/#!block-subagent-3%2Fopen/#0",
+      "radius": 0.0,
+      "rect": [
+        351.0,
+        246.5,
+        92.66,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Open session →",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-progress-4",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-progress-4",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        280.5,
+        748.0,
+        67.38
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-progress-4/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        290.5,
+        728.0,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Work · 1/1",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff0d",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-progress-4/track",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-progress-4/#!block-progress-4%2Ftrack",
+      "radius": 3.0,
+      "rect": [
+        346.0,
+        311.5,
+        240.0,
+        6.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#4392f7ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-progress-4/fill",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-progress-4/#!block-progress-4%2Ftrack/#!block-progress-4%2Ffill",
+      "radius": 3.0,
+      "rect": [
+        346.0,
+        311.5,
+        240.0,
+        6.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#a2a5aaff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-progress-4/#2",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        323.5,
+        728.0,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "● a",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-actions-5",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-actions-5",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        351.88,
+        748.0,
+        66.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-actions-5/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        361.88,
+        728.0,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "?",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-actions-5/options",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-actions-5/#!block-actions-5%2Foptions",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        382.88,
+        728.0,
+        25.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": true,
+      "focused": false,
+      "inert": false,
+      "key": "block-actions-5/action-go",
+      "label": "Go",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-actions-5/#!block-actions-5%2Foptions/#!block-actions-5%2Faction-go",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        382.88,
+        26.22,
+        25.0
+      ],
+      "role": "button",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-actions-5/#!block-actions-5%2Foptions/#!block-actions-5%2Faction-go/#0",
+      "radius": 0.0,
+      "rect": [
+        351.0,
+        387.88,
+        16.22,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Go",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-question-q",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        421.88,
+        748.0,
+        181.38
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#a2a5aaff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        431.88,
+        728.0,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Vorgehen",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#1",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        452.25,
+        728.0,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Welche Schritte?",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": true,
+      "focused": false,
+      "inert": false,
+      "key": "block-question-q/option-t",
+      "label": "Tests",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Foption-t",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        473.25,
+        728.0,
+        25.0
+      ],
+      "role": "checkbox",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Foption-t/#0",
+      "radius": 0.0,
+      "rect": [
+        351.0,
+        478.25,
+        44.81,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "☐ Tests",
+      "textStyle": {
+        "family": "DejaVu Sans",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": true,
+      "focused": false,
+      "inert": false,
+      "key": "block-question-q/option-web",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Foption-web",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        504.25,
+        728.0,
+        25.0
+      ],
+      "role": "link",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#4392f7ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Foption-web/#0",
+      "radius": 0.0,
+      "rect": [
+        351.0,
+        509.25,
+        38.44,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "↗ Web",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": true,
+      "focused": false,
+      "inert": false,
+      "key": "block-question-q/freeform",
+      "label": "Free-form answer",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Ffreeform",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        535.25,
+        280.0,
+        27.0
+      ],
+      "role": "textbox",
+      "scale": 1.0,
+      "text": "",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#4392f7ff",
+      "focusVisible": false,
+      "focusable": true,
+      "focused": false,
+      "inert": false,
+      "key": "block-question-q/send",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Fsend",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        568.25,
+        728.0,
+        25.0
+      ],
+      "role": "button",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#121314ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-question-q/#!block-question-q%2Fsend/#0",
+      "radius": 0.0,
+      "rect": [
+        351.0,
+        573.25,
+        74.58,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Send answer",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "borderColor": "#ffffff0d",
+      "fill": "#1c1d20ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-applet-7",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-applet-7",
+      "radius": 8.0,
+      "rect": [
+        336.0,
+        607.25,
+        748.0,
+        65.38
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#eff0f2ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-applet-7/#0",
+      "radius": 0.0,
+      "rect": [
+        346.0,
+        617.25,
+        728.0,
+        15.0
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "▣ Explorer",
+      "textStyle": {
+        "family": "DejaVu Sans",
+        "italic": false,
+        "lineHeight": 15.0,
+        "size": 12.0,
+        "tracking": 0.0,
+        "weight": 500.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#ffffff16",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "block-applet-7/open",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-applet-7/#!block-applet-7%2Fopen",
+      "radius": 5.0,
+      "rect": [
+        346.0,
+        638.25,
+        728.0,
+        24.38
+      ],
+      "role": "link",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#4392f7ff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/transcript/block-applet-7/#!block-applet-7%2Fopen/#0",
+      "radius": 0.0,
+      "rect": [
+        351.0,
+        643.25,
+        165.6,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "https://example.test/app",
+      "textStyle": {
+        "family": "Noto Sans Mono",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "color": "#a2a5aaff",
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "#0/#1/#2",
+      "radius": 0.0,
+      "rect": [
+        336.0,
+        729.63,
+        748.0,
+        14.38
+      ],
+      "role": "text",
+      "scale": 1.0,
+      "text": "Subagents are indented in the list; select one to talk to it directly. Reload re-reads the server.",
+      "textStyle": {
+        "family": "Inter",
+        "italic": false,
+        "lineHeight": 14.38,
+        "size": 11.5,
+        "tracking": 0.0,
+        "weight": 600.0
+      }
+    }
+  ],
+  "reduced_motion": false,
+  "scale": 2.0,
+  "t": 0.0,
+  "time_scale": 1.0,
+  "title": "Hans",
+  "viewport": [
+    1100.0,
+    760.0
+  ],
+  "warnings": []
+}

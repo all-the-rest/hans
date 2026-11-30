@@ -1,0 +1,28 @@
+{
+  "name": "home",
+  "state": "filled",
+  "viewport": "desktop",
+  "note": "Seeded parent/subagent conversation, agent picker and live status.",
+  "dimensions": {
+    "width": 1440,
+    "height": 900
+  },
+  "scrollContainer": {
+    "kind": "inner",
+    "selector": "#messages"
+  },
+  "sections": 1,
+  "capturedSectionIndexes": [
+    0
+  ],
+  "capturedSections": [
+    {
+      "index": 0,
+      "scrollTop": 0,
+      "file": "home-sec0.png"
+    }
+  ],
+  "footerReady": false,
+  "footerSectionIndex": null,
+  "fullPageOverview": true
+}

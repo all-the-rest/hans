@@ -10,6 +10,7 @@ die Defektklassen, die der Standard-Stack nicht sieht, und die offenen Flächen.
 |---|---|---|
 | fast | `cargo test --all-targets`, `clients/tui: pnpm test`, `clients/tunnel: pnpm test`, `clients/desktop-rune: cargo test`, `clients/web-rune: cargo check --target wasm32-unknown-unknown`, `ratchet check --no-ratchet` | „Kann ich weiterarbeiten?“ – Sekunden bis wenige Minuten, kein Browser nötig. |
 | slow | `e2e: pnpm exec playwright test` mit echtem `hans serve` und Chromium | „Kann das in die Release?“ – echter HTTP-/SSE-/DOM-Pfad, Browser-Infrastruktur nötig. |
+| visual | `e2e: pnpm run test:screenshots` (separate Config, `@screenshot`) | „Sieht das gut aus?“ – Pixel-Sektionen plus Coverage-JSON für Desktop und 390px, bewusst **nicht** in CI. |
 
 Beide Tiers sind lokal reproduzierbar. Der Browser-Smoke des Rune-Web-Bundles
 mit WebGPU läuft zusätzlich mit Chromium/Lavapipe; seine Evidenz liegt in
@@ -53,6 +54,18 @@ Geschlossen: Browser-/WebGPU-Smoke des Rune-Web-Bundles (#12) mit reproduzierbar
 Skript `e2e/rune-webgpu-smoke.mjs`; Evidenz `docs/evidence/rune-webgpu-smoke.json`.
 Offen bleibt nur der Smoke auf echten Geräten (#15).
 
+UI-Verify (visuell, nicht funktional): `e2e/playwright.screenshots.config.js` +
+`e2e/tests/screenshots/ui-review.config.js` erzeugen 6 Ansichten (Home gefüllt,
+leeres Transkript, Applet-Karte × Desktop/Mobil) mit Sections und Coverage-JSON.
+Befunde, Fixes und Re-Captures stehen in `docs/evidence/ui-review.md`; die
+Bilder liegen unter `docs/evidence/ui-review/`. Zwei `medium`-Funde aus der
+390px-Ansicht (offener Drawer nach `+ New`, abgeschnittener Composer-Platzhalter)
+wurden in `assets/ui.html` behoben und erneut visuell geprüft. Die Rune-Ansicht
+wird über `docs/evidence/rune-ui-snapshot.png` und `rune-ui-tree.json` geprüft
+(alle sieben Block-Kinds sichtbar). Ein Pixel-Capture des *Browser*-Rune-Clients
+hängt auf diesem Host unter Lavapipe (Playwright und CDP) und bleibt als Gate
+vermerkt; der DOM-/WebGPU-Smoke ist grün.
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |
@@ -65,4 +78,5 @@ Offen bleibt nur der Smoke auf echten Geräten (#15).
 | Provider-Formate OpenAI/Anthropic/Jev | 9 Protokoll-Tests grün; Doku `docs/provider-formats.md` | #18 | Hans Maintainers |
 | OpenCode-Toolparität | `glob`/`grep`/`replaceAll`/`workdir`/`timeout`/Rename umgesetzt; Netz/Bild/Worktree/Browser bewusst ausgeschlossen | #19 | Hans Maintainers |
 | Native `question`-Widgets | Rune + TUI, 7 Block-Kinds paritätisch; TUI-Retirement nicht freigegeben | #20 | Hans Maintainers |
-| App-Widgets Meilenstein 2 | Revisionierbare Dokumente und Diff-Ansicht; iframe-Basis und Bridge grün | #21 | Hans Maintainers |
+| App-Widgets Meilenstein 2 | Revisionierbare Dokumente und Diff-Ansicht; iframe-Basis und Bridge grün | #21 / #22 | Hans Maintainers |
+| Pixel-Capture des Browser-Rune-Clients | Playwright- und CDP-Screenshot hängen unter Lavapipe (>120 s); Headless-Snapshot und DOM-/WebGPU-Smoke grün | #15 | Hans Maintainers |

@@ -27,7 +27,7 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#17](https://github.com/all-the-rest/hans/issues/17) | Prompt-Injection-Simulation gegen Ausbruch/fremde Daten | **implementiert**, 2 Rust-Tests + 1 Playwright-Test |
 | [#18](https://github.com/all-the-rest/hans/issues/18) | Provider-Formate OpenAI/Anthropic/Jev | **implementiert**, 9 Protokoll-Tests + 3 Provider-Unit-Tests |
 | [#19](https://github.com/all-the-rest/hans/issues/19) | OpenCode-Toolparität | **implementiert**, 9 Parity-Tests in 2 Dateien; 10 Tool-Schemata, `plan` mit 4 |
-| [#20](https://github.com/all-the-rest/hans/issues/20) | Native interaktive Widgets im geteilten Rune-View | **implementiert**, `question` in Rune + TUI, 7/7 ui-blocks, 9/9 Rune, 19/19 TUI; TUI bleibt |
+| [#20](https://github.com/all-the-rest/hans/issues/20) | Native interaktive Widgets im geteilten Rune-View | **implementiert**, `question` in Rune + TUI, 7/7 ui-blocks, 10/10 Rune, 19/19 TUI; TUI bleibt |
 | [#21](https://github.com/all-the-rest/hans/issues/21) | App-SDK-artige Widget-Engine (Milestone 1) | **implementiert**, sandboxed Applet-iframe + Bridge, 6/6 Playwright; Revisionen/Diffs offen |
 
 ## Umgesetzt in #2 — Agenten
@@ -385,5 +385,18 @@ Die letzten Server-Gates (`cargo fmt --all -- --check`,
 63 Unit-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-, 2 Injection-,
 9 Provider-Format- und 9 Paritätstests (119 gesamt), `git diff --check`,
 `ratchet check --no-ratchet`) sind grün; TUI `pnpm test` 19/19,
-Tunnel-Adapter 5/5, Desktop-Rune 9/9, wasm32-Check und Playwright-E2E 6/6
+Tunnel-Adapter 5/5, Desktop-Rune 10/10, wasm32-Check und Playwright-E2E 6/6
 (inkl. Applet-Bridge mit echtem CSP-Header) ebenfalls.
+
+## UI-Verify (Welle 3, visuell)
+
+Die screenshot-basierte UI-Prüfung läuft bewusst außerhalb der CI:
+`cd e2e && E2E_PORT=8912 HANS_BIN=../target/debug/hans pnpm run test:screenshots`
+(6/6 `@screenshot`-Tests, Desktop 1440×900 und Mobil 390×844). Befunde, Fixes
+und Re-Captures sind in `docs/evidence/ui-review.md` dokumentiert; Bilder und
+Coverage-JSONs liegen unter `docs/evidence/ui-review/`. Zwei `medium`-Funde
+wurden in `assets/ui.html` behoben: der Off-Canvas-Drawer blieb nach `+ New`
+offen und der Composer-Platzhalter war bei 390px abgeschnitten. Die Rune-Ansicht
+wurde über `docs/evidence/rune-ui-snapshot.png` / `rune-ui-tree.json` geprüft
+(alle sieben Block-Kinds sichtbar); ein Browser-Pixel-Capture ist unter
+Lavapipe nicht reproduzierbar und bleibt als Gate in `docs/gates.md`.

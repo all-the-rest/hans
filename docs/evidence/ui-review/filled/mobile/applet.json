@@ -1,0 +1,28 @@
+{
+  "name": "applet",
+  "state": "filled",
+  "viewport": "mobile",
+  "note": "Sandboxed applet card from a real SSE-shaped ui event (#21).",
+  "dimensions": {
+    "width": 390,
+    "height": 844
+  },
+  "scrollContainer": {
+    "kind": "inner",
+    "selector": "#messages"
+  },
+  "sections": 1,
+  "capturedSectionIndexes": [
+    0
+  ],
+  "capturedSections": [
+    {
+      "index": 0,
+      "scrollTop": 0,
+      "file": "applet-sec0.png"
+    }
+  ],
+  "footerReady": false,
+  "footerSectionIndex": null,
+  "fullPageOverview": true
+}

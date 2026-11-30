@@ -9,6 +9,9 @@ const PORT = Number(process.env.E2E_PORT || 8902);
 // all other tests use their own sessions and need no lock.
 export default defineConfig({
   testDir: './tests',
+  // The UI-review screenshot set lives under tests/screenshots and has its own
+  // config; it must never join (or perturb) the functional E2E suite.
+  testIgnore: ['**/screenshots/**'],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: 0,

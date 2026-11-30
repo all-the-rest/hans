@@ -179,6 +179,9 @@
     #messages { padding: 14px; }
     #subagents { padding: 8px 14px 0; }
     form#composer { padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); gap: 8px; }
+    /* The placeholder wraps to three lines at 390px; give the textarea room
+       so it is not clipped before the first keystroke. */
+    #input { min-height: 88px; }
     #send { padding: 0 14px; }
   }
 </style>
@@ -623,6 +626,9 @@
     var agent = agentEl.value || "general";
     api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
       state.session = session;
+      // On narrow viewports the list is an off-canvas drawer; leaving it open
+      // would hide the new (empty) transcript and composer (#15).
+      setDrawer(false);
       $("title").textContent = (session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "New session");
       state.subagents = [];
       renderSubagents();

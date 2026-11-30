@@ -1,0 +1,28 @@
+{
+  "name": "transcript",
+  "state": "empty",
+  "viewport": "desktop",
+  "note": "Fresh session: deliberate empty state with a usable composer.",
+  "dimensions": {
+    "width": 1440,
+    "height": 900
+  },
+  "scrollContainer": {
+    "kind": "inner",
+    "selector": "#messages"
+  },
+  "sections": 1,
+  "capturedSectionIndexes": [
+    0
+  ],
+  "capturedSections": [
+    {
+      "index": 0,
+      "scrollTop": 0,
+      "file": "transcript-sec0.png"
+    }
+  ],
+  "footerReady": false,
+  "footerSectionIndex": null,
+  "fullPageOverview": true
+}

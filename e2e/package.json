@@ -6,6 +6,7 @@
   "description": "Playwright E2E suite for the Hans web UI",
   "scripts": {
     "test": "playwright test",
+    "test:screenshots": "playwright test -c playwright.screenshots.config.js",
     "install-browser": "playwright install chromium"
   },
   "devDependencies": {
