@@ -1,6 +1,6 @@
 # Analyse: Plugin, Fork, Wrapper oder eigener Agent?
 
-Stand: v0.1.0. Dieses Dokument hält die Untersuchung fest, die zur Architektur in [architecture.md](architecture.md) geführt hat. Die erste Runde entschied sich für einen OpenCode-Fork; nach Bewertung von Wartbarkeit und Sandbox-Anforderungen wurde diese Entscheidung zugunsten eines eigenständigen Agenten verworfen ([decisions.md](decisions.md)).
+**Historische Voranalyse zur v0.1.0-Runde.** Die Sprach- und Helper-Aussagen (Node.js, separater C-Helper) beschreiben den damaligen Stand; v0.2.0 ist die Rust-Neufassung, siehe [architecture.md](architecture.md). Inhaltlich bleibt das Dokument unverändert, weil es die Abwägung dokumentiert, die zur eigenständigen Agenten-Architektur geführt hat: Die erste Runde entschied sich für einen OpenCode-Fork; nach Bewertung von Wartbarkeit und Sandbox-Anforderungen wurde diese Entscheidung zugunsten eines eigenständigen Agenten verworfen ([decisions.md](decisions.md)).
 
 ## Anforderungen
 

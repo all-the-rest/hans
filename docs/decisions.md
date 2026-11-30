@@ -13,9 +13,9 @@ Stand: v0.2.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 5 | Sandbox | **Landlock + seccomp + optionale per-User-UID**, ein Prozess pro Kommando. | Keine Container pro Benutzer; Kernel erzwingt die Grenze, nicht nur Anwendungslogik. |
 | 6 | Fallback | `auto`/`landlock`/`local`; `local` ist **keine** Sicherheitsgrenze. | Auf Hosts ohne Landlock startet Hans nur mit ausdrücklicher Warnung; `landlock` erzwingt Fail-Closed. |
 | 7 | UID-Vergabe | **Persistente UID pro Benutzer** in `sandbox_uids`, Basis 20000. | Stabile Datei-Ownership über Neustarts; `UNIQUE` verhindert Kollisionen. |
-| 8 | Datei-Tools | **Durch die Sandbox**, nicht durch Node-`fs`. | `read/write/edit/list` unterliegen denselben Landlock-Regeln wie `shell`. |
+| 8 | Datei-Tools | **Durch die Sandbox**, nicht durch die Dateisystem-API des Servers. | `read/write/edit/list` unterliegen denselben Landlock-Regeln wie `shell`. |
 | 9 | Vertrieb | **Docker-Image + Single-Executable-Tarball** (`hans` allein; dasselbe Binary ist der Sandbox-Helper). | Ein Artefakt pro Form; Auto-Update folgt später und zeigt auf Hans-Releases. |
-| 10 | Verschlüsselung at rest | **Nicht in v0.1.0**; Dateirechte + Sandbox. | Bewusst offen; per-User-DEK/HKDF ist der nächste Sicherheitsausbau. |
+| 10 | Verschlüsselung at rest | **Nicht in v0.2.0**; Dateirechte + Sandbox. | Bewusst offen; per-User-DEK/HKDF ist der nächste Sicherheitsausbau. |
 | 11 | Container-Root | Image-Supervisor läuft als root, damit jede Kommandos eine eigene UID bekommt; `--user 1000` schaltet UID-Trennung ab. | Kommandos laufen nie als root; Landlock bleibt in beiden Fällen aktiv. Rootless Docker/User-Namespace-Remapping hält Container-Root vom Host fern. |
 | 12 | Code Mode | **psychoscript-VM im Serverprozess**, Host-Funktionen sind die normalen Sandbox-Tools. | Keine Ambient-Authority im Programm; jeder Tool-Aufruf bleibt kernel-isoliert. Batch-Arbeit ohne Modell-Roundtrips. |
 | 13 | VM-Abhängigkeit | **psychoscript vendored und gepinnt** (`vendor/psychoscript`, MIT). | Reproduzierbare Builds ohne Git-Abhängigkeit; Lizenz und Commit sind dokumentiert. |
