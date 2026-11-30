@@ -1,6 +1,6 @@
 # Architektur
 
-Stand: **v0.2.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
+Stand: **v0.3.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
 
 Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisions.md), die Voranalyse in [analysis.md](analysis.md).
 
@@ -15,7 +15,12 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
 | `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `code`. |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
-| `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe. |
+| `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
+| `src/crypto.rs` | Per-User-Schlüssel (HKDF), ChaCha20-Poly1305, Schlüsselrotation. |
+| `src/ratelimit.rs` | Token-Buckets für Login, Nachrichten und Tool-Aufrufe. |
+| `src/sso.rs` | Trusted-Proxy-Header und CIDR-Prüfung. |
+| `src/cgroup.rs` | Optionale cgroup-v2-Limits pro Sandbox-UID. |
+| `src/update.rs` | Release-Feed, SHA-256-/Ed25519-Prüfung, atomarer Binary-Tausch. |
 | `vendor/psychoscript` | Konfinierte JavaScript-VM (MIT, gepinnt); keine Ambient-Authority. |
 | `Dockerfile` | Rust-Multi-Stage-Build; ein Multi-User-Image ohne Node. |
 
@@ -27,7 +32,10 @@ Der Server ist die vertrauenswürdige Komponente. Alles, was ein Agent ausführt
 - HTTP Basic Auth ist der Standard. Nach erfolgreicher Anmeldung setzt der Server ein signiertes, `HttpOnly`-Cookie (`SameSite=Lax`, HMAC-SHA256 mit `config.secret`, Ablaufzeit). Das Cookie enthält nur den Benutzernamen, keinen Rollen- oder Rechte-Cache.
 - Jede Session-Route prüft vor dem Lesen/Schreiben `session.username == request.username`. Bei fremden IDs antwortet der Server **404**, nicht 403.
 - Alle Listenabfragen filtern in SQL nach `username`; es gibt keinen Codepfad, der Sessions ohne Benutzerprädikat liest.
-- `secret`, Passwort-Hashes und die Datenbank liegen außerhalb aller Sandbox-Pfade und sind für Kommandos nicht lesbar.
+- `secret`, Passwort-Hashes, die Datenbank und der Master-Key liegen außerhalb aller Sandbox-Pfade und sind für Kommandos nicht lesbar.
+- SSO (optional): Im Modus `sso.mode = "header"` akzeptiert der Server einen Benutzernamen aus `sso.header` nur dann, wenn die TCP-Gegenstelle in `sso.trustedProxies` (CIDR) liegt und der Header genau einmal vorkommt. Authentik/Keycloak/oauth2-proxy terminieren OIDC davor. In diesem Modus ist Basic-Auth standardmäßig aus; `sso.allowBasicAuth` schaltet sie bewusst wieder ein. Ein direkter Client kann den Header nicht fälschen, und ein Proxy, der einen Client-Header nur anhängt statt zu ersetzen, wird abgewiesen.
+- Login-Versuche laufen durch einen Per-Adress-Bucket (`limits.loginPerMinute`): Basic-Auth-Versuche, Anfragen ohne gültige Anmeldedaten und **abgewiesene** SSO-Identitäten. Erfolgreiche SSO-Anfragen werden nicht gezählt, weil sie kein ratbares Geheimnis tragen und sonst hinter einer gemeinsamen Proxy-Adresse den Normalbetrieb drosseln würden. Nachrichten und Tool-Aufrufe haben eigene Per-User-Buckets. Ablehnungen liefern `429` mit `Retry-After`; ein limitierter Tool-Call wird als fehlgeschlagenes Tool-Ergebnis gespeichert, damit das Modell reagieren kann.
+- Jede Anmeldung, Session-Änderung, Nachricht und jeder Tool-Call landet im Audit-Log (nur IDs, Tool-Name, Ergebnis und Dauer — kein Nachrichten- oder Tool-Output-Text). Erfolgreiche SSO-Logins werden höchstens einmal pro Benutzer und fünf Minuten geschrieben, nicht pro API-Aufruf; abgewiesene Identitäten und wiederholte 429s werden gedrosselt protokolliert. SQLite-Trigger verhindern `UPDATE` und `DELETE` auf `audit_log`. `GET /api/audit` ist Admins vorbehalten.
 
 ## 3. Datenmodell
 
@@ -38,12 +46,16 @@ sessions(id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT, created_at, up
 messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT, content TEXT,
          tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at)
 sandbox_uids(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE, created_at)
+sandbox_bindings(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE,
+                 workspace_dev, workspace_ino, created_at)
+audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
 ```
 
 - `sessions.username` ist die Mandantengrenze. Indizes auf `(username, updated_at)` und `(session_id, id)` halten Listen und Verläufe auch bei vielen Benutzern schnell.
 - `sandbox_uids` vergibt einmalig eine stabile UID ab `sandbox.uidBase` (Default 20000). Die `UNIQUE`-Bedingung verhindert, dass zwei Benutzer dieselbe UID erhalten.
 - Die DB-Datei wird mit `0600` angelegt; WAL und SHM erben diesen Modus. Ein **neu angelegtes** State-Verzeichnis erhält `0711` (durchquerbar, nicht listbar), damit dedizierte Sandbox-UIDs ihre Workspaces erreichen. Ein bestehendes Verzeichnis wird nicht umgebaut; der Operator kontrolliert die darüberliegenden Pfade.
-- Verschlüsselung at rest ist weiterhin nicht implementiert; der Schutz ist die Dateiberechtigung plus die Sandbox.
+- Titel, Nachrichtentext und Tool-Call-Payloads werden mit ChaCha20-Poly1305 verschlüsselt (`hans1:<nonce>:<ciphertext>`). Der Per-User-Schlüssel entsteht per HKDF-SHA256 aus dem Master-Key (`encryption.key`, sonst deterministisch aus `secret`); der Benutzername ist AEAD-AAD, sodass eine kopierte Zeile nicht entschlüsselt. Klartext-Bestände aus v0.1/v0.2 bleiben lesbar; `hans keys rotate` verschlüsselt sie mit um.
+- `sandbox_bindings` bindet einen Benutzernamen an UID und Workspace-Inode. Weicht die UID oder der Inode ab, verweigert `ensure` das Übernehmen des Verzeichnisses, statt fremde Dateien umzubenennen; `hans sandbox rebind` ist der bewusste Operator-Override.
 
 ## 4. Sandbox
 
@@ -84,13 +96,15 @@ Landlock wird über `fork`/`exec` vererbt und kann nicht entfernt werden; Kindpr
 | `landlock` | Start abbrechen, wenn Landlock oder der Probe fehlschlägt. **Default im Docker-Image.** |
 | `local` | Nur getrennte Verzeichnisse, keine Kernel-Isolation; verweigert den Start als root. Entwicklung/Notfall, **keine Sicherheitsgrenze**. |
 
+Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/hans-<uid>`, `memory.max`, `pids.max`, danach `cgroup.procs`. Das Unterverzeichnis muss delegiert und beschreibbar sein; Fehler brechen das Kommando ab (fail-closed). Ohne cgroup bleiben RLIMITs und Container-Limits der Backstop.
+
 `hans doctor` und `hans sandbox probe` zeigen ABI und aktiven Modus. Der Probe startet den Helper wirklich und führt `sh` darin aus; er prüft damit nicht nur den Syscall, sondern den ganzen Pfad. Server-Log und `/api/me` nennen den aktiven Sandbox-Typ.
 
 ### 4.4 Grenzen
 
 - Ohne UID-Trennung teilen sich alle Kommandos eine UID. Landlock verhindert fremde Dateizugriffe, aber ein Kommando kann den Server per `kill` beenden (serviceweiter DoS). Das Docker-Image läuft deshalb standardmäßig mit UID-Trennung.
 - `/proc` ist auch mit UID-Trennung nicht freigegeben; sonst wären `cmdline`/`status` fremder Kommandos lesbar.
-- Es gibt kein Memory-Cgroup pro Benutzer. `RLIMIT_AS` (2 GiB) begrenzt einzelne Prozesse; `--memory` und `--pids-limit` auf Container-Ebene sind der Backstop.
+- Optional begrenzt ein cgroup-v2-Baum pro Benutzer (`<cgroupRoot>/hans-<uid>`) Memory und Prozesse. Voraussetzung ist ein delegierter, beschreibbarer Teilbaum und der Root-Supervisor; ohne Konfiguration bleiben `RLIMIT_AS` (2 GiB) und Container-Limits der Backstop.
 - Seccomp erlaubt nur `AF_UNIX`-Sockets (lokale IPC). Alle Netzwerk- und sonstigen Socket-Familien sind blockiert; Modellaufrufe macht ausschließlich der Serverprozess.
 - Landlock muss im Kernel aktiv sein (ABI ≥ 1; getestet mit ABI 6). In Umgebungen ohne Landlock bleibt nur der ausdrücklich unsichere `local`-Modus.
 - Hans nutzt selbst keine Namespaces; `unshare`/`setns` sind blockiert. `clone`/`clone3` mit Namespace-Flags sind nicht separat gefiltert, heben Landlock und Seccomp aber nicht auf.
@@ -115,7 +129,8 @@ Landlock wird über `fork`/`exec` vererbt und kann nicht entfernt werden; Kindpr
 ## 7. HTTP und Streaming
 
 - `POST /api/sessions/:id/messages` antwortet mit `text/event-stream`. Ereignisse: `user`, `step`, `assistant`, `tool_call`, `tool_result`, `done`, `error`.
-- Der Server ist ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
+- Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
+- `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
 - Sicherheits-Header: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP ohne externe Quellen.
 - Die Web-UI ist eine einzelne HTML-Seite ohne Build-Schritt und ohne externe Assets; sie wird per `include_str!` in das Binary eingebettet.
 
@@ -125,10 +140,10 @@ Landlock wird über `fork`/`exec` vererbt und kann nicht entfernt werden; Kindpr
 - **Standalone:** ein einziges `hans`-Binary im Tarball; es ist gleichzeitig der Sandbox-Helper. Kein Node, kein C-Helper, keine separaten Dateien. Build auf Debian bookworm (glibc 2.36).
 - **Rootless/UID:** Der Supervisor läuft im Container als root, damit der Helper jedes Kommando auf eine eigene UID setzen kann. Kommandos selbst laufen unprivilegiert. Rootless Docker bzw. User-Namespace-Remapping hält Container-Root vom Host fern. Mit `--user 1000` entfällt die UID-Trennung; Landlock und Seccomp bleiben aktiv.
 - **TLS:** Endet an einem Reverse Proxy; das Cookie wird bei `X-Forwarded-Proto: https` mit `Secure` gesetzt.
-- **Auto-Update:** noch nicht implementiert. Künftige Updates zeigen ausschließlich auf Hans-Releases.
+- **Auto-Update:** `hans update check` liest den Release-Feed; `hans update apply --yes` prüft SHA-256 und optional eine Ed25519-Signatur und tauscht das Binary atomar aus. Updates zeigen ausschließlich auf Hans-Releases.
 - **Kompatibilität:** v0.1.0-Konfigurationen, Hashes, Cookies und DBs werden akzeptiert; `sandbox.helper` wird ignoriert.
 
-## 9. Testmatrix (v0.2.0)
+## 9. Testmatrix (v0.3.0)
 
 Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 
@@ -148,14 +163,27 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | Zwei Benutzer über HTTP | getrennte Listen, getrennte Workspaces | `tests/http_api.rs` |
 | Code Mode | Ergebnis, Host-Funktionen, Busy-Loop-Stop | `src/codemode.rs`, `tests/http_api.rs` |
 | UID-Trennung | Prozess und Dateien unter UID 20000 (nur root) | `tests/isolation.rs` |
+| Verschlüsselung at rest | Klartext nicht in der DB, falscher Schlüssel/Benutzer scheitert | `src/db.rs`, `tests/features.rs` |
+| Schlüsselrotation | alle Zeilen re-verschlüsselt, alter Schlüssel scheitert, Config aktualisiert | `src/db.rs`, `tests/cli_features.rs` |
+| Rate-Limits | 429 + `Retry-After`, Tool-Limit als Fehlerergebnis | `tests/features.rs`, `src/ratelimit.rs` |
+| Audit-Log | Admin liest, Nicht-Admin 403, keine Nachrichteninhalte | `src/db.rs`, `tests/features.rs` |
+| SSO-Header | nur von vertrauenswürdiger Gegenstelle, Basic aus | `src/sso.rs`, `tests/features.rs` |
+| cgroup-Limits | `memory.max`/`pids.max` geschrieben, fehlende Datei schlägt fehl | `src/cgroup.rs` |
+| Update-Kanal | Feed, SHA-256, Ed25519, Tarball-Extraktion, atomarer Tausch | `src/update.rs` |
+| Workspace-Bindung | UID-/Inode-Wechsel verweigert, Rebind löscht Bindung | `src/db.rs`, `tests/cli_features.rs` |
+
 
 Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Trennung und `--user 1000`), Helper-Probe im Container, Landlock außerhalb des Workspace (`EACCES`), Code Mode über die HTTP-API.
 
-## 10. Offene Punkte
+## 10. Umsetzungsstand und Restpunkte
 
-- Per-User-Verschlüsselung der Session-Inhalte und Key-Rotation.
-- SSO-Adapter (OIDC/Keycloak/Authentik) auf dieselbe `username`-Identität.
-- Auto-Update-Kanal und signierte Releases.
-- Memory-/CPU-Cgroup pro Benutzer statt nur pro Prozess.
-- UID-Bindung härten: `sandbox_uids` ist die einzige Quelle der UID. Wird die DB ohne `<dataDir>` wiederhergestellt oder ein Benutzername neu vergeben, kann eine neue UID auf einen bestehenden `0700`-Workspace treffen. DB und Sandbox-Verzeichnis gemeinsam sichern und UIDs nicht recyceln.
-- Echtes Rate-Limiting und Audit-Log für Auth- und Tool-Aufrufe.
+Umgesetzt in v0.3.0: Verschlüsselung at rest mit Rotation, SSO-Adapter, Update-Kanal mit Prüfsumme und optionaler Signatur, Per-User-cgroup-Limits, Workspace-Bindungshärtung, Rate-Limiting und Audit-Log.
+
+Weiterhin offen:
+
+- Native OIDC-Validierung im Server selbst; der aktuelle Adapter setzt einen vertrauenswürdigen Reverse Proxy voraus.
+- Signierte Releases sind vorbereitet (Ed25519-Prüfung), aber der Release-Workflow signiert nur, wenn `HANS_SIGNING_KEY` als CI-Secret gesetzt ist.
+- CPU-Quoten (`cpu.max`) und ein per-User-Disk-Quota; aktuell werden nur Memory und Prozesszahl begrenzt.
+- Key-Rotation ist eine Offline-CLI-Operation; eine Rotation im laufenden Betrieb mit Key-IDs ist nicht implementiert.
+- Rate-Limiter und Audit-Log liegen im Prozess bzw. in SQLite; für mehrere Instanzen wäre ein shared Backend nötig.
+- Verschlüsselung schützt die DB-Datei, nicht den entschlüsselten Speicher oder Backups, die der Operator außerhalb von Hans anlegt.

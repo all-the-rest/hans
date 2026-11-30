@@ -1,12 +1,14 @@
-use crate::config::AgentConfig;
-use crate::db::{Message, NewMessage, Session, Store};
+use crate::config::{AgentConfig, LimitsConfig};
+use crate::db::{now_ms, Message, NewMessage, Session, Store};
 use crate::provider::Provider;
+use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
 use crate::tools::{execute_tool, tool_definitions};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const SYSTEM_PROMPT: &str = "You are Hans, a coding agent.
 
@@ -90,6 +92,8 @@ pub struct Agent {
     config: AgentConfig,
     locks: Mutex<HashMap<String, u64>>,
     next_token: AtomicU64,
+    limits: LimitsConfig,
+    limiter: Arc<RateLimiter>,
 }
 
 impl Agent {
@@ -98,6 +102,8 @@ impl Agent {
         sandbox: Arc<Sandbox>,
         provider: Arc<dyn Provider>,
         config: AgentConfig,
+        limits: LimitsConfig,
+        limiter: Arc<RateLimiter>,
     ) -> Self {
         Self {
             store,
@@ -106,6 +112,8 @@ impl Agent {
             config,
             locks: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
+            limits,
+            limiter,
         }
     }
 
@@ -260,12 +268,56 @@ impl Agent {
                 })) {
                     return Err("client disconnected".to_string());
                 }
+                if let Err(retry_after_ms) = self.limiter.check(
+                    &format!("tools:{username}"),
+                    self.limits.tool_calls_per_minute,
+                    60_000,
+                    now_ms().max(0) as u64,
+                ) {
+                    self.store.audit_best_effort(
+                        username,
+                        "tool",
+                        &format!("{} rate-limited", call.name),
+                        None,
+                    );
+                    let output =
+                        format!("Error: tool rate limit exceeded; retry in {retry_after_ms} ms");
+                    let tool_message = self.store.add_message(
+                        &session.id,
+                        username,
+                        NewMessage {
+                            role: "tool",
+                            content: &output,
+                            tool_call_id: Some(&call.id),
+                            name: Some(&call.name),
+                            ..Default::default()
+                        },
+                    )?;
+                    if !emit(&json!({
+                        "type": "tool_result",
+                        "id": call.id,
+                        "name": call.name,
+                        "ok": false,
+                        "output": output,
+                        "message": tool_message,
+                    })) {
+                        return Err("client disconnected".to_string());
+                    }
+                    continue;
+                }
+                let started = Instant::now();
                 let result =
                     execute_tool(&self.sandbox, username, &call.name, &call.arguments, cancel);
                 let (ok, output) = match result {
                     Ok(output) => (true, output),
                     Err(error) => (false, format!("Error: {error}")),
                 };
+                self.store.audit_best_effort(
+                    username,
+                    "tool",
+                    &format!("{} ok={ok} {}ms", call.name, started.elapsed().as_millis()),
+                    None,
+                );
                 let tool_message = self.store.add_message(
                     &session.id,
                     username,

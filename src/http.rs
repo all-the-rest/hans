@@ -1,13 +1,15 @@
 use crate::agent::Agent;
-use crate::auth::{authenticate, Auth, COOKIE_NAME, COOKIE_TTL_SECONDS};
+use crate::auth::{authenticate, parse_basic, Auth, AuthError, COOKIE_NAME, COOKIE_TTL_SECONDS};
 use crate::config::Config;
+use crate::crypto::Crypto;
 use crate::db::{now_ms, Session, Store};
 use crate::provider::create_provider;
+use crate::ratelimit::RateLimiter;
 use crate::sandbox::{Sandbox, UidResolver};
 use crate::VERSION;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,32 +24,47 @@ pub struct App {
     pub store: Arc<Store>,
     pub sandbox: Arc<Sandbox>,
     pub agent: Arc<Agent>,
+    pub limiter: Arc<RateLimiter>,
 }
 
 impl App {
     pub fn create(config: Config, warn: &mut dyn FnMut(&str)) -> Result<Self, String> {
-        let store = Arc::new(Store::open(&config.db)?);
+        let crypto = Crypto::from_config(
+            config.encryption.key.as_deref(),
+            &config.secret,
+            config.encryption.required,
+        )?;
+        if crypto.source() == crate::crypto::Source::Secret {
+            warn("hans: encryption.key is not set — deriving the master key from config.secret (set `hans keys generate` output in encryption.key and run `hans keys rotate` to decouple them)");
+        }
+        let store = Arc::new(Store::open_with_crypto(&config.db, crypto)?);
         let uid_store = store.clone();
         let uid_base = config.sandbox.uid_base;
         let uid_for: UidResolver =
             Arc::new(move |username| uid_store.allocate_uid(username, uid_base));
-        let sandbox = Arc::new(Sandbox::create(
-            config.sandbox.clone(),
-            Some(uid_for),
-            warn,
-        )?);
+        let bind_store = store.clone();
+        let binding: crate::sandbox::BindingResolver = Arc::new(move |username, uid, dev, ino| {
+            bind_store.check_workspace_binding(username, uid, dev, ino)
+        });
+        let mut sandbox = Sandbox::create(config.sandbox.clone(), Some(uid_for), warn)?;
+        sandbox.set_binding_resolver(binding);
+        let sandbox = Arc::new(sandbox);
         let provider = create_provider(&config.provider);
+        let limiter = Arc::new(RateLimiter::new());
         let agent = Arc::new(Agent::new(
             store.clone(),
             sandbox.clone(),
             provider,
             config.agent.clone(),
+            config.limits.clone(),
+            limiter.clone(),
         ));
         Ok(Self {
             config: Arc::new(config),
             store,
             sandbox,
             agent,
+            limiter,
         })
     }
 
@@ -59,6 +76,7 @@ impl App {
 struct Request {
     method: String,
     path: String,
+    query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -69,6 +87,13 @@ impl Request {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    fn query_param(&self, name: &str) -> Option<&str> {
+        self.query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then_some(value)
+        })
     }
 
     fn json(&self) -> Result<Value, HttpError> {
@@ -100,9 +125,11 @@ fn status_text(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        429 => "Too Many Requests",
         411 => "Length Required",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
@@ -146,7 +173,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
     if method.is_empty() || target.is_empty() {
         return Err(HttpError::new(400, "malformed request line"));
     }
-    let path = target.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target, String::new()),
+    };
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -194,6 +224,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
     Ok(Request {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -249,9 +280,28 @@ fn json_response(
         .map_err(|e| HttpError::new(500, e.to_string()))
 }
 
+fn send_rate_limited(
+    stream: &mut TcpStream,
+    retry_after_ms: u64,
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    let text = json!({"_tag": "RateLimited", "message": "too many requests"}).to_string();
+    let seconds = retry_after_ms.div_ceil(1000).max(1);
+    let mut headers = response_headers(429, "application/json; charset=utf-8", text.len(), cookie);
+    headers = headers.replace(
+        "cache-control: no-store\r\n",
+        &format!("cache-control: no-store\r\nretry-after: {seconds}\r\n"),
+    );
+    stream
+        .write_all(headers.as_bytes())
+        .and_then(|_| stream.write_all(text.as_bytes()))
+        .map_err(|e| HttpError::new(500, e.to_string()))
+}
+
 fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
     let tag = match status {
         401 => "UnauthorizedError",
+        403 => "ForbiddenError",
         404 => "NotFoundError",
         409 => "SessionBusy",
         413 => "PayloadTooLarge",
@@ -306,6 +356,7 @@ fn cookie_for(auth: &Auth, request: &Request) -> Option<String> {
 fn handle_connection(app: &App, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    let peer = stream.peer_addr().ok().map(|address| address.ip());
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
@@ -313,12 +364,17 @@ fn handle_connection(app: &App, mut stream: TcpStream) {
             return;
         }
     };
-    if let Err(error) = route(app, &request, &mut stream) {
+    if let Err(error) = route(app, &request, &mut stream, peer) {
         send_error(&mut stream, error.status, &error.message);
     }
 }
 
-fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), HttpError> {
+fn route(
+    app: &App,
+    request: &Request,
+    stream: &mut TcpStream,
+    peer: Option<IpAddr>,
+) -> Result<(), HttpError> {
     let path = if request.path.len() > 1 {
         request.path.trim_end_matches('/')
     } else {
@@ -339,16 +395,71 @@ fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), Htt
         );
     }
 
-    let now = now_ms();
-    let Some(auth) = authenticate(&request.headers, &app.config, now) else {
-        return json_response(
-            stream,
-            401,
-            &json!({"_tag": "UnauthorizedError", "message": "Authentication required"}),
-            None,
-        );
+    let ip_text = peer.map(|address| address.to_string());
+    let attempted = request
+        .header("authorization")
+        .and_then(parse_basic)
+        .map(|(username, _)| username);
+    let auth = match authenticate(&request.headers, &app.config, peer, &app.limiter, now_ms()) {
+        Ok(auth) => auth,
+        Err(AuthError::RateLimited { retry_after_ms }) => {
+            // One audit row per address per minute; otherwise an attacker can
+            // grow the audit table with rejected requests.
+            let key = format!(
+                "audit-rate-limited:{}",
+                ip_text.as_deref().unwrap_or("unknown")
+            );
+            if app
+                .limiter
+                .check(&key, 1, 60_000, now_ms().max(0) as u64)
+                .is_ok()
+            {
+                app.store.audit_best_effort(
+                    attempted.as_deref().unwrap_or("-"),
+                    "login",
+                    "rate-limited",
+                    ip_text.as_deref(),
+                );
+            }
+            return send_rate_limited(stream, retry_after_ms, None);
+        }
+        Err(AuthError::Unauthorized) => {
+            app.store.audit_best_effort(
+                attempted.as_deref().unwrap_or("-"),
+                "login",
+                "failed",
+                ip_text.as_deref(),
+            );
+            return json_response(
+                stream,
+                401,
+                &json!({"_tag": "UnauthorizedError", "message": "Authentication required"}),
+                None,
+            );
+        }
     };
     let username = auth.username.clone();
+    match auth.via {
+        // Password logins are one-shot: the browser then uses the cookie.
+        "password" => app
+            .store
+            .audit_best_effort(&username, "login", auth.via, ip_text.as_deref()),
+        // SSO re-authenticates on every request, so log successful forwarded
+        // logins at most once per user per five minutes instead of one row per
+        // API call. Rejected identities are audited in the error paths above.
+        "sso" => {
+            let now = now_ms().max(0) as u64;
+            if app
+                .limiter
+                .check(&format!("audit-sso:{username}"), 1, 300_000, now)
+                .is_ok()
+            {
+                app.store
+                    .audit_best_effort(&username, "login", auth.via, ip_text.as_deref());
+            }
+        }
+        _ => {}
+    }
     let cookie = cookie_for(&auth, request);
 
     if path == "/" && request.method == "GET" {
@@ -370,7 +481,32 @@ fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), Htt
             body["sandbox"] = json!(app.sandbox_kind());
             body["provider"] = json!(app.config.provider.kind);
             body["version"] = json!(VERSION);
+            body["auth"] = json!(auth.via);
             json_response(stream, 200, &body, cookie.as_deref())
+        }
+        "/api/audit" if request.method == "GET" => {
+            let is_admin = app
+                .config
+                .user(&username)
+                .map(|user| user.role == "admin")
+                .unwrap_or(false);
+            if !is_admin {
+                return json_response(
+                    stream,
+                    403,
+                    &json!({"_tag": "ForbiddenError", "message": "admin role required"}),
+                    cookie.as_deref(),
+                );
+            }
+            let limit = request
+                .query_param("limit")
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(100);
+            let entries = app
+                .store
+                .list_audit(limit)
+                .map_err(|e| HttpError::new(500, e))?;
+            json_response(stream, 200, &json!({"data": entries}), cookie.as_deref())
         }
         "/api/sessions" if request.method == "GET" => {
             let sessions = app
@@ -386,6 +522,12 @@ fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), Htt
                 .store
                 .create_session(&username, title)
                 .map_err(|e| HttpError::new(500, e))?;
+            app.store.audit_best_effort(
+                &username,
+                "session.create",
+                &session.id,
+                ip_text.as_deref(),
+            );
             json_response(
                 stream,
                 201,
@@ -450,6 +592,12 @@ fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), Htt
                     app.store
                         .rename_session(&session_id, &username, title.trim())
                         .map_err(|e| HttpError::new(500, e))?;
+                    app.store.audit_best_effort(
+                        &username,
+                        "session.update",
+                        &session_id,
+                        ip_text.as_deref(),
+                    );
                     let session = app
                         .store
                         .get_session(&session_id, &username)
@@ -472,6 +620,12 @@ fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), Htt
                     app.store
                         .delete_session(&session_id, &username)
                         .map_err(|e| HttpError::new(500, e))?;
+                    app.store.audit_best_effort(
+                        &username,
+                        "session.delete",
+                        &session_id,
+                        ip_text.as_deref(),
+                    );
                     stream
                         .write_all(
                             b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
@@ -503,9 +657,29 @@ fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), Htt
                             cookie.as_deref(),
                         );
                     }
+                    if let Err(retry_after_ms) = app.limiter.check(
+                        &format!("messages:{username}"),
+                        app.config.limits.messages_per_minute,
+                        60_000,
+                        now_ms().max(0) as u64,
+                    ) {
+                        app.store.audit_best_effort(
+                            &username,
+                            "message",
+                            "rate-limited",
+                            ip_text.as_deref(),
+                        );
+                        return send_rate_limited(stream, retry_after_ms, cookie.as_deref());
+                    }
                     let Some(lock) = app.agent.reserve(&session_id) else {
                         return Err(HttpError::new(409, "session is already running"));
                     };
+                    app.store.audit_best_effort(
+                        &username,
+                        "message",
+                        &session_id,
+                        ip_text.as_deref(),
+                    );
                     stream_messages(
                         app,
                         stream,

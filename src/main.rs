@@ -1,7 +1,10 @@
 use hans::auth::{hash_command_password, hash_password};
 use hans::config::{load_config, Config, SandboxConfig, SandboxRuntime};
+use hans::crypto::{self, Crypto};
+use hans::db::Store;
 use hans::http::{bind, serve_listener, App};
 use hans::sandbox::{sandbox_exec_main, Sandbox};
+use hans::update;
 use hans::VERSION;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -33,7 +36,13 @@ Usage:
   hans init --password <password>  same, safe for passwords starting with --
   hans serve                       start the server
   hans hash <password>             create a scrypt password hash
+  hans keys generate               print a new 32-byte encryption key
+  hans keys rotate [--new-key K]   re-encrypt the database with a new key
   hans sandbox probe               check Landlock, seccomp and the helper
+  hans sandbox rebind <username>   forget a workspace inode binding (verify first)
+  hans update check [--json]       check the release feed for a newer version
+  hans update apply --yes          download, verify and replace this binary
+  hans update sign --key <key> <tar> write a detached .sig for a release tarball
   hans doctor                      check config, sandbox, database and provider
   hans version                     print the version
 
@@ -44,6 +53,7 @@ Environment:
   HANS_HOST / HANS_PORT  overrides host/port
   HANS_DB                overrides config.db
   HANS_SANDBOX_RUNTIME   auto | landlock | local
+  HANS_ENCRYPTION_KEY    overrides encryption.key
   HANS_PROVIDER          none | openai | fake
   HANS_PROVIDER_BASE_URL OpenAI-compatible base URL
   HANS_PROVIDER_MODEL    model name
@@ -84,6 +94,9 @@ fn default_sandbox_config() -> SandboxConfig {
         code_timeout_ms: 30_000,
         code_max_output_bytes: 256 * 1024,
         code_max_heap_bytes: 128 * 1024 * 1024,
+        cgroup_root: None,
+        cgroup_memory_max_bytes: None,
+        cgroup_pids_max: None,
     }
 }
 
@@ -117,7 +130,24 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "codeMaxHeapBytes": 134217728
         },
         "provider": {"type": "none"},
-        "agent": {"maxSteps": 16, "historyMessages": 40}
+        "agent": {"maxSteps": 16, "historyMessages": 40},
+        "encryption": {"required": false},
+        "limits": {
+            "loginPerMinute": 10,
+            "messagesPerMinute": 60,
+            "toolCallsPerMinute": 240
+        },
+        "sso": {
+            "mode": "off",
+            "header": "X-Forwarded-User",
+            "trustedProxies": [],
+            "allowBasicAuth": false
+        },
+        "update": {
+            "enabled": true,
+            "repository": "all-the-rest/hans",
+            "apiBase": "https://api.github.com"
+        }
     });
     std::fs::create_dir_all(base_dir)
         .map_err(|e| format!("cannot create {}: {e}", base_dir.display()))?;
@@ -129,6 +159,49 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
         let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+fn workspace_bindings(config: &Config) -> Vec<Value> {
+    let store = match Store::open(&config.db) {
+        Ok(store) => store,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for user in &config.users {
+        let base = config.sandbox.data_dir.join(&user.username);
+        let binding = store.workspace_binding(&user.username).ok().flatten();
+        match (std::fs::symlink_metadata(&base), binding) {
+            (Ok(metadata), Some((uid, dev, ino))) => {
+                use std::os::unix::fs::MetadataExt;
+                let ok = metadata.dev() == dev && metadata.ino() == ino && metadata.uid() == uid;
+                out.push(json!({
+                    "username": user.username,
+                    "uid": uid,
+                    "ok": ok,
+                    "reason": if ok { Value::Null } else { json!("workspace replaced or owner mismatch; run `hans sandbox rebind` only after verifying") },
+                }));
+            }
+            (Ok(metadata), None) => {
+                use std::os::unix::fs::MetadataExt;
+                out.push(json!({
+                    "username": user.username,
+                    "uid": metadata.uid(),
+                    "ok": true,
+                    "reason": "unbound workspace; it will be bound on first use",
+                }));
+            }
+            (Err(_), Some((uid, dev, ino))) => {
+                out.push(json!({
+                    "username": user.username,
+                    "uid": uid,
+                    "ok": false,
+                    "reason": format!("workspace is missing but bound to inode {dev}:{ino}"),
+                }));
+            }
+            (Err(_), None) => {}
+        }
+    }
+    out
 }
 
 fn doctor(config: &Config) -> Value {
@@ -157,6 +230,32 @@ fn doctor(config: &Config) -> Value {
     };
     let db = check_database(&config.db);
     let db_error = db.get("error").is_some();
+    let encryption = match Crypto::from_config(
+        config.encryption.key.as_deref(),
+        &config.secret,
+        config.encryption.required,
+    ) {
+        Ok(crypto) => json!({"ok": true, "source": crypto.source().as_str()}),
+        Err(error) => json!({"ok": false, "source": "none", "reason": error}),
+    };
+    let encryption_error = encryption["ok"] != json!(true);
+    let cgroup = match &config.sandbox.cgroup_root {
+        Some(root) => {
+            let (ok, reason) = hans::cgroup::probe(root);
+            json!({
+                "configured": true,
+                "root": root,
+                "ok": ok,
+                "reason": reason,
+                "memoryMaxBytes": config.sandbox.cgroup_memory_max_bytes,
+                "pidsMax": config.sandbox.cgroup_pids_max,
+            })
+        }
+        None => json!({"configured": false}),
+    };
+    let cgroup_error = config.sandbox.cgroup_root.is_some() && cgroup["ok"] != json!(true);
+    let bindings = workspace_bindings(config);
+    let binding_error = bindings.iter().any(|entry| entry["ok"] != json!(true));
     let report = json!({
         "version": VERSION,
         "implementation": "rust",
@@ -166,14 +265,63 @@ fn doctor(config: &Config) -> Value {
         "sandbox": sandbox_report,
         "provider": {"type": config.provider.kind, "model": config.provider.model},
         "codeMode": {"engine": "psychoscript", "hostFunctions": ["shell", "read_file", "write_file", "edit_file", "list_files"]},
+        "encryption": encryption,
+        "sso": {
+            "mode": config.sso.mode,
+            "header": config.sso.header,
+            "trustedProxies": config.sso.trusted_proxies.len(),
+            "allowBasicAuth": config.sso.allow_basic,
+        },
+        "limits": {
+            "loginPerMinute": config.limits.login_per_minute,
+            "messagesPerMinute": config.limits.messages_per_minute,
+            "toolCallsPerMinute": config.limits.tool_calls_per_minute,
+        },
+        "update": {
+            "enabled": config.update.enabled,
+            "repository": config.update.repository,
+            "apiBase": config.update.api_base,
+            "signed": config.update.public_key.is_some(),
+        },
+        "cgroup": cgroup,
+        "workspaceBindings": bindings,
     });
-    if db_error || exit_failure {
+    if db_error || exit_failure || encryption_error || cgroup_error || binding_error {
         let mut report = report;
         report["error"] = json!(true);
         report
     } else {
         report
     }
+}
+
+fn write_encryption_key(file: &Path, key: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(file)
+        .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    let mut value: Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("invalid JSON in {}: {error}", file.display()))?;
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| "config must be a JSON object".to_string())?;
+    let encryption = root.entry("encryption").or_insert_with(|| json!({}));
+    if !encryption.is_object() {
+        *encryption = json!({});
+    }
+    encryption["key"] = json!(key);
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+    );
+    let temporary = file.with_extension("json.tmp");
+    std::fs::write(&temporary, text)
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&temporary, file)
+        .map_err(|error| format!("cannot replace {}: {error}", file.display()))
 }
 
 fn main() {
@@ -240,6 +388,281 @@ fn main() {
             }
             Err(error) => {
                 eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if command == "keys" {
+        let sub = args.get(2).map(String::as_str).unwrap_or("");
+        let file = config_path();
+        if sub == "generate" {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).expect("operating system random source");
+            println!("{}", crypto::encode_key(&bytes));
+            return;
+        }
+        if sub != "rotate" {
+            eprintln!("hans: usage: hans keys generate | hans keys rotate [--new-key <key>]");
+            std::process::exit(1);
+        }
+        let config = match load_config(&file) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        };
+        let mut new_key_text = None;
+        let mut index = 3;
+        while index < args.len() {
+            if args[index] == "--new-key" {
+                index += 1;
+                match args.get(index) {
+                    Some(value) => new_key_text = Some(value.clone()),
+                    None => {
+                        eprintln!("hans: usage: hans keys rotate [--new-key <key>]");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            index += 1;
+        }
+        let master = match new_key_text {
+            Some(text) => match crypto::decode_key(&text) {
+                Ok(key) => key,
+                Err(error) => {
+                    eprintln!("hans: {error}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                let mut bytes = [0u8; 32];
+                getrandom::fill(&mut bytes).expect("operating system random source");
+                bytes
+            }
+        };
+        let new_key = crypto::encode_key(&master);
+        if let Ok(env_key) = std::env::var("HANS_ENCRYPTION_KEY") {
+            if !env_key.trim().is_empty() {
+                match crypto::decode_key(&env_key) {
+                    Ok(env_master) if env_master == master => {}
+                    Ok(_) => {
+                        eprintln!(
+                            "hans: HANS_ENCRYPTION_KEY overrides encryption.key; unset it or set it to the new key before rotating, otherwise the server would keep using the old key"
+                        );
+                        std::process::exit(1);
+                    }
+                    Err(error) => {
+                        eprintln!("hans: invalid HANS_ENCRYPTION_KEY: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        let old = match Crypto::from_config(
+            config.encryption.key.as_deref(),
+            &config.secret,
+            config.encryption.required,
+        ) {
+            Ok(crypto) => crypto,
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        };
+        // The backup must exist before the database changes; otherwise a failed
+        // rekey plus a lost config would be unrecoverable.
+        let backup = PathBuf::from(format!("{}.bak-{}", file.display(), hans::db::now_ms()));
+        if let Err(error) = std::fs::copy(&file, &backup) {
+            eprintln!(
+                "hans: cannot write config backup {}: {error}; key rotation aborted",
+                backup.display()
+            );
+            std::process::exit(1);
+        }
+        let store = match Store::open_with_crypto(&config.db, old.clone()) {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        };
+        let fresh = Crypto::new(master);
+        let (sessions, messages) = match store.rekey(&old, &fresh) {
+            Ok(counts) => counts,
+            Err(error) => {
+                eprintln!("hans: key rotation failed, database unchanged: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = write_encryption_key(&file, &new_key) {
+            eprintln!(
+                "hans: database re-encrypted but {} could not be updated: {error}",
+                file.display()
+            );
+            eprintln!("hans: set encryption.key to: {new_key}");
+            std::process::exit(1);
+        }
+        println!("re-encrypted {sessions} sessions and {messages} messages");
+        println!("new encryption key written to {}", file.display());
+        println!("encryption key: {new_key}");
+        println!("backup: {}", backup.display());
+        return;
+    }
+    if command == "sandbox" && args.get(2).map(String::as_str) == Some("rebind") {
+        let Some(username) = args.get(3) else {
+            eprintln!("hans: usage: hans sandbox rebind <username>");
+            std::process::exit(1);
+        };
+        let file = config_path();
+        let config = match load_config(&file) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        };
+        if config.user(username).is_none() {
+            eprintln!("hans: unknown user: {username}");
+            std::process::exit(1);
+        }
+        match Store::open(&config.db) {
+            Ok(store) => match store.clear_binding(username) {
+                Ok(true) => println!("cleared workspace binding for {username}"),
+                Ok(false) => println!("no workspace binding for {username}"),
+                Err(error) => {
+                    eprintln!("hans: {error}");
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if command == "update" {
+        let sub = args.get(2).map(String::as_str).unwrap_or("check");
+        if sub == "sign" {
+            // Signing is a release-time operation; it does not need a server
+            // config or a database, unlike check/apply.
+            let mut key = std::env::var("HANS_SIGNING_KEY").ok();
+            let mut file: Option<String> = None;
+            let mut index = 3;
+            while index < args.len() {
+                if args[index] == "--key" {
+                    index += 1;
+                    key = args.get(index).cloned();
+                } else {
+                    file = Some(args[index].clone());
+                }
+                index += 1;
+            }
+            let (Some(key), Some(file)) = (key, file) else {
+                eprintln!("hans: usage: hans update sign --key <key> <tarball>");
+                std::process::exit(1);
+            };
+            match update::sign_file(&key, Path::new(&file)) {
+                Ok(path) => println!("wrote {}", path.display()),
+                Err(error) => {
+                    eprintln!("hans: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        let file = config_path();
+        let config = match load_config(&file) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        };
+        let as_json = args.iter().any(|arg| arg == "--json");
+        match sub {
+            "check" => match update::check(&config.update, VERSION) {
+                Ok(check) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "current": check.current,
+                                "latest": check.latest,
+                                "updateAvailable": check.update_available,
+                                "release": check.html_url,
+                                "asset": check.asset.as_ref().map(|asset| asset.name.clone()),
+                            }))
+                            .unwrap()
+                        );
+                    } else if check.update_available {
+                        println!(
+                            "hans {} is available (current {}); see {}",
+                            check.latest,
+                            check.current,
+                            check.html_url.as_deref().unwrap_or("the release page")
+                        );
+                    } else {
+                        println!("hans {} is up to date", check.current);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("hans: {error}");
+                    std::process::exit(1);
+                }
+            },
+            "apply" => {
+                if !args.iter().any(|arg| arg == "--yes") {
+                    eprintln!("hans: update apply replaces the running binary; rerun with --yes");
+                    std::process::exit(1);
+                }
+                let check = match update::check(&config.update, VERSION) {
+                    Ok(check) => check,
+                    Err(error) => {
+                        eprintln!("hans: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                if !check.update_available {
+                    println!("hans {} is up to date", check.current);
+                    return;
+                }
+                let workdir = std::env::temp_dir().join(format!(
+                    "hans-update-{}-{}",
+                    std::process::id(),
+                    hans::db::now_ms()
+                ));
+                let tar = match update::download(&config.update, &check, &workdir) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        eprintln!("hans: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                let current = match std::env::current_exe() {
+                    Ok(path) => path,
+                    Err(error) => {
+                        eprintln!("hans: cannot locate the running binary: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                match update::apply(&tar, &current) {
+                    Ok(()) => {
+                        println!("installed hans {}", check.latest);
+                        let _ = std::fs::remove_dir_all(&workdir);
+                    }
+                    Err(error) => {
+                        eprintln!("hans: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            other => {
+                eprintln!(
+                    "hans: unknown update command: {other} (usage: hans update check|apply|sign)"
+                );
                 std::process::exit(1);
             }
         }
@@ -351,7 +774,9 @@ fn main() {
 
     println!("hans {VERSION} listening on http://{host}:{bound}");
     println!(
-        "hans: config={source} users={users} sandbox={sandbox} provider={provider} codeMode=psychoscript"
+        "hans: config={source} users={users} sandbox={sandbox} provider={provider} codeMode=psychoscript sso={} encryption={}",
+        app.config.sso.mode,
+        app.config.encryption.key.as_deref().map(|_| "key").unwrap_or("secret-derived")
     );
     if sandbox == "local" {
         eprintln!(

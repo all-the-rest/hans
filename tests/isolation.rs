@@ -16,6 +16,9 @@ fn sandbox(data_dir: PathBuf) -> Sandbox {
             code_timeout_ms: 10_000,
             code_max_output_bytes: 64 * 1024,
             code_max_heap_bytes: 32 * 1024 * 1024,
+            cgroup_root: None,
+            cgroup_memory_max_bytes: None,
+            cgroup_pids_max: None,
         },
         None,
         &mut |_| {},
@@ -211,6 +214,9 @@ fn uid_isolation_applies_when_root() {
             code_timeout_ms: 10_000,
             code_max_output_bytes: 64 * 1024,
             code_max_heap_bytes: 32 * 1024 * 1024,
+            cgroup_root: None,
+            cgroup_memory_max_bytes: None,
+            cgroup_pids_max: None,
         },
         Some(std::sync::Arc::new(move |user: &str| {
             uid_store.allocate_uid(user, base)

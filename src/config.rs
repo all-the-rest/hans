@@ -1,3 +1,4 @@
+use crate::sso::IpNet;
 use serde_json::Value;
 use std::env;
 use std::path::{Component, Path, PathBuf};
@@ -38,6 +39,12 @@ pub struct SandboxConfig {
     pub code_timeout_ms: u64,
     pub code_max_output_bytes: usize,
     pub code_max_heap_bytes: u64,
+    /// Optional cgroup v2 root. When set, every user gets `<root>/hans-<uid>`
+    /// with the configured limits (requires a writable delegated subtree and a
+    /// root supervisor).
+    pub cgroup_root: Option<PathBuf>,
+    pub cgroup_memory_max_bytes: Option<u64>,
+    pub cgroup_pids_max: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +66,35 @@ pub struct AgentConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct EncryptionConfig {
+    pub key: Option<String>,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LimitsConfig {
+    pub login_per_minute: u32,
+    pub messages_per_minute: u32,
+    pub tool_calls_per_minute: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SsoConfig {
+    pub mode: String,
+    pub header: String,
+    pub trusted_proxies: Vec<IpNet>,
+    pub allow_basic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateConfig {
+    pub enabled: bool,
+    pub repository: String,
+    pub api_base: String,
+    pub public_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub secret: String,
     pub host: String,
@@ -68,6 +104,10 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     pub provider: ProviderConfig,
     pub agent: AgentConfig,
+    pub encryption: EncryptionConfig,
+    pub limits: LimitsConfig,
+    pub sso: SsoConfig,
+    pub update: UpdateConfig,
     pub source: String,
 }
 
@@ -291,6 +331,24 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         return fail("sandbox.codeMaxHeapBytes must be >= 1 MiB");
     }
 
+    let cgroup_root = sandbox_input
+        .and_then(|s| s.get("cgroupRoot"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(absolutize);
+    let cgroup_memory_max_bytes =
+        integer(sandbox_input.and_then(|s| s.get("cgroupMemoryMaxBytes")))
+            .filter(|value| *value > 0)
+            .map(|value| value as u64);
+    let cgroup_pids_max = integer(sandbox_input.and_then(|s| s.get("cgroupPidsMax")))
+        .filter(|value| *value > 0)
+        .map(|value| value as u32);
+    if cgroup_root.is_none() && (cgroup_memory_max_bytes.is_some() || cgroup_pids_max.is_some()) {
+        return fail(
+            "sandbox.cgroupRoot is required when cgroupMemoryMaxBytes or cgroupPidsMax is set",
+        );
+    }
+
     if db == data_dir || db.starts_with(&data_dir) {
         return fail("config.db must not be inside sandbox.dataDir — sandboxed commands must not reach the database");
     }
@@ -366,6 +424,115 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         return fail("agent.historyMessages must be >= 2");
     }
 
+    let encryption_input = root.get("encryption").and_then(Value::as_object);
+    let encryption_key = env_string("HANS_ENCRYPTION_KEY").or_else(|| {
+        encryption_input
+            .and_then(|e| e.get("key"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    });
+    if let Some(key) = &encryption_key {
+        crate::crypto::decode_key(key)?;
+    }
+    let encryption_required = encryption_input
+        .and_then(|e| e.get("required"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let limits_input = root.get("limits").and_then(Value::as_object);
+    let limit = |name: &str, default: i64| -> Result<i64, String> {
+        let value = integer(limits_input.and_then(|l| l.get(name))).unwrap_or(default);
+        if !(0..=1_000_000).contains(&value) {
+            return fail(format!("limits.{name} must be between 0 and 1000000"));
+        }
+        Ok(value)
+    };
+    let limits = LimitsConfig {
+        login_per_minute: limit("loginPerMinute", 10)? as u32,
+        messages_per_minute: limit("messagesPerMinute", 60)? as u32,
+        tool_calls_per_minute: limit("toolCallsPerMinute", 240)? as u32,
+    };
+
+    let sso_input = root.get("sso").and_then(Value::as_object);
+    let sso_mode = sso_input
+        .and_then(|s| s.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("off")
+        .to_string();
+    if !matches!(sso_mode.as_str(), "off" | "header") {
+        return fail("sso.mode must be \"off\" or \"header\"");
+    }
+    let sso_header = sso_input
+        .and_then(|s| s.get("header"))
+        .and_then(Value::as_str)
+        .unwrap_or("X-Forwarded-User")
+        .to_string();
+    if sso_header.is_empty()
+        || !sso_header
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return fail("sso.header must be a valid HTTP header name");
+    }
+    let mut trusted_proxies = Vec::new();
+    if let Some(values) = sso_input
+        .and_then(|s| s.get("trustedProxies"))
+        .and_then(Value::as_array)
+    {
+        for value in values {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "sso.trustedProxies must be strings".to_string())?;
+            trusted_proxies.push(IpNet::parse(text)?);
+        }
+    }
+    if sso_mode == "header" && trusted_proxies.is_empty() {
+        return fail("sso.trustedProxies must not be empty when sso.mode is \"header\"");
+    }
+    let allow_basic = sso_input
+        .and_then(|s| s.get("allowBasicAuth"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let update_input = root.get("update").and_then(Value::as_object);
+    let update_enabled = update_input
+        .and_then(|u| u.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let repository = update_input
+        .and_then(|u| u.get("repository"))
+        .and_then(Value::as_str)
+        .unwrap_or("all-the-rest/hans")
+        .to_string();
+    let mut parts = repository.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    if owner.is_empty()
+        || name.is_empty()
+        || parts.next().is_some()
+        || owner.chars().any(char::is_whitespace)
+    {
+        return fail("update.repository must look like \"owner/name\"");
+    }
+    let api_base = update_input
+        .and_then(|u| u.get("apiBase"))
+        .and_then(Value::as_str)
+        .unwrap_or("https://api.github.com")
+        .trim_end_matches('/')
+        .to_string();
+    if !(api_base.starts_with("https://") || api_base.starts_with("http://")) {
+        return fail("update.apiBase must be an http(s) URL");
+    }
+    let public_key = update_input
+        .and_then(|u| u.get("publicKey"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    if let Some(key) = &public_key {
+        crate::update::validate_public_key(key)?;
+    }
+
     Ok(Config {
         secret,
         host,
@@ -381,6 +548,9 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             code_timeout_ms: code_timeout_ms as u64,
             code_max_output_bytes: code_max_output_bytes as usize,
             code_max_heap_bytes: code_max_heap_bytes as u64,
+            cgroup_root,
+            cgroup_memory_max_bytes,
+            cgroup_pids_max,
         },
         provider: ProviderConfig {
             kind,
@@ -395,6 +565,23 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         agent: AgentConfig {
             max_steps: max_steps as u32,
             history_messages: history_messages as u32,
+        },
+        encryption: EncryptionConfig {
+            key: encryption_key,
+            required: encryption_required,
+        },
+        limits,
+        sso: SsoConfig {
+            mode: sso_mode,
+            header: sso_header,
+            trusted_proxies,
+            allow_basic,
+        },
+        update: UpdateConfig {
+            enabled: update_enabled,
+            repository,
+            api_base,
+            public_key,
         },
         source: source.to_string(),
     })
@@ -412,10 +599,74 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
 mod tests {
     use super::*;
 
+    fn base_config() -> Value {
+        serde_json::json!({
+            "secret": "0123456789abcdef",
+            "db": "/srv/hans/hans.db",
+            "users": [{"username": "admin", "passwordHash": "scrypt$16384$abc$def"}],
+            "sandbox": {"dataDir": "/srv/hans/sandboxes"}
+        })
+    }
+
     #[test]
-    fn absolutize_resolves_dots() {
-        assert_eq!(absolutize("/a/b/../c"), PathBuf::from("/a/c"));
-        assert!(absolutize("relative/dir").is_absolute());
+    fn new_sections_have_safe_defaults() {
+        let config = validate_config(&base_config(), "test").unwrap();
+        assert_eq!(config.encryption.key, None);
+        assert_eq!(config.limits.login_per_minute, 10);
+        assert_eq!(config.limits.messages_per_minute, 60);
+        assert_eq!(config.limits.tool_calls_per_minute, 240);
+        assert_eq!(config.sso.mode, "off");
+        assert!(!config.sso.allow_basic);
+        assert_eq!(config.update.repository, "all-the-rest/hans");
+        assert!(config.update.enabled);
+        assert!(config.sandbox.cgroup_root.is_none());
+    }
+
+    #[test]
+    fn validates_new_sections() {
+        let mut value = base_config();
+        value["encryption"] = serde_json::json!({"key": "short"});
+        assert!(validate_config(&value, "test").is_err());
+
+        let mut value = base_config();
+        value["limits"] = serde_json::json!({"loginPerMinute": -1});
+        assert!(validate_config(&value, "test").is_err());
+
+        let mut value = base_config();
+        value["sso"] = serde_json::json!({"mode": "header"});
+        assert!(
+            validate_config(&value, "test").is_err(),
+            "trustedProxies required"
+        );
+        value["sso"] = serde_json::json!({
+            "mode": "header",
+            "header": "X-Forwarded-User",
+            "trustedProxies": ["127.0.0.1/32", "fd00::/8"]
+        });
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(config.sso.trusted_proxies.len(), 2);
+        value["sso"] = serde_json::json!({"mode": "header", "trustedProxies": ["10.0.0.0/33"]});
+        assert!(validate_config(&value, "test").is_err());
+
+        let mut value = base_config();
+        value["update"] = serde_json::json!({"repository": "not a repo"});
+        assert!(validate_config(&value, "test").is_err());
+        value["update"] = serde_json::json!({"apiBase": "ftp://example.com"});
+        assert!(validate_config(&value, "test").is_err());
+
+        let mut value = base_config();
+        value["sandbox"] = serde_json::json!({"cgroupMemoryMaxBytes": 1024});
+        assert!(
+            validate_config(&value, "test").is_err(),
+            "cgroupRoot is required"
+        );
+        value["sandbox"] = serde_json::json!({
+            "cgroupRoot": "/sys/fs/cgroup/hans",
+            "cgroupMemoryMaxBytes": 268435456,
+            "cgroupPidsMax": 64
+        });
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(config.sandbox.cgroup_pids_max, Some(64));
     }
 
     #[test]

@@ -15,7 +15,20 @@ The full MIT text is in `vendor/psychoscript/LICENSE`.
 
 The remaining dependencies are ordinary crates.io packages recorded in
 `Cargo.lock`; their licenses are listed by `cargo metadata`. No source code
-from those crates is vendored into this repository.
+from those crates is vendored into this repository. The direct dependencies
+added for v0.3.0 are:
+
+| Crate | License |
+|---|---|
+| `chacha20poly1305` | MIT OR Apache-2.0 |
+| `hkdf` | MIT OR Apache-2.0 |
+| `ed25519-dalek` | BSD-3-Clause |
+| `flate2` | MIT OR Apache-2.0 |
+| `tar` | MIT OR Apache-2.0 |
+
+The existing direct dependencies (`rusqlite`, `ureq`, `scrypt`, `hmac`, `sha2`,
+`base64`, `serde`, `serde_json`, `getrandom`, `libc`, `psychoscript`) carry
+MIT, Apache-2.0 or BSD-3-Clause licenses as recorded in `Cargo.lock`.
 
 ## v0.1.0 Node.js implementation
 

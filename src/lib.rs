@@ -3,12 +3,17 @@
 
 pub mod agent;
 pub mod auth;
+pub mod cgroup;
 pub mod codemode;
 pub mod config;
+pub mod crypto;
 pub mod db;
 pub mod http;
 pub mod provider;
+pub mod ratelimit;
 pub mod sandbox;
+pub mod sso;
 pub mod tools;
+pub mod update;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

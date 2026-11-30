@@ -1,6 +1,6 @@
 # Entscheidungen
 
-Stand: v0.2.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
+Stand: v0.3.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
 
 ## Übersicht
 
@@ -15,10 +15,16 @@ Stand: v0.2.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 7 | UID-Vergabe | **Persistente UID pro Benutzer** in `sandbox_uids`, Basis 20000. | Stabile Datei-Ownership über Neustarts; `UNIQUE` verhindert Kollisionen. |
 | 8 | Datei-Tools | **Durch die Sandbox**, nicht durch die Dateisystem-API des Servers. | `read/write/edit/list` unterliegen denselben Landlock-Regeln wie `shell`. |
 | 9 | Vertrieb | **Docker-Image + Single-Executable-Tarball** (`hans` allein; dasselbe Binary ist der Sandbox-Helper). | Ein Artefakt pro Form; Auto-Update folgt später und zeigt auf Hans-Releases. |
-| 10 | Verschlüsselung at rest | **Nicht in v0.2.0**; Dateirechte + Sandbox. | Bewusst offen; per-User-DEK/HKDF ist der nächste Sicherheitsausbau. |
+| 10 | Verschlüsselung at rest (v0.2.0) | **Nicht in v0.2.0**; Dateirechte + Sandbox. | Historisch; mit v0.3.0 durch Entscheidung 14 ersetzt. |
 | 11 | Container-Root | Image-Supervisor läuft als root, damit jede Kommandos eine eigene UID bekommt; `--user 1000` schaltet UID-Trennung ab. | Kommandos laufen nie als root; Landlock bleibt in beiden Fällen aktiv. Rootless Docker/User-Namespace-Remapping hält Container-Root vom Host fern. |
 | 12 | Code Mode | **psychoscript-VM im Serverprozess**, Host-Funktionen sind die normalen Sandbox-Tools. | Keine Ambient-Authority im Programm; jeder Tool-Aufruf bleibt kernel-isoliert. Batch-Arbeit ohne Modell-Roundtrips. |
 | 13 | VM-Abhängigkeit | **psychoscript vendored und gepinnt** (`vendor/psychoscript`, MIT). | Reproduzierbare Builds ohne Git-Abhängigkeit; Lizenz und Commit sind dokumentiert. |
+| 14 | Verschlüsselung at rest | **ChaCha20-Poly1305 mit per-User-HKDF-Schlüsseln**, Offline-Rotation per CLI. | Klartext liegt nicht in der DB; kopierte Zeilen scheitern an der AAD-Bindung. |
+| 15 | Abuse-Schutz | **Token-Buckets + Audit-Log in SQLite**, Limits pro Adresse bzw. Benutzer. | Einfach, prozesslokal, ohne externe Infrastruktur; Audit ohne Nachrichteninhalte. |
+| 16 | SSO | **Trusted-Proxy-Header** statt eingebautem OIDC-Client. | Authentik/Keycloak/oauth2-proxy bleiben austauschbar; kein IdP-Code und keine Client-Secrets in Hans. |
+| 17 | Update-Kanal | **GitHub-Release-Feed + SHA-256 + optionale Ed25519-Signatur**, atomarer Binary-Tausch. | Updates zeigen ausschließlich auf Hans-Releases; Signatur ist ohne CI-Secret optional. |
+| 18 | Ressourcenlimits | **Optionale cgroup-v2-Limits pro Sandbox-UID**, sonst RLIMITs. | Kein Zwang zu delegierten cgroups; fehlende Delegation schlägt fehl, statt Limits vorzutäuschen. |
+| 19 | Workspace-Bindung | **Username → UID + Workspace-Inode**, Rebind nur explizit. | Ein DB-Restore oder Benutzername-Reuse kann keine fremden Dateien übernehmen. |
 
 ## Begründungen
 
@@ -27,6 +33,18 @@ Stand: v0.2.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 Die v0.1.0-Fassung bewies das Modell, aber der Sicherheitskern war ein separates C-Programm und der Server brauchte Node. v0.2.0 fasst beides in einem Rust-Binary zusammen: Der Helper ist derselbe Prozess (Unterbefehl `sandbox-exec`), die Landlock-/Seccomp-Regeln sind direkt portiert, und der Server hat keine Runtime-Abhängigkeit. Das ist die Voraussetzung für ein einzelnes Tarball-Artefakt und für eine Sandbox, die mit dem Server zusammen versioniert wird.
 
 Code Mode ist die zweite Anforderung: Das Modell soll mehrere Tool-Aufrufe in einem Schritt bündeln können, ohne dass ein JavaScript-Interpreter Ambient-Authority bekommt. psychoscript ist genau dafür gebaut (konfinierte VM, Host-Funktionen, CPU-/Heap-Limits). Die VM läuft im Serverprozess, aber jeder Host-Aufruf geht durch denselben `tools.rs`-Pfad und damit durch UID, Landlock, Seccomp und Timeout. Die Abhängigkeit wird vendored, damit Releases reproduzierbar bleiben und der Build nicht von einem bewegten Upstream-Branch abhängt.
+
+### 14. Warum Verschlüsselung mit per-User-Schlüsseln
+
+Eine einzige Master-Key-Verschlüsselung würde bei jeder Datenbankkopie alle Benutzer gleichzeitig kompromittieren. HKDF pro Benutzername begrenzt den Schaden auf einen Account und macht die AAD-Bindung möglich: Eine Zeile, die per SQL in einen anderen Account kopiert wird, lässt sich mit dessen Schlüssel nicht entschlüsseln. Rotation läuft offline über die CLI, weil sie DB, Config und Backup konsistent halten muss; ein Key-ID-Schema im laufenden Betrieb ist bewusst noch nicht Teil des Modells.
+
+### 15. Warum SSO als Proxy-Adapter
+
+Ein eigener OIDC-Client bräuchte Discovery, Token-Exchange, JWKS-Rotation und sichere Client-Secrets — viel Code für Funktionalität, die Authentik, Keycloak und oauth2-proxy bereits liefern. Der Adapter vertraut einem Header nur von konfigurierten Proxy-IPs und deaktiviert Basic-Auth standardmäßig; damit bleibt die Identitätsgrenze beim erprobten IdP, und Hans prüft nur noch die Gegenstelle.
+
+### 19. Warum die Workspace-Bindung
+
+`ensure` hat bisher jedes Verzeichnis auf die aktuelle Sandbox-UID umgechownt. Nach einem Restore ohne `<dataDir>` oder bei neu vergebener UID hätte das einem neuen Benutzer die Dateien eines alten geschenkt. Die Bindung an UID und Inode macht daraus einen lauten Fehler; `hans sandbox rebind` ist der bewusste Override nach manueller Prüfung.
 
 ### 13. Kein separater C-Helper mehr
 

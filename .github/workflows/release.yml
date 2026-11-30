@@ -35,6 +35,26 @@ jobs:
       - name: Build tarball and Docker image
         run: ./scripts/build-release.sh
 
+      - name: Detect signing key (optional)
+        id: signing
+        env:
+          HANS_SIGNING_KEY: ${{ secrets.HANS_SIGNING_KEY }}
+        run: |
+          if [ -n "$HANS_SIGNING_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign the release tarball (optional)
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          HANS_SIGNING_KEY: ${{ secrets.HANS_SIGNING_KEY }}
+        run: |
+          shopt -s nullglob
+          binaries=(dist/release/hans-*-linux-*/hans)
+          "${binaries[0]}" update sign dist/hans-*.tar.gz
+
       - name: Smoke-test the tarball
         run: |
           mkdir -p "$RUNNER_TEMP/tarball"
@@ -117,7 +137,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
           assets=(dist/hans-*.tar.gz dist/hans-*.tar.gz.sha256)
+          shopt -s nullglob
+          signatures=(dist/hans-*.tar.gz.sig)
+          if [ ${#signatures[@]} -gt 0 ]; then assets+=("${signatures[@]}"); fi
           notes="docs/releases/${GITHUB_REF_NAME}.md"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber

@@ -420,6 +420,9 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
     let mut parent_pid: Option<u32> = None;
+    let mut cgroup_root: Option<PathBuf> = None;
+    let mut memory_max: Option<u64> = None;
+    let mut pids_max: Option<u32> = None;
     let mut probe = false;
     let mut index = 0;
     let mut command: Vec<String> = Vec::new();
@@ -464,6 +467,21 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
                     return 125;
                 }
             },
+            "--cgroup-root" => cgroup_root = Some(PathBuf::from(value)),
+            "--memory-max" => match value.parse::<u64>() {
+                Ok(number) if number > 0 => memory_max = Some(number),
+                _ => {
+                    eprintln!("hans-sandbox: invalid --memory-max {value}");
+                    return 125;
+                }
+            },
+            "--pids-max" => match value.parse::<u32>() {
+                Ok(number) if number > 0 => pids_max = Some(number),
+                _ => {
+                    eprintln!("hans-sandbox: invalid --pids-max {value}");
+                    return 125;
+                }
+            },
             other => {
                 eprintln!("hans-sandbox: unknown option {other}");
                 return 125;
@@ -505,6 +523,22 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     }
 
     apply_limits();
+
+    if let Some(root) = &cgroup_root {
+        let cgroup_uid = uid.unwrap_or_else(|| unsafe { libc::geteuid() });
+        match crate::cgroup::apply(root, cgroup_uid, memory_max, pids_max) {
+            Ok(dir) => {
+                if let Err(error) = crate::cgroup::join(&dir) {
+                    eprintln!("hans-sandbox: {error}");
+                    return 125;
+                }
+            }
+            Err(error) => {
+                eprintln!("hans-sandbox: {error}");
+                return 125;
+            }
+        }
+    }
 
     if let Some(uid) = uid {
         if unsafe { libc::geteuid() } != 0 {
@@ -621,11 +655,15 @@ pub struct ExecOptions<'a> {
 
 pub type UidResolver = Arc<dyn Fn(&str) -> Result<u32, String> + Send + Sync>;
 
+/// Records and verifies the workspace inode a username was bound to.
+pub type BindingResolver = Arc<dyn Fn(&str, u32, u64, u64) -> Result<(), String> + Send + Sync>;
+
 pub struct Sandbox {
     kind: SandboxKind,
     config: SandboxConfig,
     helper: PathBuf,
     uid_for: Option<UidResolver>,
+    binding: Option<BindingResolver>,
 }
 
 impl Sandbox {
@@ -640,6 +678,7 @@ impl Sandbox {
             config,
             helper,
             uid_for,
+            binding: None,
         };
         if sandbox.config.runtime == SandboxRuntime::Local {
             if unsafe { libc::geteuid() } == 0 {
@@ -667,6 +706,12 @@ impl Sandbox {
             });
         }
         Ok(sandbox)
+    }
+
+    /// Install the persistence callback that binds a username to the inode of
+    /// its workspace. Without it (tests, `hans doctor`) only the UID check runs.
+    pub fn set_binding_resolver(&mut self, resolver: BindingResolver) {
+        self.binding = Some(resolver);
     }
 
     pub fn kind(&self) -> SandboxKind {
@@ -801,16 +846,39 @@ impl Sandbox {
             None
         };
         if let Some((uid, gid)) = target {
-            let base_uid = std::fs::symlink_metadata(&dirs.base).ok().map(|meta| {
-                use std::os::unix::fs::MetadataExt;
-                meta.uid()
-            });
-            if base_uid != Some(uid) {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(metadata) = std::fs::symlink_metadata(&dirs.base) {
+                // Only take over a workspace that already belongs to this
+                // user's UID. A different owner means a restored database or a
+                // reused username; chowning it here would hand one user's files
+                // to another, so refuse and let the operator decide.
+                if metadata.uid() != uid {
+                    return Err(format!(
+                        "sandbox workspace {} is owned by UID {}, but {username} is bound to UID {uid}; refusing to take it over (check the data directory, or run `hans sandbox rebind {username}` only after verifying it belongs to this user)",
+                        dirs.base.display(),
+                        metadata.uid()
+                    ));
+                }
+                // Check the inode binding *before* the recursive chown: a
+                // replaced directory can already carry the right owner, and
+                // chowning its contents first would hand over foreign files.
+                if let Some(resolver) = &self.binding {
+                    resolver(username, uid, metadata.dev(), metadata.ino())?;
+                }
                 chown_tree(&dirs.base, uid, gid);
             }
         }
         for dir in [&dirs.base, &dirs.workspace, &dirs.tmp] {
             make_private_dir(dir, target.map(|_| dirs.uid), target.map(|_| dirs.gid))?;
+        }
+        if let Some((uid, _)) = target {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(&dirs.base)
+                .map_err(|e| format!("cannot stat {}: {e}", dirs.base.display()))?;
+            if let Some(resolver) = &self.binding {
+                // First use records the binding; later calls verify it.
+                resolver(username, uid, metadata.dev(), metadata.ino())?;
+            }
         }
         Ok(dirs)
     }
@@ -855,6 +923,15 @@ impl Sandbox {
             if dirs.uid > 0 {
                 process.arg("--uid").arg(dirs.uid.to_string());
                 process.arg("--gid").arg(dirs.gid.to_string());
+            }
+            if let Some(root) = &self.config.cgroup_root {
+                process.arg("--cgroup-root").arg(root);
+                if let Some(bytes) = self.config.cgroup_memory_max_bytes {
+                    process.arg("--memory-max").arg(bytes.to_string());
+                }
+                if let Some(pids) = self.config.cgroup_pids_max {
+                    process.arg("--pids-max").arg(pids.to_string());
+                }
             }
             process.arg("--").arg("sh").arg("-c").arg(command);
             process

@@ -1,9 +1,12 @@
 use crate::config::Config;
+use crate::ratelimit::RateLimiter;
+use crate::sso;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use scrypt::{scrypt, Params};
 use sha2::Sha256;
+use std::net::IpAddr;
 
 pub const COOKIE_NAME: &str = "hans_session";
 pub const COOKIE_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -169,32 +172,115 @@ pub fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
 pub struct Auth {
     pub username: String,
     pub issue_cookie: Option<String>,
+    /// How the request authenticated: `password`, `cookie` or `sso`.
+    pub via: &'static str,
 }
 
-pub fn authenticate(headers: &[(String, String)], config: &Config, now_ms: i64) -> Option<Auth> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuthError {
+    Unauthorized,
+    RateLimited { retry_after_ms: u64 },
+}
+
+const LOGIN_WINDOW_MS: u64 = 60_000;
+
+fn basic_allowed(config: &Config) -> bool {
+    config.sso.mode != "header" || config.sso.allow_basic
+}
+
+fn login_attempt(
+    client: &str,
+    config: &Config,
+    limiter: &RateLimiter,
+    now_ms: i64,
+) -> Result<(), AuthError> {
+    limiter
+        .check(
+            &format!("login:{client}"),
+            config.limits.login_per_minute,
+            LOGIN_WINDOW_MS,
+            now_ms.max(0) as u64,
+        )
+        .map_err(|retry_after_ms| AuthError::RateLimited { retry_after_ms })
+}
+
+/// Authenticate a request. SSO proxy headers are checked first (only from a
+/// trusted peer), then Basic auth, then the signed cookie. Failed Basic
+/// attempts and SSO lookups consume the per-address login bucket.
+pub fn authenticate(
+    headers: &[(String, String)],
+    config: &Config,
+    peer: Option<IpAddr>,
+    limiter: &RateLimiter,
+    now_ms: i64,
+) -> Result<Auth, AuthError> {
+    let client = peer
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if config.sso.mode == "header" && sso::trusted_proxy(&config.sso.trusted_proxies, peer) {
+        if let Some(name) = sso::header_user(headers, &config.sso.header) {
+            if sso::valid_forwarded_username(name) {
+                if let Some(user) = config.user(name) {
+                    // A successful SSO request carries no credential to guess:
+                    // the proxy already authenticated the user. Counting these
+                    // against the per-address login bucket would throttle normal
+                    // traffic behind a shared proxy address.
+                    return Ok(Auth {
+                        username: user.username.clone(),
+                        issue_cookie: None,
+                        via: "sso",
+                    });
+                }
+            }
+            // Rejected forwarded identities are counted, so a compromised or
+            // misconfigured proxy cannot spray unknown usernames.
+            login_attempt(&client, config, limiter, now_ms)?;
+            return Err(AuthError::Unauthorized);
+        }
+    }
+
     let authorization = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .map(|(_, value)| value.as_str());
     if let Some((username, password)) = authorization.and_then(parse_basic) {
-        let user = verify_user(config, &username, &password)?;
+        login_attempt(&client, config, limiter, now_ms)?;
+        if !basic_allowed(config) {
+            return Err(AuthError::Unauthorized);
+        }
+        let user = verify_user(config, &username, &password).ok_or(AuthError::Unauthorized)?;
         let expires = now_ms / 1000 + COOKIE_TTL_SECONDS;
-        return Some(Auth {
+        return Ok(Auth {
             username: user,
             issue_cookie: sign_cookie(&config.secret, &username, expires, now_ms).ok(),
+            via: "password",
         });
     }
-    let cookie_header = headers
+
+    if let Some(cookie_header) = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        .map(|(_, value)| value.as_str())?;
-    let token = cookie_value(cookie_header, COOKIE_NAME)?;
-    let username = verify_cookie(&config.secret, token, now_ms)?;
-    config.user(&username)?;
-    Some(Auth {
-        username,
-        issue_cookie: None,
-    })
+        .map(|(_, value)| value.as_str())
+    {
+        if let Some(token) = cookie_value(cookie_header, COOKIE_NAME) {
+            if let Some(username) = verify_cookie(&config.secret, token, now_ms) {
+                if config.user(&username).is_some() {
+                    return Ok(Auth {
+                        username,
+                        issue_cookie: None,
+                        via: "cookie",
+                    });
+                }
+            }
+        }
+    }
+
+    // Missing or invalid credentials are login attempts too, otherwise an
+    // unauthenticated flood would grow the audit log without ever being
+    // throttled.
+    login_attempt(&client, config, limiter, now_ms)?;
+    Err(AuthError::Unauthorized)
 }
 
 pub fn hash_command_password() -> String {
