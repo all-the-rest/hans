@@ -26,6 +26,9 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#16](https://github.com/all-the-rest/hans/issues/16) | Privatsphäre der User-Daten nachweisen | **implementiert**, `docs/privacy.md` + Negativtests |
 | [#17](https://github.com/all-the-rest/hans/issues/17) | Prompt-Injection-Simulation gegen Ausbruch/fremde Daten | **implementiert**, 2 Rust-Tests + 1 Playwright-Test |
 | [#18](https://github.com/all-the-rest/hans/issues/18) | Provider-Formate OpenAI/Anthropic/Jev | **implementiert**, 9 Protokoll-Tests + 3 Provider-Unit-Tests |
+| [#19](https://github.com/all-the-rest/hans/issues/19) | OpenCode-Toolparität | **implementiert**, 9 Parity-Tests in 2 Dateien; 10 Tool-Schemata, `plan` mit 4 |
+| [#20](https://github.com/all-the-rest/hans/issues/20) | Native interaktive Widgets im geteilten Rune-View | **implementiert**, `question` in Rune + TUI, 7/7 ui-blocks, 9/9 Rune, 19/19 TUI; TUI bleibt |
+| [#21](https://github.com/all-the-rest/hans/issues/21) | App-SDK-artige Widget-Engine (Milestone 1) | **implementiert**, sandboxed Applet-iframe + Bridge, 6/6 Playwright; Revisionen/Diffs offen |
 
 ## Umgesetzt in #2 — Agenten
 
@@ -35,6 +38,8 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
     `edit_file`, `list_files`, `code`).
   - `plan`: nur `read_file` und `list_files`; ein Modell, das trotzdem
     `write_file` aufruft, erhält ein Fehlerergebnis.
+  - Stand #19: 10 Schemata für `general`/`build` (zusätzlich `glob`, `grep`,
+    `rename_session`), 4 lesende Tools für `plan`.
 - `sessions.agent` (Default `general`) inklusive Migration bestehender
   v0.3.0-Datenbanken (`ALTER TABLE` nur, wenn die Spalte fehlt).
 - `GET /api/agents` liefert die Registry, `POST /api/sessions` akzeptiert
@@ -75,6 +80,32 @@ eingebettet):
   Sprung in die Kind-Session.
 - Live-Anzeige der `subagent`-SSE-Ereignisse (Start, Schritt, Tool, Ende) und
   Aktualisierung von Session-Liste und Subagenten-Leiste nach dem Lauf.
+
+## Umgesetzt in #19 — OpenCode-Toolparität
+
+| Tool | `general`/`build` | `plan` | Grenze |
+|---|---|---|---|
+| `shell(command, workdir?, timeout?)` | ja | nein | UID/Landlock, `timeout` ≤ `commandTimeoutMs`, geprüftes `workdir` |
+| `read_file`, `list_files` | ja | ja | Workspace, Ausgabe gekürzt |
+| `glob(pattern, path?, hidden?, limit?)` | ja | ja | `find`, 100/1000 Treffer |
+| `grep(pattern, path?, include?, literal?, caseSensitive?, limit?)` | ja | ja | `grep -r -I`, 100/1000 Treffer |
+| `write_file`, `edit_file(..., replaceAll?)`, `code` | ja | nein | 1 MiB/Datei, VM-Limits |
+| `rename_session(title)` | ja | nein | owner-scoped Store, Actor = authentifizierter User |
+| `task`, `ui` | ja (`task` mit Tiefe) | nein | bestehende Policy |
+
+`GET /api/sessions?search=&parentID=` filtert nur die eigenen Sessions,
+`POST /api/sessions/:id/interrupt` setzt nach Ownership-Prüfung dasselbe
+Cancel-Flag wie ein Disconnect; ein fremder Session-Header ist ein `404`.
+
+Bewusst ausgeschlossen: `webfetch`/`websearch`/`generate_image` (kein Netz und keine Bildgenerierung in der Sandbox), benutzerkonfigurierbare MCP-Server (MCP bleibt Admin-Vertrauensgrenze), Worktrees/`session.move` (UID-/Inode-Bindung an ein Verzeichnis), Browser-Namespace (keine Browser-Automatisierung im Server), Attachments/References (Nachrichten tragen nur Text und UI-Blöcke).
+
+Gezählt: 10 angebotene Schemata (plus bedingtes `task`), 10 Tools für
+`general` und `build`, 4 für `plan`, 9 neue Tests in den beiden Parity-Dateien
+und 119 bestandene Tests insgesamt (63 Unit-, 8 CLI-, 14 Feature-, 6
+HTTP-, 8 Isolations-, 2 Injection-, 9 Provider-, 9 Parity-Tests; 0 Fehler).
+Die Parity-Suite ist in zwei Dateien unter 400 Zeilen aufgeteilt: 5
+Tool-Tests in `tests/tools_parity.rs`, 4 API-/Policy-Tests in
+`tests/tools_parity_api.rs`.
 
 ## Verifikation (Kommandoausgaben)
 
@@ -272,17 +303,18 @@ Konfigurationsvalidierung verboten. Test: `cors_is_opt_in_and_exact`
 
 ## E2E und Ratchet (#13)
 
-- E2E (pnpm, `@playwright/test` 1.63, `fullyParallel`, benannter Lock): 5/5
+- E2E (pnpm, `@playwright/test` 1.63, `fullyParallel`, benannter Lock): 6/6
   grün gegen `hans serve` mit fake provider (Agenten, Subagenten, Chat,
   390px-Drawer, Injection); CI-Job `e2e` mit 2 Workern.
 - `ratchet check --no-ratchet`: 3/3 grün (`no-ignored-e2e-tests` 0 ≤ 0,
-  `source-file-max-lines` 1427 ≤ 1427, `unverified-commits` 0 ≤ 5). Regeln und
+  `source-file-max-lines` 1424 ≤ 1427, `unverified-commits` 0 ≤ 5). Regeln und
   offene Flächen: `docs/gates.md`.
 
 ## Typed UI Blocks in allen Clients (Folge von #10)
 
-Der Transkript-View ist jetzt strukturiert. `ui-blocks` definiert sechs
-Blockarten (`text`, `tool`, `subagent`, `progress`, `actions`, `applet`); der
+Der Transkript-View ist jetzt strukturiert. `ui-blocks` definiert sieben
+Blockarten (`text`, `tool`, `subagent`, `progress`, `actions`, `question`,
+`applet`); der
 Server leitet Blöcke aus Nachrichten/Tool-Calls ab (`Message.blocks`, kein neues
 DB-Feld) und das neue Tool `ui` speichert modell gelieferte Blöcke als
 `role: "ui"`-Nachricht und sendet ein SSE-`ui`-Event. Rune-Desktop/-Web rendern
@@ -341,10 +373,17 @@ wird bewusst nicht ausgeführt.
   (5 Injection-Fälle, 4 strukturierte Tool-Versuche) und 1 Browser-Test.
 - `#18`: OpenAI/Anthropic/Jev-Adapter, 9 Protokoll-Tests; siehe
   `docs/provider-formats.md`.
+- `#19`: `glob`, `grep`, `replaceAll`, `shell workdir/timeout`, Session-Rename
+  und owner-scoped Suche/Interrupt; Entscheidungen in `docs/architecture.md`.
+- `#20`: `question`-Block mit Single/Multi-Select, in Rune-View **und**
+  OpenTUI-TUI; die vorgeschlagene TUI-Abschaltung ist nicht freigegeben.
+- `#21`: Applet-iframe mit Sandbox/CSP und `postMessage`-Brücke;
+  `docs/apps.md` hält Rune/WebView-Gate und Revisionen (Meilenstein 2) offen.
 
 Die letzten Server-Gates (`cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` mit
-63 Unit-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-, 2 Injection- und
-9 Provider-Format-Tests, `git diff --check`, `ratchet check --no-ratchet`)
-sind grün; TUI `pnpm test` 17/17, Tunnel-Adapter 5/5, Desktop-Rune 8/8,
-wasm32-Check und Playwright-E2E 5/5 ebenfalls.
+63 Unit-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-, 2 Injection-,
+9 Provider-Format- und 9 Paritätstests (119 gesamt), `git diff --check`,
+`ratchet check --no-ratchet`) sind grün; TUI `pnpm test` 19/19,
+Tunnel-Adapter 5/5, Desktop-Rune 9/9, wasm32-Check und Playwright-E2E 6/6
+(inkl. Applet-Bridge mit echtem CSP-Header) ebenfalls.

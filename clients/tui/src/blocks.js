@@ -2,12 +2,12 @@
 //! `ui-blocks` Rust crate. Pure data, no OpenTUI and no terminal, so it can be
 //! tested with `node --test` on a headless host.
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const MAX_BLOCKS = 64;
 export const MAX_TEXT_LEN = 8000;
 export const MAX_OPTIONS = 8;
 
-const KIND = new Set(["text", "tool", "subagent", "progress", "actions", "applet"]);
+const KIND = new Set(["text", "tool", "subagent", "progress", "actions", "question", "applet"]);
 const STATUS = new Set(["pending", "running", "done", "error"]);
 const STYLE = new Set(["quiet", "primary", "danger"]);
 
@@ -109,6 +109,38 @@ export function parseBlock(raw) {
         if (option.url && !safeUrl(option.url)) throw new Error("action url must be http(s)");
       }
       return { kind: "actions", id: optionalString(raw.id), prompt: optionalString(raw.prompt), options };
+    }
+    case "question": {
+      const id = optionalString(raw.id);
+      const prompt = optionalString(raw.prompt);
+      if (!id || !prompt) throw new Error("question id and prompt are required");
+      const options = Array.isArray(raw.options) ? raw.options.map((option) => ({
+        id: optionalString(option?.id),
+        label: optionalString(option?.label),
+        ...(typeof option?.value === "string" && option.value ? { value: option.value } : {}),
+        ...(typeof option?.url === "string" ? { url: option.url } : {}),
+      })) : [];
+      if (!options.length || options.length > MAX_OPTIONS) throw new Error("bad question options");
+      const ids = new Set();
+      let answerable = false;
+      for (const option of options) {
+        if (!option.id || !option.label || ids.has(option.id)) throw new Error("bad question option id");
+        ids.add(option.id);
+        if (!option.value && !option.url) throw new Error("question needs value or url");
+        if (option.url && !safeUrl(option.url)) throw new Error("question url must be http(s)");
+        answerable ||= Boolean(option.value);
+      }
+      const allowFreeform = raw.allowFreeform === true;
+      if (!answerable && !allowFreeform) throw new Error("question needs value or allowFreeform");
+      return {
+        kind: "question",
+        id,
+        ...(typeof raw.header === "string" ? { header: raw.header } : {}),
+        prompt,
+        multiple: raw.multiple === true,
+        allowFreeform,
+        options,
+      };
     }
     case "applet": {
       const title = optionalString(raw.title);
@@ -310,6 +342,51 @@ export function actionTarget(block, option) {
   return null;
 }
 
+/** Toggle one value on a question card. Toggling is local state; the order here
+ * follows the user's presses, while `questionValues` restores option order. */
+export function toggleQuestionValue(current, value, multiple) {
+  const values = Array.isArray(current) ? [...current] : [];
+  if (!multiple) return [value];
+  const at = values.indexOf(value);
+  if (at >= 0) values.splice(at, 1);
+  else values.push(value);
+  return values;
+}
+
+/** The JS counterpart of `ui_blocks::question_answer`. Freeform replaces the
+ * selection for single-select and is appended once for multi-select. */
+export function questionValues(block, selectedValues, freeform) {
+  if (block?.kind !== "question") throw new Error("not a question block");
+  const selected = Array.isArray(selectedValues) ? selectedValues : [];
+  for (const value of selected) {
+    if (!block.options.some((option) => option.value === value)) {
+      throw new Error(`unknown question value: ${value}`);
+    }
+  }
+  const text = typeof freeform === "string" ? freeform.trim() : "";
+  if (text && !block.allowFreeform) throw new Error("question does not allow freeform");
+  let values = [];
+  for (const option of block.options) {
+    if (option.value && selected.includes(option.value) && !values.includes(option.value)) {
+      values.push(option.value);
+    }
+  }
+  if (text) {
+    if (block.multiple) {
+      if (!values.includes(text)) values.push(text);
+    } else {
+      values = [text];
+    }
+  }
+  if (!block.multiple && values.length !== 1) throw new Error("single-select needs exactly one value");
+  return values;
+}
+
+/** The answer is an ordinary user message; the server keeps no widget state. */
+export function questionMessage(id, values) {
+  return `question:${id} → ${JSON.stringify(values || [])}`;
+}
+
 /** Decide which native widget each block becomes. Pure so it can be tested
  * without a TTY; `tui.js` only turns this plan into renderables. */
 export function planTranscript(blocks) {
@@ -352,6 +429,17 @@ export function planTranscript(blocks) {
         };
       case "actions":
         return { key, source: block, widget: "actions", prompt: block.prompt, options: block.options };
+      case "question":
+        return {
+          key,
+          source: block,
+          widget: "question",
+          header: block.header || "",
+          prompt: block.prompt,
+          multiple: block.multiple,
+          allowFreeform: block.allowFreeform,
+          options: block.options,
+        };
       case "applet":
         return {
           key,
@@ -381,6 +469,7 @@ export function describeBlock(block) {
     case "subagent": return `↳ ${block.agent} ${block.status}`;
     case "progress": return `${block.label || "Progress"} ${block.current}/${block.total}`;
     case "actions": return `${block.prompt} (${block.options.length} choices)`;
+    case "question": return `${block.prompt} (${block.multiple ? "multi" : "single"}: ${block.options.length})`;
     case "applet": return `▣ ${block.title}`;
     default: return "";
   }

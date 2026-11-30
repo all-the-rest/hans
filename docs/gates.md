@@ -62,4 +62,7 @@ Offen bleibt nur der Smoke auf echten Geräten (#15).
 | Mobile/iOS/Android-Release und App-Store-Signierung | Rune-Web-Basis und 390px-Test vorhanden, Store-Builds nicht Teil dieses Laufs | #15 | Hans Maintainers |
 | Privacy-Audit-Abschluss | `docs/privacy.md` mit Test→Eigenschaft-Tabelle und Prompt-Injection-Negativtests umgesetzt; Live-Smokes mit echten Credentials offen | #16 | Hans Maintainers |
 | Prompt-Injection-Simulation | Fake-Modell darf nicht ausbrechen; Katalog `tests/fixtures/injections.json` offen für neue Fälle | #17 | Hans Maintainers |
-| Provider-Formate OpenAI/Anthropic/Jev | Neue Protokolle brauchen eigene Request/Response-Tests und Review | #18 | Hans Maintainers |
+| Provider-Formate OpenAI/Anthropic/Jev | 9 Protokoll-Tests grün; Doku `docs/provider-formats.md` | #18 | Hans Maintainers |
+| OpenCode-Toolparität | `glob`/`grep`/`replaceAll`/`workdir`/`timeout`/Rename umgesetzt; Netz/Bild/Worktree/Browser bewusst ausgeschlossen | #19 | Hans Maintainers |
+| Native `question`-Widgets | Rune + TUI, 7 Block-Kinds paritätisch; TUI-Retirement nicht freigegeben | #20 | Hans Maintainers |
+| App-Widgets Meilenstein 2 | Revisionierbare Dokumente und Diff-Ansicht; iframe-Basis und Bridge grün | #21 | Hans Maintainers |

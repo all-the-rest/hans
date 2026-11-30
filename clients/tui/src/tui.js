@@ -16,7 +16,15 @@ import {
   createCliRenderer,
 } from "@opentui/core";
 import { HansClient, describeEvent, resolveConfig, sessionLabel, sessionRows, statusText } from "./api.js";
-import { actionTarget, applyEvent, blocksFromMessages, planTranscript } from "./blocks.js";
+import {
+  actionTarget,
+  applyEvent,
+  blocksFromMessages,
+  planTranscript,
+  questionMessage,
+  questionValues,
+  toggleQuestionValue,
+} from "./blocks.js";
 
 const COLORS = {
   bg: "#0d1117",
@@ -30,6 +38,15 @@ const COLORS = {
   error: "#ff9d97",
   note: "#d2a8ff",
 };
+
+/** A rejected answer must stay visible. A 409 means a turn was still running;
+ * never swallow it in a widget callback. */
+export function sendErrorMessage(error) {
+  const message = error?.message || String(error);
+  return error?.status === 409
+    ? `answer rejected (409, turn still running): ${message}`
+    : `error: ${message}`;
+}
 
 export async function run({ baseUrl, user, password, fetchImpl } = {}) {
   const client = new HansClient({ baseUrl, user, password, fetchImpl });
@@ -45,6 +62,9 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     messages: [],
     blocks: [],
     actionWidgets: [],
+    /** Local question answers, keyed by the stable `Block::key()` form. */
+    questionSelection: new Map(),
+    questionInputs: new Map(),
     busy: false,
     status: "",
   };
@@ -236,6 +256,25 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     }
   };
 
+  const submitQuestion = (item) => {
+    const freeform = state.questionInputs.get(item.key) || "";
+    let values;
+    try {
+      values = questionValues(
+        item.source,
+        state.questionSelection.get(item.key) || [],
+        freeform,
+      );
+    } catch (error) {
+      setStatus(`cannot answer: ${error.message}`);
+      return;
+    }
+    // The answer uses the same message path as actions; a 409 from a running
+    // turn is handled (and displayed) in sendValue.
+    sendValue(questionMessage(item.source.id, values), { question: true })
+      .catch((error) => setStatus(sendErrorMessage(error)));
+  };
+
   const addCard = (item) => {
     const tone = item.tone === "error" ? COLORS.error
       : item.tone === "done" ? COLORS.note
@@ -354,6 +393,151 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
           }
           blockLayer.add(card);
           blockWidgets.push(card);
+        } else if (item.widget === "question") {
+          const card = new BoxRenderable(renderer, {
+            id: item.key,
+            width: "100%",
+            flexDirection: "column",
+            border: true,
+            borderColor: COLORS.accent,
+            backgroundColor: COLORS.panel,
+            padding: 1,
+          });
+          if (item.header) {
+            card.add(new TextRenderable(renderer, {
+              id: `${item.key}-header`,
+              content: item.header,
+              fg: COLORS.muted,
+              width: "100%",
+            }));
+          }
+          card.add(new TextRenderable(renderer, {
+            id: `${item.key}-prompt`,
+            content: item.prompt,
+            fg: COLORS.text,
+            width: "100%",
+          }));
+          for (const option of item.options) {
+            if (option.url) {
+              const link = new BoxRenderable(renderer, {
+                id: `${item.key}-${option.id}`,
+                height: 1,
+                focusable: true,
+                focusedBorderColor: COLORS.accent,
+                border: true,
+                borderColor: COLORS.line,
+                backgroundColor: COLORS.panel,
+              });
+              link.add(new TextRenderable(renderer, {
+                id: `${item.key}-${option.id}-label`,
+                content: ` ↗ ${option.label} `,
+                fg: COLORS.accent,
+              }));
+              const openLink = () => {
+                renderer.copyToClipboardOSC52(option.url);
+                setStatus(`link copied: ${option.url}`);
+              };
+              link.onKeyDown = (key) => {
+                if (key.name === "return" || key.name === "linefeed") {
+                  openLink();
+                  return true;
+                }
+                return false;
+              };
+              link.onMouseUp = openLink;
+              card.add(link);
+              state.actionWidgets.push(link);
+              continue;
+            }
+            if (!option.value) continue;
+            const choice = new BoxRenderable(renderer, {
+              id: `${item.key}-${option.id}`,
+              height: 1,
+              focusable: true,
+              focusedBorderColor: COLORS.accent,
+              border: true,
+              borderColor: COLORS.accent,
+              backgroundColor: COLORS.panel,
+            });
+            const label = new TextRenderable(renderer, {
+              id: `${item.key}-${option.id}-label`,
+              content: "",
+              fg: COLORS.accent,
+            });
+            const paint = () => {
+              const on = (state.questionSelection.get(item.key) || []).includes(option.value);
+              label.content = item.multiple
+                ? ` ${on ? "[x]" : "[ ]"} ${option.label} `
+                : ` ${on ? "(•)" : "( )"} ${option.label} `;
+            };
+            paint();
+            choice.add(label);
+            const toggle = () => {
+              state.questionSelection.set(
+                item.key,
+                toggleQuestionValue(state.questionSelection.get(item.key) || [], option.value, item.multiple),
+              );
+              paint();
+            };
+            choice.onKeyDown = (key) => {
+              if (key.name === "return" || key.name === "linefeed" || key.name === "space") {
+                toggle();
+                return true;
+              }
+              return false;
+            };
+            choice.onMouseUp = toggle;
+            card.add(choice);
+            state.actionWidgets.push(choice);
+          }
+          if (item.allowFreeform) {
+            const field = new InputRenderable(renderer, {
+              id: `${item.key}-freeform`,
+              height: 1,
+              flexGrow: 1,
+              backgroundColor: COLORS.panel,
+              textColor: COLORS.text,
+              placeholder: "Free-form answer…",
+              placeholderColor: COLORS.muted,
+              cursorColor: COLORS.accent,
+            });
+            field.value = state.questionInputs.get(item.key) || "";
+            field.on(InputRenderableEvents.CHANGE, () => {
+              state.questionInputs.set(item.key, field.value);
+            });
+            field.on(InputRenderableEvents.ENTER, () => {
+              state.questionInputs.set(item.key, field.value);
+              submitQuestion(item);
+            });
+            card.add(field);
+            state.actionWidgets.push(field);
+          }
+          const send = new BoxRenderable(renderer, {
+            id: `${item.key}-send`,
+            height: 1,
+            focusable: true,
+            focusedBorderColor: COLORS.accent,
+            border: true,
+            borderColor: COLORS.accent,
+            backgroundColor: COLORS.panel,
+          });
+          send.add(new TextRenderable(renderer, {
+            id: `${item.key}-send-label`,
+            content: " Send answer ",
+            fg: COLORS.accent,
+          }));
+          send.onKeyDown = (key) => {
+            if (key.name === "return" || key.name === "linefeed") {
+              submitQuestion(item);
+              return true;
+            }
+            return false;
+          };
+          send.onMouseUp = () => submitQuestion(item);
+          card.add(send);
+          state.actionWidgets.push(send);
+          blockLayer.add(card);
+          blockWidgets.push(card);
         } else {
           addCard(item);
         }
@@ -368,8 +552,12 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     renderTranscript();
   };
 
-  async function sendValue(text) {
-    if (state.busy || !text) return;
+  async function sendValue(text, { question = false } = {}) {
+    if (!text) return;
+    const wasBusy = state.busy;
+    // A normal click during a running turn is a no-op, but a question answer
+    // must reach the server so its 409 is visible to the user.
+    if (wasBusy && !question) return;
     if (!state.session) await newSession();
     state.busy = true;
     append({ kind: "user", text });
@@ -387,10 +575,11 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
       await openSession(state.session.id);
       setStatus("");
     } catch (error) {
-      append({ kind: "error", text: `error: ${error.message}` });
-      setStatus("");
+      const message = sendErrorMessage(error);
+      append({ kind: "error", text: message });
+      setStatus(message);
     } finally {
-      state.busy = false;
+      state.busy = wasBusy;
       renderHeader();
       input.focus();
     }
@@ -435,6 +624,8 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     state.session = session;
     state.messages = [];
     state.blocks = blocksFromMessages(session.messages || []);
+    state.questionSelection.clear();
+    state.questionInputs.clear();
     const children = await client.children(id);
     for (const child of children) {
       state.blocks.push({

@@ -25,6 +25,7 @@ Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 17 | Update-Kanal | **GitHub-Release-Feed + SHA-256 + optionale Ed25519-Signatur**, atomarer Binary-Tausch. | Updates zeigen ausschließlich auf Hans-Releases; Signatur ist ohne CI-Secret optional. |
 | 18 | Ressourcenlimits | **Optionale cgroup-v2-Limits pro Sandbox-UID**, sonst RLIMITs. | Kein Zwang zu delegierten cgroups; fehlende Delegation schlägt fehl, statt Limits vorzutäuschen. |
 | 19 | Workspace-Bindung | **Username → UID + Workspace-Inode**, Rebind nur explizit. | Ein DB-Restore oder Benutzername-Reuse kann keine fremden Dateien übernehmen. |
+| 25 | OpenCode-Parität (#19) | **Gleiche Tool-Namen und Argumente, gleiche Sandbox- und Ownership-Grenze.** | 10 Schemata, `plan` mit 4 lesenden Tools; keine Netz-, Browser- oder benutzerkonfigurierbaren MCP-Flächen. |
 
 ## Begründungen
 
@@ -119,6 +120,12 @@ Ein MCP-Server ist kein Benutzercode, sondern ein vom Betreiber installierter He
 ### 24. Warum die TUI-Tasten direkt und nicht über `@opentui/keymap` laufen
 
 Die OpenTUI-Taste-Leiste (`ctrl+n`, `ctrl+a`, `ctrl+r`, `tab`) ist fest und kurz; vier Handler in `src/tui.js` sind nachvollziehbarer als eine zusätzliche Routing-Schicht mit eigener State-Machine. `@opentui/keymap` wird erst sinnvoll, wenn der Client viele kontextabhängige Bindungen oder Command-Paletten bekommt. Die Version ist mit dem veröffentlichten `@opentui/core` (0.9.10) gepinnt; `anomalyco/opentui` auf `main` ist der Referenz-Pfad, aber keine Release-Abhängigkeit.
+
+### 25. OpenCode-Toolparität ohne neue Angriffsfläche
+
+Issue #19 verlangt dieselben Werkzeugnamen und Argumente wie OpenCode, aber nicht dessen Rechte. `glob` und `grep` laufen als `find`/`grep -r -I` im selben UID-/Landlock-Prozess wie `shell`; `..`, absolute Pfade und Symlinks nach draußen werden vor dem Kommando abgewiesen, Muster werden einfach quotet und Treffer sowie Ausgaben sind hart begrenzt. `edit_file` erhält `replaceAll` nur mit einer Obergrenze von 1 MiB, `shell` erhält `workdir`/`timeout` nur als geprüfte Pfad- bzw. Zahlenargumente. `rename_session` geht durch die bestehende owner-scoped Store-Methode mit dem authentifizierten Benutzer als Actor; Suche und Interrupt filtern vor jeder DB- bzw. Cancel-Operation auf denselben Benutzer. `plan` behält genau 4 lesende Tools — ein halluzinierter Schreib-, Rename- oder Shell-Call wird in der Agent-Schleife abgewiesen, nicht nur im angebotenen Schema. Die MCP-Vertrauensgrenze aus Entscheidung 23 bleibt unberührt.
+
+Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nicht, weil die Sandbox weder Netzwerk noch Bildgenerierung erreicht. Benutzerkonfigurierbare MCP-Server bleiben ausgeschlossen; MCP bleibt eine Admin-Entscheidung außerhalb der per-User-Sandbox. Worktrees und `session.move` bleiben ausgeschlossen, weil die Workspace-Bindung an UID und Inode eine Session an genau ein Verzeichnis koppelt. Ein Browser-Namespace bleibt ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Attachments und References bleiben ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 
 ## Verworfene Alternativen
 

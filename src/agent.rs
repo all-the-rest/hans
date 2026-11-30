@@ -110,6 +110,9 @@ pub struct Agent {
     provider: Arc<dyn Provider>,
     config: AgentConfig,
     locks: Mutex<HashMap<String, u64>>,
+    /// Cancellation flags of running turns, keyed by session id so the HTTP
+    /// layer can interrupt only a session its authenticated user owns.
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     next_token: AtomicU64,
     limits: LimitsConfig,
     limiter: Arc<RateLimiter>,
@@ -132,6 +135,7 @@ impl Agent {
             provider,
             config,
             locks: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
             limits,
             limiter,
@@ -162,6 +166,50 @@ impl Agent {
         if locks.get(session_id) == Some(&token) {
             locks.remove(session_id);
         }
+    }
+
+    /// Register the cancellation flag used by a running turn. The HTTP layer
+    /// calls this before streaming; a client disconnect sets the same flag.
+    pub fn begin_turn(&self, session_id: &str) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), cancel.clone());
+        cancel
+    }
+
+    /// Register an already-created flag (e.g. a parent turn's flag) for a
+    /// child session so `interrupt(child_id)` reaches in-process subagents.
+    pub fn register_turn(&self, session_id: &str, cancel: &Arc<AtomicBool>) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), cancel.clone());
+    }
+
+    pub fn end_turn(&self, session_id: &str, cancel: &Arc<AtomicBool>) {
+        let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if cancels
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+        {
+            cancels.remove(session_id);
+        }
+    }
+
+    /// Stop a running turn through the same flag the disconnect watcher uses.
+    /// Ownership is checked by the caller before this is reached.
+    pub fn interrupt(&self, session_id: &str) -> bool {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|cancel| {
+                cancel.store(true, Ordering::Relaxed);
+                true
+            })
+            .unwrap_or(false)
     }
 
     pub fn run(
@@ -381,6 +429,29 @@ impl Agent {
                             Err(error) => Err(error),
                         }
                     }
+                } else if call.name == "rename_session" {
+                    // Session metadata is outside the sandbox, but the store
+                    // method is owner-scoped and the allowlist still applies.
+                    if !spec.tools.contains(&"rename_session") {
+                        Err(format!(
+                            "tool '{}' is not available to the {} agent",
+                            call.name, spec.id
+                        ))
+                    } else {
+                        let title = call
+                            .arguments
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if title.is_empty() {
+                            Err("title must not be empty".to_string())
+                        } else {
+                            self.store
+                                .rename_session(&session.id, username, title)
+                                .map(|_| format!("Session renamed to \"{title}\"."))
+                        }
+                    }
                 } else if call.name.starts_with(crate::mcp::PREFIX) {
                     // MCP tools are admin-configured helpers outside the sandbox.
                     // The manager enforces the per-agent server allowlist.
@@ -541,7 +612,11 @@ impl Agent {
             })),
             _ => true,
         };
+        // The child runs inside the parent's turn but stays interruptible on
+        // its own session id from a second connected client.
+        self.register_turn(&child.id, cancel);
         let result = self.run_unlocked(&child, username, prompt, &mut forward, cancel, depth + 1);
+        self.end_turn(&child.id, cancel);
         self.release(&child.id, lock);
 
         match result {

@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Applet frames may only come from https. Model text is data, never code. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src https:; object-src 'none'; base-uri 'none'; form-action 'self'">
 <title>Hans</title>
 <style>
   :root {
@@ -132,6 +134,16 @@
   .empty h2 { color: var(--text); font-size: 22px; margin: 0 0 8px; }
   .empty .hints { display: grid; gap: 7px; margin-top: 18px; text-align: left; font-size: 13px; }
   .empty code { background: var(--panel-2); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; color: var(--text); }
+  /* Applet card: opaque-origin frame plus a visible fallback, never wider
+     than the transcript (390px drawers included). */
+  .app-card { min-width: 0; max-width: 100%; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+  .app-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+  .app-head b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; }
+  .app-card iframe { display: block; width: 100%; max-width: 100%; min-width: 0; border: 0; background: #fff; }
+  .app-fallback, .app-status { padding: 9px 12px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .app-fallback code { color: var(--text); }
+  .app-status { border-top: 1px solid var(--line); color: #ff9d97; }
+  .app-status:empty { display: none; }
   form#composer { display: flex; gap: 10px; align-items: flex-end; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
     flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
@@ -202,7 +214,7 @@
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {}, agents: [], subagents: [], subagentStatus: {} };
+  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {} };
   var $ = function (id) { return document.getElementById(id); };
   var messagesEl = $("messages");
   var inputEl = $("input");
@@ -234,6 +246,10 @@
     if (cls) node.className = cls;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  function plainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
   }
 
   function api(path, options) {
@@ -318,6 +334,123 @@
     if (!ok) entry.details.open = true;
     scrollDown();
   }
+
+  function appStatus(card, text) {
+    var node = card && card.querySelector(".app-status");
+    if (node) node.textContent = text || "";
+  }
+
+  function showAppFallback(card, url, reason) {
+    var fallback = card.querySelector(".app-fallback");
+    if (!fallback) {
+      fallback = el("div", "app-fallback");
+      card.appendChild(fallback);
+    }
+    fallback.textContent = "";
+    fallback.appendChild(el("span", "", reason ? reason + " — URL: " : "URL: "));
+    fallback.appendChild(el("code", "", url));
+    var frame = card.querySelector("iframe");
+    if (frame) {
+      frame.remove();
+      if (state.apps[card.dataset.appId]) state.apps[card.dataset.appId].frame = null;
+    }
+  }
+
+  function addAppCard(block) {
+    var id = typeof block.id === "string" && block.id ? block.id : "app-" + Object.keys(state.apps).length;
+    if (state.apps[id]) return;
+    var raw = typeof block.src === "string" ? block.src : "";
+    var title = typeof block.title === "string" && block.title ? block.title : "App";
+    var url = null;
+    try { url = new URL(raw, location.href); } catch (e) {}
+    var card = el("div", "app-card");
+    card.dataset.appId = id;
+    var head = el("div", "app-head");
+    head.appendChild(el("b", "", title));
+    head.appendChild(el("span", "", "sandbox"));
+    card.appendChild(head);
+    var entry = { id: id, card: card, frame: null };
+    state.apps[id] = entry;
+    wrapEl().appendChild(card);
+    scrollDown();
+    if (!url || url.protocol !== "https:") {
+      showAppFallback(card, raw, "only https URLs can be embedded");
+      return;
+    }
+    var frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("allow", "clipboard-write; fullscreen; autoplay");
+    frame.title = title;
+    frame.src = url.href;
+    var height = Number(block.height);
+    frame.style.height = (height >= 120 && height <= 640 ? Math.round(height) : 320) + "px";
+    var loaded = false;
+    frame.addEventListener("load", function () { loaded = true; });
+    frame.addEventListener("error", function () { showAppFallback(card, url.href, "app failed to load"); });
+    setTimeout(function () {
+      if (!loaded && card.isConnected) showAppFallback(card, url.href, "app did not load");
+    }, 10000);
+    card.appendChild(frame);
+    card.appendChild(el("div", "app-status"));
+    entry.frame = frame;
+  }
+
+  function appForSource(source) {
+    var ids = Object.keys(state.apps);
+    for (var i = 0; i < ids.length; i += 1) {
+      var entry = state.apps[ids[i]];
+      if (entry.frame && entry.frame.contentWindow === source) return entry;
+    }
+    return null;
+  }
+
+  function postAppMessage(content, entry) {
+    if (!state.session) {
+      showError(new Error("No session is open — retry after a session is loaded"));
+      return;
+    }
+    var sessionID = state.session.id;
+    addMessage("user", content);
+    fetch("/api/sessions/" + encodeURIComponent(sessionID) + "/messages", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: content })
+    }).then(function (response) {
+      if (response.status === 409) {
+        throw new Error("HTTP 409 — the run is still active; retry after it completes");
+      }
+      if (!response.ok) {
+        return response.text().then(function (body) {
+          var message = "HTTP " + response.status;
+          try { message = JSON.parse(body).message || message; } catch (e) {}
+          throw new Error(message);
+        });
+      }
+      return consumeEvents(response.body);
+    }).catch(function (error) {
+      var text = error && error.message ? error.message : String(error);
+      appStatus(entry && entry.card, text);
+      showError(error);
+    });
+  }
+
+  // Only an opaque-origin app frame may send the exact allowlisted shape.
+  // Everything else (model text, other tabs, the host page itself) is ignored.
+  window.addEventListener("message", function (event) {
+    if (event.origin !== "null") return;
+    var data = event.data;
+    if (!plainObject(data)) return;
+    if (Object.keys(data).sort().join("|") !== "action|appId|hansApp|payload") return;
+    if (data.hansApp !== 1 || data.action !== "message" || typeof data.appId !== "string") return;
+    if (!plainObject(data.payload) || Object.keys(data.payload).join("|") !== "content") return;
+    var content = data.payload.content;
+    if (typeof content !== "string" || !content || content.length > 4000) return;
+    var entry = appForSource(event.source);
+    if (!entry || entry.id !== data.appId) return;
+    postAppMessage(content, entry);
+  });
 
   function renderSessions() {
     var list = $("sessions");
@@ -500,8 +633,21 @@
     }).catch(showError);
   }
 
+  function handleUiEvent(event) {
+    if (!event || typeof event !== "object" || event.type !== "ui") return;
+    var message = event.message;
+    if (!plainObject(message) || !Array.isArray(message.blocks)) return;
+    message.blocks.forEach(function (block) {
+      if (plainObject(block) && block.kind === "applet") addAppCard(block);
+    });
+  }
+
+  // E2E hook: feed an SSE-shaped `ui` event without running a provider.
+  window.hansAppEvent = handleUiEvent;
+
   function handleEvent(event) {
     if (!event || typeof event !== "object") return;
+    if (event.type === "ui") { handleUiEvent(event); return; }
     if (event.type === "assistant" && event.message && event.message.content) {
       addMessage("assistant", event.message.content);
     } else if (event.type === "tool_call") {
@@ -559,6 +705,28 @@
     submitText(text);
   }
 
+  function consumeEvents(body) {
+    var reader = body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = "";
+    function pump() {
+      return reader.read().then(function (result) {
+        if (result.done) return;
+        buffer += decoder.decode(result.value, { stream: true });
+        var blocks = buffer.split("\n\n");
+        buffer = blocks.pop();
+        blocks.forEach(function (block) {
+          block.split("\n").forEach(function (line) {
+            if (line.indexOf("data:") !== 0) return;
+            try { handleEvent(JSON.parse(line.slice(5).trim())); } catch (e) {}
+          });
+        });
+        return pump();
+      });
+    }
+    return pump();
+  }
+
   function submitText(text) {
     var sessionID = state.session.id;
     inputEl.value = "";
@@ -581,25 +749,7 @@
           throw new Error(message);
         });
       }
-      var reader = response.body.getReader();
-      var decoder = new TextDecoder();
-      var buffer = "";
-      function pump() {
-        return reader.read().then(function (result) {
-          if (result.done) return;
-          buffer += decoder.decode(result.value, { stream: true });
-          var blocks = buffer.split("\n\n");
-          buffer = blocks.pop();
-          blocks.forEach(function (block) {
-            block.split("\n").forEach(function (line) {
-              if (line.indexOf("data:") !== 0) return;
-              try { handleEvent(JSON.parse(line.slice(5).trim())); } catch (e) {}
-            });
-          });
-          return pump();
-        });
-      }
-      return pump();
+      return consumeEvents(response.body);
     }).catch(function (error) {
       showError(error);
       state.busy = false;

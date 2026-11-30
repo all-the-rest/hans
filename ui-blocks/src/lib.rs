@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bump when the wire format changes in a way renderers must know about.
-pub const SCHEMA_VERSION: u32 = 1;
+/// 2 adds the `question` block (single/multi-select and optional freeform).
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Guardrails for model-supplied `ui` messages. Renderers must stay responsive
 /// even when a model asks for too much.
@@ -67,6 +68,18 @@ pub struct Action {
     pub value: String,
     #[serde(default)]
     pub style: ActionStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// One choice of a `question` block. As with actions, an option carries either
+/// a `value` (sent as the answer) or an `url` (a link, not an answer value).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -133,6 +146,23 @@ pub enum Block {
         #[serde(default)]
         options: Vec<Action>,
     },
+    /// A structured answer: radio buttons when `multiple` is false, checkboxes
+    /// when it is true. `allowFreeform` adds a text field. The answer is sent as
+    /// an ordinary user message; there is no server-side widget state.
+    Question {
+        #[serde(default)]
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<String>,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default, rename = "allowFreeform")]
+        allow_freeform: bool,
+        #[serde(default)]
+        options: Vec<QuestionOption>,
+    },
     /// An interactive little program. Rune and TUI render an activation card
     /// that opens `src`; a DOM host may embed it later. No JS is evaluated by
     /// the server, the terminal or the canvas renderer.
@@ -157,6 +187,7 @@ impl Block {
             Block::Subagent { session_id, .. } => session_id,
             Block::Progress { id, .. } => id,
             Block::Actions { id, .. } => id,
+            Block::Question { id, .. } => id,
             Block::Applet { id, .. } => id,
         }
     }
@@ -176,6 +207,7 @@ impl Block {
             }
             Block::Progress { label, .. } => label.clone(),
             Block::Actions { prompt, .. } => prompt.clone(),
+            Block::Question { prompt, .. } => prompt.clone(),
             Block::Applet { title, .. } => title.clone(),
         }
     }
@@ -264,6 +296,46 @@ pub fn validate_blocks(blocks: &[Block]) -> Result<(), String> {
                     }
                 }
             }
+            Block::Question {
+                id,
+                prompt,
+                options,
+                allow_freeform,
+                ..
+            } => {
+                if id.is_empty() || prompt.is_empty() {
+                    return Err("question id and prompt are required".into());
+                }
+                if options.is_empty() || options.len() > MAX_OPTIONS {
+                    return Err(format!("question needs 1..={MAX_OPTIONS} options"));
+                }
+                let mut ids = std::collections::HashSet::new();
+                let mut answerable = false;
+                for option in options {
+                    if option.id.is_empty() || option.label.is_empty() {
+                        return Err("question option id and label are required".into());
+                    }
+                    if !ids.insert(&option.id) {
+                        return Err(format!("duplicate question option id: {}", option.id));
+                    }
+                    let has_value = option
+                        .value
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty());
+                    if !has_value && option.url.is_none() {
+                        return Err("question option needs a value or a url".into());
+                    }
+                    if let Some(url) = &option.url {
+                        if !safe_url(url) {
+                            return Err("question url must be http(s)".into());
+                        }
+                    }
+                    answerable |= has_value;
+                }
+                if !answerable && !allow_freeform {
+                    return Err("question needs a value option or allowFreeform".into());
+                }
+            }
             Block::Applet { title, src, .. } => {
                 if title.is_empty() || !safe_url(src) {
                     return Err("applet needs a title and an http(s) src".into());
@@ -280,6 +352,68 @@ pub fn parse_blocks(value: &Value) -> Result<Vec<Block>, String> {
         .map_err(|error| format!("invalid blocks: {error}"))?;
     validate_blocks(&blocks)?;
     Ok(blocks)
+}
+
+/// Turn a question's local selection into answer values. The input is the set
+/// of values toggled by the renderer; values come back in *option* order and
+/// never repeat. A url-only option is a link, not an answer. For a
+/// single-select, non-empty freeform text is the whole answer; for a
+/// multi-select it is appended once to the selected values.
+pub fn question_answer(
+    block: &Block,
+    selected_values: &[String],
+    freeform: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let Block::Question {
+        multiple,
+        allow_freeform,
+        options,
+        ..
+    } = block
+    else {
+        return Err("not a question block".into());
+    };
+    for selected in selected_values {
+        if !options
+            .iter()
+            .any(|option| option.value.as_deref() == Some(selected.as_str()))
+        {
+            return Err(format!("unknown question value: {selected}"));
+        }
+    }
+    let freeform = freeform.map(str::trim).filter(|text| !text.is_empty());
+    if freeform.is_some() && !allow_freeform {
+        return Err("question does not allow freeform".into());
+    }
+    let mut values = Vec::new();
+    for option in options {
+        let Some(value) = option.value.as_deref().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if selected_values.iter().any(|v| v == value) && !values.iter().any(|v| v == value) {
+            values.push(value.to_string());
+        }
+    }
+    if let Some(text) = freeform {
+        if *multiple {
+            if !values.iter().any(|value| value == text) {
+                values.push(text.to_string());
+            }
+        } else {
+            values = vec![text.to_string()];
+        }
+    }
+    if !multiple && values.len() != 1 {
+        return Err("single-select needs exactly one value".into());
+    }
+    Ok(values)
+}
+
+/// The message a question answer sends through the normal user-message path.
+/// Values are JSON-encoded so quotes and non-ASCII text survive the round trip.
+pub fn question_message(id: &str, values: &[String]) -> String {
+    let json = serde_json::to_string(values).unwrap_or_else(|_| "[]".to_string());
+    format!("question:{id} → {json}")
 }
 
 /// A read-only view of one tool call, so this crate never needs to know the
@@ -501,6 +635,19 @@ mod tests {
                     url: None,
                 }],
             },
+            Block::Question {
+                id: "q1".into(),
+                header: Some("Vorgehen".into()),
+                prompt: "Welche Schritte?".into(),
+                multiple: true,
+                allow_freeform: false,
+                options: vec![QuestionOption {
+                    id: "t".into(),
+                    label: "Tests".into(),
+                    value: Some("tests".into()),
+                    url: None,
+                }],
+            },
             Block::Applet {
                 id: "app1".into(),
                 title: "Explorer".into(),
@@ -512,7 +659,9 @@ mod tests {
         let value = serde_json::to_value(&blocks).unwrap();
         assert_eq!(value[0]["kind"], "text");
         assert_eq!(value[1]["kind"], "tool");
-        assert_eq!(value[5]["kind"], "applet");
+        assert_eq!(value[5]["kind"], "question");
+        assert_eq!(value[5]["allowFreeform"], false);
+        assert_eq!(value[6]["kind"], "applet");
         assert_eq!(parse_blocks(&value).unwrap(), blocks);
     }
 
@@ -594,5 +743,139 @@ mod tests {
         assert!(parse_blocks(&bad).is_err());
         let bad = json!([{"kind":"actions","prompt":"?","options":[{"id":"x","label":"X"}]}]);
         assert!(parse_blocks(&bad).is_err());
+    }
+
+    fn question_json() -> serde_json::Value {
+        json!([{
+            "kind": "question",
+            "id": "next",
+            "header": "Vorgehen",
+            "prompt": "Welche Schritte?",
+            "multiple": true,
+            "allowFreeform": true,
+            "options": [
+                { "id": "t", "label": "Tests", "value": "tests" },
+                { "id": "d", "label": "Doku", "value": "docs" },
+                { "id": "web", "label": "Web", "url": "https://example.test" }
+            ]
+        }])
+    }
+
+    #[test]
+    fn question_blocks_validate_and_keep_their_wire_fields() {
+        let blocks = parse_blocks(&question_json()).unwrap();
+        assert_eq!(blocks[0].key(), "next");
+        assert_eq!(blocks[0].title(), "Welche Schritte?");
+        let Block::Question {
+            header,
+            multiple,
+            allow_freeform,
+            options,
+            ..
+        } = &blocks[0]
+        else {
+            panic!("expected question");
+        };
+        assert_eq!(header.as_deref(), Some("Vorgehen"));
+        assert!(*multiple && *allow_freeform);
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[0].value.as_deref(), Some("tests"));
+        assert_eq!(options[2].url.as_deref(), Some("https://example.test"));
+        assert_eq!(
+            parse_blocks(&serde_json::to_value(&blocks).unwrap()).unwrap(),
+            blocks
+        );
+    }
+
+    #[test]
+    fn question_validation_rejects_bad_blocks() {
+        let mut bad = question_json();
+        bad[0]["options"] = json!([]);
+        assert!(parse_blocks(&bad).is_err());
+
+        let mut bad = question_json();
+        bad[0]["options"] = json!((0..9)
+            .map(|i| json!({"id": format!("o{i}"), "label": "x", "value": "v"}))
+            .collect::<Vec<_>>());
+        assert!(parse_blocks(&bad).is_err());
+
+        let mut bad = question_json();
+        bad[0]["options"][1]["id"] = "t".into();
+        assert!(parse_blocks(&bad).is_err());
+
+        let mut bad = question_json();
+        bad[0]["options"][1]["value"] = serde_json::Value::Null;
+        assert!(parse_blocks(&bad).is_err());
+
+        let mut bad = question_json();
+        bad[0]["options"][2]["url"] = "javascript:alert(1)".into();
+        assert!(parse_blocks(&bad).is_err());
+
+        let mut bad = question_json();
+        bad[0]["id"] = "".into();
+        assert!(parse_blocks(&bad).is_err());
+
+        let mut bad = question_json();
+        bad[0]["prompt"] = "".into();
+        assert!(parse_blocks(&bad).is_err());
+
+        // No value option and no freeform: there is nothing to answer with.
+        let mut bad = question_json();
+        bad[0]["allowFreeform"] = false.into();
+        bad[0]["options"] = json!([{"id": "web", "label": "Web", "url": "https://example.test"}]);
+        assert!(parse_blocks(&bad).is_err());
+    }
+
+    #[test]
+    fn question_answers_are_distinct_and_in_stable_order() {
+        let blocks = parse_blocks(&question_json()).unwrap();
+        let selected = vec!["docs".to_string(), "tests".to_string(), "tests".to_string()];
+        assert_eq!(
+            question_answer(&blocks[0], &selected, Some("  note ")).unwrap(),
+            vec!["tests", "docs", "note"]
+        );
+        assert_eq!(
+            question_message(
+                "next",
+                &question_answer(&blocks[0], &selected, None).unwrap()
+            ),
+            "question:next → [\"tests\",\"docs\"]"
+        );
+
+        let single = parse_blocks(&json!([{
+            "kind": "question", "id": "q", "prompt": "?", "multiple": false,
+            "allowFreeform": true,
+            "options": [{"id": "a", "label": "A", "value": "one"}]
+        }]))
+        .unwrap();
+        assert_eq!(
+            question_answer(&single[0], &["one".to_string()], None).unwrap(),
+            vec!["one"]
+        );
+        // Freeform is the whole single-select answer, not a second value.
+        assert_eq!(
+            question_answer(&single[0], &["one".to_string()], Some("custom")).unwrap(),
+            vec!["custom"]
+        );
+        assert!(question_answer(&single[0], &[], None).is_err());
+        assert!(question_answer(
+            &single[0],
+            &["one".to_string(), "missing".to_string()],
+            None,
+        )
+        .is_err());
+        assert!(question_answer(&single[0], &["web".to_string()], None).is_err());
+
+        let strict = parse_blocks(&json!([{
+            "kind": "question", "id": "q", "prompt": "?", "multiple": false,
+            "options": [{"id": "a", "label": "A", "value": "one"}]
+        }]))
+        .unwrap();
+        assert!(question_answer(&strict[0], &[], Some("custom")).is_err());
+        assert_eq!(
+            question_answer(&strict[0], &["one".to_string()], None).unwrap(),
+            vec!["one"]
+        );
+        assert!(question_answer(&blocks[0], &[], None).unwrap().is_empty());
     }
 }

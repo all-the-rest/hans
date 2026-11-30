@@ -517,7 +517,7 @@ fn route(
             response_headers(200, "text/html; charset=utf-8", UI.len(), cookie.as_deref());
         headers = headers.replace(
             "cache-control: no-store\r\n",
-            "cache-control: no-store\r\ncontent-security-policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'\r\n",
+            "cache-control: no-store\r\ncontent-security-policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src https:; frame-ancestors 'none'\r\n",
         );
         return stream
             .write_all(headers.as_bytes())
@@ -568,10 +568,35 @@ fn route(
             cookie.as_deref(),
         ),
         "/api/sessions" if request.method == "GET" => {
-            let sessions = app
+            // Always start from the owner-scoped query; filters only narrow it.
+            let mut sessions = app
                 .store
                 .list_sessions(&username)
                 .map_err(|e| HttpError::new(500, e))?;
+            if let Some(search) = request.query_param("search").and_then(decode_segment) {
+                let needle = search.trim().to_lowercase();
+                sessions.retain(|session| {
+                    session.title.to_lowercase().contains(&needle)
+                        || session.agent.to_lowercase().contains(&needle)
+                        || session.id.contains(&needle)
+                });
+            }
+            if let Some(parent) = request.query_param("parentID").and_then(decode_segment) {
+                if parent.is_empty() {
+                    sessions.retain(|session| session.parent_id.is_none());
+                } else if app
+                    .store
+                    .get_session(&parent, &username)
+                    .map_err(|e| HttpError::new(500, e))?
+                    .is_some()
+                {
+                    sessions
+                        .retain(|session| session.parent_id.as_deref() == Some(parent.as_str()));
+                } else {
+                    // A foreign or unknown parent reveals nothing, not even its existence.
+                    sessions.clear();
+                }
+            }
             json_response(stream, 200, &json!({"data": sessions}), cookie.as_deref())
         }
         "/api/sessions" if request.method == "POST" => {
@@ -653,6 +678,28 @@ fn route(
                         .child_sessions(&session_id, &username)
                         .map_err(|e| HttpError::new(500, e))?;
                     json_response(stream, 200, &json!({"data": children}), cookie.as_deref())
+                }
+                (Some("interrupt"), "POST") => {
+                    let Some(_session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let interrupted = app.agent.interrupt(&session_id);
+                    app.store.audit_best_effort(
+                        &username,
+                        "session.interrupt",
+                        &session_id,
+                        ip_text.as_deref(),
+                    );
+                    json_response(
+                        stream,
+                        200,
+                        &json!({"interrupted": interrupted}),
+                        cookie.as_deref(),
+                    )
                 }
                 (None, "PATCH") => {
                     let Some(_session) = app
@@ -764,6 +811,7 @@ fn route(
                     let Some(lock) = app.agent.reserve(&session_id) else {
                         return Err(HttpError::new(409, "session is already running"));
                     };
+                    let cancel = app.agent.begin_turn(&session_id);
                     app.store.audit_best_effort(
                         &username,
                         "message",
@@ -777,6 +825,7 @@ fn route(
                         &username,
                         content,
                         lock,
+                        cancel,
                         cookie.as_deref(),
                     )
                 }
@@ -796,14 +845,17 @@ struct SessionLock<'a> {
     agent: &'a Agent,
     session_id: &'a str,
     token: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Drop for SessionLock<'_> {
     fn drop(&mut self) {
         self.agent.release(self.session_id, self.token);
+        self.agent.end_turn(self.session_id, &self.cancel);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_messages(
     app: &App,
     stream: &mut TcpStream,
@@ -811,17 +863,18 @@ fn stream_messages(
     username: &str,
     content: &str,
     lock: u64,
+    cancel: Arc<AtomicBool>,
     cookie: Option<&str>,
 ) -> Result<(), HttpError> {
     let _lock = SessionLock {
         agent: &app.agent,
         session_id: &session.id,
         token: lock,
+        cancel: cancel.clone(),
     };
     let mut out = stream
         .try_clone()
         .map_err(|e| HttpError::new(500, e.to_string()))?;
-    let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
 
     let mut watch = stream

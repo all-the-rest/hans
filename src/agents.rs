@@ -9,7 +9,7 @@ use serde::Serialize;
 /// Tools that can modify the workspace or run arbitrary commands.
 pub const WRITE_TOOLS: &[&str] = &["shell", "write_file", "edit_file", "code"];
 
-pub const READ_TOOLS: &[&str] = &["read_file", "list_files"];
+pub const READ_TOOLS: &[&str] = &["read_file", "list_files", "glob", "grep"];
 
 pub const ALL_TOOLS: &[&str] = &[
     "shell",
@@ -17,7 +17,11 @@ pub const ALL_TOOLS: &[&str] = &[
     "write_file",
     "edit_file",
     "list_files",
+    "glob",
+    "grep",
     "code",
+    // Session-level helper, wired in agent.rs; never exposed in Code Mode.
+    "rename_session",
     // No-op tool that renders typed widgets in every client. No sandbox access.
     "ui",
 ];
@@ -56,8 +60,9 @@ pub const AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "plan",
         description: "Read-only planning agent: inspect and propose, never modify.",
-        prompt: "You are a planning agent. You can read files and list directories but \
-                 you cannot run commands, write files or spawn commands. Inspect the \
+        prompt: "You are a planning agent. You can read files, list directories, glob \
+                 paths and grep contents but you cannot run commands, write files, \
+                 rename sessions or spawn commands. Inspect the \
                  workspace, identify the smallest safe change set, and report a concrete \
                  plan with file paths and verification steps. State clearly that you did \
                  not modify anything.",

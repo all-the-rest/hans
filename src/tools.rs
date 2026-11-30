@@ -1,8 +1,15 @@
 use crate::codemode;
 use crate::sandbox::{Sandbox, MAX_FILE_BYTES};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+/// Single-quote a model-supplied argument so it can never become shell syntax.
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -14,7 +21,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string", "description": "Shell command to execute."}
+                        "command": {"type": "string", "description": "Shell command to execute."},
+                        "workdir": {"type": "string", "description": "Directory relative to the workspace to run in. Symlinks and paths outside the workspace are rejected."},
+                        "timeout": {"type": "integer", "description": "Timeout in milliseconds, capped by the configured command timeout."}
                     },
                     "required": ["command"],
                     "additionalProperties": false
@@ -34,6 +43,44 @@ pub fn tool_definitions() -> Vec<Value> {
                         "limit": {"type": "integer", "description": "Maximum number of lines to return."}
                     },
                     "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "glob",
+                "description": "Find workspace files whose relative path matches a glob pattern (`*`, `?`, `**`). Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Glob pattern, e.g. `**/*.rs`."},
+                        "path": {"type": "string", "description": "Directory to search, relative to the workspace."},
+                        "hidden": {"type": "boolean", "description": "Include hidden files and directories."},
+                        "limit": {"type": "integer", "description": "Maximum number of results (default 100, max 1000)."}
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "grep",
+                "description": "Search workspace file contents with a regex (or literal text) and return `path:line:text` matches. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Extended regex, or literal text when literal is true."},
+                        "path": {"type": "string", "description": "File or directory to search, relative to the workspace."},
+                        "include": {"type": "string", "description": "Only search files matching this filename glob, e.g. `*.rs`."},
+                        "literal": {"type": "boolean", "description": "Treat the pattern as plain text."},
+                        "caseSensitive": {"type": "boolean", "description": "Case-sensitive search (default true)."},
+                        "limit": {"type": "integer", "description": "Maximum number of matches (default 100, max 1000)."}
+                    },
+                    "required": ["pattern"],
                     "additionalProperties": false
                 }
             }
@@ -64,7 +111,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "properties": {
                         "path": {"type": "string", "description": "File path, relative to the workspace."},
                         "old_text": {"type": "string", "description": "Exact text to replace."},
-                        "new_text": {"type": "string", "description": "Replacement text."}
+                        "new_text": {"type": "string", "description": "Replacement text."},
+                        "replaceAll": {"type": "boolean", "description": "Replace every occurrence instead of only the first."}
                     },
                     "required": ["path", "old_text", "new_text"],
                     "additionalProperties": false
@@ -103,8 +151,23 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "rename_session",
+                "description": "Rename the current session title. Only changes the authenticated user's own session.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "New non-empty title (at most 200 characters)."}
+                    },
+                    "required": ["title"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "ui",
-                "description": "Show typed interactive widgets in every Hans client (desktop, web, TUI). Pass an array of blocks; each has a `kind`: text (with optional sources), tool, subagent, progress, actions (buttons that send a user message or open a link), or applet (an interactive program opened by its URL). This tool never touches the sandbox. Use it to make results easy to explore and to ask the user a question with buttons.",
+                "description": "Show typed interactive widgets in every Hans client (desktop, web, TUI). Pass an array of blocks; each has a `kind`: text (with optional sources), tool, subagent, progress, actions (buttons that send a user message or open a link), or applet (an interactive program opened by its URL). Use `question` for structured single- or multi-select answers: ask with prompt/options and the client sends the chosen values as a normal user message. This tool never touches the sandbox.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -168,6 +231,94 @@ fn require_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} must be a string"))
 }
 
+fn positive_int(args: &Value, key: &str, default: usize, max: usize) -> usize {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+/// Resolve a model-supplied path to a real workspace path. Absolute paths,
+/// parent components and symlinks that lead outside the private workspace are
+/// rejected before the path reaches a shell command.
+fn safe_path(sandbox: &Sandbox, username: &str, input: &str) -> Result<(PathBuf, String), String> {
+    if input.starts_with('/') || input.split('/').any(|part| part == "..") {
+        return Err(format!("path escapes the sandbox workspace: {input}"));
+    }
+    let host = sandbox.host_path(username, input)?;
+    sandbox.ensure(username)?;
+    let root = std::fs::canonicalize(sandbox.paths(username).workspace)
+        .map_err(|error| format!("cannot resolve workspace: {error}"))?;
+    let mut cursor = host.as_path();
+    while !cursor.exists() {
+        cursor = cursor
+            .parent()
+            .ok_or_else(|| format!("path escapes the sandbox workspace: {input}"))?;
+    }
+    let resolved = std::fs::canonicalize(cursor)
+        .map_err(|error| format!("cannot resolve {}: {error}", host.display()))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!("path escapes the sandbox workspace: {input}"));
+    }
+    let quoted = quote(&host.to_string_lossy());
+    Ok((host, quoted))
+}
+
+fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pending = vec![(0usize, 0usize)];
+    let mut seen = HashSet::new();
+    while let Some((pattern_index, text_index)) = pending.pop() {
+        if !seen.insert((pattern_index, text_index)) {
+            continue;
+        }
+        if pattern_index == pattern.len() {
+            if text_index == text.len() {
+                return true;
+            }
+            continue;
+        }
+        match pattern[pattern_index] {
+            b'*' => {
+                pending.push((pattern_index + 1, text_index));
+                if text_index < text.len() {
+                    pending.push((pattern_index, text_index + 1));
+                }
+            }
+            b'?' => {
+                if text_index < text.len() {
+                    pending.push((pattern_index + 1, text_index + 1));
+                }
+            }
+            byte => {
+                if text.get(text_index) == Some(&byte) {
+                    pending.push((pattern_index + 1, text_index + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn segments(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern {
+            [] => path.is_empty(),
+            [first, rest @ ..] if *first == "**" => {
+                (0..=path.len()).any(|split| segments(rest, &path[split..]))
+            }
+            [first, rest @ ..] => {
+                !path.is_empty()
+                    && segment_matches(first.as_bytes(), path[0].as_bytes())
+                    && segments(rest, &path[1..])
+            }
+        }
+    }
+    let pattern: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    segments(&pattern, &path)
+}
+
 /// Structured tool execution shared by the chat tools and Code Mode host
 /// functions. Every filesystem and shell operation still runs through the
 /// kernel sandbox as the user's dedicated UID.
@@ -184,11 +335,21 @@ pub fn execute_tool_value(
     match name {
         "shell" => {
             let command = require_string(args, "command")?;
+            let timeout_ms = args
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .map(|value| value.clamp(1, sandbox.config().command_timeout_ms));
+            let workdir = match args.get("workdir").and_then(Value::as_str) {
+                Some(path) => Some(safe_path(sandbox, username, path)?.0),
+                None => None,
+            };
             let result = sandbox.exec(
                 username,
                 command,
                 crate::sandbox::ExecOptions {
                     cancel: Some(cancel.as_ref()),
+                    timeout_ms,
+                    workdir: workdir.as_deref(),
                     ..Default::default()
                 },
             )?;
@@ -198,6 +359,97 @@ pub fn execute_tool_value(
                 "code": result.code,
                 "truncated": result.truncated,
             }))
+        }
+        "glob" => {
+            let pattern = require_string(args, "pattern")?;
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let hidden = args.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+            let limit = positive_int(args, "limit", 100, 1000);
+            let (base, quoted) = safe_path(sandbox, username, path)?;
+            let base_canonical = std::fs::canonicalize(&base)
+                .map_err(|error| format!("cannot resolve {}: {error}", base.display()))?;
+            let result = sandbox.exec(
+                username,
+                &format!("find {} -type f -print", quoted),
+                crate::sandbox::ExecOptions {
+                    cancel: Some(cancel.as_ref()),
+                    ..Default::default()
+                },
+            )?;
+            if result.code != 0 {
+                return Err(format!("glob failed: {}", result.stderr.trim()));
+            }
+            let mut files = Vec::new();
+            let mut truncated = result.truncated;
+            for line in result.stdout.lines() {
+                let Ok(relative) = Path::new(line).strip_prefix(&base_canonical) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                if relative.is_empty() || !glob_matches(pattern, &relative) {
+                    continue;
+                }
+                if !hidden && relative.split('/').any(|part| part.starts_with('.')) {
+                    continue;
+                }
+                if files.len() < limit {
+                    files.push(relative);
+                } else {
+                    truncated = true;
+                }
+            }
+            Ok(json!({"files": files, "truncated": truncated}))
+        }
+        "grep" => {
+            let pattern = require_string(args, "pattern")?;
+            if pattern.is_empty() {
+                return Err("pattern must not be empty".to_string());
+            }
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let include = args.get("include").and_then(Value::as_str).unwrap_or("");
+            let literal = args
+                .get("literal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sensitive = args
+                .get("caseSensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let limit = positive_int(args, "limit", 100, 1000);
+            let (_, quoted) = safe_path(sandbox, username, path)?;
+            let root = std::fs::canonicalize(sandbox.paths(username).workspace)
+                .map_err(|error| format!("cannot resolve workspace: {error}"))?;
+            let mut command = format!("grep -r -n -I {}", if literal { "-F" } else { "-E" });
+            if !sensitive {
+                command.push_str(" -i");
+            }
+            if !include.is_empty() {
+                command.push_str(&format!(" --include={}", quote(include)));
+            }
+            command.push_str(&format!(" -- {} {}", quote(pattern), quoted));
+            let result = sandbox.exec(
+                username,
+                &command,
+                crate::sandbox::ExecOptions {
+                    cancel: Some(cancel.as_ref()),
+                    ..Default::default()
+                },
+            )?;
+            if result.code > 1 {
+                return Err(format!("grep failed: {}", result.stderr.trim()));
+            }
+            let prefix = format!("{}/", root.display());
+            let mut matches = Vec::new();
+            let mut truncated = result.truncated;
+            for line in result.stdout.lines() {
+                let rendered = line.strip_prefix(&prefix).unwrap_or(line).to_string();
+                if matches.len() < limit {
+                    matches.push(rendered);
+                } else {
+                    truncated = true;
+                }
+            }
+            Ok(json!({"matches": matches, "truncated": truncated}))
         }
         "read_file" => {
             let path = require_string(args, "path")?;
@@ -232,7 +484,14 @@ pub fn execute_tool_value(
             let path = require_string(args, "path")?;
             let old_text = require_string(args, "old_text")?;
             let new_text = require_string(args, "new_text")?;
-            let host_path = sandbox.host_path(username, path)?;
+            let replace_all = args
+                .get("replaceAll")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if old_text.is_empty() {
+                return Err("old_text must not be empty".to_string());
+            }
+            let (host_path, _) = safe_path(sandbox, username, path)?;
             let (current, truncated) = sandbox.read_file_detailed(
                 username,
                 path,
@@ -245,15 +504,19 @@ pub fn execute_tool_value(
                     host_path.display()
                 ));
             }
-            let Some(index) = current.find(old_text) else {
-                return Err(format!("old_text not found in {}", host_path.display()));
+            let updated = if replace_all {
+                current.replace(old_text, new_text)
+            } else {
+                let Some(index) = current.find(old_text) else {
+                    return Err(format!("old_text not found in {}", host_path.display()));
+                };
+                format!(
+                    "{}{}{}",
+                    &current[..index],
+                    new_text,
+                    &current[index + old_text.len()..]
+                )
             };
-            let updated = format!(
-                "{}{}{}",
-                &current[..index],
-                new_text,
-                &current[index + old_text.len()..]
-            );
             if updated.len() > MAX_FILE_BYTES {
                 return Err(format!(
                     "refusing to edit {}: result would exceed 1 MiB",
@@ -306,6 +569,25 @@ pub fn execute_tool(
     let value = execute_tool_value(sandbox, username, name, args, cancel)?;
     Ok(match name {
         "shell" => format_exec(&value),
+        "glob" | "grep" => {
+            let key = if name == "glob" { "files" } else { "matches" };
+            let lines: Vec<&str> = value
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut text = lines.join("\n");
+            if value["truncated"].as_bool().unwrap_or(false) {
+                text.push_str("\n[hans: results truncated]");
+            }
+            if text.is_empty() {
+                "[no matches]".to_string()
+            } else {
+                text
+            }
+        }
         "write_file" | "edit_file" => {
             let path = value.get("path").and_then(Value::as_str).unwrap_or("?");
             let bytes = value.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -347,7 +629,7 @@ mod tests {
             .iter()
             .filter_map(|definition| definition["function"]["name"].as_str())
             .collect();
-        assert_eq!(names, vec!["read_file", "list_files"]);
+        assert_eq!(names, vec!["read_file", "glob", "grep", "list_files"]);
 
         let with_task = tool_definitions_for(crate::agents::READ_TOOLS, true);
         assert!(with_task

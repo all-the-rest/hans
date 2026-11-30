@@ -14,7 +14,7 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/agents.rs` | Registry `general`/`build`/`plan`: Prompt, Tool-Allowlist, Spawn-Erlaubnis. |
 | `src/provider.rs` | OpenAI-kompatibler Client, deterministischer `fake`-Provider, `none` ohne Modell. |
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
-| `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `code`. |
+| `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`. |
 | `src/mcp.rs` | MCP-Client (stdio und HTTP/SSE, JSON-RPC): Server-Lebenszyklus mit Backoff, `tools/list`, `tools/call`, Allowlist pro Agent. |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
@@ -135,12 +135,30 @@ Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/ha
 - Tool-Ausgaben werden auf `maxOutputBytes` gekürzt; Kommandos werden nach `commandTimeoutMs` samt Prozessgruppe beendet.
 - MCP-Tools erscheinen als `mcp__<server>__<tool>`. Ein Server wird beim Hans-Start gestartet (`initialize`, `notifications/initialized`, `tools/list`); stdio nutzt newline-delimited JSON-RPC, HTTP einen JSON-POST (Antwort JSON oder SSE). Nach Fehlern wird die Verbindung verworfen und mit exponentiellem Backoff (500 ms bis 30 s) neu gestartet. Die Allowlist `mcp.agents` wird sowohl beim Anbieten der Schemata als auch vor jedem Aufruf geprüft; `plan` erhält standardmäßig keine MCP-Tools. Ein nicht startbarer Server wird einmal geloggt und seine Tools fehlen, ohne den Serverlauf zu blockieren. MCP-Prozesse laufen bewusst außerhalb der per-User-Sandbox, erben die Server-Umgebung und sind Admin-konfigurierte, vollständig vertrauenswürdige Helfer.
 
+### 6.1 Tool-Parität mit OpenCode (Issue #19)
+
+Es werden 10 Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe es erlaubt); `general` und `build` erhalten alle 10, `plan` genau 4. Alle Pfad- und Musterargumente werden vor jedem Shell-Aufruf einfach quotet; `..`, absolute Pfade und Symlinks aus dem Workspace heraus werden abgewiesen.
+
+| Tool | `general`/`build` | `plan` | Grenze |
+|---|---|---|---|
+| `shell(command, workdir?, timeout?)` | ja | nein | UID/Landlock; `timeout` auf `commandTimeoutMs` gekappt, `workdir` geprüfter Workspace-Pfad |
+| `read_file`, `list_files` | ja | ja | Workspace-Pfad, Ausgabe auf `maxOutputBytes` gekürzt |
+| `glob(pattern, path?, hidden?, limit?)` | ja | ja | `find` im Workspace, 100 Treffer default / 1000 maximal |
+| `grep(pattern, path?, include?, literal?, caseSensitive?, limit?)` | ja | ja | `grep -r -I`, 100 Treffer default / 1000 maximal |
+| `write_file`, `edit_file(..., replaceAll?)`, `code` | ja | nein | 1 MiB pro Datei, VM-Limits für `code` |
+| `rename_session(title)` | ja | nein | `store.rename_session(id, username, …)`, Actor = authentifizierter Benutzer |
+| `task`, `ui` | ja (`task` nur mit Tiefe) | nein | bestehende Allowlist-/Tiefenregeln |
+
+Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nicht, weil die Sandbox weder Netzwerk noch Bildgenerierung erreicht. Benutzerkonfigurierbare MCP-Server bleiben ausgeschlossen; MCP bleibt eine Admin-Entscheidung außerhalb der per-User-Sandbox. Worktrees und `session.move` bleiben ausgeschlossen, weil die Workspace-Bindung an UID und Inode eine Session an genau ein Verzeichnis koppelt. Ein Browser-Namespace bleibt ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Attachments und References bleiben ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
+
 ## 7. HTTP und Streaming
 
 - `POST /api/sessions/:id/messages` antwortet mit `text/event-stream`. Ereignisse: `user`, `step`, `assistant`, `tool_call`, `tool_result`, `done`, `error`.
 - Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
 - `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
 - `GET /api/agents` liefert die Agenten-Registry. `POST /api/sessions` akzeptiert `agent`; `GET /api/sessions/:id/children` listet die Subagenten einer Session.
+- `GET /api/sessions?search=<text>&parentID=<id>` filtert ausschließlich die Sessions des authentifizierten Benutzers; ein fremder oder unbekannter `parentID` liefert eine leere Liste, kein Existenz-Leak.
+- `POST /api/sessions/:id/interrupt` setzt nach der Ownership-Prüfung (404 bei fremder ID) dasselbe Cancel-Flag wie ein Client-Disconnect; der laufende Tool-Prozess wird samt Prozessgruppe beendet und die Reservierung freigegeben. In-Process-Kind-Sessions aus `task` registrieren dasselbe Flag unter ihrer eigenen Session-ID, sodass auch `interrupt(childId)` wirkt.
 - Die SSE-Ereignisse umfassen zusätzlich `subagent` (Start, Schritt, Tool, Ergebnis, Ende).
 - `web.corsOrigins` erlaubt exakt genannte Browser-Origins für den Rune-Web-Client; `OPTIONS`-Preflight wird vor der Authentifizierung beantwortet, ohne CORS-Header bleiben Browser-Aufrufe von anderen Origins blockiert.
 - Sicherheits-Header: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP ohne externe Quellen.
@@ -188,6 +206,7 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | Migration v0.3→v0.4 | alte Sessions lesen als `general`, `parent_id` NULL | `src/db.rs` |
 | Clients | TUI-Helfer (SSE, Baum, Auth), Rune-Runtime-Elementbaum | `clients/tui/test`, `clients/desktop-rune` |
 | MCP | Namens-Parsing, Ergebnis-Flattening, Schema, Allowlist, stdio-Ende-zu-Ende mit `hans mcp-echo` | `src/mcp.rs`, `tests/features.rs` |
+| OpenCode-Parität (#19) | glob/grep-Treffer und Pfad-Escapes, `replaceAll`, `workdir`/Timeout, `plan`-Ablehnung, owner-scoped Suche/Interrupt/Rename | `tests/tools_parity.rs`, `tests/tools_parity_api.rs` |
 
 
 Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Trennung und `--user 1000`), Helper-Probe im Container, Landlock außerhalb des Workspace (`EACCES`), Code Mode über die HTTP-API.
@@ -196,7 +215,7 @@ Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Tre
 
 Umgesetzt in v0.3.0: Verschlüsselung at rest mit Rotation, SSO-Adapter, Update-Kanal mit Prüfsumme und optionaler Signatur, Per-User-cgroup-Limits, Workspace-Bindungshärtung, Rate-Limiting und Audit-Log.
 
-Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE).
+Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE). Issue #19 ergänzt `glob`, `grep`, `edit_file.replaceAll`, `shell.workdir`/`timeout`, `rename_session` sowie die owner-scoped Suche und den Interrupt-Endpunkt, ohne die Sandbox- oder MCP-Grenze zu ändern.
 
 Weiterhin offen:
 

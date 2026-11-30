@@ -651,6 +651,8 @@ pub struct ExecOptions<'a> {
     pub timeout_ms: Option<u64>,
     pub cancel: Option<&'a AtomicBool>,
     pub max_bytes: Option<usize>,
+    /// Verified directory inside the user's workspace; never taken from raw model input.
+    pub workdir: Option<&'a Path>,
 }
 
 pub type UidResolver = Arc<dyn Fn(&str) -> Result<u32, String> + Send + Sync>;
@@ -940,8 +942,9 @@ impl Sandbox {
             process.arg("-c").arg(command);
             process
         };
+        let workdir = options.workdir.unwrap_or(&dirs.workspace);
         process
-            .current_dir(&dirs.workspace)
+            .current_dir(workdir)
             .env_clear()
             .env(
                 "PATH",
@@ -1268,12 +1271,6 @@ fn shell_quote(value: &str) -> String {
 pub fn resolve_in_workspace(input: &str) -> Result<PathBuf, String> {
     let raw = if input.is_empty() { "." } else { input };
     let mut parts: Vec<&str> = Vec::new();
-    if raw.starts_with('/') {
-        let without = raw.trim_start_matches('/');
-        if !without.is_empty() && without != WORKSPACE.trim_start_matches('/') {
-            // Only /workspace/... is allowed; normalize it below.
-        }
-    }
     let relative = if raw.starts_with('/') {
         raw.trim_start_matches('/')
     } else {
