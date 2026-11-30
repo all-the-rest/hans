@@ -16,22 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: "26"
+          toolchain: 1.100.1
+          components: rustfmt, clippy
 
-      - name: Build the sandbox helper for the test suite
-        run: |
-          docker build -f sandbox/Dockerfile -t hans-sandbox-test sandbox
-          cid=$(docker create hans-sandbox-test)
-          mkdir -p "$RUNNER_TEMP/bin"
-          docker cp "$cid:/hans-sandbox" "$RUNNER_TEMP/bin/hans-sandbox"
-          docker rm "$cid"
-          chmod 0755 "$RUNNER_TEMP/bin/hans-sandbox"
-          "$RUNNER_TEMP/bin/hans-sandbox" --probe
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: HANS_SANDBOX_HELPER="$RUNNER_TEMP/bin/hans-sandbox" npm test
+        run: cargo test --locked --all-targets
 
       - name: Build tarball and Docker image
         run: ./scripts/build-release.sh
@@ -45,8 +44,24 @@ jobs:
           ./hans init --password smoke-test
           ./hans sandbox probe
           ./hans doctor
+          # Fail-closed production mode must work on the runner.
+          python3 - <<'EOF'
+          import json
+          c = json.load(open("hans.json"))
+          c["sandbox"]["runtime"] = "landlock"
+          json.dump(c, open("hans.json", "w"), indent=2)
+          EOF
+          ./hans doctor
+          ./hans serve >server.log 2>&1 &
+          echo $! >server.pid
+          for _ in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8787/api/health >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          curl -fsS -u admin:smoke-test http://127.0.0.1:8787/api/me
+          kill "$(cat server.pid)"
 
-      - name: Smoke-test the Docker image
+      - name: Smoke-test the Docker image (root supervisor, UID isolation)
         run: |
           version="${GITHUB_REF_NAME#v}"
           docker run -d --name hans-smoke -v hans-smoke:/data \
@@ -54,14 +69,36 @@ jobs:
             "hans:$version"
           trap 'docker rm -f hans-smoke >/dev/null 2>&1 || true; docker volume rm -f hans-smoke >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 60); do
-            if docker exec hans-smoke wget -qO- http://127.0.0.1:8787/api/health >/dev/null 2>&1; then
-              echo "image is healthy"
+            if docker exec hans-smoke curl -fsS http://127.0.0.1:8787/api/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec hans-smoke curl -fsS http://127.0.0.1:8787/api/health
+          sid=$(docker exec hans-smoke curl -sS -u admin:smoke-test \
+            -H 'content-type: application/json' -d '{}' \
+            http://127.0.0.1:8787/api/sessions | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+          test -n "$sid"
+          body=$(docker exec hans-smoke curl -sS -N -u admin:smoke-test \
+            -H 'content-type: application/json' \
+            -d '{"content":"shell: id -u"}' \
+            "http://127.0.0.1:8787/api/sessions/$sid/messages")
+          echo "$body" | grep -q '20000' || { echo "$body" >&2; exit 1; }
+          test "$(docker exec hans-smoke stat -c %u /data/sandboxes/admin/workspace)" = 20000
+
+      - name: Smoke-test the Docker image (--user 1000 fallback)
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          docker run -d --name hans-smoke-user --user 1000 -v hans-smoke-user:/data \
+            -e HANS_ADMIN_PASSWORD=smoke-test -e HANS_PROVIDER=fake \
+            "hans:$version"
+          trap 'docker rm -f hans-smoke-user >/dev/null 2>&1 || true; docker volume rm -f hans-smoke-user >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 60); do
+            if docker exec hans-smoke-user curl -fsS http://127.0.0.1:8787/api/health >/dev/null 2>&1; then
+              echo "image is healthy as uid 1000"
               exit 0
             fi
             sleep 1
           done
-          echo "image did not become healthy" >&2
-          docker logs hans-smoke >&2 || true
+          docker logs hans-smoke-user >&2 || true
           exit 1
 
       - name: Push the image to GitHub Container Registry

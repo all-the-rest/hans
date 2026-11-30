@@ -1,24 +1,38 @@
 # Entscheidungen
 
-Stand: v0.1.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
+Stand: v0.2.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
 
 ## Übersicht
 
 | # | Punkt | Entscheidung | Konsequenz |
 |---|---|---|---|
 | 1 | Produktform | **Eigenständiger Agent**, kein OpenCode-Fork, kein Wrapper. | Volle Kontrolle über Auth, DB und Sandbox; keine Upstream-Rebases, aber auch keine OpenCode-API-Kompatibilität. |
-| 2 | Sprache | **Node.js/JavaScript (ESM), null Runtime-Dependencies** für v0.1.0. | Schnell lieferbar, `node:sqlite` und `node:http` reichen. Ein Rust-Port bleibt eine spätere Option. |
+| 2 | Sprache | **Rust** für v0.2.0; die Node.js-Fassung bleibt als `legacy/node` für v0.1.0. | Ein Binary, kein Node auf dem Zielsystem, Sandbox und Server in derselben vertrauenswürdigen Laufzeit. |
 | 3 | Datenhaltung | **Ein Server, eine SQLite-DB**, `username` als Mandantendimension. | Keine DB und kein Prozess pro Benutzer; jede Query ist benutzergebunden. |
 | 4 | Identität | **Basic Auth aus der Konfiguration** (scrypt), signiertes Cookie. SSO nur als Adapter. | Kein zusätzlicher IdP im Pflichtbetrieb; OIDC/Keycloak später austauschbar. |
 | 5 | Sandbox | **Landlock + seccomp + optionale per-User-UID**, ein Prozess pro Kommando. | Keine Container pro Benutzer; Kernel erzwingt die Grenze, nicht nur Anwendungslogik. |
 | 6 | Fallback | `auto`/`landlock`/`local`; `local` ist **keine** Sicherheitsgrenze. | Auf Hosts ohne Landlock startet Hans nur mit ausdrücklicher Warnung; `landlock` erzwingt Fail-Closed. |
 | 7 | UID-Vergabe | **Persistente UID pro Benutzer** in `sandbox_uids`, Basis 20000. | Stabile Datei-Ownership über Neustarts; `UNIQUE` verhindert Kollisionen. |
 | 8 | Datei-Tools | **Durch die Sandbox**, nicht durch Node-`fs`. | `read/write/edit/list` unterliegen denselben Landlock-Regeln wie `shell`. |
-| 9 | Vertrieb | **Docker-Image + Single-Executable-Tarball** (`hans` + `hans-sandbox`). | Zwei Artefakte wie gefordert; Auto-Update folgt später und zeigt auf Hans-Releases. |
+| 9 | Vertrieb | **Docker-Image + Single-Executable-Tarball** (`hans` allein; dasselbe Binary ist der Sandbox-Helper). | Ein Artefakt pro Form; Auto-Update folgt später und zeigt auf Hans-Releases. |
 | 10 | Verschlüsselung at rest | **Nicht in v0.1.0**; Dateirechte + Sandbox. | Bewusst offen; per-User-DEK/HKDF ist der nächste Sicherheitsausbau. |
 | 11 | Container-Root | Image-Supervisor läuft als root, damit jede Kommandos eine eigene UID bekommt; `--user 1000` schaltet UID-Trennung ab. | Kommandos laufen nie als root; Landlock bleibt in beiden Fällen aktiv. Rootless Docker/User-Namespace-Remapping hält Container-Root vom Host fern. |
+| 12 | Code Mode | **psychoscript-VM im Serverprozess**, Host-Funktionen sind die normalen Sandbox-Tools. | Keine Ambient-Authority im Programm; jeder Tool-Aufruf bleibt kernel-isoliert. Batch-Arbeit ohne Modell-Roundtrips. |
+| 13 | VM-Abhängigkeit | **psychoscript vendored und gepinnt** (`vendor/psychoscript`, MIT). | Reproduzierbare Builds ohne Git-Abhängigkeit; Lizenz und Commit sind dokumentiert. |
 
 ## Begründungen
+
+### 12. Rust und Code Mode in v0.2.0
+
+Die v0.1.0-Fassung bewies das Modell, aber der Sicherheitskern war ein separates C-Programm und der Server brauchte Node. v0.2.0 fasst beides in einem Rust-Binary zusammen: Der Helper ist derselbe Prozess (Unterbefehl `sandbox-exec`), die Landlock-/Seccomp-Regeln sind direkt portiert, und der Server hat keine Runtime-Abhängigkeit. Das ist die Voraussetzung für ein einzelnes Tarball-Artefakt und für eine Sandbox, die mit dem Server zusammen versioniert wird.
+
+Code Mode ist die zweite Anforderung: Das Modell soll mehrere Tool-Aufrufe in einem Schritt bündeln können, ohne dass ein JavaScript-Interpreter Ambient-Authority bekommt. psychoscript ist genau dafür gebaut (konfinierte VM, Host-Funktionen, CPU-/Heap-Limits). Die VM läuft im Serverprozess, aber jeder Host-Aufruf geht durch denselben `tools.rs`-Pfad und damit durch UID, Landlock, Seccomp und Timeout. Die Abhängigkeit wird vendored, damit Releases reproduzierbar bleiben und der Build nicht von einem bewegten Upstream-Branch abhängt.
+
+### 13. Kein separater C-Helper mehr
+
+Ein eigener Helper-Prozess war in v0.1.0 nötig, weil Node nach `fork` keine sicheren Sandbox-Setups erlaubt. In Rust ist der Helper ein frisch `exec`ter Unterbefehl desselben Binaries: keine Allokation zwischen `fork` und `exec`, keine zweite Binärdatei im Tarball, keine Versionsdrift zwischen Server und Sandbox. Die Regeln bleiben identisch (Landlock, Seccomp, UID, RLimits, Prozessgruppe).
+
+
 
 ### 1. Eigener Agent statt Fork
 
@@ -75,5 +89,7 @@ Der Image-Supervisor läuft als root, damit der Helper jedes Kommando auf eine e
 | **Gateway + eine OpenCode-Instanz pro Benutzer** | Erzwingt eine DB/Instanz pro Benutzer — ausdrücklich abgelehnt. |
 | **Container pro Benutzer** | Skaliert nicht auf 100+; widerspricht der Anforderung. |
 | **Namespaces/bubblewrap** | Auf dem Zielhost nicht verfügbar (`unshare` → EPERM, kein `bwrap`). |
+| **Separater C-Helper (v0.1.0)** | Zweite Binärdatei, Versionsdrift und C-Pflege; der Rust-Unterbefehl leistet dasselbe ohne `fork`-Allokationen. |
+| **Code Mode mit Node/`vm`** | Kein Ambient-Access, aber Node müsste im Server laufen; psychoscript ist konfinierter und hat harte CPU-/Heap-Limits. |
 | **Nur Applikationslogik, keine Kernel-Sandbox** | Keine echte Grenze; ein Agent-Kommando könnte alles lesen, was der Dienst lesen kann. |
 | **PostgreSQL/RLS** | Zusätzliche Infrastruktur; SQLite reicht für die Zielgröße, die Trennung wird im Code zentral erzwungen. |

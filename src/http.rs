@@ -1,0 +1,671 @@
+use crate::agent::Agent;
+use crate::auth::{authenticate, Auth, COOKIE_NAME, COOKIE_TTL_SECONDS};
+use crate::config::Config;
+use crate::db::{now_ms, Session, Store};
+use crate::provider::create_provider;
+use crate::sandbox::{Sandbox, UidResolver};
+use crate::VERSION;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const UI: &str = include_str!("../assets/ui.html");
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct App {
+    pub config: Arc<Config>,
+    pub store: Arc<Store>,
+    pub sandbox: Arc<Sandbox>,
+    pub agent: Arc<Agent>,
+}
+
+impl App {
+    pub fn create(config: Config, warn: &mut dyn FnMut(&str)) -> Result<Self, String> {
+        let store = Arc::new(Store::open(&config.db)?);
+        let uid_store = store.clone();
+        let uid_base = config.sandbox.uid_base;
+        let uid_for: UidResolver =
+            Arc::new(move |username| uid_store.allocate_uid(username, uid_base));
+        let sandbox = Arc::new(Sandbox::create(
+            config.sandbox.clone(),
+            Some(uid_for),
+            warn,
+        )?);
+        let provider = create_provider(&config.provider);
+        let agent = Arc::new(Agent::new(
+            store.clone(),
+            sandbox.clone(),
+            provider,
+            config.agent.clone(),
+        ));
+        Ok(Self {
+            config: Arc::new(config),
+            store,
+            sandbox,
+            agent,
+        })
+    }
+
+    pub fn sandbox_kind(&self) -> &'static str {
+        self.sandbox.kind_str()
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Result<Value, HttpError> {
+        if self.body.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&self.body).map_err(|_| HttpError::new(400, "invalid JSON body"))
+    }
+}
+
+struct HttpError {
+    status: u16,
+    message: String,
+}
+
+impl HttpError {
+    fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
+    let mut buffer = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err(HttpError::new(413, "request headers too large"));
+        }
+        let read = stream
+            .read(&mut chunk)
+            .map_err(|_| HttpError::new(400, "cannot read request"))?;
+        if read == 0 {
+            return Err(HttpError::new(400, "empty request"));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| HttpError::new(400, "missing request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpError::new(400, "missing method"))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| HttpError::new(400, "missing path"))?
+        .to_string();
+    if method.is_empty() || target.is_empty() {
+        return Err(HttpError::new(400, "malformed request line"));
+    }
+    let path = target.split('?').next().unwrap_or("/").to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| HttpError::new(400, "malformed header"))?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    if let Some(encoding) = headers
+        .iter()
+        .find(|(name, _)| name == "transfer-encoding")
+        .map(|(_, value)| value.to_ascii_lowercase())
+    {
+        if encoding.contains("chunked") {
+            return Err(HttpError::new(
+                411,
+                "chunked request bodies are not supported",
+            ));
+        }
+    }
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map(|(_, value)| value.parse::<usize>())
+        .transpose()
+        .map_err(|_| HttpError::new(400, "invalid content-length"))?
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err(HttpError::new(413, "request body too large"));
+    }
+    let body_start = header_end + 4;
+    let mut body = buffer[body_start.min(buffer.len())..].to_vec();
+    while body.len() < content_length {
+        let read = stream
+            .read(&mut chunk)
+            .map_err(|_| HttpError::new(400, "cannot read request body"))?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn response_headers(
+    status: u16,
+    content_type: &str,
+    length: usize,
+    cookie: Option<&str>,
+) -> String {
+    let mut headers = format!(
+        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\nreferrer-policy: no-referrer\r\n",
+        status,
+        status_text(status),
+        content_type,
+        length
+    );
+    if status == 401 {
+        headers.push_str("www-authenticate: Basic realm=\"Hans\", charset=\"UTF-8\"\r\n");
+    }
+    if let Some(cookie) = cookie {
+        headers.push_str(&format!("set-cookie: {cookie}\r\n"));
+    }
+    headers.push_str("\r\n");
+    headers
+}
+
+fn json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &Value,
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    let text = body.to_string();
+    stream
+        .write_all(
+            response_headers(
+                status,
+                "application/json; charset=utf-8",
+                text.len(),
+                cookie,
+            )
+            .as_bytes(),
+        )
+        .and_then(|_| stream.write_all(text.as_bytes()))
+        .map_err(|e| HttpError::new(500, e.to_string()))
+}
+
+fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
+    let tag = match status {
+        401 => "UnauthorizedError",
+        404 => "NotFoundError",
+        409 => "SessionBusy",
+        413 => "PayloadTooLarge",
+        500 => "InternalError",
+        _ => "BadRequest",
+    };
+    let _ = json_response(
+        stream,
+        status,
+        &json!({"_tag": tag, "message": message}),
+        None,
+    );
+}
+
+fn decode_segment(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = value.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn public_user(config: &Config, username: &str) -> Value {
+    let role = config
+        .user(username)
+        .map(|user| user.role.as_str())
+        .unwrap_or("user");
+    json!({"username": username, "role": role})
+}
+
+fn cookie_for(auth: &Auth, request: &Request) -> Option<String> {
+    let cookie = auth.issue_cookie.as_ref()?;
+    let secure = if request.header("x-forwarded-proto") == Some("https") {
+        "; Secure"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{COOKIE_NAME}={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_TTL_SECONDS}{secure}"
+    ))
+}
+
+fn handle_connection(app: &App, mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            send_error(&mut stream, error.status, &error.message);
+            return;
+        }
+    };
+    if let Err(error) = route(app, &request, &mut stream) {
+        send_error(&mut stream, error.status, &error.message);
+    }
+}
+
+fn route(app: &App, request: &Request, stream: &mut TcpStream) -> Result<(), HttpError> {
+    let path = if request.path.len() > 1 {
+        request.path.trim_end_matches('/')
+    } else {
+        request.path.as_str()
+    };
+
+    if path == "/api/health" && request.method == "GET" {
+        return json_response(
+            stream,
+            200,
+            &json!({
+                "ok": true,
+                "version": VERSION,
+                "sandbox": app.sandbox_kind(),
+                "provider": app.config.provider.kind,
+            }),
+            None,
+        );
+    }
+
+    let now = now_ms();
+    let Some(auth) = authenticate(&request.headers, &app.config, now) else {
+        return json_response(
+            stream,
+            401,
+            &json!({"_tag": "UnauthorizedError", "message": "Authentication required"}),
+            None,
+        );
+    };
+    let username = auth.username.clone();
+    let cookie = cookie_for(&auth, request);
+
+    if path == "/" && request.method == "GET" {
+        let mut headers =
+            response_headers(200, "text/html; charset=utf-8", UI.len(), cookie.as_deref());
+        headers = headers.replace(
+            "cache-control: no-store\r\n",
+            "cache-control: no-store\r\ncontent-security-policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'\r\n",
+        );
+        return stream
+            .write_all(headers.as_bytes())
+            .and_then(|_| stream.write_all(UI.as_bytes()))
+            .map_err(|e| HttpError::new(500, e.to_string()));
+    }
+
+    match path {
+        "/api/me" if request.method == "GET" => {
+            let mut body = public_user(&app.config, &username);
+            body["sandbox"] = json!(app.sandbox_kind());
+            body["provider"] = json!(app.config.provider.kind);
+            body["version"] = json!(VERSION);
+            json_response(stream, 200, &body, cookie.as_deref())
+        }
+        "/api/sessions" if request.method == "GET" => {
+            let sessions = app
+                .store
+                .list_sessions(&username)
+                .map_err(|e| HttpError::new(500, e))?;
+            json_response(stream, 200, &json!({"data": sessions}), cookie.as_deref())
+        }
+        "/api/sessions" if request.method == "POST" => {
+            let body = request.json()?;
+            let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+            let session = app
+                .store
+                .create_session(&username, title)
+                .map_err(|e| HttpError::new(500, e))?;
+            json_response(
+                stream,
+                201,
+                &serde_json::to_value(session).unwrap_or(Value::Null),
+                cookie.as_deref(),
+            )
+        }
+        _ if path.starts_with("/api/sessions/") => {
+            let rest = &path["/api/sessions/".len()..];
+            let (id_text, action) = match rest.split_once('/') {
+                Some((id, action)) => (id, Some(action)),
+                None => (rest, None),
+            };
+            let Some(session_id) = decode_segment(id_text) else {
+                return Err(HttpError::new(404, "Not found"));
+            };
+            if session_id.is_empty() {
+                return Err(HttpError::new(404, "Not found"));
+            }
+            match (action, request.method.as_str()) {
+                (None, "GET") => {
+                    let Some(session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let messages = app
+                        .store
+                        .list_messages(&session_id, &username, 1000)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    let mut body = serde_json::to_value(session).unwrap_or(Value::Null);
+                    body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
+                    json_response(stream, 200, &body, cookie.as_deref())
+                }
+                (None, "PATCH") => {
+                    let Some(_session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let body = request.json()?;
+                    let Some(title) = body.get("title").and_then(Value::as_str) else {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "title is required"}),
+                            cookie.as_deref(),
+                        );
+                    };
+                    if title.trim().is_empty() {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "title is required"}),
+                            cookie.as_deref(),
+                        );
+                    }
+                    app.store
+                        .rename_session(&session_id, &username, title.trim())
+                        .map_err(|e| HttpError::new(500, e))?;
+                    let session = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    json_response(
+                        stream,
+                        200,
+                        &serde_json::to_value(session).unwrap_or(Value::Null),
+                        cookie.as_deref(),
+                    )
+                }
+                (None, "DELETE") => {
+                    let Some(_session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    app.store
+                        .delete_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .map_err(|e| HttpError::new(500, e.to_string()))
+                }
+                (Some("messages"), "POST") => {
+                    let Some(session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let body = request.json()?;
+                    let Some(content) = body.get("content").and_then(Value::as_str) else {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "content is required"}),
+                            cookie.as_deref(),
+                        );
+                    };
+                    if content.trim().is_empty() {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "content is required"}),
+                            cookie.as_deref(),
+                        );
+                    }
+                    let Some(lock) = app.agent.reserve(&session_id) else {
+                        return Err(HttpError::new(409, "session is already running"));
+                    };
+                    stream_messages(
+                        app,
+                        stream,
+                        &session,
+                        &username,
+                        content,
+                        lock,
+                        cookie.as_deref(),
+                    )
+                }
+                (Some(_), _) | (None, _) => json_response(
+                    stream,
+                    405,
+                    &json!({"_tag": "MethodNotAllowed"}),
+                    cookie.as_deref(),
+                ),
+            }
+        }
+        _ => Err(HttpError::new(404, "Not found")),
+    }
+}
+
+struct SessionLock<'a> {
+    agent: &'a Agent,
+    session_id: &'a str,
+    token: u64,
+}
+
+impl Drop for SessionLock<'_> {
+    fn drop(&mut self) {
+        self.agent.release(self.session_id, self.token);
+    }
+}
+
+fn stream_messages(
+    app: &App,
+    stream: &mut TcpStream,
+    session: &Session,
+    username: &str,
+    content: &str,
+    lock: u64,
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    let _lock = SessionLock {
+        agent: &app.agent,
+        session_id: &session.id,
+        token: lock,
+    };
+    let mut out = stream
+        .try_clone()
+        .map_err(|e| HttpError::new(500, e.to_string()))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let mut watch = stream
+        .try_clone()
+        .map_err(|e| HttpError::new(500, e.to_string()))?;
+    let watch_cancel = cancel.clone();
+    let watch_done = done.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 256];
+        loop {
+            match watch.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        if !watch_done.load(Ordering::Relaxed) {
+            watch_cancel.store(true, Ordering::Relaxed);
+        }
+    });
+
+    let mut headers = String::from(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-store, no-transform\r\nconnection: keep-alive\r\nx-accel-buffering: no\r\nx-content-type-options: nosniff\r\n",
+    );
+    if let Some(cookie) = cookie {
+        headers.push_str(&format!("set-cookie: {cookie}\r\n"));
+    }
+    headers.push_str("\r\n: hans stream\n\n");
+    out.write_all(headers.as_bytes())
+        .map_err(|e| HttpError::new(500, e.to_string()))?;
+
+    let mut emit = |event: &Value| -> bool {
+        let line = format!("data: {event}\n\n");
+        out.write_all(line.as_bytes()).is_ok()
+    };
+
+    let result = app
+        .agent
+        .run(session, username, content, &mut emit, &cancel, Some(lock));
+    if let Err(error) = result {
+        if !cancel.load(Ordering::Relaxed) {
+            let message = error.replace('"', "'");
+            let _ = emit(&json!({"type": "error", "message": message}));
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = out.shutdown(Shutdown::Read);
+    let _ = out.flush();
+    Ok(())
+}
+
+pub fn bind(host: &str, port: u16) -> Result<(TcpListener, u16), String> {
+    let listener =
+        TcpListener::bind((host, port)).map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map(|address| address.port())
+        .unwrap_or(port);
+    Ok((listener, port))
+}
+
+/// Serve until `shutdown` is set. Each connection gets its own thread; the
+/// shared store, sandbox and agent are behind `Arc`.
+pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>) {
+    let _ = listener.set_nonblocking(true);
+    let active = Arc::new(AtomicUsize::new(0));
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if active.load(Ordering::Relaxed) >= 512 {
+                    drop(stream);
+                    continue;
+                }
+                active.fetch_add(1, Ordering::Relaxed);
+                let app = app.clone();
+                let active = active.clone();
+                std::thread::spawn(move || {
+                    handle_connection(&app, stream);
+                    active.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                eprintln!("hans: accept failed: {error}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decoding_is_strict() {
+        assert_eq!(decode_segment("ses_abc").as_deref(), Some("ses_abc"));
+        assert_eq!(decode_segment("a%20b").as_deref(), Some("a b"));
+        assert!(decode_segment("a%zz").is_none());
+        assert!(decode_segment("%FF").is_none());
+    }
+
+    #[test]
+    fn header_terminator_is_found() {
+        assert_eq!(find_bytes(b"a\r\n\r\nb", b"\r\n\r\n"), Some(1));
+        assert_eq!(find_bytes(b"abc", b"\r\n\r\n"), None);
+    }
+}

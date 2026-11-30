@@ -6,3 +6,4 @@ hans.json
 *.db
 *.db-wal
 *.db-shm
+target/

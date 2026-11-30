@@ -1,0 +1,5 @@
+upstream=https://github.com/anomalyco/psychoscript
+commit=86d813dbe40e03327b05483c7cf20168f169df2d
+crate=psychoscript 0.1.3 (Rust)
+license=MIT
+vendored=2026-11-30

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Build the v0.1.0 release artifacts:
-#   dist/hans-<version>-linux-<arch>.tar.gz  (single executable + helper + docs)
+# Build the Hans release artifacts:
+#   dist/hans-<version>-linux-<arch>.tar.gz  (single executable + docs)
 #   dist/hans-<version>-linux-<arch>.tar.gz.sha256
 #   docker image hans:<version> and hans:latest
+#
+# The binary is extracted from the Docker image so the standalone tarball has
+# the same Debian bookworm/glibc 2.36 floor as the image on every build host.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 root=$(pwd)
 
-version=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 case "$(uname -m)" in
   x86_64 | amd64) arch=x86_64 ;;
   aarch64 | arm64) arch=aarch64 ;;
@@ -18,43 +21,30 @@ esac
 echo "==> Hans $version ($arch)"
 rm -rf dist/release
 mkdir -p dist/release "dist/release/hans-$version-linux-$arch"
+bundle="dist/release/hans-$version-linux-$arch"
 
-echo "==> building hans-sandbox (static)"
-docker build -f sandbox/Dockerfile -t hans-sandbox-build sandbox >/dev/null
-cid=$(docker create hans-sandbox-build)
+echo "==> building the Docker image (also the source of the release binary)"
+docker build -t "hans:$version" -t hans:latest .
+
+echo "==> extracting the release binary"
+cid=$(docker create "hans:$version")
 trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-docker cp "$cid:/hans-sandbox" "dist/release/hans-$version-linux-$arch/hans-sandbox"
+docker cp "$cid:/usr/local/bin/hans" "$bundle/hans"
 docker rm -f "$cid" >/dev/null
 trap - EXIT
-chmod 0755 "dist/release/hans-$version-linux-$arch/hans-sandbox"
-"dist/release/hans-$version-linux-$arch/hans-sandbox" --probe
+chmod 0755 "$bundle/hans"
+cp README.md LICENSE THIRD_PARTY_NOTICES.md "$bundle/"
 
-echo "==> bundling JavaScript"
-npm exec --yes esbuild@0.25.10 -- bin/hans.js \
-  --bundle --platform=node --format=cjs \
-  --outfile=dist/hans.cjs --log-level=warning
-
-cat >dist/sea-config.json <<EOF
-{
-  "main": "dist/hans.cjs",
-  "output": "dist/hans",
-  "disableExperimentalSEAWarning": true
-}
-EOF
-
-echo "==> building single executable"
-node --build-sea dist/sea-config.json
-cp dist/hans "dist/release/hans-$version-linux-$arch/hans"
-chmod 0755 "dist/release/hans-$version-linux-$arch/hans"
-
-cp README.md LICENSE "dist/release/hans-$version-linux-$arch/"
+echo "==> probing the shipped binary"
+"$bundle/hans" version
+"$bundle/hans" sandbox probe
 
 echo "==> packing tarball"
 tar -C dist/release -czf "dist/hans-$version-linux-$arch.tar.gz" "hans-$version-linux-$arch"
-( cd dist && sha256sum "hans-$version-linux-$arch.tar.gz" >"hans-$version-linux-$arch.tar.gz.sha256" )
-
-echo "==> building Docker image"
-docker build -t "hans:$version" -t hans:latest .
+(
+  cd dist
+  sha256sum "hans-$version-linux-$arch.tar.gz" >"hans-$version-linux-$arch.tar.gz.sha256"
+)
 
 echo
 echo "artifacts:"

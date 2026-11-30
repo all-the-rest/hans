@@ -1,0 +1,38 @@
+[package]
+name = "hans"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.99"
+license = "MIT"
+description = "Multi-user coding agent with kernel-enforced per-user isolation and a confined Code Mode VM"
+repository = "https://github.com/all-the-rest/hans"
+default-run = "hans"
+
+[[bin]]
+name = "hans"
+path = "src/main.rs"
+
+[dependencies]
+# Confined JavaScript VM for Code Mode: no filesystem, network, process or
+# timers; programs only reach the host functions Hans gives them.
+psychoscript = { path = "vendor/psychoscript" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+scrypt = { version = "0.12", default-features = false }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+libc = "0.2"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace]
+members = ["."]
+exclude = ["vendor/psychoscript", "legacy"]
