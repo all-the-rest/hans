@@ -313,12 +313,53 @@ fn write_encryption_key(file: &Path, key: &str) -> Result<(), String> {
         serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
     );
     let temporary = file.with_extension("json.tmp");
-    std::fs::write(&temporary, text)
-        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    // A stale file or symlink at the temp path must not be followed: the new
+    // master key would land in a pre-created location with unknown ownership.
+    // Remove it first and require a freshly created file instead.
+    if let Err(error) = std::fs::remove_file(&temporary) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!(
+                "cannot clear stale {}: {error}",
+                temporary.display()
+            ));
+        }
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+        // `mode` is filtered by umask; enforce 0600 on the descriptor before
+        // any key bytes are written.
+        created
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("cannot chmod {}: {error}", temporary.display()))?;
+        created
+            .write_all(text.as_bytes())
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+        created
+            .flush()
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+        created
+            .write_all(text.as_bytes())
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+        created
+            .flush()
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
     }
     std::fs::rename(&temporary, file)
         .map_err(|error| format!("cannot replace {}: {error}", file.display()))
@@ -506,7 +547,6 @@ fn main() {
         }
         println!("re-encrypted {sessions} sessions and {messages} messages");
         println!("new encryption key written to {}", file.display());
-        println!("encryption key: {new_key}");
         println!("backup: {}", backup.display());
         return;
     }

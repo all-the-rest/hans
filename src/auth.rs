@@ -205,8 +205,10 @@ fn login_attempt(
 }
 
 /// Authenticate a request. SSO proxy headers are checked first (only from a
-/// trusted peer), then Basic auth, then the signed cookie. Failed Basic
-/// attempts and SSO lookups consume the per-address login bucket.
+/// trusted peer), then Basic auth, then the signed cookie. Basic attempts
+/// (successful and failed), requests without valid credentials and rejected
+/// SSO identities consume the per-address login bucket; successful SSO
+/// requests do not.
 pub fn authenticate(
     headers: &[(String, String)],
     config: &Config,
@@ -245,6 +247,10 @@ pub fn authenticate(
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .map(|(_, value)| value.as_str());
     if let Some((username, password)) = authorization.and_then(parse_basic) {
+        // Basic credentials are re-sent with every request (unlike the cookie),
+        // so successful and failed Basic attempts both count against the
+        // per-address login bucket. The browser switches to the cookie after
+        // the first response.
         login_attempt(&client, config, limiter, now_ms)?;
         if !basic_allowed(config) {
             return Err(AuthError::Unauthorized);

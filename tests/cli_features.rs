@@ -7,6 +7,7 @@ use hans::db::{NewMessage, Store};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::JoinHandle;
@@ -86,6 +87,13 @@ fn keys_rotate_reencrypts_the_database_and_updates_the_config() {
         .unwrap();
     drop(store);
 
+    // A pre-existing temp file must not receive the key: use a symlink to a
+    // victim file to prove it is removed rather than followed.
+    let stale = dir.join("hans.json.tmp");
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "untouched").unwrap();
+    std::os::unix::fs::symlink(&victim, &stale).unwrap();
+
     let output = hans()
         .args(["keys", "rotate", "--new-key", &encode_key(&new)])
         .env("HANS_CONFIG", &config)
@@ -102,6 +110,12 @@ fn keys_rotate_reencrypts_the_database_and_updates_the_config() {
         stdout.contains("re-encrypted 1 sessions and 1 messages"),
         "{stdout}"
     );
+    // The key lives in the config (0600); it must not leak into shell history.
+    assert!(!stdout.contains(&encode_key(&new)), "{stdout}");
+    let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(!stale.exists(), "stale temp file/symlink must be replaced");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
 
     let updated: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(updated["encryption"]["key"], json!(encode_key(&new)));

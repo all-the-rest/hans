@@ -42,6 +42,8 @@ Eine einzige Master-Key-Verschlüsselung würde bei jeder Datenbankkopie alle Be
 
 Ein eigener OIDC-Client bräuchte Discovery, Token-Exchange, JWKS-Rotation und sichere Client-Secrets — viel Code für Funktionalität, die Authentik, Keycloak und oauth2-proxy bereits liefern. Der Adapter vertraut einem Header nur von konfigurierten Proxy-IPs und deaktiviert Basic-Auth standardmäßig; damit bleibt die Identitätsgrenze beim erprobten IdP, und Hans prüft nur noch die Gegenstelle.
 
+Der Login-Bucket zählt Basic-Versuche (auch erfolgreiche, weil Basic-Clients die Anmeldedaten bei jeder Anfrage mitschicken) sowie fehlende/ungültige Anmeldedaten und abgewiesene SSO-Identitäten. Erfolgreiche SSO-Anfragen werden bewusst nicht gezählt: sie tragen kein ratbares Geheimnis, und hinter einem gemeinsamen Proxy würde der Bucket sonst den Normalbetrieb aller Benutzer drosseln.
+
 ### 19. Warum die Workspace-Bindung
 
 `ensure` hat bisher jedes Verzeichnis auf die aktuelle Sandbox-UID umgechownt. Nach einem Restore ohne `<dataDir>` oder bei neu vergebener UID hätte das einem neuen Benutzer die Dateien eines alten geschenkt. Die Bindung an UID und Inode macht daraus einen lauten Fehler; `hans sandbox rebind` ist der bewusste Override nach manueller Prüfung.
