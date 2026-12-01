@@ -240,16 +240,16 @@
   .progress-step { color: var(--muted); font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; }
   .progress-step.done { color: var(--ok); }
   .progress-step.error { color: var(--danger); }
-  form#composer { display: flex; gap: 10px; align-items: flex-end; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
+  form#composer { display: flex; gap: 10px; align-items: stretch; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
     flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
     padding: 11px 13px; border-radius: 9px; border: 1px solid var(--line);
     background: var(--bg); color: var(--text); font: inherit;
   }
   #input:focus { outline: none; border-color: var(--accent); }
-  .composer-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+  .composer-actions { display: flex; gap: 8px; flex: 0 0 auto; align-items: stretch; }
   #send, #stop {
-    padding: 0 18px; height: 46px; border-radius: 9px;
+    padding: 0 18px; min-height: 46px; border-radius: 9px;
     font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
   }
   #send { border: 0; background: var(--accent-2); color: #fff; }
