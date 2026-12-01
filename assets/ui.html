@@ -112,6 +112,22 @@
   }
   header h1 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #status { color: var(--muted); font-size: 12px; }
+  /* Compact user chip in the chat header; the sidebar footer keeps its own
+     username text, with the role exposed via its title. */
+  #user-tile {
+    flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px;
+    max-width: 230px; min-width: 0; padding: 2px 10px 2px 2px;
+    border: 1px solid var(--line); border-radius: 999px;
+    background: var(--panel-2);
+  }
+  #user-avatar {
+    flex: 0 0 auto; width: 24px; height: 24px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--accent-2); color: #fff;
+    font-size: 11px; font-weight: 700; line-height: 1; text-transform: uppercase;
+  }
+  #user-tile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+  #user-tile-role { flex: 0 0 auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
   #share-button {
     flex: 0 0 auto; min-height: 30px; padding: 5px 10px; border: 1px solid var(--line);
     border-radius: 6px; background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
@@ -271,6 +287,9 @@
     aside.open { transform: translateX(0); }
     #scrim.open { display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, 0.55); }
     header { padding: 10px 12px; gap: 8px; }
+    /* Avatar-only variant keeps the 390px header intact. */
+    #user-tile { padding: 2px; gap: 0; border-radius: 50%; }
+    #user-tile-name, #user-tile-role { display: none; }
     #menu {
       display: inline-flex; align-items: center; justify-content: center;
       flex: 0 0 auto; width: 40px; height: 38px;
@@ -311,6 +330,7 @@
     <header>
       <button id="menu" type="button" aria-label="Toggle session list" aria-controls="sessions-panel" aria-expanded="false">☰</button>
       <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span>
+      <span id="user-tile" aria-label="Current user"><span id="user-avatar" aria-hidden="true"></span><span id="user-tile-name"></span><span id="user-tile-role"></span></span>
       <button id="share-button" type="button" aria-controls="sharing" aria-expanded="false" title="Session sharing" hidden>Share</button>
     </header>
     <section id="sharing" aria-label="Session sharing" hidden>
@@ -1640,7 +1660,11 @@
   api("/api/me").then(function (me) {
     state.me = me;
     syncShareButton();
-    $("user").textContent = me.username + " · " + me.role;
+    $("user").textContent = me.username;
+    $("user").title = "Role: " + me.role;
+    $("user-avatar").textContent = me.username.charAt(0).toUpperCase();
+    $("user-tile-name").textContent = me.username;
+    $("user-tile-role").textContent = me.role;
     $("version").textContent = "v" + me.version;
     var sandboxText = "sandbox: " + me.sandbox;
     if (me.sandbox === "local") sandboxText += " (no kernel isolation)";

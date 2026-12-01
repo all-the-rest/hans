@@ -1,6 +1,6 @@
 # UI Review — Hans — 2026-12-01 (Welle 7)
 
-Capture: `cd e2e && E2E_PORT=8941 HANS_BIN=../target/debug/hans pnpm run test:screenshots`
+Capture: `cd e2e && E2E_PORT=8943 HANS_BIN=../target/debug/hans pnpm run test:screenshots`
 (6/6 `@screenshot` tests, 1 Worker, `@playwright/test` 1.63) · Output:
 `e2e/test-results/ui-screenshots`, kopiert nach `docs/evidence/ui-review/`.
 Rune-Ansicht: Headless-Snapshot/Tree (siehe unten).
