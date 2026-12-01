@@ -1,6 +1,6 @@
 # Hans: Harmless Agents Need Sandboxing
 
-Multi-user coding agent: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent agent — not a fork and not a wrapper around OpenCode.
+Multi-user agent harness: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent harness — not a fork and not a wrapper around OpenCode.
 
 - Repo: <https://github.com/all-the-rest/hans> (public)
 - Status: **v0.4.0** — Rust implementation; APIs may still change
