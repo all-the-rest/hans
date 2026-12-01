@@ -1,4 +1,5 @@
 use crate::agents::{self, AgentSpec};
+use crate::codemode::SessionHook;
 use crate::config::{AgentConfig, LimitsConfig};
 use crate::db::{now_ms, Message, NewMessage, Session, Store};
 use crate::provider::Provider;
@@ -10,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 const SYSTEM_PROMPT: &str = "You are Hans, a coding agent.
 
@@ -104,19 +107,36 @@ fn system_prompt(spec: &AgentSpec, username: &str, depth: u32, max_depth: u32) -
     prompt
 }
 
+/// The shared `Arc` fields make a clone a genuine handle to the same turn:
+/// Code Mode callbacks need an owned, `'static` value but must observe the
+/// same reservations, cancel flags and rate-limit buckets as the parent.
+#[derive(Clone)]
 pub struct Agent {
     store: Arc<Store>,
     sandbox: Arc<Sandbox>,
     provider: Arc<dyn Provider>,
     config: AgentConfig,
-    locks: Mutex<HashMap<String, u64>>,
+    locks: Arc<Mutex<HashMap<String, u64>>>,
     /// Cancellation flags of running turns, keyed by session id so the HTTP
     /// layer can interrupt only a session its authenticated user owns.
-    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    next_token: AtomicU64,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    next_token: Arc<AtomicU64>,
     limits: LimitsConfig,
     limiter: Arc<RateLimiter>,
     mcp: Arc<crate::mcp::McpManager>,
+}
+
+/// Collect stream events until the synchronously executing VM returns. Host
+/// callbacks are `Fn + 'static`, so they cannot borrow the turn's SSE emitter;
+/// the caller drains this queue into that emitter immediately afterwards.
+fn queued_emit(events: Arc<Mutex<Vec<Value>>>) -> impl FnMut(&Value) -> bool {
+    move |event: &Value| -> bool {
+        events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(event.clone());
+        true
+    }
 }
 
 impl Agent {
@@ -134,9 +154,9 @@ impl Agent {
             sandbox,
             provider,
             config,
-            locks: Mutex::new(HashMap::new()),
-            cancels: Mutex::new(HashMap::new()),
-            next_token: AtomicU64::new(1),
+            locks: Arc::new(Mutex::new(HashMap::new())),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            next_token: Arc::new(AtomicU64::new(1)),
             limits,
             limiter,
             mcp,
@@ -334,6 +354,178 @@ impl Agent {
         Ok(format!("Document \"{id}\" stored as revision {revision}."))
     }
 
+    /// Build the Code Mode callbacks for this turn. Each callback re-enters
+    /// the same owner-scoped methods as the chat tools and repeats the
+    /// offer-time policy check, so a script cannot widen the agent's tools.
+    #[allow(clippy::too_many_arguments)]
+    fn code_hooks(
+        &self,
+        session: &Session,
+        username: &str,
+        spec: &'static AgentSpec,
+        depth: u32,
+        cancel: &Arc<AtomicBool>,
+        events: &Arc<Mutex<Vec<Value>>>,
+    ) -> crate::codemode::CodeHooks {
+        let handle = self.clone();
+        let session_id = session.id.clone();
+        let username = username.to_string();
+        let rate_limit: RateLimitHook = {
+            let handle = handle.clone();
+            let username = username.clone();
+            Arc::new(move |tool: &str| {
+                if let Err(retry_after_ms) = handle.limiter.check(
+                    &format!("tools:{username}"),
+                    handle.limits.tool_calls_per_minute,
+                    60_000,
+                    now_ms().max(0) as u64,
+                ) {
+                    Err(format!(
+                        "tool rate limit exceeded for {tool}; retry in {retry_after_ms} ms"
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        };
+
+        let rename_session: SessionHook = {
+            let (handle, username, rate_limit, session_id) = (
+                handle.clone(),
+                username.clone(),
+                rate_limit.clone(),
+                session_id.clone(),
+            );
+            Arc::new(move |args: &Value| -> Result<String, String> {
+                rate_limit("rename_session")?;
+                if !spec.tools.contains(&"rename_session") {
+                    return Err(format!(
+                        "tool 'rename_session' is not available to the {} agent",
+                        spec.id
+                    ));
+                }
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty() {
+                    return Err("title must not be empty".to_string());
+                }
+                handle
+                    .store
+                    .rename_session(&session_id, &username, title)
+                    .map(|_| format!("Session renamed to \"{title}\"."))
+            })
+        };
+
+        let ui: SessionHook = {
+            let (handle, username, rate_limit, events, session_id) = (
+                handle.clone(),
+                username.clone(),
+                rate_limit.clone(),
+                events.clone(),
+                session_id.clone(),
+            );
+            Arc::new(move |args: &Value| -> Result<String, String> {
+                rate_limit("ui")?;
+                if !spec.tools.contains(&"ui") {
+                    return Err(format!(
+                        "tool 'ui' is not available to the {} agent",
+                        spec.id
+                    ));
+                }
+                let blocks = ui_blocks::parse_blocks(args.get("blocks").unwrap_or(&Value::Null))?;
+                if blocks
+                    .iter()
+                    .any(|block| matches!(block, ui_blocks::Block::Document { .. }))
+                {
+                    return Err(
+                        "document blocks must be delivered by the document tool".to_string()
+                    );
+                }
+                let mut emit = queued_emit(events.clone());
+                handle.emit_ui(&session_id, &username, blocks, &mut emit)?;
+                Ok("Widgets displayed in all connected clients.".to_string())
+            })
+        };
+
+        let app_bundle: SessionHook = {
+            let (handle, username, rate_limit, events, session_id) = (
+                handle.clone(),
+                username.clone(),
+                rate_limit.clone(),
+                events.clone(),
+                session_id.clone(),
+            );
+            Arc::new(move |args: &Value| -> Result<String, String> {
+                rate_limit("app_bundle")?;
+                if !crate::tools::app_tool_allowed(spec) {
+                    return Err(format!(
+                        "tool 'app_bundle' is not available to the {} agent",
+                        spec.id
+                    ));
+                }
+                let mut emit = queued_emit(events.clone());
+                handle.app_bundle_tool(&session_id, &username, args, &mut emit)
+            })
+        };
+
+        let document: SessionHook = {
+            let (handle, username, rate_limit, events, session_id) = (
+                handle.clone(),
+                username.clone(),
+                rate_limit.clone(),
+                events.clone(),
+                session_id.clone(),
+            );
+            Arc::new(move |args: &Value| -> Result<String, String> {
+                rate_limit("document")?;
+                if !crate::tools::app_tool_allowed(spec) {
+                    return Err(format!(
+                        "tool 'document' is not available to the {} agent",
+                        spec.id
+                    ));
+                }
+                let mut emit = queued_emit(events.clone());
+                handle.document_tool(&session_id, &username, args, &mut emit)
+            })
+        };
+
+        let task: SessionHook = {
+            let (handle, username, rate_limit, cancel, events, session) = (
+                handle.clone(),
+                username.clone(),
+                rate_limit.clone(),
+                cancel.clone(),
+                events.clone(),
+                session.clone(),
+            );
+            Arc::new(move |args: &Value| -> Result<String, String> {
+                rate_limit("task")?;
+                if !spec.can_spawn {
+                    return Err(format!("the {} agent cannot spawn subagents", spec.id));
+                }
+                if depth >= handle.config.max_subagent_depth {
+                    return Err(format!(
+                        "subagent depth limit reached (agent.maxSubagentDepth = {})",
+                        handle.config.max_subagent_depth
+                    ));
+                }
+                let mut emit = queued_emit(events.clone());
+                handle.run_subagent(&session, &username, args, &mut emit, &cancel, depth)
+            })
+        };
+
+        crate::codemode::CodeHooks {
+            rename_session,
+            ui,
+            app_bundle,
+            document,
+            task,
+        }
+    }
+
     pub fn run(
         &self,
         session: &Session,
@@ -516,6 +708,44 @@ impl Agent {
                         ))
                     } else {
                         self.run_subagent(session, username, &call.arguments, emit, cancel, depth)
+                    }
+                } else if call.name == "code" {
+                    // Code Mode is session-bound too: its globals for session
+                    // tools call back into the methods above with this turn's
+                    // owner, allowlist, rate limit and cancellation flag.
+                    if !spec.tools.contains(&"code") {
+                        Err(format!(
+                            "tool 'code' is not available to the {} agent",
+                            spec.id
+                        ))
+                    } else {
+                        let source = call
+                            .arguments
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let events = Arc::new(Mutex::new(Vec::new()));
+                        let hooks =
+                            self.code_hooks(session, username, spec, depth, cancel, &events);
+                        let result = crate::codemode::run(
+                            &self.sandbox,
+                            username,
+                            source,
+                            self.sandbox.config(),
+                            cancel,
+                            Some(hooks),
+                        );
+                        let queued = events
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .drain(..)
+                            .collect::<Vec<_>>();
+                        for event in queued {
+                            if !emit(&event) {
+                                return Err("client disconnected".to_string());
+                            }
+                        }
+                        result
                     }
                 } else if call.name == "ui" {
                     // Typed widgets: validate, persist as a `role: "ui"` message

@@ -101,12 +101,14 @@ Cancel-Flag wie ein Disconnect; ein fremder Session-Header ist ein `404`.
 Bewusst ausgeschlossen: `webfetch`/`websearch`/`generate_image` (kein Netz und keine Bildgenerierung in der Sandbox), benutzerkonfigurierbare MCP-Server (MCP bleibt Admin-Vertrauensgrenze), Worktrees/`session.move` (UID-/Inode-Bindung an ein Verzeichnis), Browser-Namespace (keine Browser-Automatisierung im Server), Attachments/References (Nachrichten tragen nur Text und UI-Blöcke).
 
 Gezählt: 12 angebotene Schemata (plus bedingtes `task`), 12 Tools für
-`general` und `build`, 4 für `plan`, 9 neue Tests in den beiden Parity-Dateien
-und 126 bestandene Tests insgesamt (65 Unit-, 5 App-M2-, 8 CLI-, 14 Feature-,
-6 HTTP-, 8 Isolations-, 2 Injection-, 9 Provider-, 9 Parity-Tests; 0 Fehler).
-Die Parity-Suite ist in zwei Dateien unter 400 Zeilen aufgeteilt: 5
+`general` und `build`, 4 für `plan`, 12 Code-Mode-Globals im Agentenlauf
+(7 Sandbox + 5 sessiongebunden), 16 Parity-Tests in drei Dateien und 133
+bestandene Tests insgesamt (65 Unit-, 5 App-M2-, 8 CLI-, 14 Feature-,
+6 HTTP-, 8 Isolations-, 2 Injection-, 9 Provider-, 16 Parity-Tests; 0 Fehler).
+Die Parity-Suite ist in drei Dateien unter 400 Zeilen aufgeteilt: 5
 Tool-Tests in `tests/tools_parity.rs`, 4 API-/Policy-Tests in
-`tests/tools_parity_api.rs`.
+`tests/tools_parity_api.rs`, 7 Code-Mode-Tests in `tests/codemode_parity.rs`
+(Globals, Owner-Scope, `plan`, Tiefenlimit, Abbruch, `ToolError`).
 
 ## Verifikation (Kommandoausgaben)
 
@@ -387,7 +389,7 @@ wird bewusst nicht ausgeführt.
 Die letzten Server-Gates (`cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` mit
 65 Unit-, 5 App-M2-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-,
-2 Injection-, 9 Provider-Format- und 9 Paritätstests (126 gesamt),
+2 Injection-, 9 Provider-Format- und 16 Paritätstests (133 gesamt),
 `git diff --check`, `ratchet check --no-ratchet`) sind grün; TUI `pnpm test`
 23/23, Tunnel-Adapter 5/5, Desktop-Rune 13/13, wasm32-Check und
 Playwright-E2E 8/8 (inkl. Applet-Bridge und Dokument-Diffs) ebenfalls.

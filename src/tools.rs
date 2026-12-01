@@ -593,7 +593,7 @@ pub fn execute_tool_value(
         }
         "code" => {
             let source = require_string(args, "source")?;
-            let output = codemode::run(sandbox, username, source, sandbox.config(), cancel)?;
+            let output = codemode::run(sandbox, username, source, sandbox.config(), cancel, None)?;
             Ok(json!(output))
         }
         _ => Err(format!("unknown tool: {name}")),

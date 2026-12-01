@@ -15,15 +15,42 @@ use std::sync::Arc;
 
 const MAX_PROGRAM_BYTES: usize = 64 * 1024;
 
+/// One host callback for a session-bound tool. The agent loop supplies these
+/// from its own methods, so the callback inherits the agent allowlist, the
+/// authenticated owner, the rate limiter and the turn's cancellation flag.
+pub type SessionHook = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
+
+/// Tools that need a session (and therefore cannot live in the generic sandbox
+/// executor). `code` is deliberately absent: Code Mode must not recurse.
+pub struct CodeHooks {
+    pub rename_session: SessionHook,
+    pub ui: SessionHook,
+    pub app_bundle: SessionHook,
+    pub document: SessionHook,
+    pub task: SessionHook,
+}
+
 struct Context {
     sandbox: Arc<Sandbox>,
     username: String,
     cancel: Arc<AtomicBool>,
+    hooks: Option<Arc<CodeHooks>>,
 }
 
-fn invoke(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
-    if context.cancel.load(Ordering::Relaxed) {
-        return Err(HostValue::from(Failure::new("AbortError", "run aborted")));
+fn check_cancel(cancel: &AtomicBool) -> Result<(), HostValue> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(HostValue::from(Failure::new("AbortError", "run aborted")))
+    } else {
+        Ok(())
+    }
+}
+
+fn object_argument(args: Vec<HostValue>, name: &str) -> Result<Value, HostValue> {
+    if args.len() != 1 {
+        return Err(HostValue::from(Failure::new(
+            "TypeError",
+            format!("{name} expects exactly one object argument"),
+        )));
     }
     let arguments = args
         .first()
@@ -35,6 +62,12 @@ fn invoke(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
             format!("{name} expects one object argument"),
         )));
     }
+    Ok(arguments)
+}
+
+fn invoke(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
+    check_cancel(&context.cancel)?;
+    let arguments = object_argument(args, name)?;
     match tools::execute_tool_value(
         &context.sandbox,
         &context.username,
@@ -47,11 +80,44 @@ fn invoke(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
     }
 }
 
-fn global(context: &Arc<Context>, name: &'static str) -> (&'static str, HostFunction) {
+fn invoke_hook(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
+    check_cancel(&context.cancel)?;
+    let arguments = object_argument(args, name)?;
+    let hooks = context
+        .hooks
+        .as_ref()
+        .ok_or_else(|| HostValue::from(Failure::new("TypeError", "session tool has no hooks")))?;
+    let hook = match name {
+        "rename_session" => &hooks.rename_session,
+        "ui" => &hooks.ui,
+        "app_bundle" => &hooks.app_bundle,
+        "document" => &hooks.document,
+        "task" => &hooks.task,
+        _ => return Err(HostValue::from(Failure::new("TypeError", "unknown tool"))),
+    };
+    match hook(&arguments) {
+        Ok(text) => Ok(HostValue::from_json(&Value::String(text))),
+        Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
+    }
+}
+
+/// `session` selects the session-bound dispatcher; every other global is a
+/// normal `tools.rs` call that stays inside the kernel sandbox.
+fn global(
+    context: &Arc<Context>,
+    name: &'static str,
+    session: bool,
+) -> (&'static str, HostFunction) {
     let context = context.clone();
     (
         name,
-        HostFunction::new(move |args, _call| invoke(&context, name, args)),
+        HostFunction::new(move |args, _call| {
+            if session {
+                invoke_hook(&context, name, args)
+            } else {
+                invoke(&context, name, args)
+            }
+        }),
     )
 }
 
@@ -93,12 +159,17 @@ fn render(outcome: &Outcome) -> String {
     output
 }
 
+/// Run a program with the seven sandbox globals and, when the caller is an
+/// agent turn, the five session-bound globals. `tools::execute_tool_value`
+/// calls this without hooks; the agent loop passes them so session tools keep
+/// their owner scope and policy checks.
 pub fn run(
     sandbox: &Arc<Sandbox>,
     username: &str,
     source: &str,
     config: &SandboxConfig,
     cancel: &Arc<AtomicBool>,
+    hooks: Option<CodeHooks>,
 ) -> Result<String, String> {
     if source.trim().is_empty() {
         return Err("source must not be empty".to_string());
@@ -114,18 +185,31 @@ pub fn run(
         sandbox: sandbox.clone(),
         username: username.to_string(),
         cancel: cancel.clone(),
+        hooks: hooks.map(Arc::new),
     });
     let timeout = config.code_timeout_ms;
     let slice = timeout.min(5_000);
     let runtime = Runtime::make()
         .globals(move |_run| {
-            vec![
-                global(&context, "shell"),
-                global(&context, "read_file"),
-                global(&context, "write_file"),
-                global(&context, "edit_file"),
-                global(&context, "list_files"),
-            ]
+            let mut globals = vec![
+                global(&context, "shell", false),
+                global(&context, "read_file", false),
+                global(&context, "write_file", false),
+                global(&context, "edit_file", false),
+                global(&context, "list_files", false),
+                global(&context, "glob", false),
+                global(&context, "grep", false),
+            ];
+            if context.hooks.is_some() {
+                globals.extend([
+                    global(&context, "rename_session", true),
+                    global(&context, "ui", true),
+                    global(&context, "app_bundle", true),
+                    global(&context, "document", true),
+                    global(&context, "task", true),
+                ]);
+            }
+            globals
         })
         .limits(Limits {
             timeout_ms: Some(timeout),
@@ -186,6 +270,7 @@ mod tests {
             "const answer = 6 * 7; return { answer }",
             sandbox.config(),
             &Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         assert!(output.contains("\"answer\": 42"), "{output}");
@@ -200,6 +285,7 @@ mod tests {
             "const r = shell({ command: \"printf 'hello'\" }); return r.stdout",
             sandbox.config(),
             &Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         assert!(output.contains("hello"), "{output}");
@@ -214,6 +300,7 @@ mod tests {
             "while (true) {}",
             sandbox.config(),
             &Arc::new(AtomicBool::new(false)),
+            None,
         );
         assert!(result.is_err());
         assert!(result.as_ref().unwrap_err().contains("Time"), "{result:?}");

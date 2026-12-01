@@ -121,8 +121,14 @@ Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/ha
 ## 5. Code Mode
 
 - Das Tool `code` führt ein JavaScript-Programm in einer **psychoscript**-VM aus. Die VM hat keinen Dateisystem-, Netzwerk-, Prozess- oder Timer-Zugriff; sie läuft im Serverprozess, besitzt aber keine Ambient-Authority. Der einzige Ausgang sind die Host-Funktionen.
-- Host-Funktionen: `shell`, `read_file`, `write_file`, `edit_file`, `list_files`. Jeder Aufruf geht durch `tools.rs` und damit durch denselben Kernel-Sandbox-Pfad wie ein normaler Tool-Call — inklusive UID, Landlock, Seccomp und Timeout.
-- Fehler der Host-Funktionen sind im Programm als `ToolError` fangbar; ein unbehandelter Fehler beendet den Lauf mit Diagnostic und Quellposition.
+- Host-Funktionen: **12** im Agentenlauf. `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob` und `grep` rufen `tools::execute_tool_value` und damit denselben Kernel-Sandbox-Pfad wie ein normaler Tool-Call auf (UID, Landlock, Seccomp, Timeout). `rename_session`, `ui`, `document`, `app_bundle` und `task` sind sessiongebunden: `agent.rs` baut sie als `CodeHooks` aus denselben owner-scoped Methoden wie die Chat-Tools, inklusive Allowlist, Rate-Limit und Cancel-Flag. Ohne Hooks (direkter Aufruf aus `tools.rs`) gibt es nur die sieben Sandbox-Globals.
+- Jeder Global nimmt genau ein Objektargument; Tool-Fehler erscheinen als `ToolError`, Abbrüche als `AbortError` und Argumentfehler als `TypeError`. Ein unbehandelter Fehler beendet den Lauf mit Diagnostic und Quellposition; `ui`, `document`, `app_bundle` und `task` streamen ihre Ereignisse nach Programmende in die SSE-Ausgabe.
+- `code` ist kein Global, weil Code Mode nicht in sich selbst rekursieren darf.
+- `webfetch`, `websearch` und `generate_image` sind ausgeschlossen, weil die Sandbox weder Netzwerk noch Bildgenerierung erreicht.
+- Benutzerkonfigurierbare MCP-Tools sind ausgeschlossen, weil MCP eine Admin-Vertrauensgrenze außerhalb der Sandbox bleibt.
+- Worktrees und `session.move` sind ausgeschlossen, weil die Workspace-Bindung an UID und Inode gilt.
+- Ein Browser-Namespace ist ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt.
+- Attachments und References sind ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 - Limits: 64 KiB Programm, `codeTimeoutMs` (Default 30 s) CPU-Budget, 5 s zwischen Host-Übergaben (`slice_ms`), 128 MiB Heap, `codeMaxOutputBytes` (Default 256 KiB) Ergebnis/Logs.
 - `console.log` wird als `logs` zurückgegeben. Das Ergebnis wird als JSON gerendert; die Chat-Tool-Ausgabe enthält `result`/`code failed` und die Logs.
 
@@ -138,7 +144,7 @@ Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/ha
 
 ### 6.1 Tool-Parität mit OpenCode (Issue #19)
 
-Es werden **12** Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe es erlaubt); `general` und `build` erhalten alle 12, `plan` genau 4. Die beiden zusätzlichen Schemata aus Issue #22 (`app_bundle`, `document`) werden in `tools.rs` definiert und in `agent.rs` wie `rename_session` sessionabhängig dispatcht; Code Mode und der generische Sandbox-Executor bekommen sie nicht. Alle Pfad- und Musterargumente werden vor jedem Shell-Aufruf einfach quotet; `..`, absolute Pfade und Symlinks aus dem Workspace heraus werden abgewiesen.
+Es werden **12** Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe es erlaubt); `general` und `build` erhalten alle 12, `plan` genau 4. Die beiden zusätzlichen Schemata aus Issue #22 (`app_bundle`, `document`) werden in `tools.rs` definiert und in `agent.rs` wie `rename_session` sessionabhängig dispatcht; Code Mode erreicht sie über `CodeHooks`, der generische Sandbox-Executor nicht. Alle Pfad- und Musterargumente werden vor jedem Shell-Aufruf einfach quotet; `..`, absolute Pfade und Symlinks aus dem Workspace heraus werden abgewiesen.
 
 | Tool | `general`/`build` | `plan` | Grenze |
 |---|---|---|---|
@@ -201,6 +207,7 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | Timeout und Cancel | Prozessgruppe beendet, Code 124/130 | `tests/isolation.rs` |
 | Zwei Benutzer über HTTP | getrennte Listen, getrennte Workspaces | `tests/http_api.rs` |
 | Code Mode | Ergebnis, Host-Funktionen, Busy-Loop-Stop | `src/codemode.rs`, `tests/http_api.rs` |
+| Code-Mode-Parität | 12 Globals, Owner-Scope, `plan`, Tiefenlimit, Abbruch, `ToolError` | `tests/codemode_parity.rs` |
 | UID-Trennung | Prozess und Dateien unter UID 20000 (nur root) | `tests/isolation.rs` |
 | Verschlüsselung at rest | Klartext nicht in der DB, falscher Schlüssel/Benutzer scheitert | `src/db.rs`, `tests/features.rs` |
 | Schlüsselrotation | alle Zeilen re-verschlüsselt, alter Schlüssel scheitert, Config aktualisiert | `src/db.rs`, `tests/cli_features.rs` |
