@@ -77,7 +77,7 @@ pub struct ProviderConfig {
 pub struct AgentConfig {
     pub max_steps: u32,
     pub history_messages: u32,
-    /// How deep `task` may nest. 0 disables subagents, 1 allows one level, 2 allows two levels (main → sub → sub). Capped at 2.
+    /// How deep `task` may nest. 0 disables subagents, 1 allows one level.
     pub max_subagent_depth: u32,
     /// Mirror of `web.appBundles` for the tool dispatcher: `Agent::new`
     /// receives `AgentConfig`, not the whole `Config`. Empty means fail closed.
@@ -712,8 +712,8 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     }
     let max_subagent_depth =
         integer(agent_input.and_then(|a| a.get("maxSubagentDepth"))).unwrap_or(2);
-    if !(0..=2).contains(&max_subagent_depth) {
-        return fail("agent.maxSubagentDepth must be between 0 and 2");
+    if !(0..=8).contains(&max_subagent_depth) {
+        return fail("agent.maxSubagentDepth must be between 0 and 8");
     }
 
     let encryption_input = root.get("encryption").and_then(Value::as_object);

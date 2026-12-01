@@ -54,7 +54,7 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
   `agent` und lehnt unbekannte IDs mit `400` ab.
 - Die Agent-Schleife wählt System-Prompt und Tool-Definitionen über den Agenten
   und prüft die Allowlist **vor** der Ausführung.
-- `agent.maxSubagentDepth` (Default 2, erlaubt 0–2) steuert, ob `task`
+- `agent.maxSubagentDepth` (Default 2, erlaubt 0–8) steuert, ob `task`
   angeboten wird.
 
 ## Umgesetzt in #3 — Subagenten
