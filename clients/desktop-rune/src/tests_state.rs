@@ -71,6 +71,22 @@ fn polling_an_unchanged_transcript_keeps_question_answers() {
 }
 
 #[test]
+fn document_decisions_send_normal_user_messages() {
+    let api = fixture_api();
+    let mut state = State::new(Some(api.clone()));
+    state.reload();
+    state.act(&crate::apps::document_message("doc-7", 2, true));
+    state.act(&crate::apps::document_message("doc-7", 2, false));
+    assert_eq!(
+        api.sent.borrow().clone(),
+        vec![
+            ("ses_parent".to_string(), "document:doc-7 accept r2".to_string()),
+            ("ses_parent".to_string(), "document:doc-7 reject r2".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn question_selections_send_a_normal_user_message() {
     let api = fixture_api();
     let mut state = State::new(Some(api.clone()));

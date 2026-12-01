@@ -50,10 +50,44 @@ bleibt das bestehende Fallback-Rendering des Rune-Clients sichtbar.
 - Store-Build und Signierung, Versionierung, Update-Prüfung und
   Freigabe-Metadaten (`Info.plist`, `AndroidManifest.xml`).
 
+## Scaffold
+
+Seit 2026-12-01 gibt es ein echtes, minimales App-Scaffold unter
+`clients/mobile/` (siehe `clients/mobile/README.md`):
+
+- iOS: `ios/HansMobile/HansMobileApp.swift` (SwiftUI-Einstieg),
+  `ContentView.swift` (Zugangsdatenformular), `AppSession.swift`
+  (Credentials nur zur Laufzeit, nicht-geheime Profile), `RuneWebView.swift`
+  (`WKWebView` + `WKURLSchemeHandler` für das gebündelte `RuneWeb/`),
+  `Info.plist` und `ios/HansMobile.xcodeproj/project.pbxproj`.
+- Android: `android/app/src/main/java/de/hans/mobile/MainActivity.kt`
+  (Kotlin-`Activity`, `WebViewAssetLoader` für `assets/RuneWeb/`),
+  `AndroidManifest.xml`, `network_security_config.xml` sowie
+  `android/settings.gradle`, `android/build.gradle` und
+  `android/app/build.gradle`.
+- Bundel und Prüfung: `scripts/copy-web-bundle.sh` kopiert
+  `clients/web-rune/target/web` in beide Plattformen; `scripts/check.sh`
+  prüft statisch Shell-Syntax, Dateien, fehlende Passwort-Literale und den
+  Fehlerpfad des Kopierskripts.
+
+Server-URL, Benutzer und Passwort werden nur zur Laufzeit in der nativen Schale
+eingegeben und über die Query `?server=&user=&password=` an die Seite
+übergeben, die das Passwort schon vor dem Import von `app.js` aus der Adresse
+entfernt. Profile spiegeln `ServerProfile` (`name`, `url`, `username`,
+`last_used`) ohne Passwortfeld.
+
+Ehrliches Gate: Auf diesem Host gibt es kein Xcode, kein Android SDK, keine
+Signaturidentität und kein Gerät; es wird hier nichts gebaut oder signiert.
+Ob WebGPU in `WKWebView` bzw. Android `WebView` verfügbar ist, ist ungeprüft;
+der 390×844-Playwright-Test und der Headless-Rune-Snapshot
+(`docs/evidence/rune-webgpu-smoke.json`) sind die Ersatzbelege, keine
+Gerätetests.
+
 ## Offene Gates
 
 | Gate | Stand | Grund / nächster Schritt |
 |---|---|---|
+| App-Scaffold gebaut / signiert | offen | `clients/mobile/` ist Quellcode und statisch geprüft; Xcode, Android SDK, Identitäten und Geräte fehlen auf diesem Host. |
 | App-Store-Signierung und Notarization (iOS), Play-Signing (Android) | offen | Braucht Developer-Programm, Signing-Identitäten/CI-Secrets und echte Store-Builds; nicht auf diesem Host prüfbar. |
 | Echter WebGPU-Smoke auf Geräten | offen | Chromium/Lavapipe ist grün (#12, `docs/evidence/rune-webgpu-smoke.json`); Simulatoren, WKWebView/Android WebView und echte GPUs sind hier nicht verfügbar. Der 390×844-Test beweist Layout/DOM, nicht Geräte-WebGPU. |
 | Touch- und WebView-Verhalten | offen | Der Playwright-Test nutzt einen 390×844-Viewport in Chromium, keine echte WKWebView/Android-WebView, keine Gesten, kein Keychain. |

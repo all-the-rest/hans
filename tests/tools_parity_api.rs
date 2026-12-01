@@ -146,8 +146,8 @@ fn session(server: &TestServer, auth: &str, title: &str) -> String {
 fn agent_policy_offers_search_tools_to_planners_but_no_write_or_rename() {
     assert_eq!(
         tool_definitions().len(),
-        10,
-        "10 schemas plus conditional task"
+        12,
+        "10 base schemas plus app_bundle/document and conditional task"
     );
     assert_eq!(find("general").unwrap().tools.len(), 10);
     assert_eq!(find("build").unwrap().tools.len(), 10);
@@ -168,6 +168,8 @@ fn agent_policy_offers_search_tools_to_planners_but_no_write_or_rename() {
         "code",
         "rename_session",
         "ui",
+        "app_bundle",
+        "document",
     ] {
         assert!(
             !names.iter().any(|name| name == forbidden),
@@ -176,6 +178,9 @@ fn agent_policy_offers_search_tools_to_planners_but_no_write_or_rename() {
     }
     for id in ["general", "build"] {
         let tools = find(id).unwrap().tools;
+        // App helpers are appended by tool_definitions_for_agent and gated by
+        // app_tool_allowed(spec); they are intentionally not in the registry's
+        // static tool list (tools.rs unit tests cover their schemas).
         for expected in ["glob", "grep", "edit_file", "rename_session"] {
             assert!(tools.contains(&expected), "{id} must get {expected}");
         }

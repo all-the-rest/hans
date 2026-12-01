@@ -144,6 +144,24 @@
   .app-fallback code { color: var(--text); }
   .app-status { border-top: 1px solid var(--line); color: #ff9d97; }
   .app-status:empty { display: none; }
+  .app-badge { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ok); font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  /* Document revisions: cards stay inside the transcript at 390px, controls
+     wrap instead of forcing horizontal scrolling. */
+  .doc-card { min-width: 0; max-width: 100%; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+  .doc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .doc-head b { min-width: 0; max-width: 100%; overflow-wrap: anywhere; color: var(--text); font-size: 13px; }
+  .doc-badge { flex: 0 0 auto; padding: 1px 7px; border: 1px solid #23446d; border-radius: 999px; color: #79c0ff; font-size: 11px; }
+  .doc-preview { margin: 0; padding: 9px 12px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #c9d1d9; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .doc-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 12px; border-top: 1px solid var(--line); }
+  .doc-controls label { color: var(--muted); font-size: 11px; }
+  .doc-controls select { max-width: 100%; min-width: 0; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 12px; }
+  .doc-controls button { min-height: 30px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+  .doc-controls button:hover { border-color: var(--accent); }
+  .doc-controls button.accept { color: var(--ok); border-color: #2b6a3a; }
+  .doc-controls button.reject { color: var(--danger); border-color: #6e2a2e; }
+  .doc-diff { margin: 0; padding: 10px 12px; border-top: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; color: #c9d1d9; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .doc-diff:empty, .doc-error:empty { display: none; }
+  .doc-error { padding: 0 12px 8px; color: #ff9d97; font-size: 12px; overflow-wrap: anywhere; }
   form#composer { display: flex; gap: 10px; align-items: flex-end; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
     flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
@@ -183,6 +201,8 @@
        so it is not clipped before the first keystroke. */
     #input { min-height: 88px; }
     #send { padding: 0 14px; }
+    .doc-head, .doc-controls { padding: 8px; gap: 5px; }
+    .doc-preview, .doc-diff { padding: 8px; }
   }
 </style>
 </head>
@@ -217,7 +237,7 @@
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {} };
+  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {} };
   var $ = function (id) { return document.getElementById(id); };
   var messagesEl = $("messages");
   var inputEl = $("input");
@@ -290,6 +310,7 @@
   function clearMessages() {
     messagesEl.textContent = "";
     state.toolEls = {};
+    state.documents = {};
     var wrap = el("div", "wrap");
     wrap.id = "wrap";
     messagesEl.appendChild(wrap);
@@ -370,6 +391,8 @@
     card.dataset.appId = id;
     var head = el("div", "app-head");
     head.appendChild(el("b", "", title));
+    var badge = appletBadge(block);
+    if (badge) head.appendChild(el("span", "app-badge", badge));
     head.appendChild(el("span", "", "sandbox"));
     card.appendChild(head);
     var entry = { id: id, card: card, frame: null };
@@ -406,6 +429,233 @@
       if (entry.frame && entry.frame.contentWindow === source) return entry;
     }
     return null;
+  }
+
+  // Local mirror of ui_blocks::diff::line_diff (unified-style, context 3).
+  // The Rust export is not reachable from the DOM fallback; keep the semantics
+  // identical so both renderers show the same hunks.
+  function lineDiff(oldText, newText) {
+    var split = function (text) {
+      var value = String(text || "").replace(/\r\n/g, "\n");
+      return value === "" ? [] : value.replace(/\n$/, "").split("\n");
+    };
+    var oldLines = split(oldText);
+    var newLines = split(newText);
+    var n = oldLines.length;
+    var m = newLines.length;
+    var prefix = 0;
+    while (prefix < n && prefix < m && oldLines[prefix] === newLines[prefix]) prefix += 1;
+    var suffix = 0;
+    while (suffix < n - prefix && suffix < m - prefix &&
+      oldLines[n - 1 - suffix] === newLines[m - 1 - suffix]) suffix += 1;
+    var ops = [];
+    var push = function (marker, line) { ops.push({ marker: marker, line: line }); };
+    var i, j;
+    for (i = 0; i < prefix; i += 1) push(" ", oldLines[i]);
+    var rows = n - prefix;
+    var cols = m - prefix;
+    if (rows * cols > 1000000) {
+      for (i = prefix; i < n - suffix; i += 1) push("-", oldLines[i]);
+      for (j = prefix; j < m - suffix; j += 1) push("+", newLines[j]);
+    } else {
+      var width = cols + 1;
+      var table = new Uint32Array((rows + 1) * width);
+      for (i = rows - 1; i >= 0; i -= 1) {
+        for (j = cols - 1; j >= 0; j -= 1) {
+          table[i * width + j] = oldLines[prefix + i] === newLines[prefix + j]
+            ? table[(i + 1) * width + j + 1] + 1
+            : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+        }
+      }
+      i = 0; j = 0;
+      while (i < rows && j < cols) {
+        if (oldLines[prefix + i] === newLines[prefix + j]) {
+          push(" ", oldLines[prefix + i]); i += 1; j += 1;
+        } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+          push("-", oldLines[prefix + i]); i += 1;
+        } else {
+          push("+", newLines[prefix + j]); j += 1;
+        }
+      }
+      while (i < rows) { push("-", oldLines[prefix + i]); i += 1; }
+      while (j < cols) { push("+", newLines[prefix + j]); j += 1; }
+    }
+    for (i = n - suffix; i < n; i += 1) push(" ", oldLines[i]);
+    var changed = ops.some(function (op) { return op.marker !== " "; });
+    if (!changed) return "";
+    var ranges = [];
+    ops.forEach(function (op, index) {
+      if (op.marker === " ") return;
+      var start = Math.max(0, index - 3);
+      var end = Math.min(ops.length, index + 4);
+      var last = ranges[ranges.length - 1];
+      if (last && start <= last.end) last.end = Math.max(last.end, end);
+      else ranges.push({ start: start, end: end });
+    });
+    var out = "";
+    ranges.forEach(function (range) {
+      var before = ops.slice(0, range.start);
+      var hunk = ops.slice(range.start, range.end);
+      var oldBefore = before.filter(function (op) { return op.marker !== "+"; }).length;
+      var newBefore = before.filter(function (op) { return op.marker !== "-"; }).length;
+      var oldCount = hunk.filter(function (op) { return op.marker !== "+"; }).length;
+      var newCount = hunk.filter(function (op) { return op.marker !== "-"; }).length;
+      out += "@@ -" + (oldCount ? oldBefore + 1 : oldBefore) + "," + oldCount +
+        " +" + (newCount ? newBefore + 1 : newBefore) + "," + newCount + " @@\n";
+      hunk.forEach(function (op) { out += op.marker + op.line + "\n"; });
+    });
+    return out;
+  }
+
+  // Only non-secret bundle metadata is shown; the URL (which may carry a
+  // token) never becomes part of the badge.
+  function appletBadge(block) {
+    var parts = [];
+    if (typeof block.version === "string" && Array.from(block.version).length >= 1 &&
+      Array.from(block.version).length <= 64 &&
+      !/[\u0000-\u001f\u007f-\u009f]/.test(block.version)) {
+      parts.push(/^v/i.test(block.version) ? block.version : "v" + block.version);
+    }
+    if (typeof block.sha256 === "string" && /^[0-9a-f]{64}$/.test(block.sha256)) {
+      parts.push("sha256:" + block.sha256.slice(0, 12) + "…");
+    }
+    return parts.join(" · ");
+  }
+
+  function documentMessage(id, revision, decision) {
+    return "document:" + id + " " + decision + " r" + revision;
+  }
+
+  function previewText(content) {
+    var flat = String(content || "").replace(/\s+/g, " ").trim();
+    return flat.length > 600 ? flat.slice(0, 600) + "…" : flat;
+  }
+
+  function renderDocumentDiff(entry) {
+    var from = entry.revisions[Number(entry.fromSelect.value)];
+    var to = entry.revisions[Number(entry.toSelect.value)];
+    if (!from || !to) { entry.diffEl.textContent = ""; return; }
+    entry.diffEl.textContent = lineDiff(from.content, to.content) || "(no differences)";
+  }
+
+  function refreshDocument(entry) {
+    var revisions = Object.keys(entry.revisions).map(Number).sort(function (a, b) { return a - b; });
+    if (!revisions.length) return;
+    var latest = revisions[revisions.length - 1];
+    var current = entry.revisions[latest];
+    entry.titleEl.textContent = current.title;
+    entry.badgeEl.textContent = "r" + latest;
+    entry.previewEl.textContent = previewText(current.content);
+    var from = Number(entry.fromSelect.value);
+    var to = Number(entry.toSelect.value);
+    if (revisions.indexOf(from) < 0) from = revisions[0];
+    if (revisions.indexOf(to) < 0) to = latest;
+    entry.fromSelect.textContent = "";
+    entry.toSelect.textContent = "";
+    revisions.forEach(function (revision) {
+      var fromOption = el("option", "", "r" + revision);
+      fromOption.value = String(revision);
+      entry.fromSelect.appendChild(fromOption);
+      var toOption = el("option", "", "r" + revision);
+      toOption.value = String(revision);
+      entry.toSelect.appendChild(toOption);
+    });
+    entry.fromSelect.value = String(from);
+    entry.toSelect.value = String(to);
+    var target = "r" + to;
+    entry.acceptButton.textContent = "Accept " + target;
+    entry.rejectButton.textContent = "Reject " + target;
+    if (entry.diffRequested) renderDocumentDiff(entry);
+  }
+
+  function postDocumentDecision(entry, decision) {
+    var revision = Number(entry.toSelect.value);
+    if (!revision) return;
+    entry.errorEl.textContent = "";
+    postMessageText(documentMessage(entry.id, revision, decision), function (text) {
+      entry.errorEl.textContent = text;
+    });
+  }
+
+  function addDocumentCard(block) {
+    var id = block.id;
+    var title = block.title;
+    var revision = Number(block.revision);
+    var content = typeof block.content === "string" ? block.content : "";
+    if (typeof id !== "string" || Array.from(id).length < 1 || Array.from(id).length > 128) return;
+    if (typeof title !== "string" || Array.from(title).length < 1 || Array.from(title).length > 200) return;
+    if (!Number.isInteger(revision) || revision < 1) return;
+    if (Array.from(content).length > 200000) return;
+    var entry = state.documents[id];
+    if (!entry) {
+      var card = el("div", "doc-card");
+      card.dataset.docId = id;
+      var head = el("div", "doc-head");
+      var titleEl = el("b", "", title);
+      var badgeEl = el("span", "doc-badge", "r" + revision);
+      head.appendChild(titleEl);
+      head.appendChild(badgeEl);
+      var previewEl = el("pre", "doc-preview");
+      var controls = el("div", "doc-controls");
+      var fromLabel = el("label", "", "Diff from");
+      var fromSelect = el("select");
+      fromSelect.setAttribute("aria-label", "Diff from revision");
+      var toLabel = el("label", "", "to");
+      var toSelect = el("select");
+      toSelect.setAttribute("aria-label", "Diff to revision");
+      var diffButton = el("button", "", "Show diff");
+      diffButton.type = "button";
+      var acceptButton = el("button", "accept", "Accept");
+      acceptButton.type = "button";
+      var rejectButton = el("button", "reject", "Reject");
+      rejectButton.type = "button";
+      controls.appendChild(fromLabel);
+      controls.appendChild(fromSelect);
+      controls.appendChild(toLabel);
+      controls.appendChild(toSelect);
+      controls.appendChild(diffButton);
+      controls.appendChild(acceptButton);
+      controls.appendChild(rejectButton);
+      var diffEl = el("pre", "doc-diff");
+      var errorEl = el("div", "doc-error");
+      card.appendChild(head);
+      card.appendChild(previewEl);
+      card.appendChild(controls);
+      card.appendChild(diffEl);
+      card.appendChild(errorEl);
+      entry = {
+        id: id, card: card, revisions: {}, titleEl: titleEl, badgeEl: badgeEl,
+        previewEl: previewEl, fromSelect: fromSelect, toSelect: toSelect,
+        acceptButton: acceptButton, rejectButton: rejectButton,
+        diffEl: diffEl, errorEl: errorEl, diffRequested: false
+      };
+      state.documents[id] = entry;
+      fromSelect.addEventListener("change", function () {
+        if (entry.diffRequested) renderDocumentDiff(entry);
+      });
+      toSelect.addEventListener("change", function () {
+        refreshDocument(entry);
+      });
+      diffButton.addEventListener("click", function () {
+        entry.diffRequested = true;
+        renderDocumentDiff(entry);
+      });
+      acceptButton.addEventListener("click", function () { postDocumentDecision(entry, "accept"); });
+      rejectButton.addEventListener("click", function () { postDocumentDecision(entry, "reject"); });
+      wrapEl().appendChild(card);
+      scrollDown();
+    }
+    entry.revisions[revision] = { revision: revision, title: title, content: content };
+    refreshDocument(entry);
+  }
+
+  function handleBlocks(blocks) {
+    if (!Array.isArray(blocks)) return;
+    blocks.forEach(function (block) {
+      if (!plainObject(block)) return;
+      if (block.kind === "applet") addAppCard(block);
+      else if (block.kind === "document") addDocumentCard(block);
+    });
   }
 
   function postAppMessage(content, entry) {
@@ -604,6 +854,11 @@
       } else if (message.role === "tool") {
         finishToolCall(message.tool_call_id, !/^Error:/.test(message.content), message.content);
       }
+      if (Array.isArray(message.blocks)) {
+        handleBlocks(message.blocks);
+      } else if (message.role === "ui" && message.content) {
+        try { handleBlocks(JSON.parse(message.content)); } catch (e) {}
+      }
     });
     scrollDown();
   }
@@ -642,10 +897,8 @@
   function handleUiEvent(event) {
     if (!event || typeof event !== "object" || event.type !== "ui") return;
     var message = event.message;
-    if (!plainObject(message) || !Array.isArray(message.blocks)) return;
-    message.blocks.forEach(function (block) {
-      if (plainObject(block) && block.kind === "applet") addAppCard(block);
-    });
+    if (!plainObject(message)) return;
+    handleBlocks(message.blocks);
   }
 
   // E2E hook: feed an SSE-shaped `ui` event without running a provider.
@@ -733,10 +986,16 @@
     return pump();
   }
 
-  function submitText(text) {
+  // The one normal user-message path: same auth, ownership, rate limit and
+  // audit as the composer. Widget buttons (document accept/reject) call it too.
+  function postMessageText(text, onError) {
+    if (!state.session) {
+      var error = new Error("No session is open — retry after a session is loaded");
+      if (onError) onError(error.message);
+      showError(error);
+      return;
+    }
     var sessionID = state.session.id;
-    inputEl.value = "";
-    inputEl.style.height = "auto";
     addMessage("user", text);
     state.busy = true;
     sendEl.disabled = true;
@@ -748,6 +1007,9 @@
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: text })
     }).then(function (response) {
+      if (response.status === 409) {
+        throw new Error("HTTP 409 — the run is still active; retry after it completes");
+      }
       if (!response.ok) {
         return response.text().then(function (body) {
           var message = "HTTP " + response.status;
@@ -757,10 +1019,17 @@
       }
       return consumeEvents(response.body);
     }).catch(function (error) {
+      if (onError) onError(error && error.message ? error.message : String(error));
       showError(error);
       state.busy = false;
       sendEl.disabled = false;
     });
+  }
+
+  function submitText(text) {
+    inputEl.value = "";
+    inputEl.style.height = "auto";
+    postMessageText(text);
   }
 
   inputEl.addEventListener("keydown", function (event) {

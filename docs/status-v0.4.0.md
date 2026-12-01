@@ -20,7 +20,7 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#10](https://github.com/all-the-rest/hans/issues/10) | Web-Client als Rune-Web-Port (Code-Sharing) | **implementiert**, wasm32-Check + gemeinsamer Runtime-Test + Browser-Smoke grün |
 | [#11](https://github.com/all-the-rest/hans/issues/11) | TUI an `anomalyco/opentui` ausrichten | **implementiert**, 17/17 Tests, Pin 0.9.10 bestätigt |
 | [#12](https://github.com/all-the-rest/hans/issues/12) | Browser-/WebGPU-Smoke des Rune-Web-Clients | **implementiert**, wasm-Bundle + Chromium/WebGPU-Smoke grün |
-| [#13](https://github.com/all-the-rest/hans/issues/13) | Unit-/E2E-Tests in CI und Ratchet-Gates | **implementiert**, Playwright 5/5, Ratchet 3/3 |
+| [#13](https://github.com/all-the-rest/hans/issues/13) | Unit-/E2E-Tests in CI und Ratchet-Gates | **implementiert**, Playwright 8/8, Ratchet 3/3 |
 | [#14](https://github.com/all-the-rest/hans/issues/14) | OpenTunnel-SDK für Remote-Zugriff | **implementiert**, 5/5 Adapter-Tests; Live-Smoke ohne Credentials offen |
 | [#15](https://github.com/all-the-rest/hans/issues/15) | Mobile- und Mehrserver-Design für alle Clients | **implementiert**, 390px-Playwright grün; Store-Signierung offen |
 | [#16](https://github.com/all-the-rest/hans/issues/16) | Privatsphäre der User-Daten nachweisen | **implementiert**, `docs/privacy.md` + Negativtests |
@@ -28,7 +28,8 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#18](https://github.com/all-the-rest/hans/issues/18) | Provider-Formate OpenAI/Anthropic/Jev | **implementiert**, 9 Protokoll-Tests + 3 Provider-Unit-Tests |
 | [#19](https://github.com/all-the-rest/hans/issues/19) | OpenCode-Toolparität | **implementiert**, 9 Parity-Tests in 2 Dateien; 10 Tool-Schemata, `plan` mit 4 |
 | [#20](https://github.com/all-the-rest/hans/issues/20) | Native interaktive Widgets im geteilten Rune-View | **implementiert**, `question` in Rune + TUI, 7/7 ui-blocks, 10/10 Rune, 19/19 TUI; TUI bleibt |
-| [#21](https://github.com/all-the-rest/hans/issues/21) | App-SDK-artige Widget-Engine (Milestone 1) | **implementiert**, sandboxed Applet-iframe + Bridge, 6/6 Playwright; Revisionen/Diffs offen |
+| [#21](https://github.com/all-the-rest/hans/issues/21) | App-SDK-artige Widget-Engine (Milestone 1) | **implementiert**, sandboxed Applet-iframe + Bridge, 8/8 Playwright |
+| [#22](https://github.com/all-the-rest/hans/issues/22) | App-Widgets Milestone 2 | **implementiert**, Bundle-Tool mit Admin-Allowliste, `document`-Blöcke mit Revisionen/Diff, Rune/TUI/HTML; 8/8 Playwright |
 
 ## Umgesetzt in #2 — Agenten
 
@@ -99,10 +100,10 @@ Cancel-Flag wie ein Disconnect; ein fremder Session-Header ist ein `404`.
 
 Bewusst ausgeschlossen: `webfetch`/`websearch`/`generate_image` (kein Netz und keine Bildgenerierung in der Sandbox), benutzerkonfigurierbare MCP-Server (MCP bleibt Admin-Vertrauensgrenze), Worktrees/`session.move` (UID-/Inode-Bindung an ein Verzeichnis), Browser-Namespace (keine Browser-Automatisierung im Server), Attachments/References (Nachrichten tragen nur Text und UI-Blöcke).
 
-Gezählt: 10 angebotene Schemata (plus bedingtes `task`), 10 Tools für
+Gezählt: 12 angebotene Schemata (plus bedingtes `task`), 12 Tools für
 `general` und `build`, 4 für `plan`, 9 neue Tests in den beiden Parity-Dateien
-und 119 bestandene Tests insgesamt (63 Unit-, 8 CLI-, 14 Feature-, 6
-HTTP-, 8 Isolations-, 2 Injection-, 9 Provider-, 9 Parity-Tests; 0 Fehler).
+und 126 bestandene Tests insgesamt (65 Unit-, 5 App-M2-, 8 CLI-, 14 Feature-,
+6 HTTP-, 8 Isolations-, 2 Injection-, 9 Provider-, 9 Parity-Tests; 0 Fehler).
 Die Parity-Suite ist in zwei Dateien unter 400 Zeilen aufgeteilt: 5
 Tool-Tests in `tests/tools_parity.rs`, 4 API-/Policy-Tests in
 `tests/tools_parity_api.rs`.
@@ -303,18 +304,19 @@ Konfigurationsvalidierung verboten. Test: `cors_is_opt_in_and_exact`
 
 ## E2E und Ratchet (#13)
 
-- E2E (pnpm, `@playwright/test` 1.63, `fullyParallel`, benannter Lock): 6/6
+- E2E (pnpm, `@playwright/test` 1.63, `fullyParallel`, benannter Lock): 8/8
   grün gegen `hans serve` mit fake provider (Agenten, Subagenten, Chat,
-  390px-Drawer, Injection); CI-Job `e2e` mit 2 Workern.
+  390px-Drawer, Injection, Applet-Bridge, Dokument-Revisionen); CI-Job `e2e`
+  mit 2 Workern.
 - `ratchet check --no-ratchet`: 3/3 grün (`no-ignored-e2e-tests` 0 ≤ 0,
   `source-file-max-lines` 1424 ≤ 1427, `unverified-commits` 0 ≤ 5). Regeln und
   offene Flächen: `docs/gates.md`.
 
 ## Typed UI Blocks in allen Clients (Folge von #10)
 
-Der Transkript-View ist jetzt strukturiert. `ui-blocks` definiert sieben
-Blockarten (`text`, `tool`, `subagent`, `progress`, `actions`, `question`,
-`applet`); der
+Der Transkript-View ist jetzt strukturiert. `ui-blocks` definiert inzwischen
+acht Blockarten (`text`, `tool`, `subagent`, `progress`, `actions`,
+`question`, `applet`, `document` — sieben davon zum Zeitpunkt von Welle 3); der
 Server leitet Blöcke aus Nachrichten/Tool-Calls ab (`Message.blocks`, kein neues
 DB-Feld) und das neue Tool `ui` speichert modell gelieferte Blöcke als
 `role: "ui"`-Nachricht und sendet ein SSE-`ui`-Event. Rune-Desktop/-Web rendern
@@ -377,16 +379,18 @@ wird bewusst nicht ausgeführt.
   und owner-scoped Suche/Interrupt; Entscheidungen in `docs/architecture.md`.
 - `#20`: `question`-Block mit Single/Multi-Select, in Rune-View **und**
   OpenTUI-TUI; die vorgeschlagene TUI-Abschaltung ist nicht freigegeben.
-- `#21`: Applet-iframe mit Sandbox/CSP und `postMessage`-Brücke;
-  `docs/apps.md` hält Rune/WebView-Gate und Revisionen (Meilenstein 2) offen.
+- `#21`: Applet-iframe mit Sandbox/CSP und `postMessage`-Brücke.
+- `#22`: Admin-Allowliste für App-Bundles (Version + sha256, nur https) und
+  `document`-Blöcke mit Revisionen, Diff und Accept/Reject als normalen
+  Nachrichten; `docs/apps.md` beschreibt das Modell.
 
 Die letzten Server-Gates (`cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` mit
-63 Unit-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-, 2 Injection-,
-9 Provider-Format- und 9 Paritätstests (119 gesamt), `git diff --check`,
-`ratchet check --no-ratchet`) sind grün; TUI `pnpm test` 19/19,
-Tunnel-Adapter 5/5, Desktop-Rune 10/10, wasm32-Check und Playwright-E2E 6/6
-(inkl. Applet-Bridge mit echtem CSP-Header) ebenfalls.
+65 Unit-, 5 App-M2-, 8 CLI-, 14 Feature-, 6 HTTP-, 8 Isolation-,
+2 Injection-, 9 Provider-Format- und 9 Paritätstests (126 gesamt),
+`git diff --check`, `ratchet check --no-ratchet`) sind grün; TUI `pnpm test`
+23/23, Tunnel-Adapter 5/5, Desktop-Rune 13/13, wasm32-Check und
+Playwright-E2E 8/8 (inkl. Applet-Bridge und Dokument-Diffs) ebenfalls.
 
 ## Release-Image
 
@@ -407,3 +411,23 @@ offen und der Composer-Platzhalter war bei 390px abgeschnitten. Die Rune-Ansicht
 wurde über `docs/evidence/rune-ui-snapshot.png` / `rune-ui-tree.json` geprüft
 (alle sieben Block-Kinds sichtbar); ein Browser-Pixel-Capture ist unter
 Lavapipe nicht reproduzierbar und bleibt als Gate in `docs/gates.md`.
+
+## Welle 6 — App-Widgets Meilenstein 2 und mobile App-Basis
+
+`#22` ist geschlossen: `app_bundle` liefert nur Admin-geprüfte https-Bundles
+(Version + sha256), `document` speichert revisionierte Snapshots als `ui`-
+Nachrichten; Diff und Accept/Reject laufen über die bestehende Nachrichten-
+route. Schema `SCHEMA_VERSION = 3`, 12 Tool-Schemata. Clientseitig rendern
+Fallback-UI, gemeinsamer Rune-View und OpenTUI die neuen Blöcke; die echte
+iframe-Sandbox bleibt im HTML-Fallback, Rune/TUI zeigen Link-Karten.
+Ein neues, quelloffenes App-Scaffold unter `clients/mobile/` hostet das Rune-
+Web-Bundle in `WKWebView` (iOS) und `WebView` (Android) mit Laufzeit-
+Credentials und profilgleichen, passwortfreien Serverprofilen. Statische
+Checks `clients/mobile/scripts/check.sh` sind grün; SDK-/Signing-/Geräte-
+Builds bleiben auf diesem Host offen (`docs/mobile-design.md`).
+
+Browser-Pixel-Capture: mit SwiftShader gelingt `page.screenshot()`,
+Rune meldet aber `WebGPU adapter unavailable … (fallback)` und zeichnet auf
+CPU. Der Headless-Desktop-Snapshot bleibt daher die visuelle Referenz für den
+echten Renderpfad; der SwiftShader-Capture ist zusätzliche, nicht gleich-
+wertige Evidenz.

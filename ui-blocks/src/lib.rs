@@ -8,12 +8,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apps;
+pub mod diff;
+
+pub use apps::{find_bundle, validate_applet_metadata, validate_document, AppBundle};
+pub use diff::line_diff;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bump when the wire format changes in a way renderers must know about.
 /// 2 adds the `question` block (single/multi-select and optional freeform).
-pub const SCHEMA_VERSION: u32 = 2;
+/// 3 adds pinned applet metadata (`version`/`sha256`) and `document` blocks.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Guardrails for model-supplied `ui` messages. Renderers must stay responsive
 /// even when a model asks for too much.
@@ -175,20 +182,40 @@ pub enum Block {
         height: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Admin-pinned bundle version; https src required when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+        /// Lowercase hex SHA-256 pinned by the admin; https src required.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    /// A revisionable text document. The server stores every revision as its
+    /// own message; there is no server-side widget state to accept or reject.
+    Document {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        revision: u32,
+        #[serde(default)]
+        content: String,
     },
 }
 
 impl Block {
     /// Stable key for element trees and for replacing streamed blocks.
-    pub fn key(&self) -> &str {
+    /// Document keys are namespaced so they cannot collide with an applet id.
+    pub fn key(&self) -> String {
         match self {
-            Block::Text { .. } => "text",
-            Block::Tool { id, .. } => id,
-            Block::Subagent { session_id, .. } => session_id,
-            Block::Progress { id, .. } => id,
-            Block::Actions { id, .. } => id,
-            Block::Question { id, .. } => id,
-            Block::Applet { id, .. } => id,
+            Block::Text { .. } => "text".to_string(),
+            Block::Tool { id, .. } => id.clone(),
+            Block::Subagent { session_id, .. } => session_id.clone(),
+            Block::Progress { id, .. } => id.clone(),
+            Block::Actions { id, .. } => id.clone(),
+            Block::Question { id, .. } => id.clone(),
+            Block::Applet { id, .. } => id.clone(),
+            Block::Document { id, .. } => format!("document:{id}"),
         }
     }
 
@@ -209,6 +236,7 @@ impl Block {
             Block::Actions { prompt, .. } => prompt.clone(),
             Block::Question { prompt, .. } => prompt.clone(),
             Block::Applet { title, .. } => title.clone(),
+            Block::Document { title, .. } => title.clone(),
         }
     }
 }
@@ -228,6 +256,7 @@ pub fn validate_blocks(blocks: &[Block]) -> Result<(), String> {
     if blocks.len() > MAX_BLOCKS {
         return Err(format!("too many blocks (max {MAX_BLOCKS})"));
     }
+    let mut document_ids = std::collections::HashSet::new();
     for block in blocks {
         match block {
             Block::Text { text, sources, .. } => {
@@ -336,9 +365,27 @@ pub fn validate_blocks(blocks: &[Block]) -> Result<(), String> {
                     return Err("question needs a value option or allowFreeform".into());
                 }
             }
-            Block::Applet { title, src, .. } => {
+            Block::Applet {
+                title,
+                src,
+                version,
+                sha256,
+                ..
+            } => {
                 if title.is_empty() || !safe_url(src) {
                     return Err("applet needs a title and an http(s) src".into());
+                }
+                apps::validate_applet_metadata(version.as_deref(), sha256.as_deref(), src)?;
+            }
+            Block::Document {
+                id,
+                title,
+                revision,
+                content,
+            } => {
+                apps::validate_document(id, title, *revision, content)?;
+                if !document_ids.insert(id.as_str()) {
+                    return Err(format!("duplicate document id: {id}"));
                 }
             }
         }
@@ -654,6 +701,14 @@ mod tests {
                 src: "https://example.test/app".into(),
                 height: Some(320),
                 fallback: None,
+                version: Some("v1.2.3".into()),
+                sha256: Some("a".repeat(64)),
+            },
+            Block::Document {
+                id: "note".into(),
+                title: "Notes".into(),
+                revision: 2,
+                content: "hello".into(),
             },
         ];
         let value = serde_json::to_value(&blocks).unwrap();
@@ -662,7 +717,35 @@ mod tests {
         assert_eq!(value[5]["kind"], "question");
         assert_eq!(value[5]["allowFreeform"], false);
         assert_eq!(value[6]["kind"], "applet");
+        assert_eq!(value[7]["kind"], "document");
         assert_eq!(parse_blocks(&value).unwrap(), blocks);
+    }
+
+    #[test]
+    fn document_blocks_validate_and_use_namespaced_keys() {
+        let doc = json!([{"kind":"document","id":"note","title":"Notes",
+                          "revision":1,"content":"text"}]);
+        let blocks = parse_blocks(&doc).unwrap();
+        assert_eq!(blocks[0].key(), "document:note");
+        assert_eq!(blocks[0].title(), "Notes");
+        assert_eq!(SCHEMA_VERSION, 3);
+
+        assert!(
+            parse_blocks(&json!([{"kind":"document","id":"note","title":"a",
+                                      "revision":1,"content":"x"},
+                                     {"kind":"document","id":"note","title":"b",
+                                      "revision":2,"content":"y"}]))
+            .is_err()
+        );
+        let mut bad = doc.clone();
+        bad[0]["revision"] = json!(0);
+        assert!(parse_blocks(&bad).is_err());
+        let mut bad = doc.clone();
+        bad[0]["title"] = json!("");
+        assert!(parse_blocks(&bad).is_err());
+        let mut bad = doc.clone();
+        bad[0]["id"] = json!("");
+        assert!(parse_blocks(&bad).is_err());
     }
 
     #[test]

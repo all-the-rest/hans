@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod apps;
 mod blocks;
 mod model;
 mod question;

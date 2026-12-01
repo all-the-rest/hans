@@ -92,6 +92,8 @@ fn renders_interactive_block_widgets() {
             src: "https://example.test/app".into(),
             height: None,
             fallback: None,
+            version: None,
+            sha256: None,
         },
     ];
     let env = Env {
@@ -120,4 +122,67 @@ fn renders_interactive_block_widgets() {
             "missing element {key}"
         );
     }
+}
+
+#[test]
+fn renders_document_revisions_and_applet_badge() {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut state = fixture();
+    state.blocks = vec![
+        Block::Document {
+            id: "doc-7".into(),
+            title: "Design".into(),
+            revision: 1,
+            content: "alpha\nbeta\nstable".into(),
+        },
+        Block::Document {
+            id: "doc-7".into(),
+            title: "Design".into(),
+            revision: 2,
+            content: "alpha\nchanged\nstable".into(),
+        },
+        Block::Applet {
+            id: "vetted".into(),
+            title: "Vetted".into(),
+            src: "https://example.test/bundle".into(),
+            height: None,
+            fallback: None,
+            version: Some("v1.2.3".into()),
+            sha256: Some(hash.into()),
+        },
+    ];
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut runtime = Runtime::new(state, view, (1100.0, 760.0), env);
+    runtime.frame(0.0);
+    let keys: Vec<String> = runtime
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    for key in [
+        "document:doc-7",
+        "document:doc-7/diff",
+        "document:doc-7/accept",
+        "document:doc-7/reject",
+        "block-applet-2/badge",
+        "block-applet-2/open",
+    ] {
+        assert!(
+            keys.iter().any(|candidate| candidate == key),
+            "missing element {key}"
+        );
+    }
+}
+
+#[test]
+fn document_diff_uses_the_shared_line_diff_helper() {
+    let diff = ui_blocks::diff::line_diff("alpha\nbeta\nstable", "alpha\nchanged\nstable");
+    assert!(diff.contains("@@ -1,3 +1,3 @@"), "{diff}");
+    assert!(diff.contains("-beta"), "{diff}");
+    assert!(diff.contains("+changed"), "{diff}");
+    assert!(diff.contains(" alpha"), "{diff}");
+    assert_eq!(ui_blocks::diff::line_diff("same\n", "same\n"), "");
 }

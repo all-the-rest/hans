@@ -72,6 +72,63 @@ Suite bleibt bei 6 Tests grün.
   nicht Teil dieses Milestones: Sandbox-Flags, postMessage-Brücke, CSP,
   App-Review und Gerätetests sind vorher als eigenes Gate zu prüfen. Hier wird
   **nicht** behauptet, Rune renderte arbiträres HTML.
-- **Milestone 2 — revisionierbare Dokumente/Diffs:** explizit **offen**. weder
-  implementiert noch durch diesen Milestone abgedeckt; eigene Spezifikation,
-  eigene Autorisierung und eigene Tests nötig.
+## Milestone 2 — App-Bundles und revisionierbare Dokumente (Issue #22)
+
+Stand: 2026-12-01. Server und Schema sind implementiert; das Wire-Schema ist
+**Version 3**. Es gibt keine neuen Rechte: beide Tools bleiben auf `general`
+und `build` beschränkt, `plan` bekommt sie nicht, Code Mode und der generische
+Sandbox-Executor führen sie nicht aus. Es werden 12 Tool-Schemata angeboten
+(`general`/`build` 12, `plan` 4; plus `task` bei erlaubter Tiefe).
+
+### Admin-Allowlist und `app_bundle`
+
+Der Administrator pinnt geprüfte Bundles in `hans.json`:
+
+```json
+{
+  "web": {
+    "appBundles": [
+      {
+        "src": "https://cdn.example.invalid/app-v1.js",
+        "version": "v1.2.3",
+        "sha256": "<64 lowercase hex characters>"
+      }
+    ]
+  }
+}
+```
+
+`appBundles` ist optional (Default `[]`). `src` muss https sein, `version` 1..64
+Zeichen, `sha256` genau 64 lowercase Hex-Zeichen; die Liste wird beim
+Konfigurationsladen validiert. Das Tool `app_bundle(src, version, sha256,
+title?, height?)` verlangt eine **exakte** Übereinstimmung aller drei Werte mit
+einem Eintrag — bei Abweichung oder leerer Liste gibt es einen beschreibenden
+Tool-Fehler (fail closed). Der Server lädt die URL nicht und berechnet keinen
+Hash zur Laufzeit; der Admin hat den Hash beim Konfigurieren geprüft. Bei
+Erfolg speichert der Server eine `ui`-Nachricht mit genau einem `applet`-Block,
+der `version` und `sha256` gesetzt trägt. Die Konfiguration enthält keine
+Secrets; die Beispiel-URL ist absichtlich ungültig (`*.invalid`).
+
+### Dokumente, Revisionen und Diffs
+
+`document(id, title, content)` speichert eine `ui`-Nachricht mit genau einem
+`document`-Block (`id`, `title`, `revision`, `content`; 1..128 / 1..200 / >= 1 /
+max. 200.000 Zeichen, `key()` = `document:<id>`). Die Revision ist
+`1 + Anzahl früherer ui-Nachrichten derselben Session mit einem document-Block
+gleicher id`. Actor ist der authentifizierte Benutzer; die Zählung läuft über
+die owner-scoped Store-Methoden. Es gibt **keinen Serverzustand für Widgets** —
+jede Revision ist eine normale Nachricht, und Accept/Reject sind ganz gewöhnliche
+Nutzer-Nachrichten über den bestehenden POST-Pfad (mit Auth, Ownership,
+Ratenlimit und Audit-Log). `ui_blocks::diff::line_diff(old, new)` liefert
+deterministisch einen lesbaren Unified-Style-Textvergleich mit drei Kontextzeilen.
+
+### Renderer
+
+Der Browser-Fallback aus Milestone 1 frampt weiterhin nur geprüftes https in
+`sandbox="allow-scripts"`; Metadaten ändern nichts an dieser Vertrauensgrenze.
+Rune (Canvas) hat kein DOM und zeigt daher wie die TUI eine Applet-Karte und
+öffnet `src` extern im Browser; ein DOM-Host darf das Bundle später einbetten,
+evaluiert aber keinen Modelltext als Code. Dokumente und Diffs sind reiner Text
+und werden von allen Clients nativ dargestellt. Tests: `tests/apps_m2.rs`
+(Validierung, Allowlist-Fehler, Revisionen pro Session und Benutzer, Diff,
+Tool-Schemata) sowie die Unit-Tests in `ui-blocks/`.

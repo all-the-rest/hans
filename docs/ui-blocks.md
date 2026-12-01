@@ -15,12 +15,13 @@ Die eingebettete `assets/ui.html` bleibt als Fallback erhalten, wurde aber in
 #21 um Applet-Karten und die `postMessage`-Brücke erweitert; die
 Web-Oberfläche ist der Rune-Port, keine zweite HTML-Implementierung.
 
-Die kanonischen Rust-Typen liegen in `ui-blocks/` (`SCHEMA_VERSION = 2` — die
-`question` ist eine pre-1.0-Änderung ohne Rückwärtskompatibilität), die
+Die kanonischen Rust-Typen liegen in `ui-blocks/` (`SCHEMA_VERSION = 3` — #22
+ergänzt den `document`-Block und optionale Bundle-Metadaten am `applet`; die
+`question` war bereits eine pre-1.0-Änderung ohne Rückwärtskompatibilität), die
 JavaScript-Gegenstücke in `clients/tui/src/blocks.js`. Wer die Felder ändert,
 muss beide und die Tests in beiden Sprachen ändern.
 
-## Die sieben Blöcke
+## Die acht Blöcke
 
 | `kind` | Zweck | Interaktion |
 |---|---|---|
@@ -31,6 +32,7 @@ muss beide und die Tests in beiden Sprachen ändern.
 | `actions` | Auswahlknöpfe | `value` wird als normale Nutzer-Nachricht gesendet, `url` öffnet einen Link |
 | `question` | strukturierte Antwort: Radio (`multiple: false`) oder Checkboxen (`multiple: true`), optional Freitext | Auswahl lokal pro `Block::key()`; „Send answer“ sendet die Werte als normale Nutzer-Nachricht |
 | `applet` | kleines interaktives Programm (z. B. eine eigenständige React-App) | Rune-Karte öffnet `src`, TUI kopiert die URL; kein JS wird vom Server/Terminal/Canvas ausgeführt |
+| `document` | Revision eines Dokuments (`id`, `title`, `revision`, `content`) | Revisions-Badge, Inhaltsvorschau; Accept/Reject als normale Nutzer-Nachricht; Diff zweier Revisionen im HTML-Fallback |
 
 Gemeinsame Felder: `id` (stabiler Schlüssel für Element-Trees und Stream-Updates),
 `status` (`pending`, `running`, `done`, `error`). Quellen (`sources`) haben
@@ -38,8 +40,14 @@ Gemeinsame Felder: `id` (stabiler Schlüssel für Element-Trees und Stream-Updat
 `style` (`quiet`, `primary`, `danger`) und entweder `value` oder `url`.
 `question` hat zusätzlich `header?`, `prompt`, `multiple`, `allowFreeform` und
 `options` (`id`, `label`, sowie `value?` **oder** `url?`, `http(s)` nur bei URL).
+`applet` hat optional `version?` (1..=64 Zeichen) und `sha256?` (64 lowercase
+Hex-Zeichen): wenn eines davon gesetzt ist, muss `src` `https` sein; gerendert
+wird ein kleines `v<version> · sha256:<erste 12>…`-Badge (niemals Secrets).
+`document` hat `id` (1..=128), `title` (1..=200), `revision` (`u32 >= 1`) und
+`content` (<= 200.000 Zeichen); der stabile Schlüssel ist `document:<id>`.
 Validierung: 1..=8 Optionen (`MAX_OPTIONS`), eindeutige Options-IDs, höchstens
-64 Blöcke (`MAX_BLOCKS`). Eine URL-Option ist ein Link, kein Antwortwert.
+64 Blöcke (`MAX_BLOCKS`), eindeutige Dokument-IDs pro Block-Satz. Eine
+URL-Option ist ein Link, kein Antwortwert.
 
 ## Das `question`-Schema
 
@@ -135,7 +143,26 @@ Fortschritt und ein applet-artiges Programm:
   "id": "explorer",
   "title": "Workspace Explorer",
   "src": "https://example.test/app",
+  "version": "v1.2.3",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "height": 320
+}
+```
+
+Version und Hash stammen aus der Admin-Allowlist und werden nur als kurzes
+Badge gezeigt. Ohne diese Felder bleibt `http` als Fallback-Link erlaubt; die
+Canvas- und Terminal-Clients zeigen grundsätzlich eine externe Link-Karte.
+
+Revisionen eines Dokuments kommen als mehrere `ui`-Nachrichten mit derselben
+`id` in den Transkript-Verlauf (pro Block-Satz ist die ID eindeutig):
+
+```json
+{
+  "kind": "document",
+  "id": "design-doc",
+  "title": "Design",
+  "revision": 3,
+  "content": "Zeile 1\nZeile 2\nZeile 3"
 }
 ```
 
@@ -173,18 +200,39 @@ eines laufenden Turns mit **409** ab, zeigt die TUI den Fehler explizit an
 Ein blockierendes `question`-Tool mit Pending-State („Tier 2“) bleibt
 zurückgestellt (vgl. #19).
 
+## Antwort- und Diff-Weg eines `document`
+
+Es gibt auch hier keinen Widget-State auf dem Server. Der HTML-Fallback
+sammelt alle Revisionen derselben `id` aus dem Transkript, zeigt Titel,
+`r<revision>`-Badge und eine Vorschau und lässt zwei Revisionen auswählen.
+`line_diff(old, new)` aus `ui-blocks` (unified-style, 3 Kontextzeilen) erzeugt
+die lesbare Diff-Ansicht; der DOM-Fallback und die TUI haben dazu denselben
+lokalen Helfer, weil JS die Rust-Funktion nicht aufrufen kann. „Accept“ und
+„Reject“ gehen über denselben Nachrichtenpfad wie `question` und `actions`:
+
+```text
+document:design-doc accept r3
+document:design-doc reject r3
+```
+
+Die Nachricht landet als gewöhnliche Folgenachricht in
+`POST /api/sessions/:id/messages`; Auth, Ownership, Ratenlimits und Audit
+bleiben unverändert, ein 409 wird sichtbar angezeigt. Rune und TUI zeigen die
+Dokumentkarte mit Revisions-Badge und Accept/Reject-Aktionen; den
+sandboxed iframe gibt es **nur** im HTML-Fallback.
+
 ## Client-Entscheidung: OpenTUI bleibt
 
 Issue #20 enthält einen Vorschlag, `clients/tui` zu verwerfen. **Dieser
 Vorschlag ist nicht genehmigt.** Der OpenTUI-Client mit Subagenten- und
-MCP-Unterstützung bleibt Teil von Hans; alle sieben Block-Kinds werden in der
+MCP-Unterstützung bleibt Teil von Hans; alle acht Block-Kinds werden in der
 geteilten Rune-View *und* in der TUI gerendert. Eine spätere Retirement-Branch
 würde eine explizite Nutzerentscheidung voraussetzen — sie ist nicht aus dieser
 Parity-Arbeit ableitbar. Wer die damalige Begründung (SSH/TTY-Verlust,
 Release-Text, CI/Doku-Umstellungen) prüfen will, findet sie in #20; die dort
 aufgeführten Löschschritte sind hier **nicht** ausgeführt.
 
-## Parität: gleiche sieben Blöcke in Rune und TUI
+## Parität: gleiche acht Blöcke in Rune und TUI
 
 | `kind` | Rune-View (`hans_rune_ui`) | OpenTUI (`tui.js`) |
 |---|---|---|
@@ -194,10 +242,16 @@ aufgeführten Löschschritte sind hier **nicht** ausgeführt.
 | `progress` | Balken + Schrittliste | Balkenkarte |
 | `actions` | echte Buttons/Links | fokussierbare Buttons |
 | `question` | Radio/Checkbox, Freitextfeld, „Send answer“, stabile `Block::key()`-Keys | fokussierbare Radio-/Checkbox-Boxen, Freitextfeld, „Send answer“, Tab/Enter |
-| `applet` | Link-Karte | fokussierbare Link-Karte (URL in Zwischenablage) |
+| `applet` | externe Link-Karte mit Versions-/Hash-Badge | fokussierbare Link-Karte (URL in Zwischenablage) mit Badge |
+| `document` | Dokumentkarte mit `r<n>`-Badge, Vorschau und Accept/Reject | Dokumentkarte mit `r<n>`-Badge, Vorschau und Accept/Reject |
 
-Die eingebaute `assets/ui.html` bleibt Fallback, wurde aber um Applet-Karten erweitert; die
-Web-Oberfläche ist der Rune-Port, keine zweite HTML-Implementierung. Der
+Rune-Canvas und TUI haben **kein DOM**: beide zeigen für `applet` eine externe
+Link-Karte und führen kein JavaScript aus. Den sandboxed iframe
+(`allow-scripts`, `referrerpolicy=no-referrer`) besitzt ausschließlich der
+HTML-Fallback `assets/ui.html` — dort liegen auch die Revisionsauswahl und die
+Diff-Ansicht. Die eingebaute `assets/ui.html` bleibt Fallback, wurde aber um
+Applet- und Dokumentkarten erweitert; die Web-Oberfläche ist der Rune-Port,
+keine zweite HTML-Implementierung. Der
 Web-Client kompiliert dieselbe `hans_rune_ui`-Library; der browser-/WebGPU-Smoke
 liegt in `docs/evidence/rune-webgpu-smoke.json` (`passed: true`, `webgpu: true`).
 Der SSE-Applier (`applyEvent`) bleibt in der TUI; die Rune-Clients lesen die
@@ -208,16 +262,20 @@ Blöcke über den gemeinsamen `HansApi`-Poll (5 s) aus
 
 ```text
 cd ui-blocks && cargo test
-  running 7 tests … test result: ok. 7 passed; 0 failed
+  running 10 tests … test result: ok. 10 passed; 0 failed
 
 cd clients/desktop-rune && RUSTFLAGS="-L /tmp/rune-libs" cargo test
-  running 9 tests … test result: ok. 9 passed; 0 failed
+  running 13 tests … test result: ok. 13 passed; 0 failed
 
 cd clients/tui && pnpm test
-  ℹ tests 19 … ℹ pass 19 … ℹ fail 0
+  ℹ tests 23 … ℹ pass 23 … ℹ fail 0
+
+cd e2e && HANS_BIN=/projects/hans/target/debug/hans pnpm exec playwright test --reporter=list
+  8 passed (inkl. apps_m2.spec.js: Revisionen, Diff, 409, Bundle-Badge, http-Fallback)
 ```
 
-Der Rune-Headless-Tree (lavapipe, Mock-Server mit allen sieben Blöcken):
+Der Rune-Headless-Tree (lavapipe, Mock-Server mit allen acht Blöcken inklusive
+`document`):
 
 ```text
 cd clients/desktop-rune
@@ -230,12 +288,14 @@ VK_ICD_FILENAMES=/tmp/vk/icd/lvp.json VK_DRIVER_FILES=/tmp/vk/icd/lvp.json \
         block-progress-4/fill, block-actions-5/action-go,
         block-question-q/option-t, block-question-q/freeform,
         block-question-q/send, block-applet-7/open
+  #22 headless tree test (tests_view.rs): document:doc-7, document:doc-7/diff,
+        document:doc-7/accept, document:doc-7/reject, block-applet-2/badge
 ```
 
 Screenshot derselben Szene: `/tmp/opencode/rune-snap.png` (`--snap`, lavapipe).
 Die TUI wurde zusätzlich in einem PTY gegen denselben Mock-Server gestartet
 (`script -qec "node --experimental-ffi /tmp/opencode/tui-render-check.mjs"`);
-der Renderable-Check meldet für alle sieben Karten `true`:
+der Renderable-Check meldete für die damaligen sieben Karten `true`:
 
 ```text
 TUI_RENDER_CHECK block-text-text-0=true block-tool-c1=true
@@ -244,9 +304,10 @@ block-question-q=true block-applet-app=true block-question-q-t=true
 block-question-q-freeform=true block-question-q-send=true
 ```
 
-`pnpm test` prüft zusätzlich den echten SSE-Frame
-`{"type":"ui","message":{"blocks":[…question…]}}`, die Antwort-Serialisierung
-und die sichtbare 409-Meldung.
+`pnpm test` prüft zusätzlich die echten SSE-Frames
+`{"type":"ui","message":{"blocks":[…question…]}}` und
+`{"type":"ui","message":{"blocks":[…document…]}}`, die Antwort-Serialisierung,
+den Unified-Diff und die sichtbare 409-Meldung.
 
 ## Features erkunden
 
@@ -276,10 +337,10 @@ und die sichtbare 409-Meldung.
 - `question` speichert nur lokale Auswahl; es gibt keinen serverseitigen
   Pending-State und keine Validierung der Antwort durch den Server. Ein
   blockierendes Frage-Tool ist als offener Punkt (#19, „Tier 2“) zurückgestellt.
-- **Offenes Gate:** echte Apps im iframe (HTML/JS mit eigenem Styling und
-  lokalem App-State, später Dokument-Revisionen mit Diff) sind **#21** und
-  nicht Teil dieser nativen Baseline. `applet` bleibt nur eine externe
-  Link-Karte; es wird kein JS im Server, Terminal oder Rune-Canvas ausgeführt.
+- **#21/#22 abgegrenzt:** der HTML-Fallback betreibt echte Apps im sandboxed
+  iframe und zeigt Dokument-Revisionen mit Diff. In Rune/TUI bleibt `applet`
+  eine externe Link-Karte; es wird kein JS im Server, Terminal oder
+  Rune-Canvas ausgeführt (`SCHEMA_VERSION = 3`).
 - Markdown ist eine *leichte* Darstellung (Überschriften, Listen, Inline-Code,
   Code-Blöcke), kein vollständiger CommonMark-Parser — auf der TUI aus
   Platzgründen erst recht nicht.

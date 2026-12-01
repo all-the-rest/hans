@@ -1,0 +1,229 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1A2B3C4D0000000000000020 /* HansMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D0000000000000010 /* HansMobileApp.swift */; };
+		1A2B3C4D0000000000000021 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D0000000000000011 /* ContentView.swift */; };
+		1A2B3C4D0000000000000022 /* AppSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D0000000000000012 /* AppSession.swift */; };
+		1A2B3C4D0000000000000023 /* RuneWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D0000000000000013 /* RuneWebView.swift */; };
+		1A2B3C4D0000000000000024 /* RuneWeb in Resources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D0000000000000015 /* RuneWeb */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		1A2B3C4D0000000000000010 /* HansMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HansMobileApp.swift; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000011 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000012 /* AppSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSession.swift; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000013 /* RuneWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuneWebView.swift; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000014 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000015 /* RuneWeb */ = {isa = PBXFileReference; lastKnownFileType = folder; path = RuneWeb; sourceTree = "<group>"; };
+		1A2B3C4D0000000000000016 /* HansMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HansMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		1A2B3C4D0000000000000006 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1A2B3C4D0000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				1A2B3C4D0000000000000004 /* HansMobile */,
+				1A2B3C4D0000000000000016 /* HansMobile.app */,
+			);
+			sourceTree = "<group>";
+		};
+		1A2B3C4D0000000000000004 /* HansMobile */ = {
+			isa = PBXGroup;
+			children = (
+				1A2B3C4D0000000000000010 /* HansMobileApp.swift */,
+				1A2B3C4D0000000000000011 /* ContentView.swift */,
+				1A2B3C4D0000000000000012 /* AppSession.swift */,
+				1A2B3C4D0000000000000013 /* RuneWebView.swift */,
+				1A2B3C4D0000000000000014 /* Info.plist */,
+				1A2B3C4D0000000000000015 /* RuneWeb */,
+			);
+			path = HansMobile;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		1A2B3C4D0000000000000002 /* HansMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1A2B3C4D0000000000000009 /* Build configuration list for PBXNativeTarget "HansMobile" */;
+			buildPhases = (
+				1A2B3C4D0000000000000005 /* Sources */,
+				1A2B3C4D0000000000000006 /* Frameworks */,
+				1A2B3C4D0000000000000007 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HansMobile;
+			productName = HansMobile;
+			productReference = 1A2B3C4D0000000000000016 /* HansMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1A2B3C4D0000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					1A2B3C4D0000000000000002 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 1A2B3C4D0000000000000008 /* Build configuration list for PBXProject "HansMobile" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 1A2B3C4D0000000000000003;
+			productRefGroup = 1A2B3C4D0000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				1A2B3C4D0000000000000002 /* HansMobile */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		1A2B3C4D0000000000000007 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1A2B3C4D0000000000000024 /* RuneWeb in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1A2B3C4D0000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1A2B3C4D0000000000000020 /* HansMobileApp.swift in Sources */,
+				1A2B3C4D0000000000000021 /* ContentView.swift in Sources */,
+				1A2B3C4D0000000000000022 /* AppSession.swift in Sources */,
+				1A2B3C4D0000000000000023 /* RuneWebView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1A2B3C4D000000000000000A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		1A2B3C4D000000000000000B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		1A2B3C4D000000000000000C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = HansMobile/Info.plist;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = de.hans.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1A2B3C4D000000000000000D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = HansMobile/Info.plist;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = de.hans.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1A2B3C4D0000000000000008 /* Build configuration list for PBXProject "HansMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1A2B3C4D000000000000000A /* Debug */,
+				1A2B3C4D000000000000000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1A2B3C4D0000000000000009 /* Build configuration list for PBXNativeTarget "HansMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1A2B3C4D000000000000000C /* Debug */,
+				1A2B3C4D000000000000000D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 1A2B3C4D0000000000000001 /* Project object */;
+}

@@ -6,7 +6,11 @@ import {
   applyEvent,
   blockKey,
   blocksFromMessages,
+  SCHEMA_VERSION,
+  appletBadge,
   describeBlock,
+  documentMessage,
+  lineDiff,
   parseBlock,
   parseBlocks,
   planTranscript,
@@ -233,4 +237,75 @@ test("a 409 from a running turn stays visible", () => {
   assert.match(message, /409/);
   assert.match(message, /session is busy/);
   assert.match(sendErrorMessage({ status: 500, message: "boom" }), /boom/);
+});
+
+test("schema 3 document blocks validate and keep a stable key", () => {
+  assert.equal(SCHEMA_VERSION, 3);
+  const block = parseBlock({
+    kind: "document", id: "spec", title: "Spec", revision: 3,
+    content: "one\ntwo\nthree",
+  });
+  assert.deepEqual(block, {
+    kind: "document", id: "spec", title: "Spec", revision: 3, content: "one\ntwo\nthree",
+  });
+  assert.equal(blockKey(block), "document:spec");
+  assert.equal(describeBlock(block), "▤ Spec · r3");
+  assert.throws(() => parseBlock({ ...block, id: "" }), /document id/);
+  assert.throws(() => parseBlock({ ...block, title: "" }), /document title/);
+  assert.throws(() => parseBlock({ ...block, revision: 0 }), /revision/);
+  assert.throws(() => parseBlock({ ...block, content: "x".repeat(200_001) }), /too long/);
+});
+
+test("real ui SSE frames render document cards and vetted applet badges", () => {
+  const blocks = applyEvent([], {
+    type: "ui",
+    message: {
+      blocks: [
+        { kind: "document", id: "spec", title: "Spec", revision: 2, content: "alpha\nbeta" },
+        {
+          kind: "applet", id: "bundle", title: "Vetted", src: "https://app.example/app",
+          version: "v1.2.3", sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        },
+      ],
+    },
+  });
+  assert.equal(blocks.length, 2);
+  const plan = planTranscript(blocks);
+  assert.equal(plan[0].widget, "document");
+  assert.equal(plan[0].title, "▤ Spec · r2");
+  assert.match(plan[0].preview, /alpha beta/);
+  assert.deepEqual(plan[0].actions.map((action) => action.value), [
+    "document:spec accept r2", "document:spec reject r2",
+  ]);
+  assert.equal(plan[1].action.type, "url");
+  assert.match(plan[1].lines.join(" "), /v1\.2\.3 · sha256:0123456789ab…/);
+  assert.equal(documentMessage("spec", 2, "reject"), "document:spec reject r2");
+  assert.throws(() => documentMessage("spec", 2, "maybe"), /decision/);
+});
+
+test("applet metadata is strict and http bundles without metadata still work", () => {
+  const sha = "a".repeat(64);
+  assert.match(appletBadge({ version: "v1", sha256: sha }), /sha256:aaaaaaaaaaaa…/);
+  assert.equal(appletBadge({ src: "http://app.example/app" }), "");
+  assert.throws(
+    () => parseBlock({ kind: "applet", title: "x", src: "http://app.example", version: "v1" }),
+    /https src/,
+  );
+  assert.throws(
+    () => parseBlock({ kind: "applet", title: "x", src: "https://app.example", sha256: "ABC" }),
+    /sha256/,
+  );
+  assert.equal(parseBlock({ kind: "applet", title: "x", src: "http://app.example/app" }).src,
+    "http://app.example/app");
+});
+
+test("lineDiff produces a readable unified diff with context", () => {
+  const before = ["one", "two", "three", "four", "five", "six"].join("\n");
+  const after = ["one", "two", "changed", "four", "five", "six"].join("\n");
+  const diff = lineDiff(before, after);
+  assert.match(diff, /@@ -\d+,\d+ \+\d+,\d+ @@/);
+  assert.match(diff, /-three/);
+  assert.match(diff, /\+\+\+changed|\+changed/);
+  assert.match(diff, / one\n/);
+  assert.equal(lineDiff(before, before), "");
 });

@@ -167,7 +167,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "ui",
-                "description": "Show typed interactive widgets in every Hans client (desktop, web, TUI). Pass an array of blocks; each has a `kind`: text (with optional sources), tool, subagent, progress, actions (buttons that send a user message or open a link), or applet (an interactive program opened by its URL). Use `question` for structured single- or multi-select answers: ask with prompt/options and the client sends the chosen values as a normal user message. This tool never touches the sandbox.",
+                "description": "Show typed interactive widgets in every Hans client (desktop, web, TUI). Pass an array of blocks; each has a `kind`: text (with optional sources), tool, subagent, progress, actions (buttons that send a user message or open a link), document (a revisionable text document), or applet (an interactive program opened by its URL). Use `question` for structured single- or multi-select answers: ask with prompt/options and the client sends the chosen values as a normal user message. This tool never touches the sandbox.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -178,6 +178,42 @@ pub fn tool_definitions() -> Vec<Value> {
                         }
                     },
                     "required": ["blocks"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "app_bundle",
+                "description": "Publish an admin-vetted app widget. src, version and sha256 must exactly match one entry configured by the admin in web.appBundles; a miss is an error. Metadata only: the server never fetches the URL or computes a hash at runtime. Only `general` and `build` may call it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "src": {"type": "string", "description": "Exact https URL from the admin allowlist."},
+                        "version": {"type": "string", "description": "Pinned version from the admin allowlist (1..64 characters)."},
+                        "sha256": {"type": "string", "description": "Pinned lowercase hex SHA-256 from the admin allowlist."},
+                        "title": {"type": "string", "description": "Optional card title."},
+                        "height": {"type": "integer", "description": "Optional card height in pixels."}
+                    },
+                    "required": ["src", "version", "sha256"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "document",
+                "description": "Store a revisionable document as a ui block in the session transcript. The revision is 1 + the number of earlier ui messages in this session containing a document with the same id (owner-scoped). There is no server-side widget state; accept/reject are ordinary user messages. Only `general` and `build` may call it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Stable document id, 1..128 characters."},
+                        "title": {"type": "string", "description": "Document title, 1..200 characters."},
+                        "content": {"type": "string", "description": "Document text, at most 200000 characters."}
+                    },
+                    "required": ["id", "title", "content"],
                     "additionalProperties": false
                 }
             }
@@ -201,6 +237,29 @@ pub fn tool_definitions_for(allowed: &[&str], include_task: bool) -> Vec<Value> 
         definitions.push(task_definition());
     }
     definitions
+}
+
+/// The issue-#22 tools added on top of the original parity set. `plan` stays
+/// read-only and never sees them; the names are kept here so offering and
+/// dispatching cannot drift apart.
+pub const APP_TOOL_NAMES: &[&str] = &["app_bundle", "document"];
+
+pub fn app_tool_allowed(spec: &crate::agents::AgentSpec) -> bool {
+    spec.id != "plan"
+}
+
+/// Definitions for one agent. Any schema added to `ALL_TOOLS` by the registry
+/// is picked up here; the app tools are appended exactly once for full agents.
+pub fn tool_definitions_for_agent(spec: &crate::agents::AgentSpec, can_spawn: bool) -> Vec<Value> {
+    let mut allowed: Vec<&str> = spec.tools.to_vec();
+    if app_tool_allowed(spec) {
+        for name in APP_TOOL_NAMES {
+            if !allowed.contains(name) {
+                allowed.push(name);
+            }
+        }
+    }
+    tool_definitions_for(&allowed, can_spawn)
 }
 
 /// Schema for delegating a self-contained subtask to a subagent.
@@ -609,17 +668,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn definitions_include_code_mode() {
+    fn definitions_include_code_mode_and_app_tools() {
         let definitions = tool_definitions();
-        assert!(definitions
+        assert_eq!(
+            definitions.len(),
+            12,
+            "original 10 plus app_bundle/document"
+        );
+        for name in ["code", "shell", "ui", "app_bundle", "document"] {
+            assert!(definitions
+                .iter()
+                .any(|definition| { definition["function"]["name"] == name }));
+        }
+    }
+
+    #[test]
+    fn app_tools_are_offered_only_to_full_agents() {
+        for id in ["general", "build"] {
+            let spec = crate::agents::find(id).unwrap();
+            let definitions = tool_definitions_for_agent(spec, false);
+            let names: Vec<&str> = definitions
+                .iter()
+                .filter_map(|definition| definition["function"]["name"].as_str())
+                .collect();
+            assert_eq!(names.len(), 12, "{id} gets every schema");
+            for name in APP_TOOL_NAMES {
+                assert_eq!(names.iter().filter(|offered| *offered == name).count(), 1);
+            }
+        }
+        let plan = crate::agents::find("plan").unwrap();
+        let definitions = tool_definitions_for_agent(plan, false);
+        let names: Vec<&str> = definitions
             .iter()
-            .any(|definition| { definition["function"]["name"] == "code" }));
-        assert!(definitions
-            .iter()
-            .any(|definition| { definition["function"]["name"] == "shell" }));
-        assert!(definitions
-            .iter()
-            .any(|definition| { definition["function"]["name"] == "ui" }));
+            .filter_map(|definition| definition["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["read_file", "glob", "grep", "list_files"]);
+        assert!(!app_tool_allowed(plan));
     }
 
     #[test]

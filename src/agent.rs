@@ -4,7 +4,7 @@ use crate::db::{now_ms, Message, NewMessage, Session, Store};
 use crate::provider::Provider;
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
-use crate::tools::{execute_tool, tool_definitions_for};
+use crate::tools::{execute_tool, tool_definitions_for_agent};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -212,6 +212,128 @@ impl Agent {
             .unwrap_or(false)
     }
 
+    /// Persist typed blocks as a `ui` message and stream it immediately. Every
+    /// caller goes through schema validation and the owner-scoped store.
+    fn emit_ui(
+        &self,
+        session_id: &str,
+        username: &str,
+        blocks: Vec<ui_blocks::Block>,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<(), String> {
+        ui_blocks::validate_blocks(&blocks)?;
+        let text = serde_json::to_string(&blocks).map_err(|error| error.to_string())?;
+        let message = self.store.add_message(
+            session_id,
+            username,
+            NewMessage {
+                role: "ui",
+                content: &text,
+                ..Default::default()
+            },
+        )?;
+        if !emit(&json!({"type": "ui", "message": message})) {
+            return Err("client disconnected".to_string());
+        }
+        Ok(())
+    }
+
+    /// Metadata-only app tool: no fetch and no runtime hashing. The admin
+    /// pinned URL/version/hash when the server was configured.
+    fn app_bundle_tool(
+        &self,
+        session_id: &str,
+        username: &str,
+        args: &Value,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<String, String> {
+        let field = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("app_bundle.{key} must be a string"))
+        };
+        let src = field("src")?;
+        let version = field("version")?;
+        let sha256 = field("sha256")?;
+        ui_blocks::apps::validate_applet_metadata(Some(version), Some(sha256), src)?;
+        let Some(bundle) =
+            ui_blocks::apps::find_bundle(&self.config.app_bundles, src, version, sha256)
+        else {
+            return Err(format!(
+                "app bundle is not allowlisted: no web.appBundles entry matches src={src}, version={version}, sha256={sha256}"
+            ));
+        };
+        let requested = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let title = if requested.is_empty() {
+            "App".to_string()
+        } else {
+            requested.to_string()
+        };
+        let height = args
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0);
+        let block = ui_blocks::Block::Applet {
+            id: format!("app:{}", sha256.chars().take(12).collect::<String>()),
+            title: title.clone(),
+            src: bundle.src.clone(),
+            height,
+            fallback: None,
+            version: Some(version.to_string()),
+            sha256: Some(sha256.to_string()),
+        };
+        self.emit_ui(session_id, username, vec![block], emit)?;
+        Ok(format!(
+            "Pinned app \"{title}\" v{version} displayed in all connected clients."
+        ))
+    }
+
+    /// Each revision is one `ui` message. Counting prior messages (not widget
+    /// state) keeps revisions stable across restarts and owner-scoped.
+    fn document_tool(
+        &self,
+        session_id: &str,
+        username: &str,
+        args: &Value,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<String, String> {
+        let field = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("document.{key} must be a string"))
+        };
+        let id = field("id")?.trim();
+        let title = field("title")?.trim();
+        let content = field("content")?;
+        let prior = self.store.list_messages(session_id, username, u32::MAX)?;
+        let revisions = prior
+            .iter()
+            .filter(|message| {
+                message.role == "ui"
+                    && message.blocks.as_ref().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            matches!(block, ui_blocks::Block::Document { id: stored, .. } if stored == id)
+                        })
+                    })
+            })
+            .count();
+        let revision = u32::try_from(revisions + 1).unwrap_or(u32::MAX);
+        ui_blocks::apps::validate_document(id, title, revision, content)?;
+        let block = ui_blocks::Block::Document {
+            id: id.to_string(),
+            title: title.to_string(),
+            revision,
+            content: content.to_string(),
+        };
+        self.emit_ui(session_id, username, vec![block], emit)?;
+        Ok(format!("Document \"{id}\" stored as revision {revision}."))
+    }
+
     pub fn run(
         &self,
         session: &Session,
@@ -281,7 +403,7 @@ impl Agent {
         });
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
         let can_spawn = spec.can_spawn && depth < self.config.max_subagent_depth;
-        let mut tools = tool_definitions_for(spec.tools, can_spawn);
+        let mut tools = tool_definitions_for_agent(spec, can_spawn);
         tools.extend(self.mcp.tool_definitions(spec.id));
 
         for step in 1..=self.config.max_steps {
@@ -406,28 +528,35 @@ impl Agent {
                             spec.id
                         ))
                     } else {
-                        match ui_blocks::parse_blocks(
+                        let blocks = ui_blocks::parse_blocks(
                             call.arguments.get("blocks").unwrap_or(&Value::Null),
-                        ) {
-                            Ok(blocks) => {
-                                let text = serde_json::to_string(&blocks)
-                                    .map_err(|error| error.to_string())?;
-                                let ui_message = self.store.add_message(
-                                    &session.id,
-                                    username,
-                                    NewMessage {
-                                        role: "ui",
-                                        content: &text,
-                                        ..Default::default()
-                                    },
-                                )?;
-                                if !emit(&json!({"type": "ui", "message": ui_message})) {
-                                    return Err("client disconnected".to_string());
-                                }
-                                Ok("Widgets displayed in all connected clients.".to_string())
-                            }
-                            Err(error) => Err(error),
+                        )?;
+                        // Revisions are assigned by `document` from server
+                        // state, never chosen by a caller of the generic `ui`
+                        // tool. Otherwise a model could jump to r100.
+                        if blocks
+                            .iter()
+                            .any(|block| matches!(block, ui_blocks::Block::Document { .. }))
+                        {
+                            Err("document blocks must be delivered by the document tool"
+                                .to_string())
+                        } else {
+                            self.emit_ui(&session.id, username, blocks, &mut *emit)?;
+                            Ok("Widgets displayed in all connected clients.".to_string())
                         }
+                    }
+                } else if call.name == "app_bundle" || call.name == "document" {
+                    // Session-dependent helpers, dispatched here like
+                    // `rename_session` rather than in the sandbox executor.
+                    if !crate::tools::app_tool_allowed(spec) {
+                        Err(format!(
+                            "tool '{}' is not available to the {} agent",
+                            call.name, spec.id
+                        ))
+                    } else if call.name == "app_bundle" {
+                        self.app_bundle_tool(&session.id, username, &call.arguments, &mut *emit)
+                    } else {
+                        self.document_tool(&session.id, username, &call.arguments, &mut *emit)
                     }
                 } else if call.name == "rename_session" {
                     // Session metadata is outside the sandbox, but the store

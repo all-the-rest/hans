@@ -14,7 +14,8 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/agents.rs` | Registry `general`/`build`/`plan`: Prompt, Tool-Allowlist, Spawn-Erlaubnis. |
 | `src/provider.rs` | OpenAI-kompatibler Client, deterministischer `fake`-Provider, `none` ohne Modell. |
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
-| `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`. |
+| `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`, `app_bundle`, `document`. |
+| `ui-blocks/src/apps.rs`, `ui-blocks/src/diff.rs` | Geteilte Validierung für gepinnte Bundles/Dokumente und deterministischer `line_diff`; Wire-Schema-Version 3. |
 | `src/mcp.rs` | MCP-Client (stdio und HTTP/SSE, JSON-RPC): Server-Lebenszyklus mit Backoff, `tools/list`, `tools/call`, Allowlist pro Agent. |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
@@ -137,7 +138,7 @@ Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/ha
 
 ### 6.1 Tool-Parität mit OpenCode (Issue #19)
 
-Es werden 10 Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe es erlaubt); `general` und `build` erhalten alle 10, `plan` genau 4. Alle Pfad- und Musterargumente werden vor jedem Shell-Aufruf einfach quotet; `..`, absolute Pfade und Symlinks aus dem Workspace heraus werden abgewiesen.
+Es werden **12** Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe es erlaubt); `general` und `build` erhalten alle 12, `plan` genau 4. Die beiden zusätzlichen Schemata aus Issue #22 (`app_bundle`, `document`) werden in `tools.rs` definiert und in `agent.rs` wie `rename_session` sessionabhängig dispatcht; Code Mode und der generische Sandbox-Executor bekommen sie nicht. Alle Pfad- und Musterargumente werden vor jedem Shell-Aufruf einfach quotet; `..`, absolute Pfade und Symlinks aus dem Workspace heraus werden abgewiesen.
 
 | Tool | `general`/`build` | `plan` | Grenze |
 |---|---|---|---|
@@ -148,6 +149,14 @@ Es werden 10 Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe es 
 | `write_file`, `edit_file(..., replaceAll?)`, `code` | ja | nein | 1 MiB pro Datei, VM-Limits für `code` |
 | `rename_session(title)` | ja | nein | `store.rename_session(id, username, …)`, Actor = authentifizierter Benutzer |
 | `task`, `ui` | ja (`task` nur mit Tiefe) | nein | bestehende Allowlist-/Tiefenregeln |
+| `app_bundle(src, version, sha256, title?, height?)` | ja | nein | exakte `web.appBundles`-Übereinstimmung, nur https, kein Fetch/Hash zur Laufzeit |
+| `document(id, title, content)` | ja | nein | Revision = 1 + Zahl früherer `ui`-Nachrichten mit gleicher `id`; Actor = authentifizierter Benutzer |
+
+### 6.2 Admin-Allowlist für App-Bundles (Issue #22)
+
+`web.appBundles` ist eine optionale Liste von `{"src", "version", "sha256"}` (Default `[]`). Jeder Eintrag wird beim Laden der Konfiguration validiert: `src` muss `https` sein, `version` 1..64 Zeichen, `sha256` genau 64 lowercase Hex-Zeichen. Der Administrator prüft das Bundle außerband und pinnt den Hash in der Config; der Server lädt die Datei **nie** und berechnet zur Laufzeit **keinen** Hash. `app_bundle` akzeptiert nur eine exakte Übereinstimmung von URL, Version und Hash — ohne Eintrag oder bei Abweichung folgt ein Tool-Fehler (fail closed). Die gleiche Liste wird in `AgentConfig.app_bundles` gespiegelt, weil die Agentenschleife nur diese Konfiguration erhält. Es gibt keine Secrets und keine Beispiel-URLs mit Zugangsdaten in der Config.
+
+`document` speichert jede Revision als eigene `role: "ui"`-Nachricht mit genau einem `document`-Block (`id`, `title`, `revision`, `content`); IDs sind 1..128, Titel 1..200, `content` maximal 200.000 Zeichen, `revision >= 1`. Es gibt **keinen** Serverzustand für Widgets: Revisionen zählen die Nachrichten der eigenen Session (owner-scoped über `Store.list_messages`), Accept/Reject laufen als normale Nutzer-Nachrichten. `ui_blocks::diff::line_diff` erzeugt deterministisch einen Unified-Style-Textvergleich mit drei Kontextzeilen; Client-Renderer können ihn anzeigen, der Server interpretiert ihn nicht.
 
 Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nicht, weil die Sandbox weder Netzwerk noch Bildgenerierung erreicht. Benutzerkonfigurierbare MCP-Server bleiben ausgeschlossen; MCP bleibt eine Admin-Entscheidung außerhalb der per-User-Sandbox. Worktrees und `session.move` bleiben ausgeschlossen, weil die Workspace-Bindung an UID und Inode eine Session an genau ein Verzeichnis koppelt. Ein Browser-Namespace bleibt ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Attachments und References bleiben ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 

@@ -538,6 +538,60 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
           state.actionWidgets.push(send);
           blockLayer.add(card);
           blockWidgets.push(card);
+        } else if (item.widget === "document") {
+          // Native document card: title/revision badge, content preview and
+          // normal-message accept/reject controls. No widget state on the server.
+          const card = new BoxRenderable(renderer, {
+            id: item.key,
+            width: "100%",
+            flexDirection: "column",
+            border: true,
+            borderColor: COLORS.accent,
+            backgroundColor: COLORS.panel,
+            padding: 1,
+          });
+          card.add(new TextRenderable(renderer, {
+            id: `${item.key}-title`,
+            content: item.title,
+            fg: COLORS.accent,
+            width: "100%",
+          }));
+          card.add(new TextRenderable(renderer, {
+            id: `${item.key}-preview`,
+            content: item.preview || "(empty document)",
+            fg: COLORS.muted,
+            width: "100%",
+          }));
+          for (const action of item.actions || []) {
+            const button = new BoxRenderable(renderer, {
+              id: `${item.key}-${action.id}`,
+              height: 1,
+              focusable: true,
+              focusedBorderColor: COLORS.accent,
+              border: true,
+              borderColor: action.id === "reject" ? COLORS.error : COLORS.accent,
+              backgroundColor: COLORS.panel,
+            });
+            button.add(new TextRenderable(renderer, {
+              id: `${item.key}-${action.id}-label`,
+              content: ` ${action.label} `,
+              fg: action.id === "reject" ? COLORS.error : COLORS.accent,
+            }));
+            const submit = () => sendValue(action.value, { document: true })
+              .catch((error) => setStatus(sendErrorMessage(error)));
+            button.onKeyDown = (key) => {
+              if (key.name === "return" || key.name === "linefeed") {
+                submit();
+                return true;
+              }
+              return false;
+            };
+            button.onMouseUp = submit;
+            card.add(button);
+            state.actionWidgets.push(button);
+          }
+          blockLayer.add(card);
+          blockWidgets.push(card);
         } else {
           addCard(item);
         }
@@ -552,12 +606,12 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     renderTranscript();
   };
 
-  async function sendValue(text, { question = false } = {}) {
+  async function sendValue(text, { question = false, document = false } = {}) {
     if (!text) return;
     const wasBusy = state.busy;
-    // A normal click during a running turn is a no-op, but a question answer
-    // must reach the server so its 409 is visible to the user.
-    if (wasBusy && !question) return;
+    // A normal click during a running turn is a no-op, but a question answer or
+    // a document decision must reach the server so its 409 is visible.
+    if (wasBusy && !question && !document) return;
     if (!state.session) await newSession();
     state.busy = true;
     append({ kind: "user", text });

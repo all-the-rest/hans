@@ -72,17 +72,25 @@ scheitert `cargo build --release --locked` im `release`-Workflow. Lokal geprüft
 mit `docker build -t hans:wave5-check .` und einem Container-Smoke
 (`/api/health`, Fake-Provider `id -u` → `20000`, Workspace-UID `20000`).
 
+Welle 6 ergänzt: `app_bundle`/`document` (12 Tool-Schemata, `plan` weiterhin
+4 Read-Tools), Schema v3 mit `document`-Block, Admin-Allowliste für
+https-Bundles mit Version/sha256, Diff und Accept/Reject als normale
+Nachrichten; 126 Rust-Tests, ui-blocks 10/10, Rune 13/13, TUI 23/23,
+Playwright 8/8, Screenshot-Set 6/6. Das App-Scaffold in `clients/mobile/`
+besteht aus iOS `WKWebView`/SwiftUI und Android `WebView`/Kotlin; statische
+Checks sind grün, SDK-/Signing-Builds nicht.
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |
 |---|---|---|---|
 | 400-Zeilen-Paydown in `src/sandbox.rs`, `src/config.rs`, `src/http.rs`, `src/db.rs`, `src/mcp.rs`, Rune-Lib | Bestandsschuld, Baseline sinkt nur | #13 | Hans Maintainers |
 | OpenTunnel-SDK-Smoke mit echtem Token | Tunnel-Credentials sind nicht im Repository; 5/5 Mock-Tests ohne Token | #14 | Hans Maintainers |
-| Mobile/iOS/Android-Release und App-Store-Signierung | Rune-Web-Basis und 390px-Test vorhanden, Store-Builds nicht Teil dieses Laufs | #15 | Hans Maintainers |
+| iOS/Android-Build, Signierung und Gerätetests | App-Scaffold unter `clients/mobile/` und 390px-Test vorhanden; keine SDKs, Identitäten oder Geräte auf diesem Host | #15 | Hans Maintainers |
 | Privacy-Audit-Abschluss | `docs/privacy.md` mit Test→Eigenschaft-Tabelle und Prompt-Injection-Negativtests umgesetzt; Live-Smokes mit echten Credentials offen | #16 | Hans Maintainers |
 | Prompt-Injection-Simulation | Fake-Modell darf nicht ausbrechen; Katalog `tests/fixtures/injections.json` offen für neue Fälle | #17 | Hans Maintainers |
 | Provider-Formate OpenAI/Anthropic/Jev | 9 Protokoll-Tests grün; Doku `docs/provider-formats.md` | #18 | Hans Maintainers |
 | OpenCode-Toolparität | `glob`/`grep`/`replaceAll`/`workdir`/`timeout`/Rename umgesetzt; Netz/Bild/Worktree/Browser bewusst ausgeschlossen | #19 | Hans Maintainers |
 | Native `question`-Widgets | Rune + TUI, 7 Block-Kinds paritätisch; TUI-Retirement nicht freigegeben | #20 | Hans Maintainers |
-| App-Widgets Meilenstein 2 | Revisionierbare Dokumente und Diff-Ansicht; iframe-Basis und Bridge grün | #21 / #22 | Hans Maintainers |
-| Pixel-Capture des Browser-Rune-Clients | Playwright- und CDP-Screenshot hängen unter Lavapipe (>120 s); Headless-Snapshot und DOM-/WebGPU-Smoke grün | #15 | Hans Maintainers |
+| App-Widgets Meilenstein 2 | Bundle-Allowliste, Revisionen/Diff und Clients umgesetzt; Geräte-/WebView-Smoke offen | #22 | Hans Maintainers |
+| Pixel-Capture des echten WebGPU-Pfads | Unter Lavapipe hängt jeder Screenshot (Playwright/CDP/CLI); SwiftShader capturet, aber nur im CPU-Fallback. Headless-Desktop-Snapshot und DOM-/WebGPU-Smoke grün | #15 | Hans Maintainers |

@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
+use ui_blocks::apps::AppBundle;
 
 pub const DEFAULT_DB: &str = "/var/lib/hans/hans.db";
 
@@ -68,6 +69,9 @@ pub struct AgentConfig {
     pub history_messages: u32,
     /// How deep `task` may nest. 0 disables subagents, 1 allows one level.
     pub max_subagent_depth: u32,
+    /// Mirror of `web.appBundles` for the tool dispatcher: `Agent::new`
+    /// receives `AgentConfig`, not the whole `Config`. Empty means fail closed.
+    pub app_bundles: Vec<AppBundle>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +127,9 @@ pub struct WebConfig {
     /// Exact browser origins allowed to call the API cross-origin (e.g. the
     /// origin serving the optional Rune web client). Empty disables CORS.
     pub cors_origins: Vec<String>,
+    /// Admin-vetted bundles the `app_bundle` tool may publish. Empty disables
+    /// the tool; there is never an implicit or model-chosen URL.
+    pub app_bundles: Vec<AppBundle>,
 }
 
 #[derive(Clone, Debug)]
@@ -701,9 +708,20 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         timeout_ms: mcp_timeout_ms as u64,
     };
 
-    let cors_origins = root
-        .get("web")
-        .and_then(Value::as_object)
+    let web_input = root.get("web").and_then(Value::as_object);
+    let app_bundles: Vec<AppBundle> = match web_input.and_then(|web| web.get("appBundles")) {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+            format!("web.appBundles must be a list of {{src,version,sha256}}: {error}")
+        })?,
+        None => Vec::new(),
+    };
+    for bundle in &app_bundles {
+        bundle
+            .validate()
+            .map_err(|error| format!("web.appBundles: {error}"))?;
+    }
+
+    let cors_origins = web_input
         .and_then(|web| web.get("corsOrigins"))
         .and_then(Value::as_array)
         .into_iter()
@@ -726,7 +744,10 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             ));
         }
     }
-    let web = WebConfig { cors_origins };
+    let web = WebConfig {
+        cors_origins,
+        app_bundles: app_bundles.clone(),
+    };
 
     Ok(Config {
         secret,
@@ -762,6 +783,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             max_steps: max_steps as u32,
             history_messages: history_messages as u32,
             max_subagent_depth: max_subagent_depth as u32,
+            app_bundles,
         },
         encryption: EncryptionConfig {
             key: encryption_key,
@@ -895,6 +917,34 @@ mod tests {
         assert!(validate_config(&value, "test").is_err(), "no wildcard");
         value["web"] = serde_json::json!({"corsOrigins": ["http://x/y"]});
         assert!(validate_config(&value, "test").is_err(), "origin only");
+    }
+
+    #[test]
+    fn web_app_bundles_default_empty_and_fail_closed() {
+        let config = validate_config(&base_config(), "test").unwrap();
+        assert!(config.web.app_bundles.is_empty());
+        assert!(config.agent.app_bundles.is_empty());
+
+        let hash = "a".repeat(64);
+        let mut value = base_config();
+        value["web"] = serde_json::json!({"appBundles": [
+            {"src": "https://example.test/app.js", "version": "v1.2.3", "sha256": hash}
+        ]});
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(config.web.app_bundles.len(), 1);
+        assert_eq!(config.agent.app_bundles, config.web.app_bundles);
+
+        for bad in [
+            serde_json::json!([{"src": "http://example.test/app.js", "version": "v1", "sha256": hash}]),
+            serde_json::json!([{"src": "ftp://example.test/app.js", "version": "v1", "sha256": hash}]),
+            serde_json::json!([{"src": "https://example.test/app.js", "version": "", "sha256": hash}]),
+            serde_json::json!([{"src": "https://example.test/app.js", "version": "v1", "sha256": "A".repeat(64)}]),
+            serde_json::json!([{"src": "https://example.test/app.js", "version": "v1", "sha256": "xyz"}]),
+            serde_json::json!([{"src": "https://example.test/app.js", "version": "v1"}]),
+        ] {
+            value["web"]["appBundles"] = bad;
+            assert!(validate_config(&value, "test").is_err());
+        }
     }
 
     #[test]

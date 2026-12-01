@@ -61,13 +61,17 @@ answer") und `applet` („Explorer" mit https-URL). Kontrast und Hierarchie sind
 im Dark-Theme konsistent; keine Überlappung oder Clipping. Die deutschen Labels
 stammen aus dem Mock-Fixture, nicht aus der UI-Lokalisierung (`info`, kein Fund).
 
-**Gate (offen, kein Code-Defekt):** Ein Pixel-Capture des *Browser*-Rune-Clients
-ist auf diesem Host nicht reproduzierbar: Sowohl `page.screenshot()` als auch
-CDP `Page.captureScreenshot` hängen unter Lavapipe nach „fonts loaded" (120 s
-bzw. > 600 s). Der DOM-/WebGPU-Smoke bleibt grün
-(`docs/evidence/rune-webgpu-smoke.json`, `passed: true`, 2 Canvases,
-`errors: []`); die visuelle Rune-Prüfung stützt sich daher auf den Headless-
-Snapshot. Echte Geräte-/WKWebView-/Android-WebView-Captures fehlen (#15).
+**Gate (offen, kein Code-Defekt):** Ein Pixel-Capture des *echten WebGPU-
+Pfads* ist auf diesem Host nicht reproduzierbar: `page.screenshot()`, CDP
+`Page.captureScreenshot` und der Chromium-CLI-Screenshot hängen unter Lavapipe
+(120 s / >600 s / 90 s, `Failed to create SharedImageStub`). Mit SwiftShader
+(`--use-gl=angle --use-angle=swiftshader`) funktioniert der Screenshot,
+allerdings meldet Rune `WebGPU adapter unavailable … (fallback)` und zeichnet
+auf CPU — das ist zusätzliche, aber **nicht** gleichwertige Evidenz. Der
+DOM-/WebGPU-Smoke bleibt grün (`docs/evidence/rune-webgpu-smoke.json`,
+`passed: true`, 2 Canvases, `errors: []`); die visuelle Referenz für den
+echten Renderpfad bleibt der Headless-Snapshot. Echte Geräte-/WKWebView-/
+Android-WebView-Captures fehlen (#15).
 
 ## Open follow-ups
 

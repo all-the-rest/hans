@@ -2,12 +2,21 @@
 //! `ui-blocks` Rust crate. Pure data, no OpenTUI and no terminal, so it can be
 //! tested with `node --test` on a headless host.
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const MAX_BLOCKS = 64;
 export const MAX_TEXT_LEN = 8000;
 export const MAX_OPTIONS = 8;
+export const MAX_ID_LEN = 128;
+export const MAX_TITLE_LEN = 200;
+export const MAX_VERSION_LEN = 64;
+export const SHA256_HEX_LEN = 64;
+export const MAX_DOCUMENT_CONTENT_LEN = 200_000;
 
-const KIND = new Set(["text", "tool", "subagent", "progress", "actions", "question", "applet"]);
+const KIND = new Set(["text", "tool", "subagent", "progress", "actions", "question", "applet", "document"]);
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+// Rust `char::is_whitespace()` + `is_control()`; Unicode White_Space excludes
+// U+FEFF but includes U+0085. JS `\s` includes U+FEFF, so keep this explicit.
+const RUST_WS_CONTROL = /[\p{White_Space}\u0085\u0000-\u001f\u007f-\u009f]/u;
 const STATUS = new Set(["pending", "running", "done", "error"]);
 const STYLE = new Set(["quiet", "primary", "danger"]);
 
@@ -15,12 +24,120 @@ function safeUrl(value) {
   if (typeof value !== "string") return false;
   const lower = value.toLowerCase();
   return (lower.startsWith("http://") || lower.startsWith("https://")) &&
-    !/[\s\u0000-\u001f]/.test(value);
+    !RUST_WS_CONTROL.test(value);
 }
 
 function optionalString(value, fallback = "") {
   return typeof value === "string" ? value : fallback;
 }
+
+function httpsSrc(value) {
+  return typeof value === "string" && value.toLowerCase().startsWith("https://") &&
+    !RUST_WS_CONTROL.test(value);
+}
+
+function validVersion(value) {
+  // Array.from counts Unicode code points like Rust `chars().count()`;
+  // `is_control()` covers C0, DEL and C1 (U+0080..U+009F).
+  const length = typeof value === "string" ? Array.from(value).length : 0;
+  return typeof value === "string" && length >= 1 && length <= MAX_VERSION_LEN &&
+    !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+}
+
+function validSha256(value) {
+  return typeof value === "string" && SHA256_HEX.test(value);
+}
+
+/** Badge for a vetted bundle: never include the URL (it can carry a token). */
+export function appletBadge(block) {
+  const parts = [];
+  if (validVersion(block?.version)) {
+    parts.push(/^v/i.test(block.version) ? block.version : `v${block.version}`);
+  }
+  if (validSha256(block?.sha256)) parts.push(`sha256:${block.sha256.slice(0, 12)}…`);
+  return parts.length ? parts.join(" · ") : "";
+}
+
+/** One accept/reject click is an ordinary user message, `document:<id> … r<n>`. */
+export function documentMessage(id, revision, decision) {
+  if (decision !== "accept" && decision !== "reject") throw new Error("bad document decision");
+  return `document:${id} ${decision} r${revision}`;
+}
+
+/** Local mirror of `ui_blocks::diff::line_diff`: unified-style, context 3. */
+export function lineDiff(oldText, newText) {
+  const split = (text) => {
+    const value = String(text || "").replace(/\r\n/g, "\n");
+    return value === "" ? [] : value.replace(/\n$/, "").split("\n");
+  };
+  const oldLines = split(oldText);
+  const newLines = split(newText);
+  const n = oldLines.length;
+  const m = newLines.length;
+  let prefix = 0;
+  while (prefix < n && prefix < m && oldLines[prefix] === newLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < n - prefix && suffix < m - prefix &&
+    oldLines[n - 1 - suffix] === newLines[m - 1 - suffix]) suffix += 1;
+  const ops = [];
+  const push = (marker, line) => ops.push({ marker, line });
+  for (let i = 0; i < prefix; i += 1) push(" ", oldLines[i]);
+  const rows = n - prefix;
+  const cols = m - prefix;
+  if (rows * cols > 1_000_000) {
+    for (let i = prefix; i < n - suffix; i += 1) push("-", oldLines[i]);
+    for (let j = prefix; j < m - suffix; j += 1) push("+", newLines[j]);
+  } else {
+    const width = cols + 1;
+    const table = new Uint32Array((rows + 1) * width);
+    for (let i = rows - 1; i >= 0; i -= 1) {
+      for (let j = cols - 1; j >= 0; j -= 1) {
+        table[i * width + j] = oldLines[prefix + i] === newLines[prefix + j]
+          ? table[(i + 1) * width + j + 1] + 1
+          : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < rows && j < cols) {
+      if (oldLines[prefix + i] === newLines[prefix + j]) {
+        push(" ", oldLines[prefix + i]); i += 1; j += 1;
+      } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+        push("-", oldLines[prefix + i]); i += 1;
+      } else {
+        push("+", newLines[prefix + j]); j += 1;
+      }
+    }
+    while (i < rows) { push("-", oldLines[prefix + i]); i += 1; }
+    while (j < cols) { push("+", newLines[prefix + j]); j += 1; }
+  }
+  for (let k = n - suffix; k < n; k += 1) push(" ", oldLines[k]);
+  if (!ops.some((op) => op.marker !== " ")) return "";
+  const ranges = [];
+  for (let index = 0; index < ops.length; index += 1) {
+    if (ops[index].marker === " ") continue;
+    const start = Math.max(0, index - 3);
+    const end = Math.min(ops.length, index + 4);
+    const last = ranges[ranges.length - 1];
+    if (last && start <= last.end) last.end = Math.max(last.end, end);
+    else ranges.push({ start, end });
+  }
+  let out = "";
+  for (const range of ranges) {
+    const before = ops.slice(0, range.start);
+    const hunk = ops.slice(range.start, range.end);
+    const oldBefore = before.filter((op) => op.marker !== "+").length;
+    const newBefore = before.filter((op) => op.marker !== "-").length;
+    const oldCount = hunk.filter((op) => op.marker !== "+").length;
+    const newCount = hunk.filter((op) => op.marker !== "-").length;
+    out += `@@ -${oldCount ? oldBefore + 1 : oldBefore},${oldCount} +${newCount ? newBefore + 1 : newBefore},${newCount} @@\n`;
+    for (const op of hunk) out += `${op.marker}${op.line}\n`;
+  }
+  return out;
+}
+
+// Name used by the shared Rust helper; kept as an alias for schema parity.
+export const line_diff = lineDiff;
 
 function normalizeSource(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
@@ -145,14 +262,41 @@ export function parseBlock(raw) {
     case "applet": {
       const title = optionalString(raw.title);
       if (!title || !safeUrl(raw.src)) throw new Error("applet needs title and http(s) src");
+      const version = typeof raw.version === "string" ? raw.version : null;
+      const sha256 = typeof raw.sha256 === "string" ? raw.sha256 : null;
+      if (version !== null && !validVersion(version)) throw new Error("bad applet version");
+      if (sha256 !== null && !validSha256(sha256)) throw new Error("bad applet sha256");
+      // Pinned bundles are https-only; plain http stays a valid fallback card.
+      if ((version !== null || sha256 !== null) && !httpsSrc(raw.src)) {
+        throw new Error("applet with version or sha256 requires an https src");
+      }
       return {
         kind: "applet",
         id: optionalString(raw.id),
         title,
         src: raw.src,
+        ...(version !== null ? { version } : {}),
+        ...(sha256 !== null ? { sha256 } : {}),
         ...(Number.isInteger(raw.height) ? { height: raw.height } : {}),
         ...(typeof raw.fallback === "string" ? { fallback: raw.fallback } : {}),
       };
+    }
+    case "document": {
+      const id = optionalString(raw.id);
+      const title = optionalString(raw.title);
+      const revision = raw.revision;
+      const content = optionalString(raw.content);
+      if (Array.from(id).length < 1 || Array.from(id).length > MAX_ID_LEN) {
+        throw new Error("document id must be 1..=128 characters");
+      }
+      if (Array.from(title).length < 1 || Array.from(title).length > MAX_TITLE_LEN) {
+        throw new Error("document title must be 1..=200 characters");
+      }
+      if (!Number.isInteger(revision) || revision < 1) throw new Error("bad document revision");
+      if (Array.from(content).length > MAX_DOCUMENT_CONTENT_LEN) {
+        throw new Error("document content too long");
+      }
+      return { kind: "document", id, title, revision, content };
     }
     default:
       throw new Error("unreachable");
@@ -330,6 +474,7 @@ export function applyEvent(blocks, event) {
 
 /** Stable key used by renderers and by stream replacement. */
 export function blockKey(block, index = 0) {
+  if (block?.kind === "document") return `document:${block.id}`;
   const id = block.id || block.session_id || `${block.kind}-${index}`;
   return `block-${block.kind}-${id}`;
 }
@@ -440,15 +585,31 @@ export function planTranscript(blocks) {
           allowFreeform: block.allowFreeform,
           options: block.options,
         };
-      case "applet":
+      case "applet": {
+        const badge = appletBadge(block);
         return {
           key,
           source: block,
           widget: "card",
           tone: "note",
           title: `▣ ${block.title}`,
-          lines: [block.src, block.fallback || "Open in browser"],
+          lines: [block.src, ...(badge ? [badge] : []), block.fallback || "Open in browser"],
           action: { type: "url", url: block.src },
+        };
+      }
+      case "document":
+        return {
+          key,
+          source: block,
+          widget: "document",
+          title: `▤ ${block.title} · r${block.revision}`,
+          badge: `r${block.revision}`,
+          preview: truncate(block.content.replace(/\s+/g, " ").trim(), 240),
+          lines: [truncate(block.content, 240)],
+          actions: [
+            { id: "accept", label: "Accept", value: documentMessage(block.id, block.revision, "accept") },
+            { id: "reject", label: "Reject", value: documentMessage(block.id, block.revision, "reject") },
+          ],
         };
       default:
         return { key, source: block, widget: "text", text: describeBlock(block), sources: [] };
@@ -470,7 +631,8 @@ export function describeBlock(block) {
     case "progress": return `${block.label || "Progress"} ${block.current}/${block.total}`;
     case "actions": return `${block.prompt} (${block.options.length} choices)`;
     case "question": return `${block.prompt} (${block.multiple ? "multi" : "single"}: ${block.options.length})`;
-    case "applet": return `▣ ${block.title}`;
+    case "applet": return `▣ ${block.title}${appletBadge(block) ? ` · ${appletBadge(block)}` : ""}`;
+    case "document": return `▤ ${block.title} · r${block.revision}`;
     default: return "";
   }
 }
