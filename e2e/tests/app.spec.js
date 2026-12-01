@@ -12,6 +12,8 @@ document.getElementById('app-send').addEventListener('click', function () {
     payload: { content: 'message from the sandboxed app' }
   }, '*');
 });
+// A visible button is not proof the listener is attached on a slow runner.
+document.body.setAttribute('data-ready', '1');
 </script>
 </body></html>`;
 
@@ -69,9 +71,15 @@ test('an applet frame posts normal messages and surfaces 409s', async ({ page, b
 
   const appButton = page.frameLocator('.app-card iframe').locator('#app-send');
   await expect(appButton).toBeVisible();
+  await expect
+    .poll(async () => {
+      const frame = page.frames().find((candidate) => candidate.url() === 'https://app.example/app');
+      return frame ? frame.evaluate(() => document.body.getAttribute('data-ready')) : null;
+    })
+    .toBe('1');
   await appButton.click();
 
-  await expect.poll(() => posted.length).toBe(1);
+  await expect.poll(() => posted.length, { timeout: 15_000 }).toBe(1);
   expect(posted[0].url).toMatch(/\/api\/sessions\/[^/]+\/messages$/);
   expect(posted[0].body).toEqual({ content: 'message from the sandboxed app' });
   await expect(page.locator('.msg.user').last()).toContainText('message from the sandboxed app');
