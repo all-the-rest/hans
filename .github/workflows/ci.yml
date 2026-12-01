@@ -3,8 +3,19 @@ name: ci
 on:
   push:
     branches: ["main"]
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'docs/releases/**'
+      - 'README.md'
   pull_request:
-
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'docs/releases/**'
+      - 'README.md'
 jobs:
   test:
     runs-on: ubuntu-24.04
