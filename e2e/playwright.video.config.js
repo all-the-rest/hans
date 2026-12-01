@@ -18,7 +18,7 @@ export default defineConfig({
   workers: 1,
   timeout: 180_000,
   reporter: 'list',
-  globalSetup: './globalSetup.js',
+  globalSetup: './globalSetup.video.js',
   globalTeardown: './globalTeardown.js',
   use: {
     baseURL: `http://127.0.0.1:${PORT}`,

@@ -24,10 +24,12 @@ export function beat(page, ms = BEAT) {
   return page.waitForTimeout(ms);
 }
 
-/** Wait for the app, not just for HTML: the transcript landmark is populated
- *  and a session has been auto-opened (title no longer the static "Hans"). */
+/** Wait for the app, not just for HTML: the transcript landmark is visible
+ *  and a session has been auto-opened (title no longer the static "Hans").
+ *  #wrap is empty (and therefore zero-height) for a legitimately empty chat,
+ *  so the section itself is the readiness landmark. */
 export async function waitUntilReady(page) {
-  await expect(page.locator('#wrap')).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator('#messages')).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('#sessions .session').first()).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('#title')).not.toHaveText('Hans', { timeout: 30_000 });
 }

@@ -7,6 +7,10 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
+<video controls preload="metadata" width="720" src="docs/evidence/demo-videos/hans-overview.webm"></video>
+
+*Recorded agent flow in the real UI: signed-in user tile, empty chat → typed question → tool and subagent cards → final answer.*
+
 ## What it guarantees
 
 - **Session isolation:** every query is scoped to the authenticated user. Foreign session IDs answer `404`, never `403`, so their existence does not leak.
