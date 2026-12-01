@@ -7,9 +7,9 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
-[![Hans demo: chat → agent → answer (click to play)](docs/evidence/demo-videos/frames/frame-21.png)](docs/evidence/demo-videos/hans-overview.webm)
+![Hans demo: chat → agent → answer](docs/evidence/demo-videos/hans-overview.gif)
 
-*Recorded agent flow in the real UI: signed-in user tile, empty chat → typed question → tool and subagent cards → final answer. Click the image to play the WebM.*
+*Recorded agent flow in the real UI: signed-in user tile, empty chat → typed question → tool and subagent cards → final answer. The preview loops; download the [WebM](docs/evidence/demo-videos/hans-overview.webm) or [MP4](docs/evidence/demo-videos/hans-overview.mp4) for playback with controls.*
 
 ## What it guarantees
 
