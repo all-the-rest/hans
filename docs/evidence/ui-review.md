@@ -33,9 +33,9 @@ wird nicht behauptet.
 `sandbox.allowNetwork` ist default-aus; der Screenshot-Harness nutzt diesen
 Default, deshalb bleibt der Leerzustand-Hinweis „Network access is disabled by
 design“ und die visuelle Evidenz unverändert. Bei aktivem Flag liefert
-`/api/me.sandboxNetwork` den config-abhängigen Hinweis; das ist funktional in
-`tests/isolation.rs` geprüft und bewusst nicht als eigene Screenshot-Route
-abgebildet.
+`/api/me.sandboxNetwork` den config-abhängigen Hinweis; die Durchsetzung ist in
+`tests/isolation.rs` und das Flag in `src/config.rs` geprüft, der API-Feldwert
+selbst hat keinen separaten Test. Bewusst keine eigene Screenshot-Route.
 
 ## Methode
 

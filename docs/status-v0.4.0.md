@@ -34,7 +34,7 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#24](https://github.com/all-the-rest/hans/issues/24) | User-Isolation über HTTP | **implementiert**, 8 Tests: fremde Sessions/Suche/Mutationen, Workspace-Grenzen, Rename, Revisionen, `ui`-Blöcke, Ratenlimits, Cancel-Isolation |
 | [#25](https://github.com/all-the-rest/hans/issues/25) | UX: Stop-Steuerung | **implementiert**, ein wechselnder Aktionsbutton (Senden im Leerlauf, Stopp im Lauf), sichtbare Statusmeldungen, saubere Busy-Rücksetzung; `e2e/tests/interrupt.spec.js` |
 | [#26](https://github.com/all-the-rest/hans/issues/26) | UI-Blöcke beim Neuladen | **implementiert**, ein Renderer für alle acht Block-Kinds in SSE und Transkript, idempotent bei identischer ID, nachrichten-/event-scopierte Keys für unkeyte Blöcke, `task`-Tool-Karte wird geschlossen; `e2e/tests/block-replay.spec.js` |
-| [#27](https://github.com/all-the-rest/hans/issues/27) | Agent/Sandbox: Internet inkl. Downloads | **implementiert**, fail-closed `sandbox.allowNetwork`, AF_INET/AF_INET6 + CONNECT_TCP nur bei Flag, `curl`-Downloads, config-abhängige Prompts/UI, 4 neue Isolationstests; Restrisiko ohne Zieladressprüfung dokumentiert |
+| [#27](https://github.com/all-the-rest/hans/issues/27) | Agent/Sandbox: Internet inkl. Downloads | **implementiert**, fail-closed `sandbox.allowNetwork`, AF_INET/AF_INET6 + CONNECT_TCP nur bei Flag, `curl`-Downloads, config-abhängige Prompts/UI, 3 neue Isolationstests + 1 Config-Unit-Test; Restrisiko ohne Zieladressprüfung dokumentiert |
 
 ## Umgesetzt in #2 — Agenten
 
