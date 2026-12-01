@@ -25,7 +25,7 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 - **No per-user containers:** one Hans container hosts all users. Running 100 containers is explicitly out of scope.
 - **Encryption at rest:** session titles, message content and tool-call payloads are stored with ChaCha20-Poly1305 under a per-user key derived from the master key. Each ciphertext is bound to its owner, so a copied row fails to decrypt. `hans keys rotate` re-encrypts the whole database.
 - **Abuse limits and audit:** per-address login limits, per-user message and tool-call budgets (HTTP `429` with `Retry-After`), and an append-only audit log that records logins, session changes and tool executions without message text. Admins read it at `GET /api/audit`.
-- **SSO adapter:** trusted reverse proxies (Authentik, Keycloak, oauth2-proxy) can pass the authenticated username in a header. Only configured proxy addresses are accepted; password login can be disabled.
+- **SSO adapter:** trusted reverse proxies (Authentik, Keycloak, oauth2-proxy) can pass the authenticated username in one of several configurable headers. Only configured proxy addresses are accepted; exactly one configured name must appear exactly once; password login can be disabled. No anonymous access and no built-in IdP.
 - **Per-user cgroups:** optional cgroup v2 limits (`memory.max`, `pids.max`) per sandbox UID when the supervisor delegates a writable subtree.
 - **Signed update channel:** `hans update check` reads the Hans release feed; `hans update apply --yes` downloads the matching tarball, verifies SHA-256 and (when `update.publicKey` is set) an Ed25519 signature, and replaces the binary atomically.
 - **Fail-closed production default:** the Docker image sets `sandbox.runtime = "landlock"` and refuses to start without a working kernel sandbox. The CLI default `auto` falls back to filesystem-only mode and says so loudly.
@@ -211,13 +211,13 @@ Limits are token buckets in memory, keyed by client address (logins) or username
 ```json
 "sso": {
   "mode": "header",
-  "header": "X-Forwarded-User",
+  "headers": ["X-Forwarded-User", "Remote-User"],
   "trustedProxies": ["10.0.0.0/8", "fd00::/8"],
   "allowBasicAuth": false
 }
 ```
 
-Authentik, Keycloak and oauth2-proxy can terminate OIDC and forward the username. The header is only honored when the TCP peer is inside `trustedProxies` and appears exactly once, so a direct client cannot spoof it and a proxy that appends instead of replacing is rejected. In `header` mode password login is off unless `allowBasicAuth` is `true`; forwarded users must already exist in `hans.json`. Hans deliberately does not implement an IdP itself.
+Authentik, Keycloak and oauth2-proxy can terminate OIDC and forward the username under one of several configured names. `sso.headers` is a non-empty list of distinct HTTP header names; the legacy `sso.header` string is still supported and means a single name. Specifying both `header` and `headers` is a configuration error — there is no silent precedence. A name is honored only when the TCP peer is inside `trustedProxies` **and exactly one configured name appears exactly once** in the request: two different aliases or a repeated header (including a case variant) are rejected with `401` before any Basic/cookie fallback, even with `allowBasicAuth: true`. Headers outside the configured list are ignored; there is no anonymous access. In `header` mode password login is off unless `allowBasicAuth` is `true`; forwarded users must already exist in `hans.json`. Hans deliberately does not implement an IdP itself.
 
 ### Per-user cgroups (optional)
 
@@ -285,7 +285,7 @@ A username is bound to the inode of its workspace the first time it is used. If 
   "limits": { "loginPerMinute": 10, "messagesPerMinute": 60, "toolCallsPerMinute": 240 },
   "sso": {
     "mode": "off",
-    "header": "X-Forwarded-User",
+    "headers": ["X-Forwarded-User"],
     "trustedProxies": [],
     "allowBasicAuth": false
   },
@@ -426,7 +426,7 @@ src/                 Rust implementation (single binary)
   db.rs              shared SQLite store, owner-scoped queries, encryption hooks
   crypto.rs          per-user keys, AEAD, key rotation
   ratelimit.rs       token buckets for login/message/tool limits
-  sso.rs             trusted-proxy header adapter and CIDR matching
+  sso.rs             configurable trusted-proxy header names and CIDR matching
   update.rs          release feed, checksum/signature verification, atomic replace
   cgroup.rs          optional per-user cgroup v2 limits
   agents.rs          built-in agent registry (prompt, tools, spawn policy)

@@ -100,7 +100,9 @@ pub struct LimitsConfig {
 #[derive(Clone, Debug)]
 pub struct SsoConfig {
     pub mode: String,
-    pub header: String,
+    /// Configured proxy header names; a request may carry exactly one of them,
+    /// exactly once. The legacy `sso.header` becomes a one-element list.
+    pub headers: Vec<String>,
     pub trusted_proxies: Vec<IpNet>,
     pub allow_basic: bool,
 }
@@ -753,18 +755,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     if !matches!(sso_mode.as_str(), "off" | "header") {
         return fail("sso.mode must be \"off\" or \"header\"");
     }
-    let sso_header = sso_input
-        .and_then(|s| s.get("header"))
-        .and_then(Value::as_str)
-        .unwrap_or("X-Forwarded-User")
-        .to_string();
-    if sso_header.is_empty()
-        || !sso_header
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return fail("sso.header must be a valid HTTP header name");
-    }
+    let sso_headers = crate::sso::parse_header_names(sso_input)?;
     let mut trusted_proxies = Vec::new();
     if let Some(values) = sso_input
         .and_then(|s| s.get("trustedProxies"))
@@ -1024,7 +1015,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         limits,
         sso: SsoConfig {
             mode: sso_mode,
-            header: sso_header,
+            headers: sso_headers,
             trusted_proxies,
             allow_basic,
         },

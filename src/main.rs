@@ -144,7 +144,7 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
         },
         "sso": {
             "mode": "off",
-            "header": "X-Forwarded-User",
+            "headers": ["X-Forwarded-User"],
             "trustedProxies": [],
             "allowBasicAuth": false
         },
@@ -283,7 +283,7 @@ fn doctor(config: &Config) -> Value {
         "encryption": encryption,
         "sso": {
             "mode": config.sso.mode,
-            "header": config.sso.header,
+            "headers": config.sso.headers,
             "trustedProxies": config.sso.trusted_proxies.len(),
             "allowBasicAuth": config.sso.allow_basic,
         },

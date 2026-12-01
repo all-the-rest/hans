@@ -29,6 +29,7 @@ Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 26 | Outbound-Netzwerk (#27) | **`sandbox.allowNetwork` als Opt-in, Default `false`.** | Shell-Tools können bei Bedarf Downloads ausführen; ohne Flag bleibt die Socket-Familie blockiert. |
 | 27 | Geteilte Ordner (#29) | **Explizite `sandbox.sharedFolders` mit rw-Landlock-Regel für alle Benutzer**, zentral validiert. | Kein per-User- und kein Inhaltsrecht: jeder konfigurierte Ordner ist für ALLE Sandbox-Benutzer lesbar und schreibbar. `local` verweigert nicht-leere Listen; Netzwerk-Isolation bleibt #27. |
 | 28 | Session-Sharing (#30) | **Opt-in-Leserechte pro Session**, Owner-only-Verwaltung, mit `Config::can_share_with` als einzigem Tor. | Kein anonymer und kein Schreibzugriff; public heißt nur „alle authentifizierten konfigurierten User“. Deaktivierte Freigaben bleiben in der DB, sind aber wirkungslos; vollständiges Transkript ohne Redaktion oder Ablauf. |
+| 33 | Mehrere SSO-Header-Namen (#33) | **Liste `sso.headers` erlaubt; das alte `sso.header` bleibt als ein Element gültig, beides zusammen ist ein Konfigurationsfehler.** | Genau ein konfigurierter Name darf genau einmal im Request vorkommen; Doppel oder zwei Aliase führen zu `401` vor jedem Basic-/Cookie-Fallback, auch mit `allowBasicAuth`. Kein anonymer Zugriff, kein IdP im Server. |
 
 ## Begründungen
 
@@ -51,6 +52,12 @@ Eine einzige Master-Key-Verschlüsselung würde bei jeder Datenbankkopie alle Be
 Ein eigener OIDC-Client bräuchte Discovery, Token-Exchange, JWKS-Rotation und sichere Client-Secrets — viel Code für Funktionalität, die Authentik, Keycloak und oauth2-proxy bereits liefern. Der Adapter vertraut einem Header nur von konfigurierten Proxy-IPs und deaktiviert Basic-Auth standardmäßig; damit bleibt die Identitätsgrenze beim erprobten IdP, und Hans prüft nur noch die Gegenstelle.
 
 Der Login-Bucket zählt Basic-Versuche (auch erfolgreiche, weil Basic-Clients die Anmeldedaten bei jeder Anfrage mitschicken) sowie fehlende/ungültige Anmeldedaten und abgewiesene SSO-Identitäten. Erfolgreiche SSO-Anfragen werden bewusst nicht gezählt: sie tragen kein ratbares Geheimnis, und hinter einem gemeinsamen Proxy würde der Bucket sonst den Normalbetrieb aller Benutzer drosseln.
+
+### 33. Warum mehrere Header-Namen fail-closed
+
+Unterschiedliche Proxies und Upgrades verwenden unterschiedliche Namen (`X-Forwarded-User`, `Remote-User`, …). `sso.headers` erlaubt deshalb eine nicht leere Liste gültiger, case-insensitiv eindeutiger Namen in beliebiger Reihenfolge. Das alte `sso.header` wird unverändert als Liste mit einem Element akzeptiert; werden `header` und `headers` gleichzeitig angegeben, bricht die Konfiguration mit einem klaren Fehler ab statt still einen Vorrang zu wählen. Namen werden auch bei `mode: "off"` validiert.
+
+Die Matching-Regel bleibt eng: genau ein konfigurierter Name darf genau einmal im Request stehen. Ein zweiter Name, dieselbe Schreibweise mit anderer Groß-/Kleinschreibung oder ein angehängtes Duplikat ist mehrdeutig und wird mit `401` abgewiesen — vor jeder Basic- oder Cookie-Prüfung und auch dann, wenn `allowBasicAuth: true` gesetzt ist. Damit kann ein Client, der einen Hash-Vergleich oder einen Fallback erzwingen will, die Entscheidung nicht beeinflussen. Nicht konfigurierte Namen werden ignoriert; ohne gültige Identität gibt es keinen anonymen Zugriff. Hans bleibt ohne eingebauten IdP und ohne eigene OIDC-Validierung.
 
 ### 19. Warum die Workspace-Bindung
 

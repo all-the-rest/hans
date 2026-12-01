@@ -221,24 +221,34 @@ pub fn authenticate(
         .unwrap_or_else(|| "unknown".to_string());
 
     if config.sso.mode == "header" && sso::trusted_proxy(&config.sso.trusted_proxies, peer) {
-        if let Some(name) = sso::header_user(headers, &config.sso.header) {
-            if sso::valid_forwarded_username(name) {
-                if let Some(user) = config.user(name) {
-                    // A successful SSO request carries no credential to guess:
-                    // the proxy already authenticated the user. Counting these
-                    // against the per-address login bucket would throttle normal
-                    // traffic behind a shared proxy address.
-                    return Ok(Auth {
-                        username: user.username.clone(),
-                        issue_cookie: None,
-                        via: "sso",
-                    });
+        match sso::header_user_from(headers, &config.sso.headers) {
+            sso::Match::Single(name) => {
+                if sso::valid_forwarded_username(name) {
+                    if let Some(user) = config.user(name) {
+                        // A successful SSO request carries no credential to guess:
+                        // the proxy already authenticated the user. Counting these
+                        // against the per-address login bucket would throttle normal
+                        // traffic behind a shared proxy address.
+                        return Ok(Auth {
+                            username: user.username.clone(),
+                            issue_cookie: None,
+                            via: "sso",
+                        });
+                    }
                 }
+                // Rejected forwarded identities are counted, so a compromised or
+                // misconfigured proxy cannot spray unknown usernames.
+                login_attempt(&client, config, limiter, now_ms)?;
+                return Err(AuthError::Unauthorized);
             }
-            // Rejected forwarded identities are counted, so a compromised or
-            // misconfigured proxy cannot spray unknown usernames.
-            login_attempt(&client, config, limiter, now_ms)?;
-            return Err(AuthError::Unauthorized);
+            sso::Match::Ambiguous => {
+                // Two configured headers (or the same one appended twice) can
+                // only result from a proxy that failed to replace client input.
+                // Reject before Basic/cookie fallback, even with allowBasicAuth.
+                login_attempt(&client, config, limiter, now_ms)?;
+                return Err(AuthError::Unauthorized);
+            }
+            sso::Match::Absent => {}
         }
     }
 

@@ -6,7 +6,11 @@
 //! really came from one of the configured proxies before the header is
 //! trusted; a client connecting directly can never spoof it.
 
+use serde_json::{Map, Value};
 use std::net::IpAddr;
+
+/// Header used when neither `sso.header` nor `sso.headers` is configured.
+pub const DEFAULT_HEADER_NAME: &str = "X-Forwarded-User";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpNet {
@@ -73,18 +77,106 @@ pub fn trusted_proxy(proxies: &[IpNet], peer: Option<IpAddr>) -> bool {
     }
 }
 
-pub fn header_user<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    let mut matches = headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    let (_, value) = matches.next()?;
-    // A proxy that appends instead of replacing would let a client-supplied
-    // header win. Treat repeated headers as untrusted rather than picking one.
-    if matches.next().is_some() {
-        return None;
+/// Resolve the configured proxy header names from the raw `sso` config object.
+/// Parsing lives here (not in config.rs) so the config module stays small.
+///
+/// Both `sso.header` (legacy, one name) and `sso.headers` (list) are accepted,
+/// but specifying both is a hard error — there is no silent precedence.
+pub fn parse_header_names(sso_input: Option<&Map<String, Value>>) -> Result<Vec<String>, String> {
+    let legacy = sso_input.and_then(|sso| sso.get("header"));
+    let multi = sso_input.and_then(|sso| sso.get("headers"));
+    if legacy.is_some() && multi.is_some() {
+        return Err("sso.header and sso.headers are mutually exclusive; use only one".to_string());
     }
-    let value = value.trim();
-    (!value.is_empty()).then_some(value)
+    match (legacy, multi) {
+        (Some(value), None) => {
+            let name = value.as_str().ok_or("sso.header must be a string")?;
+            check_header_name(name, "sso.header must be a valid HTTP header name")?;
+            Ok(vec![name.to_string()])
+        }
+        (None, Some(value)) => {
+            let values = value
+                .as_array()
+                .ok_or("sso.headers must be an array of strings")?;
+            if values.is_empty() {
+                return Err("sso.headers must not be empty".to_string());
+            }
+            let mut names: Vec<String> = Vec::with_capacity(values.len());
+            for (index, value) in values.iter().enumerate() {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| format!("sso.headers[{index}] must be a string"))?;
+                check_header_name(
+                    name,
+                    &format!("sso.headers[{index}] must be a valid HTTP header name"),
+                )?;
+                if names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                    return Err("sso.headers must not contain duplicate header names".to_string());
+                }
+                names.push(name.to_string());
+            }
+            Ok(names)
+        }
+        (None, None) => Ok(vec![DEFAULT_HEADER_NAME.to_string()]),
+        (Some(_), Some(_)) => unreachable!("conflicting keys are rejected above"),
+    }
+}
+
+fn check_header_name(name: &str, message: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(message.to_string())
+    }
+}
+
+/// Result of looking up the configured proxy header(s) in a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Match<'a> {
+    /// No configured header was present.
+    Absent,
+    /// A configured header appeared more than once, across all configured
+    /// names (same name in a different case or two different aliases).
+    Ambiguous,
+    /// Exactly one configured header appeared exactly once.
+    Single(&'a str),
+}
+
+/// One pass over all request headers: a second match anywhere is ambiguous,
+/// even if it uses a different configured alias. Empty values are absent, but
+/// still count as matches so an appended empty header cannot mask a real one.
+pub fn header_user_from<'a>(headers: &'a [(String, String)], names: &[String]) -> Match<'a> {
+    let mut found: Option<&'a str> = None;
+    let mut count = 0;
+    for (key, value) in headers {
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(key)) {
+            continue;
+        }
+        count += 1;
+        if count > 1 {
+            return Match::Ambiguous;
+        }
+        let value = value.trim();
+        if !value.is_empty() {
+            found = Some(value);
+        }
+    }
+    match found {
+        Some(value) => Match::Single(value),
+        None => Match::Absent,
+    }
+}
+
+/// Single-name wrapper kept for callers that have only one configured name.
+pub fn header_user<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    match header_user_from(headers, &[name.to_string()]) {
+        Match::Single(value) => Some(value),
+        Match::Absent | Match::Ambiguous => None,
+    }
 }
 
 /// Validate a forwarded username with the same rules as configured users.
@@ -104,6 +196,105 @@ pub fn valid_forwarded_username(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn default_and_configured_header_names() {
+        assert_eq!(
+            parse_header_names(None).unwrap(),
+            vec![DEFAULT_HEADER_NAME.to_string()]
+        );
+        assert_eq!(
+            parse_header_names(json!({"mode": "off", "header": "Remote-User"}).as_object())
+                .unwrap(),
+            vec!["Remote-User".to_string()]
+        );
+        assert_eq!(
+            parse_header_names(json!({"headers": ["X-Forwarded-User", "Remote-User"]}).as_object())
+                .unwrap(),
+            vec!["X-Forwarded-User".to_string(), "Remote-User".to_string()]
+        );
+    }
+
+    #[test]
+    fn header_name_config_is_strict_even_when_mode_is_off() {
+        assert_eq!(
+            parse_header_names(json!({"header": "X-Auth", "headers": ["X-Auth"]}).as_object())
+                .unwrap_err(),
+            "sso.header and sso.headers are mutually exclusive; use only one"
+        );
+        for (input, expected) in [
+            (json!({"header": 5}), "sso.header must be a string"),
+            (
+                json!({"headers": "X-Auth"}),
+                "sso.headers must be an array of strings",
+            ),
+            (json!({"headers": []}), "sso.headers must not be empty"),
+            (
+                json!({"headers": ["X-Auth", 3]}),
+                "sso.headers[1] must be a string",
+            ),
+            (
+                json!({"headers": ["bad name"]}),
+                "sso.headers[0] must be a valid HTTP header name",
+            ),
+            (
+                json!({"header": ""}),
+                "sso.header must be a valid HTTP header name",
+            ),
+            (
+                json!({"headers": ["X-Auth", "x-auth"]}),
+                "sso.headers must not contain duplicate header names",
+            ),
+        ] {
+            let mut object = json!({"mode": "off"});
+            object
+                .as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            assert_eq!(
+                parse_header_names(object.as_object()).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn either_configured_name_is_accepted_in_any_order() {
+        let names = vec!["X-Forwarded-User".to_string(), "Remote-User".to_string()];
+        let first = vec![("x-forwarded-user".to_string(), "alice".to_string())];
+        assert_eq!(header_user_from(&first, &names), Match::Single("alice"));
+        let second = vec![("remote-user".to_string(), "bob".to_string())];
+        assert_eq!(header_user_from(&second, &names), Match::Single("bob"));
+        let reversed: Vec<String> = names.iter().rev().cloned().collect();
+        assert_eq!(header_user_from(&first, &reversed), Match::Single("alice"));
+        assert_eq!(header_user_from(&second, &reversed), Match::Single("bob"));
+        let unknown = vec![("X-Other".to_string(), "mallory".to_string())];
+        assert_eq!(header_user_from(&unknown, &names), Match::Absent);
+    }
+
+    #[test]
+    fn duplicate_request_headers_are_ambiguous_across_all_names() {
+        let names = vec!["X-Forwarded-User".to_string(), "Remote-User".to_string()];
+        let same_name = vec![
+            ("X-Forwarded-User".to_string(), "mallory".to_string()),
+            ("x-forwarded-user".to_string(), "alice".to_string()),
+        ];
+        assert_eq!(header_user_from(&same_name, &names), Match::Ambiguous);
+        let two_aliases = vec![
+            ("X-Forwarded-User".to_string(), "mallory".to_string()),
+            ("Remote-User".to_string(), "alice".to_string()),
+        ];
+        assert_eq!(header_user_from(&two_aliases, &names), Match::Ambiguous);
+        let empty_and_value = vec![
+            ("X-Forwarded-User".to_string(), " ".to_string()),
+            ("Remote-User".to_string(), "alice".to_string()),
+        ];
+        assert_eq!(header_user_from(&empty_and_value, &names), Match::Ambiguous);
+        let empty = vec![("X-Forwarded-User".to_string(), " ".to_string())];
+        assert_eq!(header_user_from(&empty, &names), Match::Absent);
+        assert_eq!(header_user(&same_name, "X-Forwarded-User"), None);
+    }
 
     #[test]
     fn ipv4_and_ipv6_prefixes_match() {

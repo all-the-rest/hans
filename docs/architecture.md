@@ -21,7 +21,7 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
 | `src/crypto.rs` | Per-User-Schlüssel (HKDF), ChaCha20-Poly1305, Schlüsselrotation. |
 | `src/ratelimit.rs` | Token-Buckets für Login, Nachrichten und Tool-Aufrufe. |
-| `src/sso.rs` | Trusted-Proxy-Header und CIDR-Prüfung. |
+| `src/sso.rs` | Konfigurierbare Trusted-Proxy-Header-Namen, Header-Validierung und CIDR-Prüfung. |
 | `src/cgroup.rs` | Optionale cgroup-v2-Limits pro Sandbox-UID. |
 | `src/update.rs` | Release-Feed, SHA-256-/Ed25519-Prüfung, atomarer Binary-Tausch. |
 | `vendor/psychoscript` | Konfinierte JavaScript-VM (MIT, gepinnt); keine Ambient-Authority. |
@@ -40,7 +40,7 @@ Der Server ist die vertrauenswürdige Komponente. Alles, was ein Agent ausführt
 - Per-Session-Freigaben (#30) sind ein separater Opt-in: `sharing.enabled` (Default `false`), `sharing.allowPublic` (Default `false`, nur mit `enabled`), `sharing.allowedUsers` (namen exakt konfigurierter Benutzer). `Config::can_share_with` ist das einzige Tor für Ziele; Self-Shares werden abgelehnt. Öffentlich heißt „jeder authentifizierte konfigurierte Benutzer“, nie anonym. Freigaben ohne Rechte am Ziel sind bei deaktivierter Konfiguration wirkungslos, bleiben aber in der DB erhalten.
 - Alle Listenabfragen filtern in SQL nach `username`; es gibt keinen Codepfad, der Sessions ohne Benutzerprädikat liest.
 - `secret`, Passwort-Hashes, die Datenbank und der Master-Key liegen außerhalb aller Sandbox-Pfade und sind für Kommandos nicht lesbar.
-- SSO (optional): Im Modus `sso.mode = "header"` akzeptiert der Server einen Benutzernamen aus `sso.header` nur dann, wenn die TCP-Gegenstelle in `sso.trustedProxies` (CIDR) liegt und der Header genau einmal vorkommt. Authentik/Keycloak/oauth2-proxy terminieren OIDC davor. In diesem Modus ist Basic-Auth standardmäßig aus; `sso.allowBasicAuth` schaltet sie bewusst wieder ein. Ein direkter Client kann den Header nicht fälschen, und ein Proxy, der einen Client-Header nur anhängt statt zu ersetzen, wird abgewiesen.
+- SSO (optional): Im Modus `sso.mode = "header"` akzeptiert der Server einen Benutzernamen aus **einem** der konfigurierten Header-Namen (`sso.headers`: nicht leer, gültige Namen, keine case-insensitiven Duplikate; das alte `sso.header` bedeutet weiterhin genau einen Namen; beides gleichzeitig ist ein Konfigurationsfehler ohne stillen Vorrang) nur dann, wenn die TCP-Gegenstelle in `sso.trustedProxies` (CIDR) liegt und genau ein konfigurierter Name genau einmal vorkommt. Ein zweiter Alias oder ein doppelter Header (auch in anderer Schreibweise) wird vor jeder Basic-/Cookie-Prüfung mit `401` abgewiesen, auch bei `sso.allowBasicAuth: true`; nicht konfigurierte Namen werden ignoriert. Es gibt keinen anonymen Zugriff und keinen eingebauten IdP — Authentik/Keycloak/oauth2-proxy terminieren OIDC davor. In diesem Modus ist Basic-Auth standardmäßig aus; `sso.allowBasicAuth` schaltet sie bewusst wieder ein. Ein direkter Client kann den Header nicht fälschen, und ein Proxy, der einen Client-Header nur anhängt statt zu ersetzen, wird abgewiesen.
 - Login-Versuche laufen durch einen Per-Adress-Bucket (`limits.loginPerMinute`): Basic-Auth-Versuche, Anfragen ohne gültige Anmeldedaten und **abgewiesene** SSO-Identitäten. Erfolgreiche SSO-Anfragen werden nicht gezählt, weil sie kein ratbares Geheimnis tragen und sonst hinter einer gemeinsamen Proxy-Adresse den Normalbetrieb drosseln würden. Nachrichten und Tool-Aufrufe haben eigene Per-User-Buckets. Ablehnungen liefern `429` mit `Retry-After`; ein limitierter Tool-Call wird als fehlgeschlagenes Tool-Ergebnis gespeichert, damit das Modell reagieren kann.
 - Jede Anmeldung, Session-Änderung, Nachricht und jeder Tool-Call landet im Audit-Log (nur IDs, Tool-Name, Ergebnis und Dauer — kein Nachrichten- oder Tool-Output-Text). Erfolgreiche SSO-Logins werden höchstens einmal pro Benutzer und fünf Minuten geschrieben, nicht pro API-Aufruf; abgewiesene Identitäten und wiederholte 429s werden gedrosselt protokolliert. SQLite-Trigger verhindern `UPDATE` und `DELETE` auf `audit_log`. `GET /api/audit` ist Admins vorbehalten.
 
@@ -227,7 +227,7 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | Schlüsselrotation | alle Zeilen re-verschlüsselt, alter Schlüssel scheitert, Config aktualisiert | `src/db.rs`, `tests/cli_features.rs` |
 | Rate-Limits | 429 + `Retry-After`, Tool-Limit als Fehlerergebnis | `tests/features.rs`, `src/ratelimit.rs` |
 | Audit-Log | Admin liest, Nicht-Admin 403, keine Nachrichteninhalte | `src/db.rs`, `tests/features.rs` |
-| SSO-Header | nur von vertrauenswürdiger Gegenstelle, Basic aus | `src/sso.rs`, `tests/features.rs` |
+| SSO-Header (#33) | nur von vertrauenswürdiger Gegenstelle; mehrere konfigurierbare Namen, aber genau ein Name genau einmal; Doppel/Zwei-Aliase → `401` auch mit gültigem Basic; `sso.header` weiterhin gültig, beides zusammen = Config-Fehler | `src/sso.rs`, `tests/sso_headers.rs`, `tests/features.rs` |
 | cgroup-Limits | `memory.max`/`pids.max` geschrieben, fehlende Datei schlägt fehl | `src/cgroup.rs` |
 | Update-Kanal | Feed, SHA-256, Ed25519, Tarball-Extraktion, atomarer Tausch | `src/update.rs` |
 | Workspace-Bindung | UID-/Inode-Wechsel verweigert, Rebind löscht Bindung | `src/db.rs`, `tests/cli_features.rs` |
@@ -246,7 +246,7 @@ Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Tre
 
 Umgesetzt in v0.3.0: Verschlüsselung at rest mit Rotation, SSO-Adapter, Update-Kanal mit Prüfsumme und optionaler Signatur, Per-User-cgroup-Limits, Workspace-Bindungshärtung, Rate-Limiting und Audit-Log.
 
-Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE). Issue #19 ergänzt `glob`, `grep`, `edit_file.replaceAll`, `shell.workdir`/`timeout`, `rename_session` sowie die owner-scoped Suche und den Interrupt-Endpunkt, ohne die Sandbox- oder MCP-Grenze zu ändern. Issue #30 ergänzt fail-closed `sharing` mit Leserechten pro Session; alle Schreibpfade und die Sandbox-Grenze bleiben owner-scoped.
+Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE). Issue #19 ergänzt `glob`, `grep`, `edit_file.replaceAll`, `shell.workdir`/`timeout`, `rename_session` sowie die owner-scoped Suche und den Interrupt-Endpunkt, ohne die Sandbox- oder MCP-Grenze zu ändern. Issue #30 ergänzt fail-closed `sharing` mit Leserechten pro Session; alle Schreibpfade und die Sandbox-Grenze bleiben owner-scoped. Issue #33 ergänzt mehrere konfigurierbare SSO-Header-Namen: genau ein konfigurierter Name darf genau einmal auftreten, jede Mehrdeutigkeit wird vor dem Credential-Fallback abgewiesen.
 
 Weiterhin offen:
 
