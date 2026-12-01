@@ -47,6 +47,9 @@ pub struct SandboxConfig {
     pub cgroup_root: Option<PathBuf>,
     pub cgroup_memory_max_bytes: Option<u64>,
     pub cgroup_pids_max: Option<u32>,
+    /// Allow outbound TCP from sandboxed commands. Default off; see the
+    /// residual-risk notes in docs/architecture.md before enabling.
+    pub allow_network: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +391,11 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             "sandbox.cgroupRoot is required when cgroupMemoryMaxBytes or cgroupPidsMax is set",
         );
     }
+    let allow_network = match sandbox_input.and_then(|s| s.get("allowNetwork")) {
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return fail("sandbox.allowNetwork must be a boolean"),
+        None => false,
+    };
 
     if db == data_dir || db.starts_with(&data_dir) {
         return fail("config.db must not be inside sandbox.dataDir — sandboxed commands must not reach the database");
@@ -767,6 +775,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             cgroup_root,
             cgroup_memory_max_bytes,
             cgroup_pids_max,
+            allow_network,
         },
         provider: ProviderConfig {
             kind,
@@ -841,9 +850,28 @@ mod tests {
         assert_eq!(config.update.repository, "all-the-rest/hans");
         assert!(config.update.enabled);
         assert!(config.sandbox.cgroup_root.is_none());
+        assert!(!config.sandbox.allow_network);
         assert!(config.mcp.servers.is_empty());
         assert!(config.mcp.agents.is_empty());
         assert_eq!(config.mcp.timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn sandbox_allow_network_is_opt_in_and_strict() {
+        let mut value = base_config();
+        value["sandbox"]["allowNetwork"] = serde_json::json!(true);
+        let config = validate_config(&value, "test").unwrap();
+        assert!(config.sandbox.allow_network);
+
+        value["sandbox"]["allowNetwork"] = serde_json::json!("yes");
+        let error = validate_config(&value, "test").unwrap_err();
+        assert!(
+            error.contains("sandbox.allowNetwork must be a boolean"),
+            "{error}"
+        );
+
+        value["sandbox"]["allowNetwork"] = serde_json::json!(null);
+        assert!(validate_config(&value, "test").is_err());
     }
 
     #[test]

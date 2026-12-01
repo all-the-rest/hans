@@ -40,7 +40,7 @@ Der Preis ist die OpenCode-Kompatibilität: Hans hat eine eigene, kleine HTTP-AP
 | `unshare` (User-/Mount-Namespace) | `EPERM`; nicht verfügbar. |
 | `bubblewrap`, `podman`, `runc`, `crun`, `systemd-run`, `firejail` | nicht installiert. |
 | **Landlock** | **ABI 6**, funktioniert auf dem Host und in rootless Docker; Regeln werden über `fork`/`exec` vererbt. |
-| **Seccomp** | verfügbar; blockiert Netzwerk- und gefährliche Syscalls zuverlässig. |
+| **Seccomp** | verfügbar; blockiert standardmäßig Netzwerk-Socket-Familien und gefährliche Syscalls zuverlässig. Mit `sandbox.allowNetwork` werden `AF_INET`/`AF_INET6` freigegeben. |
 | Docker pro Benutzer | funktioniert technisch, skaliert aber nicht auf 100+ und wurde verworfen. |
 
 Damit ist Landlock + Seccomp + optionale per-User-UID die tragende Sandbox. Der Helper ist ein statisches C-Programm ohne Laufzeitabhängigkeiten.
@@ -53,7 +53,7 @@ Manuell und in Tests geprüft:
 - fremder Workspace über relativen Pfad, absoluten Pfad und Symlink → `EACCES`,
 - `/etc/hostname` und Schreiben nach `/tmp` → `EACCES`,
 - `/etc/passwd` read-only erlaubt,
-- IPv4/IPv6-Sockets → blockiert,
+- IPv4/IPv6-Sockets → blockiert (mit `sandbox.allowNetwork` erlaubt; Loopback-Download über `curl` geprüft),
 - Timeout beendet die Prozessgruppe,
 - zwei Benutzer über HTTP sehen nur ihre eigenen Sessions und Workspaces.
 

@@ -13,11 +13,11 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 - **One shared store:** SQLite, not one database or one server process per user. Designed for 100+ accounts.
 - **Command isolation:** every shell command, every file tool and every Code Mode host call runs through the Rust sandbox with
   - **Landlock** filesystem rules (only the user's workspace and tmp are writable; `/proc` is not exposed),
-  - a **seccomp** filter (only `AF_UNIX` sockets may be created; `mount`, `unshare`, `ptrace`, `bpf`, `io_uring`, … are denied),
+  - a **seccomp** filter (only `AF_UNIX` sockets by default; `AF_INET`/`AF_INET6` only with `sandbox.allowNetwork`; `mount`, `unshare`, `ptrace`, `bpf`, `io_uring`, … are denied),
   - a **dedicated UID per user** when the supervisor has the capability to switch UIDs (the Docker image does),
   - resource limits (2 GiB address space, 256 MiB file size, 300 s CPU, 1024 files, 512 processes) and a hard command timeout.
 - **Agents and subagents:** sessions run as `general`, `build` or `plan`; `plan` is read-only and cannot delegate. An agent can delegate a self-contained task with the `task` tool. The subagent gets its own session (visible to the user, with its own history and agent policy) and its final answer is returned as the tool result. Depth is capped by `agent.maxSubagentDepth`.
-- **Code Mode:** model-written programs run in a **psychoscript** VM with no filesystem, network, process or timer access. The only way out is the schema-described host functions `shell`, `read_file`, `write_file`, `edit_file`, `list_files`.
+- **Code Mode:** model-written programs run in a **psychoscript** VM with no direct filesystem, network, process or timer access. The only way out is the schema-described host functions `shell`, `read_file`, `write_file`, `edit_file`, `list_files`; `shell` obeys the sandbox's network policy.
 - **No per-user containers:** one Hans container hosts all users. Running 100 containers is explicitly out of scope.
 - **Encryption at rest:** session titles, message content and tool-call payloads are stored with ChaCha20-Poly1305 under a per-user key derived from the master key. Each ciphertext is bound to its owner, so a copied row fails to decrypt. `hans keys rotate` re-encrypts the whole database.
 - **Abuse limits and audit:** per-address login limits, per-user message and tool-call budgets (HTTP `429` with `Retry-After`), and an append-only audit log that records logins, session changes and tool executions without message text. Admins read it at `GET /api/audit`.
@@ -26,6 +26,12 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 - **Signed update channel:** `hans update check` reads the Hans release feed; `hans update apply --yes` downloads the matching tarball, verifies SHA-256 and (when `update.publicKey` is set) an Ed25519 signature, and replaces the binary atomically.
 - **Fail-closed production default:** the Docker image sets `sandbox.runtime = "landlock"` and refuses to start without a working kernel sandbox. The CLI default `auto` falls back to filesystem-only mode and says so loudly.
 - **Compatibility:** v0.1.0 `hans.json` files, scrypt password hashes, signed cookies and SQLite databases are accepted unchanged. The `sandbox.helper` field is ignored; the sandbox is now built into the single binary.
+
+### Network access and residual risk
+
+Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser tool.
+
+Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details.
 
 ## Quick start (standalone binary)
 
@@ -59,7 +65,7 @@ docker run -d --name hans \
 
 On first boot the entrypoint creates `/data/hans.json` with the `admin` account. The supervisor runs as root **inside the container** only so every command gets its own unprivileged UID; agent commands never run as root, and `/proc` is not exposed to them. Use rootless Docker or user-namespace remapping so container root is not host root.
 
-To run without container root, add `--user 1000`. Landlock and seccomp still isolate the filesystem and network, but all commands share one UID and a command can signal the server (a service-wide DoS). Keep the same mode on a given volume: a root-mode database/workspace is not readable by a later non-root run, and vice versa.
+To run without container root, add `--user 1000`. Landlock and seccomp still isolate the filesystem (and network sockets by default), but all commands share one UID and a command can signal the server (a service-wide DoS). Keep the same mode on a given volume: a root-mode database/workspace is not readable by a later non-root run, and vice versa.
 
 Recommended for production: rootless Docker (or user-namespace remapping), a read-only root filesystem with a writable `/data` volume, and `--pids-limit`/`--memory` as a container-wide backstop. The per-user boundary is Landlock + seccomp + UID, not the container.
 
@@ -228,6 +234,7 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "codeTimeoutMs": 30000,
     "codeMaxOutputBytes": 262144,
     "codeMaxHeapBytes": 134217728,
+    "allowNetwork": false,
     "cgroupRoot": null,
     "cgroupMemoryMaxBytes": null,
     "cgroupPidsMax": null

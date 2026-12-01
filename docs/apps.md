@@ -45,11 +45,15 @@ Server:
    Ratenlimits und Audit-Log unverändert; es gibt keinen Widget-Sonderpfad.
    Antwortet der Server mit HTTP 409 (Lauf noch aktiv), zeigt die Karte und das
    Transkript den Fehler sichtbar an; ein Retry passiert nur durch den Nutzer.
-4. "Kein Netzwerk aus der Sandbox" bedeutet hier: kein Zugriff auf den
-   Hans-Server oder dessen Daten aus dem Applet. Hans-APIs bleiben zusätzlich
-   durch Auth und CORS geschützt. Der HTTPS-Load der App selbst ist der einzige
-   netzwerkfähige Schritt; eine restriktivere CSP *im geframten Dokument* kann
-   diese Seite nicht erzwingen (siehe Gate unten).
+4. "Kein Netzwerk aus der Sandbox" war die Ausgangslage; mit
+   `sandbox.allowNetwork` gilt sie nicht mehr allgemein. Für das Applet bleibt
+   unabhängig davon: kein Zugriff auf den Hans-Server oder dessen Daten.
+   Hans-APIs bleiben zusätzlich durch Auth und CORS geschützt. Der HTTPS-Load
+   der App selbst ist der einzige netzwerkfähige Schritt des Applets; eine
+   restriktivere CSP *im geframten Dokument* kann diese Seite nicht erzwingen
+   (siehe Gate unten). Agenten-Kommandos können bei aktivierter Option
+   ebenfalls Ziele im Netz erreichen — siehe Restrisiko in
+   `docs/architecture.md`.
 
 ## Nachweis
 

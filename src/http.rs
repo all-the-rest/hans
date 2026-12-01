@@ -529,6 +529,7 @@ fn route(
         "/api/me" if request.method == "GET" => {
             let mut body = public_user(&app.config, &username);
             body["sandbox"] = json!(app.sandbox_kind());
+            body["sandboxNetwork"] = json!(app.config.sandbox.allow_network);
             body["provider"] = json!(app.config.provider.kind);
             body["version"] = json!(VERSION);
             body["auth"] = json!(auth.via);

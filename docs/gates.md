@@ -94,6 +94,20 @@ Playwright 12/12, Screenshot-Set 6/6, `cargo fmt`/
 `clippy --all-targets -D warnings` und `git diff --check` grün, Ratchet
 `COHERENT 3/3` (Baseline 1427 unverändert, kein Sprung nach oben).
 
+Welle 8 (#27) ergänzt den fail-closed Schalter `sandbox.allowNetwork`
+(Default false): bei aktivem Flag erlaubt Seccomp zusätzlich AF_INET/AF_INET6
+und Landlock (ABI ≥ 4) CONNECT_TCP, während BIND_TCP weiter blockiert bleibt;
+`shell` kann damit per `curl` herunterladen, unter denselben Timeout-/Output-
+Limits. `/api/me` meldet den Zustand, System-Prompt und UI-Hinweise sind
+config-abhängig. Neue Tests: Opt-in/Strict-Validierung, Socket-Familien,
+lokaler HTTP-Download mit Accept-Zähler und denied-syscall-Coverage in beiden
+Netzwerkmodi; zusätzlich wurde ein BPF-Sprungfehler im `socket`-Fehlpfad
+korrigiert (false-Branch landet wieder auf `LD nr`). Gemessen im Arbeitsbaum
+vor dem Commit: 153 Rust-Tests, Playwright 12/12, Screenshot-Set 6/6,
+`cargo fmt`/`clippy --locked --all-targets -D warnings` und `git diff --check`
+grün, Ratchet `COHERENT 3/3` (längste Datei exakt 1427 ≤ 1427, Baseline nicht
+erhöht).
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |
@@ -104,7 +118,8 @@ Playwright 12/12, Screenshot-Set 6/6, `cargo fmt`/
 | Privacy-Audit-Abschluss | `docs/privacy.md` mit Test→Eigenschaft-Tabelle und Prompt-Injection-Negativtests umgesetzt; Live-Smokes mit echten Credentials offen | #16 | Hans Maintainers |
 | Prompt-Injection-Simulation | Fake-Modell darf nicht ausbrechen; Katalog `tests/fixtures/injections.json` offen für neue Fälle | #17 | Hans Maintainers |
 | Provider-Formate OpenAI/Anthropic/Jev | 9 Protokoll-Tests grün; Doku `docs/provider-formats.md` | #18 | Hans Maintainers |
-| OpenCode-Toolparität | `glob`/`grep`/`replaceAll`/`workdir`/`timeout`/Rename umgesetzt; Netz/Bild/Worktree/Browser bewusst ausgeschlossen | #19 | Hans Maintainers |
+| OpenCode-Toolparität | `glob`/`grep`/`replaceAll`/`workdir`/`timeout`/Rename umgesetzt; dedizierte Netz-/Bild-/Worktree-/Browser-Tools bewusst ausgeschlossen (`sandbox.allowNetwork` erlaubt nur `shell`-Downloads) | #19 | Hans Maintainers |
 | Native `question`-Widgets | Rune + TUI, 7 Block-Kinds paritätisch; TUI-Retirement nicht freigegeben | #20 | Hans Maintainers |
 | App-Widgets Meilenstein 2 | Bundle-Allowliste, Revisionen/Diff und Clients umgesetzt; Geräte-/WebView-Smoke offen | #22 | Hans Maintainers |
+| Sandbox-Netzwerk mit `allowNetwork` | Fail-closed Flag, Downloads via `curl`, Tests und Doku umgesetzt; Restrisiko bleibt: keine Zieladress-/URL-Prüfung, Loopback/RFC1918/Metadata erreichbar, keine per-User-Netns oder Allowlist — nur auf vertrauenswürdigen Hosts aktivieren | #27 | Hans Maintainers |
 | Pixel-Capture des echten WebGPU-Pfads | Unter Lavapipe hängt jeder Screenshot (Playwright/CDP/CLI); SwiftShader capturet, aber nur im CPU-Fallback. Headless-Desktop-Snapshot und DOM-/WebGPU-Smoke grün | #15 | Hans Maintainers |

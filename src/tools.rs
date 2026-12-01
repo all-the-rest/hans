@@ -17,7 +17,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "shell",
-                "description": "Run a shell command inside the user's isolated Linux sandbox. The working directory is the user's private workspace, which is the only persistent writable location. There is no network access.",
+                "description": "Run a shell command inside the user's isolated Linux sandbox. The working directory is the user's private workspace, which is the only persistent writable location. Network access depends on the server's sandbox configuration (off by default).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -137,7 +137,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "code",
-                "description": "Run a confined JavaScript program (Code Mode) that calls the sandbox tools directly. The program runs in a psychoscript VM with no filesystem, network, process or timer access; only these host functions reach the sandbox: shell(command), read_file(path, offset?, limit?), write_file(path, content), edit_file(path, old_text, new_text), list_files(path?). Return a JSON-serializable value. Use it to batch several tool calls in one step: the result and its logs are returned as one tool result.",
+                "description": "Run a confined JavaScript program (Code Mode) that calls the sandbox tools directly. The program runs in a psychoscript VM with no direct filesystem, network, process or timer access; only these host functions reach the sandbox: shell(command), read_file(path, offset?, limit?), write_file(path, content), edit_file(path, old_text, new_text), list_files(path?). shell obeys the sandbox's network policy. Return a JSON-serializable value. Use it to batch several tool calls in one step: the result and its logs are returned as one tool result.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -25,7 +25,8 @@ Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 17 | Update-Kanal | **GitHub-Release-Feed + SHA-256 + optionale Ed25519-Signatur**, atomarer Binary-Tausch. | Updates zeigen ausschließlich auf Hans-Releases; Signatur ist ohne CI-Secret optional. |
 | 18 | Ressourcenlimits | **Optionale cgroup-v2-Limits pro Sandbox-UID**, sonst RLIMITs. | Kein Zwang zu delegierten cgroups; fehlende Delegation schlägt fehl, statt Limits vorzutäuschen. |
 | 19 | Workspace-Bindung | **Username → UID + Workspace-Inode**, Rebind nur explizit. | Ein DB-Restore oder Benutzername-Reuse kann keine fremden Dateien übernehmen. |
-| 25 | OpenCode-Parität (#19) | **Gleiche Tool-Namen und Argumente, gleiche Sandbox- und Ownership-Grenze.** | 10 Schemata, `plan` mit 4 lesenden Tools; keine Netz-, Browser- oder benutzerkonfigurierbaren MCP-Flächen. |
+| 25 | OpenCode-Parität (#19) | **Gleiche Tool-Namen und Argumente, gleiche Sandbox- und Ownership-Grenze.** | 10 Schemata, `plan` mit 4 lesenden Tools; keine dedizierten Netz-, Browser- oder benutzerkonfigurierbaren MCP-Flächen. |
+| 26 | Outbound-Netzwerk (#27) | **`sandbox.allowNetwork` als Opt-in, Default `false`.** | Shell-Tools können bei Bedarf Downloads ausführen; ohne Flag bleibt die Socket-Familie blockiert. |
 
 ## Begründungen
 
@@ -37,7 +38,7 @@ Code Mode ist die zweite Anforderung: Das Modell soll mehrere Tool-Aufrufe in ei
 
 Der Agentenlauf bietet zwölf Globals: sieben Sandbox-Aufrufe (`shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`) und fünf sessiongebundene (`rename_session`, `ui`, `document`, `app_bundle`, `task`). Die fünf Hooks werden in `agent.rs` aus den vorhandenen owner-scoped Methoden gebaut, weil der VM-Host-Callback `'static` sein muss; `Agent` ist dafür ein handle-artiger Kloner seiner gemeinsamen `Arc`-Felder, sodass Locks, Cancel-Flags und Rate-Limits dieselben bleiben.
 
-Ausschlüsse: `code` ist kein Global, weil die VM nicht rekursieren darf; `webfetch`, `websearch` und `generate_image` bleiben aus, weil die Sandbox kein Netz und keine Bildgenerierung erreicht; benutzerkonfigurierbare MCP-Tools bleiben aus, weil MCP eine Admin-Vertrauensgrenze ist; Worktrees und `session.move` bleiben aus, weil die Workspace-Bindung an UID und Inode hängt; ein Browser-Namespace bleibt aus, weil der Server keine Browser-Automatisierung betreibt; Attachments und References bleiben aus, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
+Ausschlüsse: `code` ist kein Global, weil die VM nicht rekursieren darf; `webfetch`, `websearch` und `generate_image` bleiben aus, weil die VM kein Netz direkt erreicht und Hans keine Bildgenerierung hat — mit `sandbox.allowNetwork` kann allenfalls `shell` HTTP-Werkzeuge aufrufen; benutzerkonfigurierbare MCP-Tools bleiben aus, weil MCP eine Admin-Vertrauensgrenze ist; Worktrees und `session.move` bleiben aus, weil die Workspace-Bindung an UID und Inode hängt; ein Browser-Namespace bleibt aus, weil der Server keine Browser-Automatisierung betreibt; Attachments und References bleiben aus, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 
 ### 14. Warum Verschlüsselung mit per-User-Schlüsseln
 
@@ -79,7 +80,7 @@ Für 100+ Benutzer ohne zusätzliche Infrastruktur ist eine Konfigurationsliste 
 
 ### 5. Landlock statt Container pro Benutzer
 
-Container pro Benutzer skalieren bei 100+ Usern schlecht (Image-Pulls, Speicher, Startzeit, Volume-Verwaltung) und wurden vom Auftraggeber verworfen. Namespaces (`unshare`, bubblewrap) sind auf dem Zielhost nicht verfügbar. Landlock ist vorhanden (ABI 6), wird über `fork`/`exec` vererbt und lässt sich vom Kommando nicht entfernen. Seccomp ergänzt den Netzwerk- und Syscall-Filter, eine dedizierte UID trennt zusätzlich Signale und Datei-Ownership. `/proc` wird gar nicht freigegeben, weil `cmdline`/`status` sonst mandantenübergreifend lesbar wären. Damit bleibt es bei **einem** Server und **einem** Container.
+Container pro Benutzer skalieren bei 100+ Usern schlecht (Image-Pulls, Speicher, Startzeit, Volume-Verwaltung) und wurden vom Auftraggeber verworfen. Namespaces (`unshare`, bubblewrap) sind auf dem Zielhost nicht verfügbar. Landlock ist vorhanden (ABI 6), wird über `fork`/`exec` vererbt und lässt sich vom Kommando nicht entfernen. Seccomp ergänzt den Syscall-Filter und blockiert standardmäßig Netzwerk-Socket-Familien; `sandbox.allowNetwork` öffnet gezielt `AF_INET`/`AF_INET6`. Eine dedizierte UID trennt zusätzlich Signale und Datei-Ownership. `/proc` wird gar nicht freigegeben, weil `cmdline`/`status` sonst mandantenübergreifend lesbar wären. Damit bleibt es bei **einem** Server und **einem** Container.
 
 ### 6. `local` ist kein Sicherheitsmodus
 
@@ -129,7 +130,13 @@ Die OpenTUI-Taste-Leiste (`ctrl+n`, `ctrl+a`, `ctrl+r`, `tab`) ist fest und kurz
 
 Issue #19 verlangt dieselben Werkzeugnamen und Argumente wie OpenCode, aber nicht dessen Rechte. `glob` und `grep` laufen als `find`/`grep -r -I` im selben UID-/Landlock-Prozess wie `shell`; `..`, absolute Pfade und Symlinks nach draußen werden vor dem Kommando abgewiesen, Muster werden einfach quotet und Treffer sowie Ausgaben sind hart begrenzt. `edit_file` erhält `replaceAll` nur mit einer Obergrenze von 1 MiB, `shell` erhält `workdir`/`timeout` nur als geprüfte Pfad- bzw. Zahlenargumente. `rename_session` geht durch die bestehende owner-scoped Store-Methode mit dem authentifizierten Benutzer als Actor; Suche und Interrupt filtern vor jeder DB- bzw. Cancel-Operation auf denselben Benutzer. `plan` behält genau 4 lesende Tools — ein halluzinierter Schreib-, Rename- oder Shell-Call wird in der Agent-Schleife abgewiesen, nicht nur im angebotenen Schema. Die MCP-Vertrauensgrenze aus Entscheidung 23 bleibt unberührt.
 
-Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nicht, weil die Sandbox weder Netzwerk noch Bildgenerierung erreicht. Benutzerkonfigurierbare MCP-Server bleiben ausgeschlossen; MCP bleibt eine Admin-Entscheidung außerhalb der per-User-Sandbox. Worktrees und `session.move` bleiben ausgeschlossen, weil die Workspace-Bindung an UID und Inode eine Session an genau ein Verzeichnis koppelt. Ein Browser-Namespace bleibt ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Attachments und References bleiben ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
+Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nicht. Die VM hat keinen direkten Netzwerkzugriff; mit `sandbox.allowNetwork` kann nur `shell` HTTP-Werkzeuge aufrufen, einen dedizierten Fetch-Tool und Bildgenerierung gibt es nicht. Benutzerkonfigurierbare MCP-Server bleiben ausgeschlossen; MCP bleibt eine Admin-Entscheidung außerhalb der per-User-Sandbox. Worktrees und `session.move` bleiben ausgeschlossen, weil die Workspace-Bindung an UID und Inode eine Session an genau ein Verzeichnis koppelt. Ein Browser-Namespace bleibt ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Attachments und References bleiben ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
+
+### 26. Outbound-Netzwerk als Opt-in
+
+Issue #27 verlangt Downloads aus Agenten-/Sandbox-Tools. Statt einen neuen VM-Global oder Server-Fetch-Tool einzuführen, öffnet `sandbox.allowNetwork` die bestehenden `shell`-Pfade: Der Helper bekommt `--allow-network`, Landlock behandelt ab ABI 4 nur noch `BIND_TCP`, und der Seccomp-Filter erlaubt zusätzlich `AF_INET`/`AF_INET6`. Der Default bleibt `false`, damit bestehende Installationen nicht stillschweigend mehr Rechte bekommen.
+
+Restrisiko: Der Seccomp-Filter sieht nur die Socket-Familie, nicht Zieladresse oder URL. Loopback, RFC1918-, Link-Local- und Metadata-Endpunkte sind erreichbar, und Uploads können Daten nach außen tragen. Es gibt keine per-User-Network-Namespaces, keine Allowlist, keinen Proxy und keine TLS-Inspektion; im `local`-Modus greift gar kein Seccomp-Filter. Die Option ist deshalb nur für vertrauenswürdige Hosts und Netze gedacht (Details in `docs/architecture.md`).
 
 ## Verworfene Alternativen
 

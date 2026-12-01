@@ -62,8 +62,8 @@ Environment:
 Code Mode:
   The `code` tool runs confined psychoscript programs inside the user's
   sandbox. Programs reach only the host functions shell, read_file,
-  write_file, edit_file and list_files; never the host filesystem, network,
-  process table or timers.
+  write_file, edit_file and list_files; never the host filesystem, process
+  table or timers directly. `shell` obeys the sandbox network policy.
 "
     );
 }
@@ -98,6 +98,7 @@ fn default_sandbox_config() -> SandboxConfig {
         cgroup_root: None,
         cgroup_memory_max_bytes: None,
         cgroup_pids_max: None,
+        allow_network: false,
     }
 }
 
@@ -128,7 +129,8 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "maxOutputBytes": 65536,
             "codeTimeoutMs": 30000,
             "codeMaxOutputBytes": 262144,
-            "codeMaxHeapBytes": 134217728
+            "codeMaxHeapBytes": 134217728,
+            "allowNetwork": false
         },
         "provider": {"type": "none"},
         "agent": {"maxSteps": 16, "historyMessages": 40, "maxSubagentDepth": 2},

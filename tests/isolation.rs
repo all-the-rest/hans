@@ -2,10 +2,14 @@
 
 use hans::config::{SandboxConfig, SandboxRuntime};
 use hans::sandbox::{ExecOptions, Sandbox};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-fn sandbox(data_dir: PathBuf) -> Sandbox {
+fn sandbox_with_network(data_dir: PathBuf, allow_network: bool) -> Sandbox {
     Sandbox::create(
         SandboxConfig {
             runtime: SandboxRuntime::Landlock,
@@ -19,11 +23,16 @@ fn sandbox(data_dir: PathBuf) -> Sandbox {
             cgroup_root: None,
             cgroup_memory_max_bytes: None,
             cgroup_pids_max: None,
+            allow_network,
         },
         None,
         &mut |_| {},
     )
     .expect("Landlock sandbox")
+}
+
+fn sandbox(data_dir: PathBuf) -> Sandbox {
+    sandbox_with_network(data_dir, false)
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -123,6 +132,146 @@ fn network_sockets_are_denied() {
 }
 
 #[test]
+fn network_sockets_allowed_when_enabled() {
+    let dir = temp_dir("network-enabled");
+    let sandbox = sandbox_with_network(dir.clone(), true);
+    let result = run(
+        &sandbox,
+        "alice",
+        "python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()'",
+    );
+    assert_eq!(result.code, 0, "AF_INET socket must be allowed: {result:?}");
+    // The filter only opens the two IP families: other families stay denied.
+    let packet = run(
+        &sandbox,
+        "alice",
+        "python3 -c 'import socket; socket.socket(socket.AF_PACKET, socket.SOCK_RAW)'",
+    );
+    assert_ne!(packet.code, 0, "AF_PACKET must stay denied: {packet:?}");
+    let unix = run(
+        &sandbox,
+        "alice",
+        "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.close()'",
+    );
+    assert_eq!(unix.code, 0, "AF_UNIX should be allowed: {unix:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `process_vm_readv` is on the seccomp deny list; it must stay denied in both
+/// network modes. (The socket false-branch jump is verified by code inspection
+/// against the original filter's `LD nr` target.)
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn denied_syscalls_stay_denied_in_both_network_modes() {
+    const PVM: &str = r#"import ctypes, os
+class IOVec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+src = ctypes.create_string_buffer(b"pvm", 8)
+dst = ctypes.create_string_buffer(8)
+li = IOVec(ctypes.addressof(dst), 8)
+ri = IOVec(ctypes.addressof(src), 3)
+f = ctypes.CDLL(None, use_errno=True).syscall
+f.restype = ctypes.c_long
+f.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+r = f(310, os.getpid(), ctypes.byref(li), 1, ctypes.byref(ri), 1, 0)
+print(r, ctypes.get_errno())
+"#;
+    for allow in [false, true] {
+        let dir = temp_dir(&format!("pvm-{allow}"));
+        let workspace = dir.join("alice").join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("pvm.py"), PVM).unwrap();
+        let sandbox = sandbox_with_network(dir.clone(), allow);
+        let result = run(&sandbox, "alice", "python3 pvm.py");
+        assert_eq!(
+            result.stdout.trim(),
+            "-1 1",
+            "process_vm_readv must be denied (allow_network={allow}): {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A real TCP download against a loopback fixture: no internet, no credentials.
+/// The accept counter proves the request left the sandbox, so this catches a
+/// Landlock ruleset that still denies CONNECT_TCP.
+#[test]
+fn local_http_download_follows_sandbox_network_flag() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback fixture");
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = Arc::new(AtomicUsize::new(0));
+    let served_thread = served.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_thread.load(Ordering::Relaxed)
+            && served_thread.load(Ordering::Relaxed) == 0
+            && Instant::now() < deadline
+        {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    served_thread.fetch_add(1, Ordering::Relaxed);
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request);
+                    let body = b"hans-fixture";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let denied_dir = temp_dir("http-denied");
+    let denied = sandbox_with_network(denied_dir.clone(), false);
+    let blocked = run(
+        &denied,
+        "alice",
+        &format!("curl -fsS --max-time 5 http://127.0.0.1:{port}/fixture"),
+    );
+    assert_ne!(
+        blocked.code, 0,
+        "network must be blocked by default: {blocked:?}"
+    );
+    assert_eq!(
+        served.load(Ordering::Relaxed),
+        0,
+        "no request may leave a default sandbox"
+    );
+    let _ = std::fs::remove_dir_all(denied_dir);
+
+    let allowed_dir = temp_dir("http-allowed");
+    let allowed = sandbox_with_network(allowed_dir.clone(), true);
+    let downloaded = run(
+        &allowed,
+        "alice",
+        &format!("curl -fsS --max-time 5 http://127.0.0.1:{port}/fixture"),
+    );
+    assert_eq!(
+        downloaded.code, 0,
+        "download must succeed when enabled: {downloaded:?}"
+    );
+    assert!(downloaded.stdout.contains("hans-fixture"), "{downloaded:?}");
+    assert_eq!(
+        served.load(Ordering::Relaxed),
+        1,
+        "the request must leave the sandbox"
+    );
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(allowed_dir);
+}
+
+#[test]
 fn users_cannot_read_each_others_workspaces() {
     let dir = temp_dir("users");
     let sandbox = sandbox(dir.clone());
@@ -217,6 +366,7 @@ fn uid_isolation_applies_when_root() {
             cgroup_root: None,
             cgroup_memory_max_bytes: None,
             cgroup_pids_max: None,
+            allow_network: false,
         },
         Some(std::sync::Arc::new(move |user: &str| {
             uid_store.allocate_uid(user, base)

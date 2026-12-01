@@ -40,6 +40,7 @@ fn fixture(name: &str, timeout_ms: u64) -> Fixture {
         cgroup_root: None,
         cgroup_memory_max_bytes: None,
         cgroup_pids_max: None,
+        allow_network: false,
     };
     let sandbox = Arc::new(Sandbox::create(config, None, &mut |_| {}).unwrap());
     Fixture { dir, sandbox }

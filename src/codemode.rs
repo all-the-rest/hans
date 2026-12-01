@@ -253,6 +253,7 @@ mod tests {
                     cgroup_root: None,
                     cgroup_memory_max_bytes: None,
                     cgroup_pids_max: None,
+                    allow_network: false,
                 },
                 None,
                 &mut |_| {},

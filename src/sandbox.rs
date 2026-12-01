@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -45,6 +45,9 @@ const ACCESS_MAKE_BLOCK: u64 = 1 << 11;
 const ACCESS_MAKE_SYM: u64 = 1 << 12;
 const ACCESS_REFER: u64 = 1 << 13;
 const ACCESS_TRUNCATE: u64 = 1 << 14;
+
+const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
@@ -91,17 +94,7 @@ fn landlock_abi() -> i32 {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    if result < 0 {
-        let errno = std::io::Error::last_os_error();
-        if errno.raw_os_error() == Some(libc::ENOSYS)
-            || errno.raw_os_error() == Some(libc::EOPNOTSUPP)
-        {
-            return 0;
-        }
-        0
-    } else {
-        result as i32
-    }
+    result.max(0) as i32
 }
 
 fn fs_rights(abi: i32, writable: bool) -> u64 {
@@ -177,16 +170,25 @@ fn add_path(ruleset_fd: i32, path: &Path, requested: u64, required: bool) -> Res
     Ok(())
 }
 
-fn apply_landlock(workspace: &Path, tmp: &Path) -> Result<i32, String> {
+fn apply_landlock(workspace: &Path, tmp: &Path, allow_network: bool) -> Result<i32, String> {
     let abi = landlock_abi();
     if abi < 1 {
         return Err("Landlock is unavailable on this kernel".to_string());
     }
     let rw = fs_rights(abi, true);
     let ro = fs_rights(abi, false);
+    // With network access enabled only BIND_TCP is handled: CONNECT_TCP stays
+    // unhandled, so outbound TCP is permitted while binding a local port is not.
+    let handled_access_net = if abi < 4 {
+        0
+    } else if allow_network {
+        LANDLOCK_ACCESS_NET_BIND_TCP
+    } else {
+        LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+    };
     let attr = RulesetAttr {
         handled_access_fs: rw,
-        handled_access_net: if abi >= 4 { 0b11 } else { 0 },
+        handled_access_net,
         scoped: 0,
     };
     let size = if abi >= 4 { 16 } else { 8 };
@@ -333,31 +335,43 @@ fn denied_syscalls() -> Vec<libc::c_long> {
     denied
 }
 
-fn apply_seccomp() -> Result<(), String> {
+fn apply_seccomp(allow_network: bool) -> Result<(), String> {
     let mut filter: Vec<SockFilter> = Vec::with_capacity(512);
     let push = |filter: &mut Vec<SockFilter>, code: u16, k: u32, jt: u8, jf: u8| {
         filter.push(SockFilter { code, jt, jf, k })
     };
     let stmt = |filter: &mut Vec<SockFilter>, code: u16, k: u32| push(filter, code, k, 0, 0);
-
     stmt(&mut filter, BPF_LD_W_ABS, 4); // seccomp_data.arch
     push(&mut filter, BPF_JMP_JEQ_K, audit_arch(), 1, 0);
     stmt(&mut filter, BPF_RET_K, SECCOMP_RET_KILL_PROCESS);
     stmt(&mut filter, BPF_LD_W_ABS, 0); // seccomp_data.nr
 
-    // Only AF_UNIX sockets may be created. Every other family gets EPERM, so
-    // no network socket exists and an unknown family cannot slip through.
+    // AF_UNIX is always allowed; AF_INET/AF_INET6 only when configured.
+    // Every other family gets EPERM, so no unknown family slips through.
+    let families: &[libc::c_int] = if allow_network {
+        &[libc::AF_UNIX, libc::AF_INET, libc::AF_INET6]
+    } else {
+        &[libc::AF_UNIX]
+    };
     let socket_slot = filter.len();
     push(&mut filter, BPF_JMP_JEQ_K, libc::SYS_socket as u32, 0, 0);
     stmt(&mut filter, BPF_LD_W_ABS, 16); // seccomp_data.args[0]
-    push(&mut filter, BPF_JMP_JEQ_K, libc::AF_UNIX as u32, 1, 0);
+    let first_family = filter.len();
+    for family in families {
+        push(&mut filter, BPF_JMP_JEQ_K, *family as u32, 0, 0);
+    }
+    let ld_nr_slot = first_family + families.len() + 1;
     stmt(
         &mut filter,
         BPF_RET_K,
         SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xffff),
     );
     stmt(&mut filter, BPF_LD_W_ABS, 0);
-    filter[socket_slot].jf = (filter.len() - socket_slot - 2) as u8;
+    for (index, _) in families.iter().enumerate() {
+        filter[first_family + index].jt = (ld_nr_slot - first_family - index - 1) as u8;
+    }
+    // False branch must land on `LD nr`, not skip past it into the syscall loop.
+    filter[socket_slot].jf = (ld_nr_slot - socket_slot - 1) as u8;
 
     for syscall in denied_syscalls() {
         push(&mut filter, BPF_JMP_JEQ_K, syscall as u32, 0, 1);
@@ -424,13 +438,15 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     let mut memory_max: Option<u64> = None;
     let mut pids_max: Option<u32> = None;
     let mut probe = false;
+    let mut allow_network = false;
     let mut index = 0;
     let mut command: Vec<String> = Vec::new();
 
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--probe" {
-            probe = true;
+        if arg == "--probe" || arg == "--allow-network" {
+            probe |= arg == "--probe";
+            allow_network |= arg == "--allow-network";
             index += 1;
             continue;
         }
@@ -580,11 +596,11 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     std::env::set_var("TMPDIR", &tmp);
     std::env::set_var("HOME", &workspace);
 
-    if let Err(error) = apply_landlock(&workspace, &tmp) {
+    if let Err(error) = apply_landlock(&workspace, &tmp, allow_network) {
         eprintln!("hans-sandbox: {error}");
         return 126;
     }
-    if let Err(error) = apply_seccomp() {
+    if let Err(error) = apply_seccomp(allow_network) {
         eprintln!("hans-sandbox: {error}");
         return 126;
     }
@@ -925,6 +941,9 @@ impl Sandbox {
             if dirs.uid > 0 {
                 process.arg("--uid").arg(dirs.uid.to_string());
                 process.arg("--gid").arg(dirs.gid.to_string());
+            }
+            if self.config.allow_network {
+                process.arg("--allow-network");
             }
             if let Some(root) = &self.config.cgroup_root {
                 process.arg("--cgroup-root").arg(root);
@@ -1380,22 +1399,6 @@ fn chown_tree(path: &Path, uid: u32, gid: u32) {
             }
         }
     }
-}
-
-/// Remove empty components; kept for parity with the path resolver.
-#[allow(dead_code)]
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

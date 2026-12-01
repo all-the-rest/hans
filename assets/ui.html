@@ -1228,6 +1228,12 @@
     setStatus("");
   }
 
+  function networkHint() {
+    return state.me && state.me.sandboxNetwork
+      ? "Commands run in your private workspace. Outbound network access is enabled by the server configuration."
+      : "Commands run in your private workspace. Network access is disabled by design.";
+  }
+
   function showEmpty() {
     clearMessages();
     var wrap = wrapEl();
@@ -1238,7 +1244,7 @@
     var lines = [
       "Try: list the files in the workspace and explain what is there.",
       "Try: write hello.py, run it, then fix any error.",
-      "Commands run in your private workspace. Network access is disabled by design.",
+      networkHint(),
       "Your browser may ask for the username and password from hans.json (HTTP Basic)."
     ];
     lines.forEach(function (line) { hints.appendChild(el("div", "", line)); });
@@ -1485,9 +1491,12 @@
     var sandboxText = "sandbox: " + me.sandbox;
     if (me.sandbox === "local") sandboxText += " (no kernel isolation)";
     $("sandbox").textContent = sandboxText;
+    var networkText = me.sandboxNetwork
+      ? "Outbound TCP is allowed by configuration (no destination allowlist)."
+      : "Network sockets are blocked by the seccomp filter.";
     $("sandbox").title = me.sandbox === "landlock"
-      ? "Every command runs with a private UID, Landlock filesystem rules and a seccomp filter. No network, no access to other users' workspaces."
-      : "Filesystem-only fallback: separate directories per user, but no kernel isolation.";
+      ? "Every command runs with a private UID, Landlock filesystem rules and a seccomp filter. No access to other users' workspaces. " + networkText
+      : "Filesystem-only fallback: separate directories per user, but no kernel isolation; network restrictions apply only with Landlock.";
     return loadSessions();
   }).then(function () {
     return loadAgents();
