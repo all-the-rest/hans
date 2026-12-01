@@ -279,9 +279,18 @@ fn document_revisions_are_per_user_even_for_the_same_document_id() {
         "{a_ev:?}"
     );
     assert_eq!(revisions(&b_ev), vec![(1, "b1".into())], "{b_ev:?}");
-    let own = detail(p, &bob, &b)["messages"].to_string();
-    assert_eq!(own.matches("\"kind\":\"document\"").count(), 1);
-    assert!(!own.contains("a1") && !own.contains("a2"));
+    // Inspect the parsed document blocks, not raw JSON substrings: a random
+    // tool-call id can contain "a1"/"a2" and made this assertion flaky.
+    let own = detail(p, &bob, &b)["messages"].clone();
+    let documents: Vec<&str> = own
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .flat_map(|message| message["blocks"].as_array().into_iter().flatten())
+        .filter(|block| block["kind"].as_str() == Some("document"))
+        .filter_map(|block| block["content"].as_str())
+        .collect();
+    assert_eq!(documents, vec!["b1"], "{own}");
 }
 
 #[test]
