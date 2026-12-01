@@ -8,6 +8,10 @@ ENV CARGO_BUILD_JOBS=2
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
+# ui-blocks is a path dependency of the root crate (typed UI blocks shared with
+# the Rune clients); without it `cargo build --release --locked` fails to load
+# the manifest. Keep this list in sync with path dependencies in Cargo.toml.
+COPY ui-blocks ./ui-blocks
 COPY vendor/psychoscript ./vendor/psychoscript
 RUN cargo build --release --locked
 

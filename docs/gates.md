@@ -66,6 +66,12 @@ wird über `docs/evidence/rune-ui-snapshot.png` und `rune-ui-tree.json` geprüft
 hängt auf diesem Host unter Lavapipe (Playwright und CDP) und bleibt als Gate
 vermerkt; der DOM-/WebGPU-Smoke ist grün.
 
+Release-Image: weil `ui-blocks` eine Pfadabhängigkeit der Root-Crate ist, muss
+`Dockerfile` dieses Verzeichnis in den Build-Kontext kopieren; ohne die Zeile
+scheitert `cargo build --release --locked` im `release`-Workflow. Lokal geprüft
+mit `docker build -t hans:wave5-check .` und einem Container-Smoke
+(`/api/health`, Fake-Provider `id -u` → `20000`, Workspace-UID `20000`).
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |

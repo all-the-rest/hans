@@ -388,6 +388,13 @@ Die letzten Server-Gates (`cargo fmt --all -- --check`,
 Tunnel-Adapter 5/5, Desktop-Rune 10/10, wasm32-Check und Playwright-E2E 6/6
 (inkl. Applet-Bridge mit echtem CSP-Header) ebenfalls.
 
+## Release-Image
+
+`Dockerfile` kopiert `ui-blocks` in den Build-Kontext (Pfadabhängigkeit der
+Root-Crate). Der `release`-Workflow baut und smoket das Image; lokal geprüft:
+`docker build` grün, Container `/api/health` ok, `id -u` und Workspace-UID
+beide `20000`.
+
 ## UI-Verify (Welle 3, visuell)
 
 Die screenshot-basierte UI-Prüfung läuft bewusst außerhalb der CI:
