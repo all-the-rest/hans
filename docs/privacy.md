@@ -5,7 +5,11 @@ Grenze ist einfach: **alles, was ein Benutzer sieht oder schreibt, gehört nur
 diesem Benutzer** — Sessions, Nachrichten, Workspace, Audit-Einträge und
 Kind-Sessions eingeschlossen. Der Betreiber administriert den Server; ein
 MCP-Server oder ein Tunnel ist kein Benutzer und erhält nie automatisch
-Zugriff auf fremde Daten.
+Zugriff auf fremde Daten. Die einzige ausdrückliche Ausnahme ist
+`sandbox.sharedFolders` (#29): **jeder konfigurierte Ordner ist für ALLE
+Sandbox-Benutzer lesbar UND schreibbar**, ohne per-User- oder Inhaltsrichtlinie.
+Dorthin darf kein Secret, keine DB/Config, kein `dataDir`, kein privater
+Workspace und kein fremder Mandant zeigen.
 
 ## Datenfluss
 
@@ -40,6 +44,12 @@ Zugriff auf fremde Daten.
 | `tests/isolation.rs::users_cannot_read_each_others_workspaces` | Workspace-Dateien sind zwischen Benutzern unlesbar. |
 | `tests/isolation.rs::uid_isolation_applies_when_root` | Auch als root bleibt die UID-Trennung aktiv. |
 | `tests/isolation.rs::symlinks_cannot_escape_the_workspace` | Symlinks dürfen die Workspace-Grenze nicht überschreiten. |
+| `src/config.rs::shared_folders_default_empty`, `shared_folders_reject_bad_json_shapes`, `shared_folders_accept_a_canonical_directory`, `shared_folders_reject_unsafe_entries`, `shared_folders_reject_overlaps_and_duplicates` | Der Default ist leer; falsche Typen, relative/traversale/glob/variable Pfade, Symlinks, fehlende Pfade, Dateien, System-Roots, World-Writable sowie Überlappungen mit `db`/`dataDir`/anderen Shares sind harte Fehler. |
+| `tests/isolation.rs::shared_folder_is_readable_and_writable_via_shell` | Nur der explizit freigegebene Ordner ist per `shell` lesbar und schreibbar. |
+| `tests/isolation.rs::sibling_of_shared_folder_is_denied`, `symlink_escape_from_shared_is_denied` | Geschwisterverzeichnisse und Symlink-Escapes aus dem Share bleiben verweigert. |
+| `tests/isolation.rs::shared_folder_does_not_expose_private_workspaces` | Auch mit Shared Folder bleiben fremde private Workspaces unlesbar. |
+| `tests/isolation.rs::helper_rejects_shared_data_dir_and_unsafe_paths` | Der Helper lehnt `--shared <dataDir>`, Symlink-, fehlende Pfade und unbekannte Flags fail-closed ab. |
+| `tests/tools_parity.rs::shared_folders_are_not_implicitly_exposed_to_file_tools` | Datei-Tools akzeptieren keine absoluten Shared-Pfade; kein impliziter Zugriff. |
 | `src/db.rs::workspace_bindings_reject_uid_and_inode_changes` | Umgehung durch UID-/Inode-Wechsel wird erkannt. |
 | `src/db.rs::deleting_a_parent_removes_its_subagents` | Cascade-Delete entfernt alle Kind-Sessions und Nachrichten. |
 | `tests/features.rs::mcp_tools_are_scoped_to_the_agents_that_may_use_them` | MCP-Tools sind nur für in `mcp.agents` freigegebene Agenten sichtbar; `plan` bleibt read-only. |
@@ -53,6 +63,16 @@ Zugriff auf fremde Daten.
 Die Negativtests für den Web-Client und den Tunnel laufen ohne echte
 Credentials: der Tunnel-Client injiziert einen falschen SDK-Client, der
 Web-Client wird gegen den lokalen `hans serve` mit Fake-Provider geprüft.
+
+**Restrisiko geteilte Ordner (#29):** Hans garantiert dort *keine* Vertraulichkeit
+zwischen Benutzern. Ein Benutzer kann Dateien eines anderen im selben freigegebenen
+Ordner lesen, überschreiben oder löschen; es gibt keine Zuordnung nach User und
+keine Prüfung des Inhalts. Die `local`-Laufzeit hat gar keine Kernel-Grenze und
+lehnt nicht-leere `sharedFolders` deshalb ab. Bei UID-Trennung setzt Hans keine
+ACLs — der Betreiber muss POSIX-ACLs verwalten, damit mehrere UIDs schreiben
+können. Die Netzwerk-Isolation aus #27 (`allowNetwork`) bleibt unverändert;
+geteilte Ordner öffnen keine Sockets. Das System-Prompt nennt die Freigaben
+ausdrücklich beim Namen, statt weiterhin eine rein private Workspace zu behaupten.
 
 ## Was Dritte sehen können
 

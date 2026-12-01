@@ -1,6 +1,5 @@
 target/
 dist/
-legacy/
 .git/
 data/
 sandboxes/

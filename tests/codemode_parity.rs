@@ -47,7 +47,7 @@ fn local(name: &str) -> Local {
         command_timeout_ms: 5_000, max_output_bytes: 64 * 1024, code_timeout_ms: 5_000,
         code_max_output_bytes: 64 * 1024, code_max_heap_bytes: 16 * 1024 * 1024,
         cgroup_root: None, cgroup_memory_max_bytes: None, cgroup_pids_max: None,
-        allow_network: false,
+        allow_network: false, shared_folders: Vec::new(),
     };
     let sandbox = Arc::new(Sandbox::create(config, None, &mut |_| {}).unwrap());
     Local { dir, sandbox }

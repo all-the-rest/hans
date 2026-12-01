@@ -3,6 +3,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
+
+/// Filesystem roots that must never be handed to sandboxed commands.
+const FORBIDDEN_SHARED_ROOTS: &[&str] = &["/", "/proc", "/sys", "/dev", "/etc", "/root", "/home"];
 use ui_blocks::apps::AppBundle;
 
 pub const DEFAULT_DB: &str = "/var/lib/hans/hans.db";
@@ -50,6 +53,10 @@ pub struct SandboxConfig {
     /// Allow outbound TCP from sandboxed commands. Default off; see the
     /// residual-risk notes in docs/architecture.md before enabling.
     pub allow_network: bool,
+    /// Explicit folders shared by *all* sandbox users. Empty by default.
+    /// Every folder here is readable AND writable by every user; there is no
+    /// per-user or per-content policy. See docs/privacy.md before setting.
+    pub shared_folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +201,131 @@ pub fn absolutize(input: &str) -> PathBuf {
     } else {
         out
     }
+}
+
+/// Two paths overlap when either is the other or an ancestor of the other.
+/// All inputs must already be canonical (or canonicalized as far as possible).
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+/// Canonicalize `path` as far as it exists. Missing trailing components are
+/// appended lexically, so a not-yet-created dataDir can still be compared
+/// safely against an existing shared folder.
+fn canonicalize_nearest(path: &Path) -> Result<PathBuf, String> {
+    let mut probe = path;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if probe.as_os_str().is_empty() {
+            probe = Path::new(".");
+        }
+        if let Ok(canonical) = std::fs::canonicalize(probe) {
+            let mut result = canonical;
+            for component in missing.iter().rev() {
+                result.push(component);
+            }
+            return Ok(result);
+        }
+        let Some(name) = probe.file_name() else {
+            return Err(format!(
+                "cannot resolve path for overlap check: {}",
+                path.display()
+            ));
+        };
+        missing.push(name.to_os_string());
+        probe = probe.parent().unwrap_or_else(|| Path::new("/"));
+    }
+}
+
+/// Validate one operator-configured shared folder. The same check runs when the
+/// config is loaded and again in the helper before a Landlock rule is added:
+/// any error is a hard failure, never a silent downgrade to "allowed".
+pub fn validate_shared_folder(
+    candidate: &Path,
+    data_dir: &Path,
+    db: &Path,
+    config_file: &Path,
+) -> Result<PathBuf, String> {
+    if !candidate.is_absolute() {
+        return fail(format!(
+            "sandbox.sharedFolders entry must be absolute: {}",
+            candidate.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(candidate).map_err(|error| {
+        format!(
+            "sandbox.sharedFolders entry {} must exist and be readable: {error}",
+            candidate.display()
+        )
+    })?;
+    if canonical != candidate {
+        return fail(format!(
+            "sandbox.sharedFolders entry must be a canonical path without symlinks: {}",
+            candidate.display()
+        ));
+    }
+    if !canonical.is_dir() {
+        return fail(format!(
+            "sandbox.sharedFolders entry is not a directory: {}",
+            candidate.display()
+        ));
+    }
+    if FORBIDDEN_SHARED_ROOTS
+        .iter()
+        .any(|root| canonical == Path::new(root))
+    {
+        return fail(format!(
+            "sandbox.sharedFolders must not include a system root: {}",
+            canonical.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata(&canonical)
+            .map_err(|error| format!("cannot stat shared folder {}: {error}", canonical.display()))?
+            .mode();
+        if mode & 0o002 != 0 {
+            return fail(format!(
+                "sandbox.sharedFolders entry must not be world-writable: {}",
+                canonical.display()
+            ));
+        }
+    }
+    for (label, guarded) in [
+        ("dataDir", canonicalize_nearest(data_dir)?),
+        ("db", canonicalize_nearest(db)?),
+        ("config file", canonicalize_nearest(config_file)?),
+    ] {
+        if paths_overlap(&canonical, &guarded) {
+            return fail(format!(
+                "sandbox.sharedFolders entry must not overlap {label}: {}",
+                canonical.display()
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+/// Validate a whole list, rejecting duplicate or mutually overlapping entries.
+pub fn validate_shared_folders(
+    folders: &[PathBuf],
+    data_dir: &Path,
+    db: &Path,
+    config_file: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut validated: Vec<PathBuf> = Vec::with_capacity(folders.len());
+    for candidate in folders {
+        let path = validate_shared_folder(candidate, data_dir, db, config_file)?;
+        if validated.iter().any(|seen| paths_overlap(seen, &path)) {
+            return fail(format!(
+                "sandbox.sharedFolders entries must not overlap each other: {}",
+                path.display()
+            ));
+        }
+        validated.push(path);
+    }
+    Ok(validated)
 }
 
 fn valid_username(name: &str) -> bool {
@@ -395,6 +527,38 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return fail("sandbox.allowNetwork must be a boolean"),
         None => false,
+    };
+
+    // Strict shape: a missing key means "no shared folders", but a present key
+    // must be an array of canonical absolute strings. Never coerce or skip bad
+    // entries — a typo here must not silently become a wider grant.
+    let shared_folders = match sandbox_input.and_then(|s| s.get("sharedFolders")) {
+        None => Vec::new(),
+        Some(Value::Array(values)) => {
+            let mut folders = Vec::with_capacity(values.len());
+            for (index, value) in values.iter().enumerate() {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("sandbox.sharedFolders[{index}] must be a string"))?;
+                let lexical_ok = !text.is_empty()
+                    && text.starts_with('/')
+                    && !text.contains("..")
+                    && !text.chars().any(|c| {
+                        matches!(
+                            c,
+                            '*' | '?' | '[' | ']' | '$' | '{' | '}' | '~' | '`' | '\\' | '\0'
+                        )
+                    });
+                if !lexical_ok {
+                    return fail(format!(
+                        "sandbox.sharedFolders[{index}] must be a canonical absolute path without traversal, glob or variable characters: {text}"
+                    ));
+                }
+                folders.push(PathBuf::from(text));
+            }
+            validate_shared_folders(&folders, &data_dir, &db, Path::new(source))?
+        }
+        Some(_) => return fail("sandbox.sharedFolders must be an array of absolute paths"),
     };
 
     if db == data_dir || db.starts_with(&data_dir) {
@@ -776,6 +940,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             cgroup_memory_max_bytes,
             cgroup_pids_max,
             allow_network,
+            shared_folders,
         },
         provider: ProviderConfig {
             kind,
@@ -1032,5 +1197,126 @@ mod tests {
         });
         let error = validate_config(&value, "test").unwrap_err();
         assert!(error.contains("must not be inside"));
+    }
+
+    fn shared_tmp(name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "hans-shared-{name}-{}-{}",
+            std::process::id(),
+            crate::db::now_ms()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn shared_folders_default_empty() {
+        let config = validate_config(&base_config(), "test").unwrap();
+        assert!(config.sandbox.shared_folders.is_empty());
+    }
+
+    #[test]
+    fn shared_folders_reject_bad_json_shapes() {
+        let mut value = base_config();
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("/tmp/shared"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([1]),
+            serde_json::json!([null]),
+            serde_json::json!([["/tmp/shared"]]),
+        ] {
+            value["sandbox"]["sharedFolders"] = bad;
+            assert!(
+                validate_config(&value, "test").is_err(),
+                "bad shape must be a hard error: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_folders_accept_a_canonical_directory() {
+        let dir = shared_tmp("ok");
+        let mut value = base_config();
+        value["sandbox"]["sharedFolders"] = serde_json::json!([dir.to_string_lossy()]);
+        let config = validate_config(&value, "test").unwrap();
+        assert_eq!(config.sandbox.shared_folders, vec![dir.clone()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_folders_reject_unsafe_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = shared_tmp("unsafe");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let world = dir.join("world");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        for bad in [
+            "relative/path".to_string(),
+            format!("{}/../etc", dir.display()),
+            format!("{}/file*", dir.display()),
+            format!("$HOME/{}", dir.display()),
+            link.to_string_lossy().into_owned(),
+            dir.join("missing").to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+            "/proc".to_string(),
+            "/etc".to_string(),
+            "/".to_string(),
+            world.to_string_lossy().into_owned(),
+        ] {
+            let mut value = base_config();
+            value["sandbox"]["sharedFolders"] = serde_json::json!([bad]);
+            assert!(
+                validate_config(&value, "test").is_err(),
+                "must reject shared folder {bad}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_folders_reject_overlaps_and_duplicates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = shared_tmp("overlap");
+        let shared = dir.join("shared");
+        let nested = shared.join("nested");
+        let db_dir = dir.join("hans.db");
+        let data_dir = dir.join("sandboxes");
+        for path in [&shared, &nested, &db_dir, &data_dir] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut value = base_config();
+        value["db"] = serde_json::json!(db_dir.to_string_lossy());
+        value["sandbox"]["dataDir"] = serde_json::json!(data_dir.to_string_lossy());
+
+        for folders in [
+            vec![shared.clone(), shared.clone()],
+            vec![shared.clone(), nested.clone()],
+            vec![nested.clone(), shared.clone()],
+            vec![dir.clone()],
+            vec![data_dir.clone()],
+            vec![nested.clone(), data_dir.clone()],
+            vec![db_dir.clone()],
+        ] {
+            value["sandbox"]["sharedFolders"] = serde_json::json!(folders);
+            assert!(
+                validate_config(&value, "test").is_err(),
+                "must reject overlapping shared folders: {folders:?}"
+            );
+        }
+        value["sandbox"]["sharedFolders"] = serde_json::json!([shared.to_string_lossy()]);
+        assert!(validate_config(&value, "test").is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

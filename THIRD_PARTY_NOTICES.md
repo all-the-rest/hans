@@ -42,6 +42,6 @@ MIT, Apache-2.0 or BSD-3-Clause licenses as recorded in `Cargo.lock`.
 
 ## v0.1.0 Node.js implementation
 
-The Node.js implementation remains in `legacy/node` for reference and for the
-v0.1.0 tag. It has no runtime packages either; only the static C sandbox helper
-that was part of that release.
+The Node.js implementation of v0.1.0 is no longer part of the source tree; it is
+preserved in the `v0.1.0` git tag. That release had no runtime packages either —
+only the static C sandbox helper that shipped with it.

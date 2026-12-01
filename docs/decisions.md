@@ -7,7 +7,7 @@ Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | # | Punkt | Entscheidung | Konsequenz |
 |---|---|---|---|
 | 1 | Produktform | **Eigenständiger Agent**, kein OpenCode-Fork, kein Wrapper. | Volle Kontrolle über Auth, DB und Sandbox; keine Upstream-Rebases, aber auch keine OpenCode-API-Kompatibilität. |
-| 2 | Sprache | **Rust** für v0.2.0; die Node.js-Fassung bleibt als `legacy/node` für v0.1.0. | Ein Binary, kein Node auf dem Zielsystem, Sandbox und Server in derselben vertrauenswürdigen Laufzeit. |
+| 2 | Sprache | **Rust** für v0.2.0; die Node.js-Fassung von v0.1.0 ist aus dem Baum entfernt und im Tag `v0.1.0` archiviert. | Ein Binary, kein Node auf dem Zielsystem, Sandbox und Server in derselben vertrauenswürdigen Laufzeit. |
 | 3 | Datenhaltung | **Ein Server, eine SQLite-DB**, `username` als Mandantendimension. | Keine DB und kein Prozess pro Benutzer; jede Query ist benutzergebunden. |
 | 4 | Identität | **Basic Auth aus der Konfiguration** (scrypt), signiertes Cookie. SSO nur als Adapter. | Kein zusätzlicher IdP im Pflichtbetrieb; OIDC/Keycloak später austauschbar. |
 | 5 | Sandbox | **Landlock + seccomp + optionale per-User-UID**, ein Prozess pro Kommando. | Keine Container pro Benutzer; Kernel erzwingt die Grenze, nicht nur Anwendungslogik. |
@@ -27,6 +27,7 @@ Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 19 | Workspace-Bindung | **Username → UID + Workspace-Inode**, Rebind nur explizit. | Ein DB-Restore oder Benutzername-Reuse kann keine fremden Dateien übernehmen. |
 | 25 | OpenCode-Parität (#19) | **Gleiche Tool-Namen und Argumente, gleiche Sandbox- und Ownership-Grenze.** | 10 Schemata, `plan` mit 4 lesenden Tools; keine dedizierten Netz-, Browser- oder benutzerkonfigurierbaren MCP-Flächen. |
 | 26 | Outbound-Netzwerk (#27) | **`sandbox.allowNetwork` als Opt-in, Default `false`.** | Shell-Tools können bei Bedarf Downloads ausführen; ohne Flag bleibt die Socket-Familie blockiert. |
+| 27 | Geteilte Ordner (#29) | **Explizite `sandbox.sharedFolders` mit rw-Landlock-Regel für alle Benutzer**, zentral validiert. | Kein per-User- und kein Inhaltsrecht: jeder konfigurierte Ordner ist für ALLE Sandbox-Benutzer lesbar und schreibbar. `local` verweigert nicht-leere Listen; Netzwerk-Isolation bleibt #27. |
 
 ## Begründungen
 
@@ -137,6 +138,12 @@ Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nic
 Issue #27 verlangt Downloads aus Agenten-/Sandbox-Tools. Statt einen neuen VM-Global oder Server-Fetch-Tool einzuführen, öffnet `sandbox.allowNetwork` die bestehenden `shell`-Pfade: Der Helper bekommt `--allow-network`, Landlock behandelt ab ABI 4 nur noch `BIND_TCP`, und der Seccomp-Filter erlaubt zusätzlich `AF_INET`/`AF_INET6`. Der Default bleibt `false`, damit bestehende Installationen nicht stillschweigend mehr Rechte bekommen.
 
 Restrisiko: Der Seccomp-Filter sieht nur die Socket-Familie, nicht Zieladresse oder URL. Loopback, RFC1918-, Link-Local- und Metadata-Endpunkte sind erreichbar, und Uploads können Daten nach außen tragen. Es gibt keine per-User-Network-Namespaces, keine Allowlist, keinen Proxy und keine TLS-Inspektion; im `local`-Modus greift gar kein Seccomp-Filter. Die Option ist deshalb nur für vertrauenswürdige Hosts und Netze gedacht (Details in `docs/architecture.md`).
+
+### 27. Geteilte Ordner als bewusst geteilte Fläche
+
+Issue #29 verlangt einen gemeinsamen Arbeitsbereich, ohne die bestehende Mandantengrenze aufzuweichen. Statt eines rekursiven Freigabemechanismus oder einer User-zu-Ordner-Zuordnung gibt es nur eine vom Betreiber gesetzte Liste `sandbox.sharedFolders`: Jeder Eintrag bekommt zusätzlich zum Workspace eine rw-Landlock-Regel. **Jeder konfigurierte Ordner ist für ALLE Sandbox-Benutzer lesbar UND schreibbar**; es gibt keine per-User-Zuordnung und keine Inhaltsrichtlinie. Damit ist explizit, dass ein Benutzer dort die Dateien eines anderen lesen, überschreiben oder löschen kann — die Ordner sind kein privater Workspace. Sie dürfen deshalb nicht auf Secrets, die DB, `hans.json`, `dataDir`, private Workspaces oder Daten eines anderen Mandanten zeigen.
+
+Fail-closed statt stiller Erweiterung: `sandbox.sharedFolders` muss ein Array von Strings sein; `src/config.rs` verlangt absolute, existierende, kanonische Verzeichnisse, lehnt Symlinks, `..`, Globs/Variablen, System-Roots und World-Writable ab und prüft Überlappungen mit `db`, Config, `dataDir` und anderen Shared-Pfaden. Dieselbe `validate_shared_folder` läuft im Helper nach dem UID-Drop erneut, bevor `add_path(..., required=true)` die Regel setzt. Bei UID-Trennung brauchen mehrere UIDs operator-verwaltete POSIX-ACLs; Hans erzeugt und chownt Shared-Pfade nie. Der `local`-Modus verweigert nicht-leere Listen, weil er keine Kernel-Grenze hat und eine Freigabe dort falsch suggerieren würde. Datei-Tools bleiben workspace-relativ; nur `shell` erreicht die geteilten Ordner. An der Netzwerk-Entscheidung 27 ändert sich nichts.
 
 ## Verworfene Alternativen
 

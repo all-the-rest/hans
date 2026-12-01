@@ -7,6 +7,7 @@
   "scripts": {
     "test": "playwright test",
     "test:screenshots": "playwright test -c playwright.screenshots.config.js",
+    "test:demo-video": "playwright test -c playwright.video.config.js",
     "install-browser": "playwright install chromium"
   },
   "devDependencies": {

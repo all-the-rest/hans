@@ -41,6 +41,7 @@ fn fixture(name: &str, timeout_ms: u64) -> Fixture {
         cgroup_memory_max_bytes: None,
         cgroup_pids_max: None,
         allow_network: false,
+        shared_folders: Vec::new(),
     };
     let sandbox = Arc::new(Sandbox::create(config, None, &mut |_| {}).unwrap());
     Fixture { dir, sandbox }
@@ -292,4 +293,57 @@ fn shell_workdir_and_timeout_are_bounded_and_cannot_escape() {
         started.elapsed() < Duration::from_secs(3),
         "timeout must cap the command"
     );
+}
+
+/// Shared folders are reachable from `shell` (see tests/isolation.rs), never
+/// implicitly from the workspace-scoped file tools. This is an intended
+/// non-goal, not an oversight.
+#[test]
+fn shared_folders_are_not_implicitly_exposed_to_file_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "hans-parity-shared-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let shared = dir.with_extension("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let outside = shared.join("outside.txt");
+    std::fs::write(&outside, "outside secret").unwrap();
+
+    let config = SandboxConfig {
+        runtime: SandboxRuntime::Landlock,
+        data_dir: dir.clone(),
+        uid_base: 22_000,
+        command_timeout_ms: 5_000,
+        max_output_bytes: 64 * 1024,
+        code_timeout_ms: 5_000,
+        code_max_output_bytes: 64 * 1024,
+        code_max_heap_bytes: 16 * 1024 * 1024,
+        cgroup_root: None,
+        cgroup_memory_max_bytes: None,
+        cgroup_pids_max: None,
+        allow_network: false,
+        shared_folders: vec![shared.clone()],
+    };
+    let sandbox = Arc::new(Sandbox::create(config, None, &mut |_| {}).unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    for (tool, args) in [
+        ("read_file", json!({"path": outside.to_string_lossy()})),
+        (
+            "write_file",
+            json!({"path": shared.join("injected.txt").to_string_lossy(), "content": "x"}),
+        ),
+        ("list_files", json!({"path": shared.to_string_lossy()})),
+    ] {
+        let error = execute_tool_value(&sandbox, "alice", tool, &args, &cancel).unwrap_err();
+        assert!(
+            error.contains("escapes the sandbox workspace"),
+            "{tool}: {error}"
+        );
+    }
+    assert!(!shared.join("injected.txt").exists());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
 }

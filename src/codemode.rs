@@ -254,6 +254,7 @@ mod tests {
                     cgroup_memory_max_bytes: None,
                     cgroup_pids_max: None,
                     allow_network: false,
+                    shared_folders: Vec::new(),
                 },
                 None,
                 &mut |_| {},

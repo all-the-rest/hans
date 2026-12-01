@@ -17,7 +17,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "shell",
-                "description": "Run a shell command inside the user's isolated Linux sandbox. The working directory is the user's private workspace, which is the only persistent writable location. Network access depends on the server's sandbox configuration (off by default).",
+                "description": "Run a shell command inside the user's isolated Linux sandbox. The working directory is the user's private workspace, the only private persistent writable location; an operator may configure explicit shared folders that are readable and writable by all sandbox users. File tools accept workspace-relative paths only. Network access depends on the server's sandbox configuration (off by default).",
                 "parameters": {
                     "type": "object",
                     "properties": {

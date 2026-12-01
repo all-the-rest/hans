@@ -108,6 +108,24 @@ vor dem Commit: 153 Rust-Tests, Playwright 12/12, Screenshot-Set 6/6,
 grün, Ratchet `COHERENT 3/3` (längste Datei exakt 1427 ≤ 1427, Baseline nicht
 erhöht).
 
+Welle 9 (#29) ergänzt fail-closed geteilte Ordner: `sandbox.sharedFolders` ist
+ein striktes JSON-Array absoluter, kanonischer Verzeichnisse; `validate_shared_folder`
+läuft beim Start **und** im Helper nach dem UID-Drop vor der rw-Landlock-Regel.
+Jeder konfigurierte Ordner ist für ALLE Sandbox-Benutzer lesbar und schreibbar;
+`local` verweigert nicht-leere Listen, `/proc` und die Netzwerk-Isolation aus #27
+bleiben unverändert. Neue Tests: fünf Konfigurationsnegativ-/Positivfälle,
+Shared-Lesen/Schreiben per `shell`, Geschwister- und Symlink-Escape verweigert,
+fremder Workspace weiterhin privat, Helper lehnt `dataDir`/Symlink/fehlende
+Pfade und unbekannte Flags ab, Datei-Tools ohne impliziten Shared-Zugriff.
+`src/sandbox.rs` wurde zur Ratchet-Entlastung um 18 Zeilen unter die Baseline
+gebracht (Unit-Tests nach `src/sandbox_tests.rs`, `read_file` delegiert an
+`read_file_detailed`, Read-/Write-/List-Fehlerpfade zusammengeführt). Gemessen
+im Arbeitsbaum: 164 Rust-Tests (`cargo test --locked --all-targets`, alle grün),
+`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`
+und `git diff --check` grün, Ratchet `COHERENT 3/3` (längste Datei 1409 ≤ 1427,
+Baseline 1427 unverändert). Playwright/Screenshots und echte Geräte bleiben wie
+in Welle 8 außerhalb dieses Hosts.
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |

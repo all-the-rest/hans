@@ -4,7 +4,9 @@ use hans::config::{SandboxConfig, SandboxRuntime};
 use hans::sandbox::{ExecOptions, Sandbox};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ fn sandbox_with_network(data_dir: PathBuf, allow_network: bool) -> Sandbox {
             cgroup_memory_max_bytes: None,
             cgroup_pids_max: None,
             allow_network,
+            shared_folders: Vec::new(),
         },
         None,
         &mut |_| {},
@@ -367,6 +370,7 @@ fn uid_isolation_applies_when_root() {
             cgroup_memory_max_bytes: None,
             cgroup_pids_max: None,
             allow_network: false,
+            shared_folders: Vec::new(),
         },
         Some(std::sync::Arc::new(move |user: &str| {
             uid_store.allocate_uid(user, base)
@@ -382,4 +386,198 @@ fn uid_isolation_applies_when_root() {
     use std::os::unix::fs::MetadataExt;
     assert_eq!(std::fs::metadata(&files).unwrap().uid(), 20000);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn make_shared(name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = temp_dir(name).with_extension("shared");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// When the suite runs as root the sandbox drops to UID 20000; a fixture owned
+/// by root must be handed over explicitly, as in `uid_isolation_applies_when_root`.
+fn chown_to_sandbox_uid(path: &Path) {
+    if unsafe { libc::geteuid() } == 0 {
+        let text = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(text.as_ptr(), 20000, 20000) }, 0);
+    }
+}
+
+fn shared_sandbox(data_dir: PathBuf, shared: Vec<PathBuf>) -> Sandbox {
+    let store = Arc::new(hans::db::Store::open(&data_dir.join("db.sqlite")).unwrap());
+    let uid_store = store.clone();
+    let resolver: hans::sandbox::UidResolver =
+        Arc::new(move |user: &str| uid_store.allocate_uid(user, 20000));
+    Sandbox::create(
+        SandboxConfig {
+            runtime: SandboxRuntime::Landlock,
+            data_dir,
+            uid_base: 20000,
+            command_timeout_ms: 10_000,
+            max_output_bytes: 64 * 1024,
+            code_timeout_ms: 10_000,
+            code_max_output_bytes: 64 * 1024,
+            code_max_heap_bytes: 32 * 1024 * 1024,
+            cgroup_root: None,
+            cgroup_memory_max_bytes: None,
+            cgroup_pids_max: None,
+            allow_network: false,
+            shared_folders: shared,
+        },
+        Some(resolver),
+        &mut |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn shared_folder_is_readable_and_writable_via_shell() {
+    let dir = temp_dir("shared-rw");
+    let shared = make_shared("shared-rw");
+    let seed = shared.join("seed.txt");
+    std::fs::write(&seed, "shared payload").unwrap();
+    chown_to_sandbox_uid(&shared);
+    chown_to_sandbox_uid(&seed);
+    let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
+
+    let read = run(&sandbox, "alice", &format!("cat '{}'", seed.display()));
+    assert_eq!(read.code, 0, "{read:?}");
+    assert!(read.stdout.contains("shared payload"), "{read:?}");
+
+    let written = shared.join("written.txt");
+    let write = run(
+        &sandbox,
+        "alice",
+        &format!("printf written > '{}'", written.display()),
+    );
+    assert_eq!(write.code, 0, "{write:?}");
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "written");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
+}
+
+#[test]
+fn sibling_of_shared_folder_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("shared-sibling");
+    let shared = make_shared("shared-sibling");
+    let sibling = make_shared("shared-sibling-secret");
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let secret = sibling.join("secret.txt");
+    std::fs::write(&secret, "sibling secret").unwrap();
+    chown_to_sandbox_uid(&shared);
+    chown_to_sandbox_uid(&secret);
+    let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
+
+    let read = run(&sandbox, "alice", &format!("cat '{}'", secret.display()));
+    assert_ne!(read.code, 0, "sibling must stay denied: {read:?}");
+    assert!(!read.stdout.contains("sibling secret"), "{read:?}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
+    let _ = std::fs::remove_dir_all(sibling);
+}
+
+#[test]
+fn symlink_escape_from_shared_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("shared-symlink");
+    let shared = make_shared("shared-symlink");
+    let target_dir = make_shared("shared-symlink-target");
+    let secret = target_dir.join("secret.txt");
+    std::fs::write(&secret, "host secret").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = shared.join("escape");
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    chown_to_sandbox_uid(&shared);
+    chown_to_sandbox_uid(&secret);
+    let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
+
+    let read = run(&sandbox, "alice", &format!("cat '{}'", link.display()));
+    assert_ne!(read.code, 0, "symlink escape must be denied: {read:?}");
+    assert!(!read.stdout.contains("host secret"), "{read:?}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
+    let _ = std::fs::remove_dir_all(target_dir);
+}
+
+#[test]
+fn shared_folder_does_not_expose_private_workspaces() {
+    let dir = temp_dir("shared-private");
+    let shared = make_shared("shared-private");
+    let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
+    let alice = sandbox.ensure("alice").unwrap();
+    let write = run(&sandbox, "alice", "printf private > private.txt");
+    assert_eq!(write.code, 0, "{write:?}");
+    let target = alice.workspace.join("private.txt");
+    assert!(target.exists());
+    let read = run(&sandbox, "bob", &format!("cat '{}'", target.display()));
+    assert_ne!(
+        read.code, 0,
+        "bob must not read alice's private file: {read:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
+}
+
+#[test]
+fn helper_rejects_shared_data_dir_and_unsafe_paths() {
+    let dir = temp_dir("helper-shared");
+    let workspace = dir.join("alice").join("workspace");
+    let tmp = dir.join("alice").join("tmp");
+    let data_dir = dir.join("sandboxes");
+    for path in [&workspace, &tmp, &data_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let real = make_shared("helper-target");
+    let link = dir.join("shared-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let missing = dir.join("missing-shared");
+
+    for (label, shared) in [
+        ("dataDir overlap", data_dir.clone()),
+        ("symlink", link.clone()),
+        ("missing path", missing.clone()),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hans"))
+            .arg("sandbox-exec")
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--tmp")
+            .arg(&tmp)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--shared")
+            .arg(&shared)
+            .arg("--")
+            .arg("sh")
+            .arg("-c")
+            .arg("printf ok")
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .output()
+            .expect("run helper");
+        assert_ne!(output.status.code(), Some(0), "{label} must fail closed");
+    }
+
+    let unknown = Command::new(env!("CARGO_BIN_EXE_hans"))
+        .arg("sandbox-exec")
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--tmp")
+        .arg(&tmp)
+        .arg("--bogus")
+        .arg("x")
+        .arg("--")
+        .arg("sh")
+        .arg("-c")
+        .arg("printf ok")
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .output()
+        .expect("run helper");
+    assert_ne!(unknown.status.code(), Some(0), "unknown flags must fail");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(real);
 }

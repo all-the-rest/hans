@@ -170,7 +170,13 @@ fn add_path(ruleset_fd: i32, path: &Path, requested: u64, required: bool) -> Res
     Ok(())
 }
 
-fn apply_landlock(workspace: &Path, tmp: &Path, allow_network: bool) -> Result<i32, String> {
+fn apply_landlock(
+    workspace: &Path,
+    tmp: &Path,
+    shared: &[PathBuf],
+    data_dir: &Path,
+    allow_network: bool,
+) -> Result<i32, String> {
     let abi = landlock_abi();
     if abi < 1 {
         return Err("Landlock is unavailable on this kernel".to_string());
@@ -210,29 +216,22 @@ fn apply_landlock(workspace: &Path, tmp: &Path, allow_network: bool) -> Result<i
     let result = (|| {
         add_path(ruleset_fd, workspace, rw, true)?;
         add_path(ruleset_fd, tmp, rw, false)?;
-        for path in [
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/lib32",
-            "/opt",
-            "/etc/ld.so.cache",
-            "/etc/ld.so.conf",
-            "/etc/ld.so.conf.d",
-            "/etc/passwd",
-            "/etc/group",
-            "/etc/nsswitch.conf",
-            "/etc/ssl",
-            "/etc/ca-certificates",
-            "/etc/pki",
-            "/etc/hosts",
-            "/etc/resolv.conf",
-            "/etc/localtime",
-            "/etc/terminfo",
-            "/usr/share/terminfo",
-        ] {
+        // Re-check after the UID drop: a tampered helper argv must not add a
+        // rule for a path the operator never approved. The db/config sentinels
+        // live inside dataDir, which a valid shared folder may never overlap.
+        let db = data_dir.join("hans.db");
+        let config_file = data_dir.join("hans.json");
+        crate::config::validate_shared_folders(shared, data_dir, &db, &config_file)?;
+        for path in shared {
+            add_path(ruleset_fd, path, rw, true)?;
+        }
+        for path in "/usr /bin /sbin /lib /lib64 /lib32 /opt /etc/ld.so.cache \
+                     /etc/ld.so.conf /etc/ld.so.conf.d /etc/passwd /etc/group \
+                     /etc/nsswitch.conf /etc/ssl /etc/ca-certificates /etc/pki \
+                     /etc/hosts /etc/resolv.conf /etc/localtime /etc/terminfo \
+                     /usr/share/terminfo"
+            .split_whitespace()
+        {
             add_path(ruleset_fd, Path::new(path), ro, false)?;
         }
         for path in [
@@ -431,6 +430,8 @@ fn parse_number(text: &str, name: &str) -> Result<u32, String> {
 pub fn sandbox_exec_main(args: &[String]) -> i32 {
     let mut workspace: Option<PathBuf> = None;
     let mut tmp: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut shared: Vec<PathBuf> = Vec::new();
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
     let mut parent_pid: Option<u32> = None;
@@ -462,6 +463,8 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
         match arg.as_str() {
             "--workspace" => workspace = Some(PathBuf::from(value)),
             "--tmp" => tmp = Some(PathBuf::from(value)),
+            "--data-dir" => data_dir = Some(PathBuf::from(value)),
+            "--shared" => shared.push(PathBuf::from(value)),
             "--uid" => match parse_number(value, "--uid") {
                 Ok(number) => uid = Some(number),
                 Err(error) => {
@@ -505,6 +508,12 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
         }
         index += 2;
     }
+
+    if !shared.is_empty() && data_dir.is_none() {
+        eprintln!("hans-sandbox: --data-dir is required with --shared");
+        return 125;
+    }
+    let data_dir = data_dir.unwrap_or_else(|| PathBuf::from("/"));
 
     if probe {
         let abi = landlock_abi();
@@ -596,7 +605,7 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     std::env::set_var("TMPDIR", &tmp);
     std::env::set_var("HOME", &workspace);
 
-    if let Err(error) = apply_landlock(&workspace, &tmp, allow_network) {
+    if let Err(error) = apply_landlock(&workspace, &tmp, &shared, &data_dir, allow_network) {
         eprintln!("hans-sandbox: {error}");
         return 126;
     }
@@ -690,6 +699,9 @@ impl Sandbox {
         uid_for: Option<UidResolver>,
         warn: &mut dyn FnMut(&str),
     ) -> Result<Self, String> {
+        if !config.shared_folders.is_empty() && config.runtime == SandboxRuntime::Local {
+            return Err("sandbox.sharedFolders require Landlock; runtime=local cannot restrict filesystem access".to_string());
+        }
         let helper = resolve_helper()?;
         let sandbox = Self {
             kind: SandboxKind::Landlock,
@@ -715,6 +727,12 @@ impl Sandbox {
             if sandbox.config.runtime == SandboxRuntime::Landlock {
                 return Err(
                     "Landlock sandbox unavailable: this kernel has no Landlock support".to_string(),
+                );
+            }
+            if !sandbox.config.shared_folders.is_empty() {
+                return Err(
+                    "sandbox.sharedFolders require Landlock; this kernel has no Landlock support"
+                        .to_string(),
                 );
             }
             warn("hans: Landlock sandbox unavailable — using filesystem-only local mode");
@@ -945,6 +963,12 @@ impl Sandbox {
             if self.config.allow_network {
                 process.arg("--allow-network");
             }
+            if !self.config.shared_folders.is_empty() {
+                process.arg("--data-dir").arg(&self.config.data_dir);
+                for folder in &self.config.shared_folders {
+                    process.arg("--shared").arg(folder);
+                }
+            }
             if let Some(root) = &self.config.cgroup_root {
                 process.arg("--cgroup-root").arg(root);
                 if let Some(bytes) = self.config.cgroup_memory_max_bytes {
@@ -1074,23 +1098,9 @@ impl Sandbox {
         input: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        let file = self.host_path(username, input)?;
-        let result = self.exec(
-            username,
-            &format!("cat -- {}", shell_quote(&file.to_string_lossy())),
-            ExecOptions {
-                cancel,
-                ..Default::default()
-            },
-        )?;
-        if result.code != 0 {
-            return Err(if result.stderr.trim().is_empty() {
-                format!("cannot read {}", file.display())
-            } else {
-                result.stderr.trim().to_string()
-            });
-        }
-        Ok(result.stdout)
+        let (content, _) =
+            self.read_file_detailed(username, input, self.config.max_output_bytes, cancel)?;
+        Ok(content)
     }
 
     pub fn read_file_detailed(
@@ -1110,13 +1120,7 @@ impl Sandbox {
                 ..Default::default()
             },
         )?;
-        if result.code != 0 {
-            return Err(if result.stderr.trim().is_empty() {
-                format!("cannot read {}", file.display())
-            } else {
-                result.stderr.trim().to_string()
-            });
-        }
+        command_error(&result, "read", &file)?;
         Ok((result.stdout, result.truncated))
     }
 
@@ -1145,13 +1149,7 @@ impl Sandbox {
                 ..Default::default()
             },
         )?;
-        if result.code != 0 {
-            return Err(if result.stderr.trim().is_empty() {
-                format!("cannot write {}", file.display())
-            } else {
-                result.stderr.trim().to_string()
-            });
-        }
+        command_error(&result, "write", &file)?;
         Ok((file.to_string_lossy().into_owned(), content.len()))
     }
 
@@ -1170,13 +1168,7 @@ impl Sandbox {
                 ..Default::default()
             },
         )?;
-        if result.code != 0 {
-            return Err(if result.stderr.trim().is_empty() {
-                format!("cannot list {}", dir.display())
-            } else {
-                result.stderr.trim().to_string()
-            });
-        }
+        command_error(&result, "list", &dir)?;
         Ok(result.stdout)
     }
 
@@ -1283,6 +1275,17 @@ fn truncate_output(bytes: &[u8], max: usize) -> (String, bool) {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn command_error(result: &ExecResult, verb: &str, path: &Path) -> Result<(), String> {
+    match result.code {
+        0 => Ok(()),
+        _ => Err(if result.stderr.trim().is_empty() {
+            format!("cannot {verb} {}", path.display())
+        } else {
+            result.stderr.trim().to_string()
+        }),
+    }
 }
 
 /// Resolve a tool path to the virtual `/workspace` namespace. Absolute paths
@@ -1402,26 +1405,5 @@ fn chown_tree(path: &Path, uid: u32, gid: u32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workspace_paths_cannot_escape() {
-        assert_eq!(
-            resolve_in_workspace("notes/a.txt").unwrap(),
-            PathBuf::from("/workspace/notes/a.txt")
-        );
-        assert_eq!(
-            resolve_in_workspace("/workspace/a/../b").unwrap(),
-            PathBuf::from("/workspace/b")
-        );
-        assert!(resolve_in_workspace("../etc/passwd").is_err());
-        assert!(resolve_in_workspace("/etc/passwd").is_err());
-        assert!(resolve_in_workspace("/workspace/../../etc").is_err());
-    }
-
-    #[test]
-    fn shell_quoting_handles_single_quotes() {
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-    }
-}
+#[path = "sandbox_tests.rs"]
+mod tests;

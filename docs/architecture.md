@@ -87,11 +87,11 @@ Datei-Tools (`read_file`, `write_file`, `edit_file`, `list_files`) laufen bewuss
 
 Ablauf pro Kommando:
 
-1. Optionen lesen (`--workspace`, `--tmp`, optional `--uid/--gid`, `--probe`, `--allow-network`).
+1. Optionen lesen (`--workspace`, `--tmp`, optional `--data-dir`, mehrfach `--shared`, `--uid/--gid`, `--probe`, `--allow-network`); unbekannte Optionen sind ein harter Fehler.
 2. Ressourcenlimits setzen: Core 0, NOFILE 1024, FSIZE 256 MiB, CPU 300 s, Adressraum 2 GiB; bei dedizierter UID zusätzlich `RLIMIT_NPROC 512`.
 3. Bei `--uid`: `setgroups(0)`, `setgid`, `setuid` — ab hier läuft das Kommando unprivilegiert.
 4. `chdir(workspace)`, `TMPDIR`/`HOME` setzen.
-5. **Landlock**: Regelsatz mit Schreibrechten nur für Workspace und tmp; Lesezugriff auf Systempfade (`/usr`, `/bin`, `/sbin`, `/lib*`, `/opt`, Loader-/NSS-/TLS-Konfiguration, Terminfo, ausgewählte `/etc`-Dateien) und Geräte (`/dev/null`, `zero`, `random`, `urandom`, `tty`). Netzwerk-Rechte werden ab ABI 4 zusätzlich handled: ohne `sandbox.allowNetwork` sind `BIND_TCP` und `CONNECT_TCP` blockiert, mit Flag nur `BIND_TCP` (ausgehendes TCP ist erlaubt, lokales Binden nicht). `/proc` wird **nie** freigegeben: dessen weltlesbare `cmdline`/`status` würden Kommandozeilen zwischen Mandanten leaken. Danach `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self`.
+5. **Landlock**: Regelsatz mit Schreibrechten nur für Workspace, tmp und die konfigurierten `--shared`-Verzeichnisse; vor dem Hinzufügen der Regeln (nach dem UID-Drop) revalidiert der Helper jeden Shared-Pfad zentral und bricht bei jedem Fehler ab. Lesezugriff auf Systempfade (`/usr`, `/bin`, `/sbin`, `/lib*`, `/opt`, Loader-/NSS-/TLS-Konfiguration, Terminfo, ausgewählte `/etc`-Dateien) und Geräte (`/dev/null`, `zero`, `random`, `urandom`, `tty`). Netzwerk-Rechte werden ab ABI 4 zusätzlich handled: ohne `sandbox.allowNetwork` sind `BIND_TCP` und `CONNECT_TCP` blockiert, mit Flag nur `BIND_TCP` (ausgehendes TCP ist erlaubt, lokales Binden nicht). `/proc` wird **nie** freigegeben: dessen weltlesbare `cmdline`/`status` würden Kommandozeilen zwischen Mandanten leaken. Danach `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self`.
 6. **Seccomp**: erlaubt von allen Socket-Familien nur `AF_UNIX`; mit `sandbox.allowNetwork` zusätzlich `AF_INET` und `AF_INET6`. `AF_PACKET`, `AF_NETLINK`, `AF_VSOCK`, `AF_BLUETOOTH` und jede unbekannte Familie erhalten `EPERM`. Zusätzlich blockiert u. a. `mount`, `umount2`, `pivot_root`, `chroot`, `unshare`, `setns`, `ptrace`, `process_vm_*`, `bpf`, `perf_event_open`, `kexec_*`, `reboot`, `swapon/off`, `init_module`, `open_by_handle_at`, `keyctl`, `userfaultfd`, `io_uring_*`, `syslog`, `acct`, Zeit-/Hostnamen-Änderungen.
 7. `PR_SET_DUMPABLE=0`, `PR_SET_PDEATHSIG=SIGKILL`, dann `execvp` des Kommandos.
 
@@ -103,7 +103,7 @@ Landlock wird über `fork`/`exec` vererbt und kann nicht entfernt werden; Kindpr
 |---|---|
 | `auto` (CLI-Default) | Landlock probieren; bei Erfolg `landlock`, sonst `local` mit deutlicher Warnung. |
 | `landlock` | Start abbrechen, wenn Landlock oder der Probe fehlschlägt. **Default im Docker-Image.** |
-| `local` | Nur getrennte Verzeichnisse, keine Kernel-Isolation; verweigert den Start als root. Entwicklung/Notfall, **keine Sicherheitsgrenze**. |
+| `local` | Nur getrennte Verzeichnisse, keine Kernel-Isolation; verweigert den Start als root **und bei nicht-leerem `sandbox.sharedFolders`**. Entwicklung/Notfall, **keine Sicherheitsgrenze**. |
 
 Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/hans-<uid>`, `memory.max`, `pids.max`, danach `cgroup.procs`. Das Unterverzeichnis muss delegiert und beschreibbar sein; Fehler brechen das Kommando ab (fail-closed). Ohne cgroup bleiben RLIMITs und Container-Limits der Backstop.
 
@@ -119,6 +119,12 @@ Optional setzt der Helper zusätzlich cgroup-v2-Limits: `<sandbox.cgroupRoot>/ha
 - Hans nutzt selbst keine Namespaces; `unshare`/`setns` sind blockiert. `clone`/`clone3` mit Namespace-Flags sind nicht separat gefiltert, heben Landlock und Seccomp aber nicht auf.
 
 **Restrisiko bei aktiviertem Netzwerk:** Der Seccomp-Filter prüft nur die Socket-*Familie*, nicht Zieladresse, Port oder URL. Loopback, RFC1918-, Link-Local- und Cloud-Metadata-Endpunkte (z. B. `169.254.169.254`) sind erreichbar; über Uploads sind auch Datenexfiltrationen möglich. Es gibt keine per-User-Network-Namespaces, keine Allowlist, keinen Proxy und keine TLS-Inspektion. `sandbox.allowNetwork` daher nur auf vertrauenswürdigen Hosts und in vertrauenswürdigen Netzen aktivieren — der Default ist `false`. Im `local`-Modus greift gar kein Seccomp-Filter; dort ist Netzwerk unabhängig von der Option möglich.
+
+### 4.5 Geteilte Verzeichnisse (`sandbox.sharedFolders`)
+
+Ein explizit konfiguriertes, absolutes Verzeichnis erhält zusätzlich zum Workspace eine **rw-Landlock-Regel**. Die Konfiguration verlangt ein JSON-Array von Strings; jeder Eintrag muss existieren, ein Verzeichnis, kanonisch (kein Symlink in irgendeiner Komponente), nicht `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/root` oder `/home`, nicht world-writable und darf weder `db`, `hans.json`, `sandbox.dataDir` (inklusive aller privaten Workspaces) noch einen anderen Shared-Pfad überlappen. `validate_shared_folder`/`validate_shared_folders` in `src/config.rs` prüfen das beim Start **und** im Helper nach dem UID-Drop vor `add_path(..., required=true)`; jeder Fehler ist ein Start- bzw. Helper-Abbruch, nie eine stille Erweiterung. Für noch nicht existierendes `dataDir` wird der nächstliegende existierende Vorfahre kanonisiert. Der Helper legt keine Shared-Pfade an und chownt sie nicht; bei UID-Trennung brauchen mehrere UIDs operator-verwaltete POSIX-ACLs, sonst schlagen Schreibversuche fehl. `O_NOFOLLOW` wird bewusst **nicht** global in `add_path` gesetzt, weil sonst die `ro`-Regel für den System-Symlink `/etc/localtime` verloren ginge; die kanonische Pfadprüfung verhindert Symlink-Einträge.
+
+**Jedes konfigurierte Verzeichnis ist für ALLE Sandbox-Benutzer lesbar UND schreibbar.** Es gibt keine per-User-Zuordnung und keine Inhaltsrichtlinie: ein Benutzer kann Dateien eines anderen Benutzers in diesem Verzeichnis lesen, überschreiben oder löschen. Shared-Folders sind daher keine privaten Workspaces. Die Datei-Tools bleiben bewusst workspace-relativ; nur `shell` (und Code Mode über `shell`) erreicht Shared-Pfade. Der `local`-Modus verweigert nicht-leere Listen, weil er keine Kernel-Grenze bietet. Die Netzwerk-Isolation aus `sandbox.allowNetwork` bleibt unverändert.
 
 ## 5. Code Mode
 
@@ -225,6 +231,7 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | Clients | TUI-Helfer (SSE, Baum, Auth), Rune-Runtime-Elementbaum | `clients/tui/test`, `clients/desktop-rune` |
 | MCP | Namens-Parsing, Ergebnis-Flattening, Schema, Allowlist, stdio-Ende-zu-Ende mit `hans mcp-echo` | `src/mcp.rs`, `tests/features.rs` |
 | OpenCode-Parität (#19) | glob/grep-Treffer und Pfad-Escapes, `replaceAll`, `workdir`/Timeout, `plan`-Ablehnung, owner-scoped Suche/Interrupt/Rename | `tests/tools_parity.rs`, `tests/tools_parity_api.rs` |
+| Geteilte Ordner (#29) | Share lesbar/schreibbar per `shell`, Geschwister und Symlink-Escape verweigert, fremder Workspace weiterhin privat, Helper lehnt `dataDir`/Symlink/fehlende Pfade ab, Datei-Tools ohne impliziten Zugriff | `src/config.rs`, `tests/isolation.rs`, `tests/tools_parity.rs` |
 
 
 Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Trennung und `--user 1000`), Helper-Probe im Container, Landlock außerhalb des Workspace (`EACCES`), Code Mode über die HTTP-API.

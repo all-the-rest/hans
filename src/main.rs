@@ -99,6 +99,7 @@ fn default_sandbox_config() -> SandboxConfig {
         cgroup_memory_max_bytes: None,
         cgroup_pids_max: None,
         allow_network: false,
+        shared_folders: Vec::new(),
     }
 }
 
@@ -130,7 +131,8 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "codeTimeoutMs": 30000,
             "codeMaxOutputBytes": 262144,
             "codeMaxHeapBytes": 134217728,
-            "allowNetwork": false
+            "allowNetwork": false,
+            "sharedFolders": []
         },
         "provider": {"type": "none"},
         "agent": {"maxSteps": 16, "historyMessages": 40, "maxSubagentDepth": 2},

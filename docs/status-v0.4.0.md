@@ -35,6 +35,7 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#25](https://github.com/all-the-rest/hans/issues/25) | UX: Stop-Steuerung | **implementiert**, ein wechselnder Aktionsbutton (Senden im Leerlauf, Stopp im Lauf), sichtbare Statusmeldungen, saubere Busy-Rücksetzung; `e2e/tests/interrupt.spec.js` |
 | [#26](https://github.com/all-the-rest/hans/issues/26) | UI-Blöcke beim Neuladen | **implementiert**, ein Renderer für alle acht Block-Kinds in SSE und Transkript, idempotent bei identischer ID, nachrichten-/event-scopierte Keys für unkeyte Blöcke, `task`-Tool-Karte wird geschlossen; `e2e/tests/block-replay.spec.js` |
 | [#27](https://github.com/all-the-rest/hans/issues/27) | Agent/Sandbox: Internet inkl. Downloads | **implementiert**, fail-closed `sandbox.allowNetwork`, AF_INET/AF_INET6 + CONNECT_TCP nur bei Flag, `curl`-Downloads, config-abhängige Prompts/UI, 3 neue Isolationstests + 1 Config-Unit-Test; Restrisiko ohne Zieladressprüfung dokumentiert |
+| [#29](https://github.com/all-the-rest/hans/issues/29) | Geteilte Ordner (fail-closed) | **implementiert**, `sandbox.sharedFolders` mit zentraler `validate_shared_folder` beim Start und im Helper nach UID-Drop, rw-Landlock-Regel pro Ordner; jeder Ordner ist für ALLE Sandbox-User lesbar und schreibbar, keine per-User-/Inhaltsrichtlinie; `local` verweigert nicht-leere Listen, Netzwerk-Isolation aus #27 unverändert; 11 neue Tests (5 Config, 5 Isolation, 1 Tool-Parität) |
 
 ## Umgesetzt in #2 — Agenten
 
@@ -390,6 +391,12 @@ wird bewusst nicht ausgeführt.
 - `#22`: Admin-Allowliste für App-Bundles (Version + sha256, nur https) und
   `document`-Blöcke mit Revisionen, Diff und Accept/Reject als normalen
   Nachrichten; `docs/apps.md` beschreibt das Modell.
+- `#29`: `sandbox.sharedFolders` als striktes Array, zentrale Validierung beim
+  Start und im Helper, rw-Landlock-Regel pro freigegebenem Ordner. Jeder
+  konfigurierte Ordner ist für ALLE Sandbox-Benutzer lesbar und schreibbar —
+  keine per-User- oder Inhaltsrichtlinie. `local` verweigert nicht-leere
+  Listen; `docs/privacy.md` benennt das Restrisiko, die Netzwerk-Isolation aus
+  #27 bleibt unverändert.
 
 Die letzten Server-Gates (`cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` mit
@@ -398,6 +405,11 @@ Die letzten Server-Gates (`cargo fmt --all -- --check`,
 `git diff --check`, `ratchet check --no-ratchet`) sind grün; TUI `pnpm test`
 23/23, Tunnel-Adapter 5/5, Desktop-Rune 13/13, wasm32-Check und
 Playwright-E2E 8/8 (inkl. Applet-Bridge und Dokument-Diffs) ebenfalls.
+Welle 9 (#29) im Arbeitsbaum: 164 Rust-Tests grün (`cargo test --locked
+--all-targets`), `cargo fmt --all -- --check`, `cargo clippy --locked
+--all-targets -- -D warnings`, `git diff --check` und Ratchet `COHERENT 3/3`
+(längste Datei 1409 ≤ 1427, Baseline 1427 unverändert). Browser-Suiten bleiben
+auf diesem Host nicht ausführbar und laufen in der CI.
 
 ## Release-Image
 

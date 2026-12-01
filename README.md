@@ -5,14 +5,14 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 - Repo: <https://github.com/all-the-rest/hans> (public)
 - Status: **v0.4.0** — Rust implementation; APIs may still change
 - Commission: GitHub issue #1
-- v0.1.0 (Node.js) remains in `legacy/node` for reference
+- v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
 ## What it guarantees
 
 - **Session isolation:** every query is scoped to the authenticated user. Foreign session IDs answer `404`, never `403`, so their existence does not leak.
 - **One shared store:** SQLite, not one database or one server process per user. Designed for 100+ accounts.
 - **Command isolation:** every shell command, every file tool and every Code Mode host call runs through the Rust sandbox with
-  - **Landlock** filesystem rules (only the user's workspace and tmp are writable; `/proc` is not exposed),
+  - **Landlock** filesystem rules (only the user's workspace, tmp and operator-configured `sandbox.sharedFolders` are writable; `/proc` is not exposed),
   - a **seccomp** filter (only `AF_UNIX` sockets by default; `AF_INET`/`AF_INET6` only with `sandbox.allowNetwork`; `mount`, `unshare`, `ptrace`, `bpf`, `io_uring`, … are denied),
   - a **dedicated UID per user** when the supervisor has the capability to switch UIDs (the Docker image does),
   - resource limits (2 GiB address space, 256 MiB file size, 300 s CPU, 1024 files, 512 processes) and a hard command timeout.
@@ -31,7 +31,11 @@ Multi-user coding agent: **one server, one shared SQLite database, many users**,
 
 Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser tool.
 
-Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details.
+Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders.
+
+### Shared folders and residual risk
+
+`sandbox.sharedFolders` is an **opt-in list of absolute directories** that every sandbox command may read *and write*. There is no per-user mapping and no content policy: **every configured folder is readable and writable by ALL sandbox users**. A user can read, overwrite or delete another user's files in these folders; they are a shared drop zone, not private storage. Never point one at secrets, the database, `hans.json`, `sandbox.dataDir`, a private workspace or another tenant's data. Validation rejects relative, non-canonical, symlinked, missing, world-writable, forbidden-root and overlapping paths and refuses to start on any error; the helper re-validates before adding the Landlock rule. With per-user UID drops, writes by several users require operator-managed POSIX ACLs on the folder — Hans never chowns or creates shared folders. The `local` runtime has no kernel boundary and **refuses to start with non-empty `sharedFolders`**; network isolation from `allowNetwork` is unchanged. File tools (`read_file`, `write_file`, `edit_file`, `glob`, `list_files`) stay workspace-relative; only `shell` (and Code Mode's `shell`) can reach a shared folder. See `docs/privacy.md` for the test-to-property mapping.
 
 ## Quick start (standalone binary)
 
@@ -68,6 +72,26 @@ On first boot the entrypoint creates `/data/hans.json` with the `admin` account.
 To run without container root, add `--user 1000`. Landlock and seccomp still isolate the filesystem (and network sockets by default), but all commands share one UID and a command can signal the server (a service-wide DoS). Keep the same mode on a given volume: a root-mode database/workspace is not readable by a later non-root run, and vice versa.
 
 Recommended for production: rootless Docker (or user-namespace remapping), a read-only root filesystem with a writable `/data` volume, and `--pids-limit`/`--memory` as a container-wide backstop. The per-user boundary is Landlock + seccomp + UID, not the container.
+
+## Screenshots
+
+A filled transcript on the desktop, with subagent and tool cards above the composer:
+
+![Desktop transcript with subagent and tool cards and the composer](docs/evidence/ui-review/filled/desktop/home.png)
+
+An applet/document card rendered on the desktop:
+
+![Applet/document card on desktop](docs/evidence/ui-review/filled/desktop/applet.png)
+
+The empty state before the first session:
+
+![Empty transcript state](docs/evidence/ui-review/empty/desktop/transcript.png)
+
+The mobile layout at 390 px, with a single Send action:
+
+![Mobile layout at 390 px with a single Send action](docs/evidence/ui-review/filled/mobile/home.png)
+
+Demo video: [hans overview (WebM)](docs/evidence/demo-videos/hans-overview.webm).
 
 ## Agents and subagents
 
@@ -235,6 +259,7 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "codeMaxOutputBytes": 262144,
     "codeMaxHeapBytes": 134217728,
     "allowNetwork": false,
+    "sharedFolders": [],
     "cgroupRoot": null,
     "cgroupMemoryMaxBytes": null,
     "cgroupPidsMax": null
@@ -281,7 +306,7 @@ Environment overrides: `HANS_CONFIG`, `HANS_SECRET`, `HANS_HOST`, `HANS_PORT`, `
 |---|---|
 | `auto` (CLI default) | Use Landlock when available, otherwise fall back to per-user directories (no kernel isolation) and log a warning. |
 | `landlock` | Require Landlock; refuse to start otherwise. **Docker image default.** |
-| `local` | Filesystem-only fallback for development; refuses to run as root. **Not a security boundary.** |
+| `local` | Filesystem-only fallback for development; refuses to run as root and refuses non-empty `sharedFolders`. **Not a security boundary.** |
 
 Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthropic` (Messages `/v1/messages` with content blocks), and `system-one`/`jev` (TypeSafe decision models: `state` + typed `questions` → typed `answers` with confidence). Jev is a decision model, not a chat model: its answer cannot bypass the agent's tool policy. `none` disables the model (the UI still works for session management), and `fake` is the deterministic provider used by the tests (it understands `shell:`, `write:` and `code:` messages). Wire formats, config examples and key handling: `docs/provider-formats.md`.
 
@@ -395,7 +420,6 @@ clients/desktop-rune native Rune desktop client + shared `hans_rune_ui` library
 clients/web-rune     wasm32/WebGPU web port of the shared Rune UI
 vendor/psychoscript  vendored confined JavaScript VM (MIT)
 assets/ui.html       bundled web UI
-legacy/node          v0.1.0 Node.js implementation
 docs/                architecture, decisions, release notes
 ```
 
