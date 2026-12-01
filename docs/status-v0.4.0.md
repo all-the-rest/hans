@@ -36,6 +36,7 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#26](https://github.com/all-the-rest/hans/issues/26) | UI-Blöcke beim Neuladen | **implementiert**, ein Renderer für alle acht Block-Kinds in SSE und Transkript, idempotent bei identischer ID, nachrichten-/event-scopierte Keys für unkeyte Blöcke, `task`-Tool-Karte wird geschlossen; `e2e/tests/block-replay.spec.js` |
 | [#27](https://github.com/all-the-rest/hans/issues/27) | Agent/Sandbox: Internet inkl. Downloads | **implementiert**, fail-closed `sandbox.allowNetwork`, AF_INET/AF_INET6 + CONNECT_TCP nur bei Flag, `curl`-Downloads, config-abhängige Prompts/UI, 3 neue Isolationstests + 1 Config-Unit-Test; Restrisiko ohne Zieladressprüfung dokumentiert |
 | [#29](https://github.com/all-the-rest/hans/issues/29) | Geteilte Ordner (fail-closed) | **implementiert**, `sandbox.sharedFolders` mit zentraler `validate_shared_folder` beim Start und im Helper nach UID-Drop, rw-Landlock-Regel pro Ordner; jeder Ordner ist für ALLE Sandbox-User lesbar und schreibbar, keine per-User-/Inhaltsrichtlinie; `local` verweigert nicht-leere Listen, Netzwerk-Isolation aus #27 unverändert; 11 neue Tests (5 Config, 5 Isolation, 1 Tool-Parität) |
+| [#30](https://github.com/all-the-rest/hans/issues/30) | Freigabe einzelner Chats pro Session | **implementiert**, fail-closed `sharing` (Default aus), namentliche Leserechte oder `allowPublic` für authentifizierte Benutzer, Owner-only-Verwaltung, Entschlüsselung mit Owner-Key, read-only für Empfänger; 4 HTTP-, 3 DB- und 2 Config-Tests plus Playwright-Spec |
 
 ## Umgesetzt in #2 — Agenten
 
@@ -410,6 +411,26 @@ Welle 9 (#29) im Arbeitsbaum: 164 Rust-Tests grün (`cargo test --locked
 --all-targets -- -D warnings`, `git diff --check` und Ratchet `COHERENT 3/3`
 (längste Datei 1409 ≤ 1427, Baseline 1427 unverändert). Browser-Suiten bleiben
 auf diesem Host nicht ausführbar und laufen in der CI.
+
+## Welle 10 — Session-Sharing (#30)
+
+`sharing` ist ein neuer, standardmäßig deaktivierter Konfigurationsabschnitt
+(`enabled`, `allowPublic`, `allowedUsers`). Nur existierende, namentlich
+erlaubte Benutzer dürfen als Ziel einer Freigabe auftreten;
+`Config::can_share_with` ist das einzige Tor. `session_shares` speichert die
+Grants mit FK-Cascade, `sessions.shared_public` wird per `ALTER TABLE` migriert.
+Lese-Routen (Liste, Suche, `parentID`, Detail mit Nachrichten, Kinder) nutzen
+die erweiterte sichtbare Menge und entschlüsseln mit `sessions.username`; alle
+Schreib-, Interrupt- und Freigabe-Endpunkte bleiben owner-only. Die Web-UI hat
+ein standardmäßig verborgenes Freigabe-Panel mit Statusmeldungen; Empfänger
+sehen ein Read-only-Badge und keinen Composer. Audit-Einträge enthalten nur
+Actor, Session-ID und Ziel, nie Inhalte. Bei deaktivierter Konfiguration
+liefern alle Freigabe-Endpunkte `403`, und gespeicherte Grants sind auf derselben
+Datenbank wirkungslos. Im Arbeitsbaum gemessen: 172 Rust-Tests, Playwright 13/13
+(inkl. Freigabe-Spec), Screenshots 6/6, `fmt`/`clippy`/`diff --check` grün,
+Ratchet `COHERENT 3/3` (längste Datei 1423 ≤ 1427). Details und Restrisiko:
+`docs/architecture.md`, `docs/decisions.md` (Entscheidung 28), `docs/privacy.md`,
+`docs/gates.md`.
 
 ## Release-Image
 

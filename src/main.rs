@@ -157,6 +157,11 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "timeoutMs": 30000,
             "servers": [],
             "agents": {}
+        },
+        "sharing": {
+            "enabled": false,
+            "allowPublic": false,
+            "allowedUsers": []
         }
     });
     std::fs::create_dir_all(base_dir)

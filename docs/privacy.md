@@ -5,11 +5,14 @@ Grenze ist einfach: **alles, was ein Benutzer sieht oder schreibt, gehört nur
 diesem Benutzer** — Sessions, Nachrichten, Workspace, Audit-Einträge und
 Kind-Sessions eingeschlossen. Der Betreiber administriert den Server; ein
 MCP-Server oder ein Tunnel ist kein Benutzer und erhält nie automatisch
-Zugriff auf fremde Daten. Die einzige ausdrückliche Ausnahme ist
-`sandbox.sharedFolders` (#29): **jeder konfigurierte Ordner ist für ALLE
-Sandbox-Benutzer lesbar UND schreibbar**, ohne per-User- oder Inhaltsrichtlinie.
-Dorthin darf kein Secret, keine DB/Config, kein `dataDir`, kein privater
-Workspace und kein fremder Mandant zeigen.
+Zugriff auf fremde Daten. Zwei ausdrückliche Ausnahmen: `sandbox.sharedFolders`
+(#29) ist **für ALLE Sandbox-Benutzer lesbar UND schreibbar**, ohne per-User-
+oder Inhaltsrichtlinie; dorthin darf kein Secret, keine DB/Config, kein
+`dataDir`, kein privater Workspace und kein fremder Mandant zeigen. `sharing`
+(#30) ergänzt **lesende** Freigaben einzelner Sessions an namentlich
+konfigurierte Benutzer oder — mit `allowPublic` — an alle authentifizierten
+konfigurierten Benutzer; Schreiben, Löschen, Unterbrechen und Re-Sharing
+bleiben exklusiv dem Owner.
 
 ## Datenfluss
 
@@ -31,12 +34,24 @@ Workspace und kein fremder Mandant zeigen.
    werden mit ihnen gelöscht (`deleting_a_parent_removes_its_subagents`).
 6. Audit-Einträge enthalten Server, Tool, Dauer und Erfolg — **nie** Payloads.
    Kein Log, kein Test und kein Commit enthält echte Benutzerdaten.
+7. Für freigegebene Sessions (#30) entschlüsselt der Server mit `sessions.username`
+   (dem Owner), nie mit dem Betrachternamen; Titel und Nachrichten bleiben für
+   Empfänger lesbar, während alle Schreibpfade den Owner prüfen. Grants sind
+   bei `enabled: false` wirkungslos, aber gespeichert; ein Neustart mit wieder
+   aktivierter Konfiguration macht sie erneut wirksam.
 
 ## Test → geschützte Eigenschaft
 
 | Test (Datei) | Geschützte Eigenschaft |
 |---|---|
 | `tests/http_api.rs::sessions_are_private_to_their_owner` | Ein anderer Benutzer bekommt 404 beim Lesen, Schreiben und Löschen einer fremden Session. |
+| `tests/sharing_http.rs::named_grant_is_read_only_and_revoke_restores_privacy` | Ein namentlich freigegebener Benutzer sieht Detail, Nachrichten, Kinder, Liste und Suche, darf aber nicht schreiben, umbenennen, löschen oder unterbrechen; nach dem Widerruf ist die Session wieder unsichtbar. |
+| `tests/sharing_http.rs::public_sharing_is_for_authenticated_users_and_audited` | `allowPublic` gilt nur für authentifizierte Benutzer (401 ohne Auth), Audit enthält Actor/Session-ID/Ziel, nie Inhalte. |
+| `tests/sharing_http.rs::config_gates_fail_closed_on_the_same_database` | Deaktivierte Konfiguration sperrt Freigabe-Endpunkte mit 403 und macht gespeicherte Grants/Public-Flags auf derselben DB wirkungslos; `allowPublic: false` sperrt den Public-Toggle. |
+| `tests/sharing_http.rs::share_endpoints_are_owner_only_and_strict` | Falsche Typen, unbekannte Ziele, Self-Shares und Fremde als Grantee werden abgewiesen. |
+| `src/config.rs::sharing_defaults_and_gate_fail_closed`, `sharing_rejects_bad_types_and_duplicate_targets` | Default aus; `allowPublic` braucht `enabled`; `allowedUsers` verlangt Strings, existierende und eindeutige Benutzernamen. |
+| `src/db.rs::shared_sessions_are_readable_by_grantees_and_public_viewers` | Lesbare Menge = Owner/Grant/Public (inkl. Kind-Sessions); Entschlüsselung mit Owner-Key; Laufzeit-Flags schalten Rows wirkungslos. |
+| `src/db.rs::deleting_a_session_cascades_its_shares` | FK `ON DELETE CASCADE` entfernt alle Grants einer gelöschten Session. |
 | `src/db.rs::sessions_and_messages_are_owner_scoped` | Auch direkt am Store sind `list_messages`, `add_message` und `delete_session` an den Benutzer gebunden. |
 | `src/db.rs::content_is_encrypted_at_rest_and_bound_to_the_owner` | SQLite enthält nur Chiffre; fremder Key oder umgeschriebener Benutzername scheitert. |
 | `tests/cli_features.rs::keys_rotate_reencrypts_the_database_and_updates_the_config` | Rotation verschlüsselt neu, ohne Klartext in der Datenbank zu hinterlassen. |
@@ -73,6 +88,17 @@ ACLs — der Betreiber muss POSIX-ACLs verwalten, damit mehrere UIDs schreiben
 können. Die Netzwerk-Isolation aus #27 (`allowNetwork`) bleibt unverändert;
 geteilte Ordner öffnen keine Sockets. Das System-Prompt nennt die Freigaben
 ausdrücklich beim Namen, statt weiterhin eine rein private Workspace zu behaupten.
+
+**Restrisiko Session-Sharing (#30):** Eine Freigabe gibt das **vollständige
+Transkript** einer Session inklusive Subagenten-Nachrichten frei; es gibt keine
+Redaktion einzelner Nachrichten, keine zeitliche Begrenzung und kein
+Widerrufs-Abonnement. Empfänger können Inhalte kopieren oder weitergeben, und
+der Owner verliert die Kontrolle über bereits gelesene Daten. `enabled`/`allowPublic`
+sind Konfigurationswerte und brauchen einen Neustart; deaktivierte Freigaben
+bleiben in der Datenbank und werden beim erneuten Aktivieren wieder wirksam.
+Öffentlich bedeutet ausschließlich „jeder authentifizierte konfigurierte
+Benutzer“ — Hans kennt keine anonymen Freigaben und keine externen Gäste.
+Audit und UI zeigen nur Benutzernamen, nie Nachrichteninhalte.
 
 ## Was Dritte sehen können
 

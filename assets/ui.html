@@ -112,6 +112,39 @@
   }
   header h1 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #status { color: var(--muted); font-size: 12px; }
+  #share-button {
+    flex: 0 0 auto; min-height: 30px; padding: 5px 10px; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  #share-button[hidden] { display: none; }
+  /* Share panel: hidden by default, never a second transcript scroll area. */
+  section#sharing {
+    display: grid; gap: 8px; min-width: 0; padding: 10px 22px;
+    border-bottom: 1px solid var(--line); background: var(--panel-2);
+  }
+  section#sharing[hidden], #share-controls[hidden], #share-public-label[hidden] { display: none; }
+  .share-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .share-head b { font-size: 13px; }
+  #share-role { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+  #share-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  #share-controls input[type="text"] {
+    flex: 1 1 160px; min-width: 0; max-width: 100%; padding: 6px 8px;
+    border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 12px;
+  }
+  #share-controls button {
+    min-height: 30px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  #share-controls label { color: var(--muted); font-size: 11px; display: inline-flex; align-items: center; gap: 4px; }
+  #share-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .share-chip {
+    display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 8px;
+    border: 1px solid #23446d; border-radius: 999px; color: #79c0ff; font-size: 11px; overflow-wrap: anywhere;
+  }
+  .share-chip button { padding: 0; border: 0; background: transparent; color: #ff9d97; font: inherit; font-size: 11px; cursor: pointer; }
+  #share-status { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+  #share-status:empty { display: none; }
+  form#composer[hidden] { display: none; }
   #menu { display: none; }
   #scrim { display: none; }
   #messages { flex: 1; overflow-y: auto; padding: 24px 22px; min-height: 0; }
@@ -247,6 +280,7 @@
     #menu[aria-expanded="true"] { border-color: var(--accent); }
     #messages { padding: 14px; }
     #subagents { padding: 8px 14px 0; }
+    section#sharing { padding: 8px 14px; }
     form#composer { padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); gap: 8px; }
     /* With a single action button, the placeholder wraps to two lines at
        390px; give the textarea room so it is not clipped before typing. */
@@ -277,7 +311,20 @@
     <header>
       <button id="menu" type="button" aria-label="Toggle session list" aria-controls="sessions-panel" aria-expanded="false">☰</button>
       <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span>
+      <button id="share-button" type="button" aria-controls="sharing" aria-expanded="false" title="Session sharing" hidden>Share</button>
     </header>
+    <section id="sharing" aria-label="Session sharing" hidden>
+      <div class="share-head"><b>Sharing</b><span id="share-role"></span></div>
+      <div id="share-controls">
+        <label for="share-user">User</label>
+        <input id="share-user" type="text" list="share-targets" placeholder="username" autocomplete="off" />
+        <datalist id="share-targets"></datalist>
+        <button id="share-grant" type="button">Grant</button>
+        <label id="share-public-label"><input id="share-public" type="checkbox" /> Public (all authenticated users)</label>
+      </div>
+      <div id="share-list"></div>
+      <div id="share-status" role="status" aria-live="polite"></div>
+    </section>
     <div id="subagents"></div>
     <section id="messages"></section>
     <form id="composer" aria-busy="false">
@@ -304,6 +351,9 @@
   var panelEl = $("sessions-panel");
   var menuEl = $("menu");
   var scrimEl = $("scrim");
+  var shareButton = $("share-button");
+  var sharingEl = $("sharing");
+  var shareStatusEl = $("share-status");
 
   function setDrawer(open) {
     panelEl.classList.toggle("open", open);
@@ -1112,6 +1162,86 @@
     postAppMessage(content, entry);
   });
 
+  function shareStatus(text) { shareStatusEl.textContent = text || ""; }
+
+  function isOwner() {
+    return !!(state.me && state.session && state.session.username === state.me.username);
+  }
+
+  function syncShareButton() {
+    var enabled = !!(state.me && state.me.sharing && state.me.sharing.enabled);
+    shareButton.hidden = !enabled || !state.session;
+  }
+
+  function renderShareState(body) {
+    if (!body) return;
+    var list = $("share-list");
+    list.textContent = "";
+    (body.users || []).forEach(function (name) {
+      var chip = el("span", "share-chip", name);
+      var revoke = el("button", "", "×");
+      revoke.type = "button";
+      revoke.title = "Revoke " + name;
+      revoke.addEventListener("click", function () { revokeShare(name); });
+      chip.appendChild(revoke);
+      list.appendChild(chip);
+    });
+    $("share-public").checked = !!body.public;
+    shareStatus("Shared with " + (body.users || []).length + " user(s)" +
+      (body.public ? ", public to all authenticated users" : "") + ".");
+  }
+
+  function loadShares() {
+    if (!state.me || !state.me.sharing || !state.me.sharing.enabled || !state.session) {
+      return Promise.resolve();
+    }
+    syncShareButton();
+    if (!isOwner()) {
+      $("share-controls").hidden = true;
+      $("share-role").textContent = "read-only · shared by " + state.session.username;
+      shareStatus("");
+      return Promise.resolve();
+    }
+    $("share-controls").hidden = false;
+    $("share-public-label").hidden = !state.me.sharing.allowPublic;
+    $("share-role").textContent = "you own this session";
+    var targets = $("share-targets");
+    targets.textContent = "";
+    (state.me.sharing.targets || []).forEach(function (name) {
+      var option = el("option");
+      option.value = name;
+      targets.appendChild(option);
+    });
+    return api("/api/sessions/" + encodeURIComponent(state.session.id) + "/shares")
+      .then(renderShareState)
+      .catch(function (error) { shareStatus(error.message); });
+  }
+
+  function shareChange(path, options, message) {
+    var sessionID = state.session && state.session.id;
+    if (!sessionID) return;
+    api("/api/sessions/" + encodeURIComponent(sessionID) + path, options)
+      .then(function () { return loadShares(); })
+      .then(function () {
+        shareStatus(message);
+        return loadSessions();
+      })
+      .catch(function (error) { shareStatus(error.message); });
+  }
+
+  function grantShare() {
+    if (!isOwner()) return;
+    var name = $("share-user").value.trim();
+    if (!name) { shareStatus("Enter a configured username."); return; }
+    $("share-user").value = "";
+    shareChange("/shares", { method: "POST", body: { username: name } }, "Shared with " + name + ".");
+  }
+
+  function revokeShare(name) {
+    if (!isOwner()) return;
+    shareChange("/shares/" + encodeURIComponent(name), { method: "DELETE" }, "Revoked " + name + ".");
+  }
+
   function renderSessions() {
     var list = $("sessions");
     list.textContent = "";
@@ -1127,22 +1257,24 @@
       button.appendChild(el("span", "label", (child ? "↳ " : "") + (session.title || "Untitled session")));
       button.appendChild(el("span", "agent", session.agent || "general"));
       button.appendChild(el("span", "when", relative(session.updated_at)));
-      var del = el("button", "del", "×");
-      del.type = "button";
-      del.title = "Delete session";
-      del.addEventListener("click", function (event) {
-        event.stopPropagation();
-        if (!confirm("Delete this session and its messages?")) return;
-        api("/api/sessions/" + encodeURIComponent(session.id), { method: "DELETE" }).then(function () {
-          if (state.session && state.session.id === session.id) {
-            state.session = null;
-            $("title").textContent = "Hans";
-            showEmpty();
-          }
-          return loadSessions();
-        }).catch(showError);
-      });
-      button.appendChild(del);
+      if (session.username === (state.me && state.me.username)) {
+        var del = el("button", "del", "×");
+        del.type = "button";
+        del.title = "Delete session";
+        del.addEventListener("click", function (event) {
+          event.stopPropagation();
+          if (!confirm("Delete this session and its messages?")) return;
+          api("/api/sessions/" + encodeURIComponent(session.id), { method: "DELETE" }).then(function () {
+            if (state.session && state.session.id === session.id) {
+              state.session = null;
+              $("title").textContent = "Hans";
+              showEmpty();
+            }
+            return loadSessions();
+          }).catch(showError);
+        });
+        button.appendChild(del);
+      }
       button.addEventListener("click", function () { openSession(session.id); });
       list.appendChild(button);
     };
@@ -1300,9 +1432,14 @@
     return api("/api/sessions/" + encodeURIComponent(id)).then(function (session) {
       state.session = session;
       $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
+      composerEl.hidden = !isOwner();
+      sharingEl.hidden = true;
+      shareStatus("");
+      syncShareButton();
       renderSessions();
       renderStored(session.messages || []);
       loadSubagents(session.id);
+      loadShares();
       inputEl.focus();
     }).catch(showError);
   }
@@ -1312,6 +1449,10 @@
     var agent = agentEl.value || "general";
     api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
       state.session = session;
+      composerEl.hidden = false;
+      sharingEl.hidden = true;
+      shareStatus("");
+      syncShareButton();
       // On narrow viewports the list is an off-canvas drawer; leaving it open
       // would hide the new (empty) transcript and composer (#15).
       setDrawer(false);
@@ -1483,9 +1624,22 @@
   $("new").addEventListener("click", newSession);
   stopEl.addEventListener("click", stopTurn);
   $("composer").addEventListener("submit", send);
+  shareButton.addEventListener("click", function () {
+    var open = sharingEl.hidden;
+    sharingEl.hidden = !open;
+    shareButton.setAttribute("aria-expanded", String(open));
+    if (open) loadShares();
+  });
+  $("share-grant").addEventListener("click", grantShare);
+  $("share-public").addEventListener("change", function (event) {
+    if (!isOwner()) return;
+    shareChange("/shares/public", { method: "PATCH", body: { public: event.target.checked } },
+      event.target.checked ? "Public access enabled." : "Public access disabled.");
+  });
 
   api("/api/me").then(function (me) {
     state.me = me;
+    syncShareButton();
     $("user").textContent = me.username + " · " + me.role;
     $("version").textContent = "v" + me.version;
     var sandboxText = "sandbox: " + me.sandbox;

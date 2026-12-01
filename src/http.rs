@@ -377,6 +377,23 @@ fn public_user(config: &Config, username: &str) -> Value {
     json!({"username": username, "role": role})
 }
 
+fn forbidden(stream: &mut TcpStream, cookie: Option<&str>) -> Result<(), HttpError> {
+    json_response(
+        stream,
+        403,
+        &json!({"_tag": "ForbiddenError", "message": "sharing is not allowed for this session"}),
+        cookie,
+    )
+}
+
+fn share_body(store: &Store, id: &str, owner: &str) -> Result<Value, HttpError> {
+    let (users, public) = store
+        .shares(id, owner)
+        .map_err(|e| HttpError::new(500, e))?
+        .ok_or_else(|| HttpError::new(404, "Not found"))?;
+    Ok(json!({"owner": owner, "users": users, "public": public}))
+}
+
 fn cookie_for(auth: &Auth, request: &Request) -> Option<String> {
     let cookie = auth.issue_cookie.as_ref()?;
     let secure = if request.header("x-forwarded-proto") == Some("https") {
@@ -511,6 +528,10 @@ fn route(
         _ => {}
     }
     let cookie = cookie_for(&auth, request);
+    // Both switches come from Config, never from the database: toggling the
+    // feature off makes stored grants/public flags inert on the next restart.
+    let public_allowed = app.config.sharing.enabled && app.config.sharing.allow_public;
+    let grants_allowed = app.config.sharing.enabled;
 
     if path == "/" && request.method == "GET" {
         let mut headers =
@@ -533,6 +554,14 @@ fn route(
             body["provider"] = json!(app.config.provider.kind);
             body["version"] = json!(VERSION);
             body["auth"] = json!(auth.via);
+            body["sharing"] = json!({
+                "enabled": grants_allowed,
+                "allowPublic": public_allowed,
+                "targets": app.config.sharing.allowed_users
+                    .iter()
+                    .filter(|name| name.as_str() != username)
+                    .collect::<Vec<_>>(),
+            });
             json_response(stream, 200, &body, cookie.as_deref())
         }
         "/api/audit" if request.method == "GET" => {
@@ -569,10 +598,11 @@ fn route(
             cookie.as_deref(),
         ),
         "/api/sessions" if request.method == "GET" => {
-            // Always start from the owner-scoped query; filters only narrow it.
+            // The readable set starts with the owner's own sessions and only
+            // widens when the operator's switches allow it; filters narrow it.
             let mut sessions = app
                 .store
-                .list_sessions(&username)
+                .list_readable_sessions(&username, public_allowed, grants_allowed)
                 .map_err(|e| HttpError::new(500, e))?;
             if let Some(search) = request.query_param("search").and_then(decode_segment) {
                 let needle = search.trim().to_lowercase();
@@ -587,7 +617,7 @@ fn route(
                     sessions.retain(|session| session.parent_id.is_none());
                 } else if app
                     .store
-                    .get_session(&parent, &username)
+                    .get_readable_session(&parent, &username, public_allowed, grants_allowed)
                     .map_err(|e| HttpError::new(500, e))?
                     .is_some()
                 {
@@ -653,14 +683,25 @@ fn route(
                 (None, "GET") => {
                     let Some(session) = app
                         .store
-                        .get_session(&session_id, &username)
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
                         .map_err(|e| HttpError::new(500, e))?
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
                     let messages = app
                         .store
-                        .list_messages(&session_id, &username, 1000)
+                        .list_readable_messages(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                            1000,
+                        )
                         .map_err(|e| HttpError::new(500, e))?;
                     let mut body = serde_json::to_value(session).unwrap_or(Value::Null);
                     body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
@@ -669,25 +710,177 @@ fn route(
                 (Some("children"), "GET") => {
                     let Some(_session) = app
                         .store
-                        .get_session(&session_id, &username)
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
                         .map_err(|e| HttpError::new(500, e))?
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
                     let children = app
                         .store
-                        .child_sessions(&session_id, &username)
+                        .readable_child_sessions(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
                         .map_err(|e| HttpError::new(500, e))?;
                     json_response(stream, 200, &json!({"data": children}), cookie.as_deref())
                 }
-                (Some("interrupt"), "POST") => {
-                    let Some(_session) = app
+                (Some("shares"), "GET") => {
+                    if !grants_allowed {
+                        return forbidden(stream, cookie.as_deref());
+                    }
+                    let Some(session) = app
                         .store
                         .get_session(&session_id, &username)
                         .map_err(|e| HttpError::new(500, e))?
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
+                    json_response(
+                        stream,
+                        200,
+                        &share_body(&app.store, &session.id, &username)?,
+                        cookie.as_deref(),
+                    )
+                }
+                (Some("shares"), "POST") => {
+                    if !grants_allowed {
+                        return forbidden(stream, cookie.as_deref());
+                    }
+                    let Some(session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let body = request.json()?;
+                    let Some(target) = body.get("username").and_then(Value::as_str) else {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "username is required"}),
+                            cookie.as_deref(),
+                        );
+                    };
+                    // The single config gate also covers unknown users, self
+                    // targets and disabled sharing.
+                    if !app.config.can_share_with(&username, target) {
+                        return forbidden(stream, cookie.as_deref());
+                    }
+                    app.store
+                        .grant_share(&session.id, &username, target)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    app.store.audit_best_effort(
+                        &username,
+                        "share.grant",
+                        &format!("{}:{}", session.id, target),
+                        ip_text.as_deref(),
+                    );
+                    json_response(
+                        stream,
+                        200,
+                        &share_body(&app.store, &session.id, &username)?,
+                        cookie.as_deref(),
+                    )
+                }
+                (Some("shares/public"), "PATCH") => {
+                    if !public_allowed {
+                        return forbidden(stream, cookie.as_deref());
+                    }
+                    let Some(session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let body = request.json()?;
+                    let Some(public) = body.get("public").and_then(Value::as_bool) else {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "public must be a boolean"}),
+                            cookie.as_deref(),
+                        );
+                    };
+                    app.store
+                        .set_shared_public(&session.id, &username, public)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    app.store.audit_best_effort(
+                        &username,
+                        if public {
+                            "share.public_on"
+                        } else {
+                            "share.public_off"
+                        },
+                        &session.id,
+                        ip_text.as_deref(),
+                    );
+                    json_response(
+                        stream,
+                        200,
+                        &share_body(&app.store, &session.id, &username)?,
+                        cookie.as_deref(),
+                    )
+                }
+                (Some(action), "DELETE") if action.starts_with("shares/") => {
+                    if !grants_allowed {
+                        return forbidden(stream, cookie.as_deref());
+                    }
+                    let Some(session) = app
+                        .store
+                        .get_session(&session_id, &username)
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let Some(target) =
+                        decode_segment(&action["shares/".len()..]).filter(|name| !name.is_empty())
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    if !app
+                        .store
+                        .revoke_share(&session.id, &username, &target)
+                        .map_err(|e| HttpError::new(500, e))?
+                    {
+                        return Err(HttpError::new(404, "Not found"));
+                    }
+                    app.store.audit_best_effort(
+                        &username,
+                        "share.revoke",
+                        &format!("{}:{}", session.id, target),
+                        ip_text.as_deref(),
+                    );
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .map_err(|e| HttpError::new(500, e.to_string()))
+                }
+                (Some("interrupt"), "POST") => {
+                    let Some(session) = app
+                        .store
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    if session.username != username {
+                        return forbidden(stream, cookie.as_deref());
+                    }
                     let interrupted = app.agent.interrupt(&session_id);
                     app.store.audit_best_effort(
                         &username,
@@ -703,13 +896,21 @@ fn route(
                     )
                 }
                 (None, "PATCH") => {
-                    let Some(_session) = app
+                    let Some(session) = app
                         .store
-                        .get_session(&session_id, &username)
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
                         .map_err(|e| HttpError::new(500, e))?
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
+                    if session.username != username {
+                        return forbidden(stream, cookie.as_deref());
+                    }
                     let body = request.json()?;
                     let Some(title) = body.get("title").and_then(Value::as_str) else {
                         return json_response(
@@ -748,13 +949,21 @@ fn route(
                     )
                 }
                 (None, "DELETE") => {
-                    let Some(_session) = app
+                    let Some(session) = app
                         .store
-                        .get_session(&session_id, &username)
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
                         .map_err(|e| HttpError::new(500, e))?
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
+                    if session.username != username {
+                        return forbidden(stream, cookie.as_deref());
+                    }
                     app.store
                         .delete_session(&session_id, &username)
                         .map_err(|e| HttpError::new(500, e))?;
@@ -773,11 +982,19 @@ fn route(
                 (Some("messages"), "POST") => {
                     let Some(session) = app
                         .store
-                        .get_session(&session_id, &username)
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
                         .map_err(|e| HttpError::new(500, e))?
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
+                    if session.username != username {
+                        return forbidden(stream, cookie.as_deref());
+                    }
                     let body = request.json()?;
                     let Some(content) = body.get("content").and_then(Value::as_str) else {
                         return json_response(

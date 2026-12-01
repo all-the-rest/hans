@@ -37,6 +37,12 @@ Enabling it is a deliberate trust decision: the seccomp filter checks only the s
 
 `sandbox.sharedFolders` is an **opt-in list of absolute directories** that every sandbox command may read *and write*. There is no per-user mapping and no content policy: **every configured folder is readable and writable by ALL sandbox users**. A user can read, overwrite or delete another user's files in these folders; they are a shared drop zone, not private storage. Never point one at secrets, the database, `hans.json`, `sandbox.dataDir`, a private workspace or another tenant's data. Validation rejects relative, non-canonical, symlinked, missing, world-writable, forbidden-root and overlapping paths and refuses to start on any error; the helper re-validates before adding the Landlock rule. With per-user UID drops, writes by several users require operator-managed POSIX ACLs on the folder — Hans never chowns or creates shared folders. The `local` runtime has no kernel boundary and **refuses to start with non-empty `sharedFolders`**; network isolation from `allowNetwork` is unchanged. File tools (`read_file`, `write_file`, `edit_file`, `glob`, `list_files`) stay workspace-relative; only `shell` (and Code Mode's `shell`) can reach a shared folder. See `docs/privacy.md` for the test-to-property mapping.
 
+### Session sharing and residual risk
+
+`sharing` is a separate, disabled-by-default opt-in for **per-session chat sharing** (#30). An owner may grant read-only access to named configured users and, if `allowPublic` is set, to **all authenticated configured users** — never to anonymous callers. Recipients see the whole transcript (including subagent sessions) but cannot write, rename, interrupt, delete or re-share it. `allowedUsers` is a strict list of existing usernames; unknown targets, duplicates and self-shares are rejected. The single gate is `Config::can_share_with`, and the API returns `403` when sharing (or public sharing) is off, regardless of whether the session exists.
+
+Sharing exposes **complete transcript content**: there is no redaction, per-message scope or expiry. A grant lasts until the owner revokes it or the session is deleted; recipients can copy or forward what they read. Config changes require a server restart — existing grant rows are retained but inert while `enabled: false`, and public flags are inert while `allowPublic: false`. Enabling either flag on a later restart makes the retained rows effective again, so review grants before switching sharing on. See `docs/privacy.md` for properties and tests.
+
 ## Quick start (standalone binary)
 
 ```sh
@@ -291,6 +297,11 @@ A username is bound to the inode of its workspace the first time it is used. If 
       { "name": "files", "command": "mcp-files", "args": ["--root", "/srv/shared"], "env": {} }
     ],
     "agents": { "general": ["files"], "build": ["files"] }
+  },
+  "sharing": {
+    "enabled": false,
+    "allowPublic": false,
+    "allowedUsers": []
   },
   "web": {
     "corsOrigins": ["http://localhost:8790"]

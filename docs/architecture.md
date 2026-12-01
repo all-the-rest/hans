@@ -36,7 +36,8 @@ Der Server ist die vertrauenswürdige Komponente. Alles, was ein Agent ausführt
 
 - Benutzer stehen in `hans.json` mit `username`, `passwordHash` (scrypt, Format wie v0.1.0) und `role` (`user`/`admin`).
 - HTTP Basic Auth ist der Standard. Nach erfolgreicher Anmeldung setzt der Server ein signiertes, `HttpOnly`-Cookie (`SameSite=Lax`, HMAC-SHA256 mit `config.secret`, Ablaufzeit). Das Cookie enthält nur den Benutzernamen, keinen Rollen- oder Rechte-Cache.
-- Jede Session-Route prüft vor dem Lesen/Schreiben `session.username == request.username`. Bei fremden IDs antwortet der Server **404**, nicht 403.
+- Jede Session-Route prüft vor dem Lesen/Schreiben `session.username == request.username`. Bei fremden IDs antwortet der Server **404**, nicht 403. Mit #30 erweitern Lese-Routen die sichtbare Menge um explizit freigegebene und (bei `allowPublic`) öffentliche Sessions; Schreib-Routen antworten für lesende Fremde **403** und für unsichtbare IDs weiter **404**.
+- Per-Session-Freigaben (#30) sind ein separater Opt-in: `sharing.enabled` (Default `false`), `sharing.allowPublic` (Default `false`, nur mit `enabled`), `sharing.allowedUsers` (namen exakt konfigurierter Benutzer). `Config::can_share_with` ist das einzige Tor für Ziele; Self-Shares werden abgelehnt. Öffentlich heißt „jeder authentifizierte konfigurierte Benutzer“, nie anonym. Freigaben ohne Rechte am Ziel sind bei deaktivierter Konfiguration wirkungslos, bleiben aber in der DB erhalten.
 - Alle Listenabfragen filtern in SQL nach `username`; es gibt keinen Codepfad, der Sessions ohne Benutzerprädikat liest.
 - `secret`, Passwort-Hashes, die Datenbank und der Master-Key liegen außerhalb aller Sandbox-Pfade und sind für Kommandos nicht lesbar.
 - SSO (optional): Im Modus `sso.mode = "header"` akzeptiert der Server einen Benutzernamen aus `sso.header` nur dann, wenn die TCP-Gegenstelle in `sso.trustedProxies` (CIDR) liegt und der Header genau einmal vorkommt. Authentik/Keycloak/oauth2-proxy terminieren OIDC davor. In diesem Modus ist Basic-Auth standardmäßig aus; `sso.allowBasicAuth` schaltet sie bewusst wieder ein. Ein direkter Client kann den Header nicht fälschen, und ein Proxy, der einen Client-Header nur anhängt statt zu ersetzen, wird abgewiesen.
@@ -50,7 +51,9 @@ Eine SQLite-Datei (`rusqlite`, gebündeltes SQLite):
 ```sql
 sessions(id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT,
          agent TEXT NOT NULL DEFAULT 'general', parent_id TEXT,
-         created_at, updated_at)
+         shared_public INTEGER NOT NULL DEFAULT 0, created_at, updated_at)
+session_shares(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               username TEXT NOT NULL, created_at, PRIMARY KEY (session_id, username))
 messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT, content TEXT,
          tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at)
 sandbox_uids(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE, created_at)
@@ -63,7 +66,9 @@ audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
 - `sandbox_uids` vergibt einmalig eine stabile UID ab `sandbox.uidBase` (Default 20000). Die `UNIQUE`-Bedingung verhindert, dass zwei Benutzer dieselbe UID erhalten.
 - Die DB-Datei wird mit `0600` angelegt; WAL und SHM erben diesen Modus. Ein **neu angelegtes** State-Verzeichnis erhält `0711` (durchquerbar, nicht listbar), damit dedizierte Sandbox-UIDs ihre Workspaces erreichen. Ein bestehendes Verzeichnis wird nicht umgebaut; der Operator kontrolliert die darüberliegenden Pfade.
 - Titel, Nachrichtentext und Tool-Call-Payloads werden mit ChaCha20-Poly1305 verschlüsselt (`hans1:<nonce>:<ciphertext>`). Der Per-User-Schlüssel entsteht per HKDF-SHA256 aus dem Master-Key (`encryption.key`, sonst deterministisch aus `secret`); der Benutzername ist AEAD-AAD, sodass eine kopierte Zeile nicht entschlüsselt. Klartext-Bestände aus v0.1/v0.2 bleiben lesbar; `hans keys rotate` verschlüsselt sie mit um.
-- `sessions.agent` wählt die Policy aus `src/agents.rs`; `parent_id` verweist auf die Eltern-Session eines Subagenten. Beide Spalten werden bei alten Datenbanken per `ALTER TABLE` ergänzt (`agent` = `general`, `parent_id` = NULL). Ein rekursives `DELETE` entfernt Kind-Sessions mit der Eltern-Session.
+- `sessions.agent` wählt die Policy aus `src/agents.rs`; `parent_id` verweist auf die Eltern-Session eines Subagenten. Beide Spalten werden bei alten Datenbanken per `ALTER TABLE` ergänzt (`agent` = `general`, `parent_id` = NULL). Ein rekursives `DELETE` entfernt Kind-Sessions mit der Eltern-Session. `shared_public` wird ebenfalls per `ALTER TABLE` mit Default `0` nachgezogen.
+- `session_shares` speichert explizite Leserechte (`session_id`, `username`) mit FK `ON DELETE CASCADE`; Indizes auf `(username, session_id)` und `sessions(shared_public, updated_at)` halten Freigaben und öffentliche Sessions abbrechen. Das Löschen einer Session entfernt alle ihre Grants automatisch.
+- Die lesbare Menge ist `owner OR public OR grant`; eine sichtbare Eltern-Session macht ihre Subagenten-Kinder mit sichtbar. Leseabfragen entschlüsseln Titel und Nachrichten **mit `sessions.username`**, nicht mit dem Betrachternamen — der AEAD-AAD ist an den Owner gebunden. Schreib-, Delete-, Interrupt- und Freigabe-Operationen bleiben owner-only.
 - `sandbox_bindings` bindet einen Benutzernamen an UID und Workspace-Inode. Weicht die UID oder der Inode ab, verweigert `ensure` das Übernehmen des Verzeichnisses, statt fremde Dateien umzubenennen; `hans sandbox rebind` ist der bewusste Operator-Override.
 
 ## 4. Sandbox
@@ -180,7 +185,8 @@ Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nic
 - Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
 - `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
 - `GET /api/agents` liefert die Agenten-Registry. `POST /api/sessions` akzeptiert `agent`; `GET /api/sessions/:id/children` listet die Subagenten einer Session.
-- `GET /api/sessions?search=<text>&parentID=<id>` filtert ausschließlich die Sessions des authentifizierten Benutzers; ein fremder oder unbekannter `parentID` liefert eine leere Liste, kein Existenz-Leak.
+- `GET /api/sessions?search=<text>&parentID=<id>` filtert die für den authentifizierten Benutzer lesbare Menge (Owner plus erlaubte Freigaben); ein fremder oder unbekannter `parentID` liefert eine leere Liste, kein Existenz-Leak.
+- Freigabe-Endpunkte (nur Owner): `GET /api/sessions/:id/shares` → `{owner, users, public}`, `POST .../shares` mit `{"username":"bob"}`, `DELETE .../shares/:username` → 204, `PATCH .../shares/public` mit `{"public":true|false}` → dieselbe Form. Bei `enabled: false` liefern alle vier `403`, bei `allowPublic: false` der Public-Toggle `403` — auch wenn die Session nicht existiert. Auditiert werden nur `share.grant`, `share.revoke`, `share.public_on/off` mit Actor, Session-ID und Ziel, nie Inhalte. `GET /api/me` liefert `sharing: {enabled, allowPublic, targets}` (Usernamen, ohne den eigenen) für die UI.
 - `POST /api/sessions/:id/interrupt` setzt nach der Ownership-Prüfung (404 bei fremder ID) dasselbe Cancel-Flag wie ein Client-Disconnect; der laufende Tool-Prozess wird samt Prozessgruppe beendet und die Reservierung freigegeben. In-Process-Kind-Sessions aus `task` registrieren dasselbe Flag unter ihrer eigenen Session-ID, sodass auch `interrupt(childId)` wirkt.
 - Die SSE-Ereignisse umfassen zusätzlich `subagent` (Start, Schritt, Tool, Ergebnis, Ende).
 - `web.corsOrigins` erlaubt exakt genannte Browser-Origins für den Rune-Web-Client; `OPTIONS`-Preflight wird vor der Authentifizierung beantwortet, ohne CORS-Header bleiben Browser-Aufrufe von anderen Origins blockiert.
@@ -240,7 +246,7 @@ Zusätzlich manuell validiert: Docker-Image (Default-Root-Supervisor mit UID-Tre
 
 Umgesetzt in v0.3.0: Verschlüsselung at rest mit Rotation, SSO-Adapter, Update-Kanal mit Prüfsumme und optionaler Signatur, Per-User-cgroup-Limits, Workspace-Bindungshärtung, Rate-Limiting und Audit-Log.
 
-Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE). Issue #19 ergänzt `glob`, `grep`, `edit_file.replaceAll`, `shell.workdir`/`timeout`, `rename_session` sowie die owner-scoped Suche und den Interrupt-Endpunkt, ohne die Sandbox- oder MCP-Grenze zu ändern.
+Umgesetzt in v0.4.0: benannte Agenten mit Tool-Policy, Subagenten als Kind-Sessions mit Tiefenlimit und direkter Kommunikation, Agenten-/Subagenten-Darstellung in der Web-UI, OpenTUI-Client, Rune-Desktop-Client und MCP-Anbindung (stdio und HTTP/SSE). Issue #19 ergänzt `glob`, `grep`, `edit_file.replaceAll`, `shell.workdir`/`timeout`, `rename_session` sowie die owner-scoped Suche und den Interrupt-Endpunkt, ohne die Sandbox- oder MCP-Grenze zu ändern. Issue #30 ergänzt fail-closed `sharing` mit Leserechten pro Session; alle Schreibpfade und die Sandbox-Grenze bleiben owner-scoped.
 
 Weiterhin offen:
 

@@ -132,6 +132,15 @@ pub struct McpConfig {
     pub timeout_ms: u64,
 }
 
+/// Per-session sharing gate. Both booleans default to false, and `allowed_users`
+/// is empty by default: sharing is inert until an operator opts in explicitly.
+#[derive(Clone, Debug)]
+pub struct SharingConfig {
+    pub enabled: bool,
+    pub allow_public: bool,
+    pub allowed_users: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WebConfig {
     /// Exact browser origins allowed to call the API cross-origin (e.g. the
@@ -158,12 +167,22 @@ pub struct Config {
     pub update: UpdateConfig,
     pub mcp: McpConfig,
     pub web: WebConfig,
+    pub sharing: SharingConfig,
     pub source: String,
 }
 
 impl Config {
     pub fn user(&self, username: &str) -> Option<&User> {
         self.users.iter().find(|user| user.username == username)
+    }
+
+    /// The single gate for naming a share target. Self-shares are rejected here
+    /// too; request handlers still reject them before touching the database.
+    pub fn can_share_with(&self, owner: &str, target: &str) -> bool {
+        self.sharing.enabled
+            && owner != target
+            && self.user(target).is_some()
+            && self.sharing.allowed_users.iter().any(|name| name == target)
     }
 }
 
@@ -424,6 +443,45 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     if !users.iter().any(|user| user.role == "admin") {
         users[0].role = "admin".to_string();
     }
+
+    // Strict shapes: an absent key is fail-closed, but a present key with the
+    // wrong type is a hard error. Targets must be configured users named in
+    // the allowlist, so a typo cannot silently widen a grant.
+    let sharing_input = root.get("sharing").and_then(Value::as_object);
+    let sharing_bool = |key: &str| -> Result<bool, String> {
+        match sharing_input.and_then(|s| s.get(key)) {
+            None => Ok(false),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => fail(format!("sharing.{key} must be a boolean")),
+        }
+    };
+    let sharing_enabled = sharing_bool("enabled")?;
+    let allow_public = sharing_bool("allowPublic")?;
+    if allow_public && !sharing_enabled {
+        return fail("sharing.allowPublic requires sharing.enabled");
+    }
+    let allowed_users = match sharing_input.and_then(|s| s.get("allowedUsers")) {
+        None => Vec::new(),
+        Some(Value::Array(values)) => {
+            let mut names = Vec::with_capacity(values.len());
+            for (index, value) in values.iter().enumerate() {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| format!("sharing.allowedUsers[{index}] must be a string"))?;
+                if !users.iter().any(|user| user.username == name) {
+                    return fail(format!(
+                        "sharing.allowedUsers[{index}] names unknown user: {name}"
+                    ));
+                }
+                if names.iter().any(|seen| seen == name) {
+                    return fail(format!("sharing.allowedUsers[{index}] duplicates {name}"));
+                }
+                names.push(name.to_string());
+            }
+            names
+        }
+        Some(_) => return fail("sharing.allowedUsers must be an array of usernames"),
+    };
 
     let port = match env_string("HANS_PORT") {
         Some(text) => text
@@ -978,6 +1036,11 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         },
         mcp,
         web,
+        sharing: SharingConfig {
+            enabled: sharing_enabled,
+            allow_public,
+            allowed_users,
+        },
         source: source.to_string(),
     })
 }
@@ -1019,6 +1082,44 @@ mod tests {
         assert!(config.mcp.servers.is_empty());
         assert!(config.mcp.agents.is_empty());
         assert_eq!(config.mcp.timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn sharing_defaults_and_gate_fail_closed() {
+        let config = validate_config(&base_config(), "test").unwrap();
+        assert!(!config.sharing.enabled);
+        assert!(!config.sharing.allow_public);
+        assert!(config.sharing.allowed_users.is_empty());
+        let mut value = base_config();
+        value["sharing"] = serde_json::json!({"allowPublic": true});
+        assert!(validate_config(&value, "test").is_err());
+        value["sharing"] = serde_json::json!({"enabled": true, "allowedUsers": ["bob"]});
+        assert!(validate_config(&value, "test").is_err(), "unknown user");
+        value["users"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "username": "bob", "passwordHash": "scrypt$16384$abc$def"
+            }));
+        let config = validate_config(&value, "test").unwrap();
+        assert!(config.can_share_with("admin", "bob"));
+        assert!(!config.can_share_with("bob", "admin"));
+        assert!(!config.can_share_with("admin", "ghost"));
+    }
+
+    #[test]
+    fn sharing_rejects_bad_types_and_duplicate_targets() {
+        let mut value = base_config();
+        for key in ["enabled", "allowPublic", "allowedUsers"] {
+            value["sharing"][key] = serde_json::json!("yes");
+            assert!(validate_config(&value, "test").is_err(), "{key}");
+        }
+        value["sharing"] = serde_json::json!({"enabled": true, "allowedUsers": ["admin", "admin"]});
+        assert!(validate_config(&value, "test").is_err(), "duplicate");
+        value["sharing"]["allowedUsers"] = serde_json::json!([3]);
+        assert!(validate_config(&value, "test").is_err(), "non-string");
+        value["sharing"]["allowedUsers"] = serde_json::json!(null);
+        assert!(validate_config(&value, "test").is_err(), "null");
     }
 
     #[test]

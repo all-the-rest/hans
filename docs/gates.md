@@ -126,6 +126,19 @@ und `git diff --check` grün, Ratchet `COHERENT 3/3` (längste Datei 1409 ≤ 14
 Baseline 1427 unverändert). Playwright/Screenshots und echte Geräte bleiben wie
 in Welle 8 außerhalb dieses Hosts.
 
+Welle 10 (#30) ergänzt fail-closed Session-Freigaben: `sharing` ist standardmäßig
+aus, `allowPublic` braucht `enabled` und `allowedUsers` nur bestehende Benutzer.
+Lese-Routen verwenden die sichtbare Menge (Owner/Grant/Public inkl. Kind-Sessions)
+und entschlüsseln mit dem Owner-Namen; Schreib- und Freigabe-Endpunkte bleiben
+owner-only. Auf diesem Host gemessen: 172 Rust-Tests (`cargo test --locked
+--all-targets`, 0 Fehler), `cargo fmt --all -- --check`,
+`cargo clippy --locked --all-targets -- -D warnings` und `git diff --check`
+grün, Ratchet `COHERENT 3/3` (längste Datei 1423 ≤ 1427, Baseline 1427
+unverändert), Playwright 13/13 inklusive `tests/sharing.spec.js` und
+Screenshot-Set 6/6. Die Freigabe-Spec nutzt einen eigenen Server, damit die
+Grants die fixture-basierten Isolationstests auf dem geteilten Server nicht
+beeinflussen.
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |

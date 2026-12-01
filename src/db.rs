@@ -75,13 +75,46 @@ pub struct Session {
     /// Parent session for subagents; `None` for user-created sessions.
     #[serde(rename = "parentId", skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Readable by every authenticated configured user when the operator has
+    /// enabled `sharing.allowPublic`.
+    #[serde(rename = "sharedPublic")]
+    pub shared_public: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// Row shape of the session columns shared by `list_sessions` and
-/// `get_session`, before the encrypted title is opened.
-type SessionRow = (String, String, String, String, Option<String>, i64, i64);
+/// Row shape of the session columns shared by every session query, before the
+/// encrypted title is opened. Titles are decrypted with the OWNER name, never
+/// with the viewer's: the ciphertext is bound to the owner as AEAD associated
+/// data (`src/crypto.rs`).
+type SessionRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+);
+
+/// Owner OR public OR explicit grant. A granted/public ancestor also exposes
+/// its subagent sessions: they are part of the same conversation. `public` and
+/// `grants` are separate runtime switches, so disabling sharing makes stored
+/// rows inert without deleting them.
+const READABLE_SQL: &str = "WITH RECURSIVE visible(id) AS (
+    SELECT s.id FROM sessions s
+     WHERE s.username = ?1 OR (?2 = 1 AND s.shared_public = 1)
+        OR (?3 = 1 AND EXISTS (SELECT 1 FROM session_shares sh
+                              WHERE sh.session_id = s.id AND sh.username = ?1))
+    UNION
+    SELECT c.id FROM sessions c JOIN visible v ON c.parent_id = v.id
+  )";
+
+#[rustfmt::skip]
+fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditEntry {
@@ -166,10 +199,18 @@ impl Store {
                title TEXT NOT NULL DEFAULT '',
                agent TEXT NOT NULL DEFAULT 'general',
                parent_id TEXT,
+               shared_public INTEGER NOT NULL DEFAULT 0,
                created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(username, updated_at DESC);
+             CREATE TABLE IF NOT EXISTS session_shares (
+               session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               username TEXT NOT NULL,
+               created_at INTEGER NOT NULL,
+               PRIMARY KEY (session_id, username)
+             );
+             CREATE INDEX IF NOT EXISTS session_shares_user_idx ON session_shares(username, session_id);
              CREATE TABLE IF NOT EXISTS messages (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -222,6 +263,10 @@ impl Store {
                 "parent_id",
                 "ALTER TABLE sessions ADD COLUMN parent_id TEXT",
             ),
+            (
+                "shared_public",
+                "ALTER TABLE sessions ADD COLUMN shared_public INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             let exists: bool = conn
                 .query_row(
@@ -236,7 +281,8 @@ impl Store {
             }
         }
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS sessions_parent_idx ON sessions(username, parent_id);",
+            "CREATE INDEX IF NOT EXISTS sessions_parent_idx ON sessions(username, parent_id);
+             CREATE INDEX IF NOT EXISTS sessions_public_idx ON sessions(shared_public, updated_at DESC);",
         )
         .map_err(|e| format!("cannot index sessions.parent_id: {e}"))?;
         Ok(Self {
@@ -249,6 +295,30 @@ impl Store {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn session_from_row(&self, row: SessionRow) -> Result<Session, String> {
+        let (id, owner, title, agent, parent_id, shared_public, created_at, updated_at) = row;
+        Ok(Session {
+            id,
+            username: owner.clone(),
+            title: self.crypto.decrypt(&owner, &title)?,
+            agent,
+            parent_id,
+            shared_public: shared_public != 0,
+            created_at,
+            updated_at,
+        })
+    }
+
+    fn owned(&self, id: &str, username: &str) -> Result<bool, String> {
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
+                params![id, username],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn create_session(&self, username: &str, title: &str) -> Result<Session, String> {
@@ -294,42 +364,22 @@ impl Store {
             .ok_or_else(|| "session not found after insert".to_string())
     }
 
+    /// Owner-only list. Every legacy caller keeps this exact scope; the
+    /// readable variant below is used only by the HTTP read paths.
     pub fn list_sessions(&self, username: &str) -> Result<Vec<Session>, String> {
         let raw: Vec<SessionRow> = {
             let conn = self.lock();
             let mut statement = conn
-                .prepare("SELECT id, username, title, agent, parent_id, created_at, updated_at FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
+                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = statement
-                .query_map(params![username], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                })
+                .query_map(params![username], session_row)
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
         raw.into_iter()
-            .map(
-                |(id, owner, title, agent, parent_id, created_at, updated_at)| {
-                    Ok(Session {
-                        id,
-                        username: owner,
-                        title: self.crypto.decrypt(username, &title)?,
-                        agent,
-                        parent_id,
-                        created_at,
-                        updated_at,
-                    })
-                },
-            )
+            .map(|row| self.session_from_row(row))
             .collect()
     }
 
@@ -348,26 +398,79 @@ impl Store {
         let raw: Option<SessionRow> = self
             .lock()
             .query_row(
-                "SELECT id, username, title, agent, parent_id, created_at, updated_at FROM sessions WHERE id = ?1 AND username = ?2",
+                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE id = ?1 AND username = ?2",
                 params![id, username],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                session_row,
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        match raw {
-            Some((id, owner, title, agent, parent_id, created_at, updated_at)) => {
-                Ok(Some(Session {
-                    id,
-                    username: owner,
-                    title: self.crypto.decrypt(username, &title)?,
-                    agent,
-                    parent_id,
-                    created_at,
-                    updated_at,
-                }))
-            }
-            None => Ok(None),
-        }
+        raw.map(|row| self.session_from_row(row)).transpose()
+    }
+
+    /// Readable-session detail: owner, explicitly granted user or public
+    /// viewer. Each switch is passed in by the HTTP layer from `Config`, so a
+    /// disabled feature cannot be bypassed by stale rows in the database.
+    pub fn get_readable_session(
+        &self,
+        id: &str,
+        viewer: &str,
+        public_allowed: bool,
+        grants_allowed: bool,
+    ) -> Result<Option<Session>, String> {
+        let sql = format!(
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
+        );
+        let raw: Option<SessionRow> = self
+            .lock()
+            .query_row(
+                &sql,
+                params![viewer, public_allowed as i32, grants_allowed as i32, id],
+                session_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        raw.map(|row| self.session_from_row(row)).transpose()
+    }
+
+    pub fn list_readable_sessions(
+        &self,
+        viewer: &str,
+        public_allowed: bool,
+        grants_allowed: bool,
+    ) -> Result<Vec<Session>, String> {
+        let sql = format!(
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
+        );
+        let raw: Vec<SessionRow> = {
+            let conn = self.lock();
+            let mut statement = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = statement
+                .query_map(
+                    params![viewer, public_allowed as i32, grants_allowed as i32],
+                    session_row,
+                )
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        raw.into_iter()
+            .map(|row| self.session_from_row(row))
+            .collect()
+    }
+
+    /// Subagent sessions of a parent the viewer can already read.
+    pub fn readable_child_sessions(
+        &self,
+        parent_id: &str,
+        viewer: &str,
+        public_allowed: bool,
+        grants_allowed: bool,
+    ) -> Result<Vec<Session>, String> {
+        Ok(self
+            .list_readable_sessions(viewer, public_allowed, grants_allowed)?
+            .into_iter()
+            .filter(|session| session.parent_id.as_deref() == Some(parent_id))
+            .collect())
     }
 
     pub fn rename_session(&self, id: &str, username: &str, title: &str) -> Result<(), String> {
@@ -397,6 +500,74 @@ impl Store {
                  )
                  DELETE FROM sessions WHERE id IN (SELECT id FROM tree) AND username = ?2",
                 params![id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
+    }
+
+    /// Owner-only share state, or `None` when the caller is not the owner.
+    pub fn shares(&self, id: &str, owner: &str) -> Result<Option<(Vec<String>, bool)>, String> {
+        if !self.owned(id, owner)? {
+            return Ok(None);
+        }
+        let conn = self.lock();
+        let public: i64 = conn
+            .query_row(
+                "SELECT shared_public FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut statement = conn
+            .prepare("SELECT username FROM session_shares WHERE session_id = ?1 ORDER BY username")
+            .map_err(|e| e.to_string())?;
+        let users = statement
+            .query_map(params![id], |row| row.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(Some((users, public != 0)))
+    }
+
+    /// Every share mutation re-checks ownership; a readable non-owner can
+    /// never grant, revoke or make a session public.
+    pub fn grant_share(&self, id: &str, owner: &str, target: &str) -> Result<bool, String> {
+        if !self.owned(id, owner)? {
+            return Ok(false);
+        }
+        let changes = self
+            .lock()
+            .execute(
+                "INSERT OR IGNORE INTO session_shares (session_id, username, created_at) VALUES (?1, ?2, ?3)",
+                params![id, target, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
+    }
+
+    pub fn revoke_share(&self, id: &str, owner: &str, target: &str) -> Result<bool, String> {
+        if !self.owned(id, owner)? {
+            return Ok(false);
+        }
+        let changes = self
+            .lock()
+            .execute(
+                "DELETE FROM session_shares WHERE session_id = ?1 AND username = ?2",
+                params![id, target],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
+    }
+
+    pub fn set_shared_public(&self, id: &str, owner: &str, public: bool) -> Result<bool, String> {
+        if !self.owned(id, owner)? {
+            return Ok(false);
+        }
+        let changes = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET shared_public = ?1 WHERE id = ?2",
+                params![public as i32, id],
             )
             .map_err(|e| e.to_string())?;
         Ok(changes > 0)
@@ -464,10 +635,10 @@ impl Store {
         })
     }
 
-    fn messages(
+    fn messages_for(
         &self,
         session_id: &str,
-        username: &str,
+        owner: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
         let conn = self.lock();
@@ -482,7 +653,7 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         let raw: Vec<MessageRow> = statement
-            .query_map(params![session_id, username, limit], |row| {
+            .query_map(params![session_id, owner, limit], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -500,10 +671,11 @@ impl Store {
         drop(conn);
         let mut messages = Vec::with_capacity(raw.len());
         for (id, role, content, calls, tool_call_id, name, created_at) in raw {
-            let content = self.crypto.decrypt(username, &content)?;
+            // Ciphertext is bound to the session owner, not to the viewer.
+            let content = self.crypto.decrypt(owner, &content)?;
             let calls = match calls {
                 Some(text) => {
-                    let text = self.crypto.decrypt(username, &text)?;
+                    let text = self.crypto.decrypt(owner, &text)?;
                     serde_json::from_str::<Vec<ToolCall>>(&text).ok()
                 }
                 None => None,
@@ -535,7 +707,7 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages(session_id, username, limit)
+        self.messages_for(session_id, username, limit)
     }
 
     pub fn recent_messages(
@@ -544,7 +716,23 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages(session_id, username, limit)
+        self.messages_for(session_id, username, limit)
+    }
+
+    /// Read-only transcript for a shared viewer. The session is resolved with
+    /// the readable predicate first; decryption always uses the owner key.
+    pub fn list_readable_messages(
+        &self,
+        session_id: &str,
+        viewer: &str,
+        public_allowed: bool,
+        grants_allowed: bool,
+        limit: u32,
+    ) -> Result<Vec<Message>, String> {
+        match self.get_readable_session(session_id, viewer, public_allowed, grants_allowed)? {
+            Some(session) => self.messages_for(session_id, &session.username, limit),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Stable per-user UID for the sandbox, persisted so restarts never change
@@ -1139,6 +1327,52 @@ mod tests {
     }
 
     #[test]
+    #[rustfmt::skip]
+    fn shared_sessions_are_readable_by_grantees_and_public_viewers() {
+        let store = store();
+        let session = store.create_session("alice", "shared title").unwrap();
+        store.add_message(&session.id, "alice", NewMessage { role: "user", content: "shared text", ..Default::default() }).unwrap();
+        let child = store.create_agent_session("alice", "child", "build", Some(&session.id)).unwrap();
+        assert!(store.get_readable_session(&session.id, "bob", true, true).unwrap().is_none());
+        assert!(store.grant_share(&session.id, "alice", "bob").unwrap());
+        let viewed = store.get_readable_session(&session.id, "bob", true, true).unwrap().unwrap();
+        assert_eq!(viewed.username, "alice");
+        assert_eq!(viewed.title, "shared title");
+        let readable = store.list_readable_messages(&session.id, "bob", true, true, 10).unwrap();
+        assert_eq!(readable[0].content, "shared text");
+        assert_eq!(store.list_readable_sessions("bob", true, true).unwrap().len(), 2, "parent and inherited child");
+        assert_eq!(store.readable_child_sessions(&session.id, "bob", true, true).unwrap()[0].id, child.id);
+        // Legacy owner-only methods are untouched by a grant.
+        assert!(store.get_session(&session.id, "bob").unwrap().is_none());
+        assert!(store.list_sessions("bob").unwrap().is_empty());
+        assert!(store.list_messages(&session.id, "bob", 10).unwrap().is_empty());
+        assert!(store.shares(&session.id, "bob").unwrap().is_none());
+        assert_eq!(store.shares(&session.id, "alice").unwrap().unwrap().0, vec!["bob"]);
+        // Switching the runtime flags off makes stored rows inert, not gone.
+        assert!(store.get_readable_session(&session.id, "bob", false, false).unwrap().is_none());
+        assert!(store.list_readable_sessions("bob", false, false).unwrap().is_empty());
+        assert!(!store.grant_share(&session.id, "bob", "carol").unwrap());
+        assert!(store.set_shared_public(&session.id, "alice", true).unwrap());
+        assert!(store.revoke_share(&session.id, "alice", "bob").unwrap());
+        assert!(store.get_readable_session(&session.id, "carol", true, true).unwrap().is_some());
+        assert!(store.get_readable_session(&session.id, "carol", false, true).unwrap().is_none());
+        let (users, public) = store.shares(&session.id, "alice").unwrap().unwrap();
+        assert!(users.is_empty());
+        assert!(public);
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn deleting_a_session_cascades_its_shares() {
+        let store = store();
+        let session = store.create_session("alice", "gone").unwrap();
+        store.grant_share(&session.id, "alice", "bob").unwrap();
+        assert!(store.delete_session(&session.id, "alice").unwrap());
+        let count: i64 = store.lock().query_row("SELECT COUNT(*) FROM session_shares", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn v03_sessions_are_migrated_to_general() {
         let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("t")));
         {
@@ -1159,6 +1393,14 @@ mod tests {
         let session = store.get_session("ses_legacy", "alice").unwrap().unwrap();
         assert_eq!(session.agent, "general");
         assert_eq!(session.parent_id, None);
+        assert!(!session.shared_public);
+        assert_eq!(
+            store
+                .list_readable_sessions("bob", true, true)
+                .unwrap()
+                .len(),
+            0
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

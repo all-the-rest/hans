@@ -57,6 +57,8 @@ export default async function globalSetup() {
       ],
     },
     agent: { maxSteps: 4, historyMessages: 20, maxSubagentDepth: 2 },
+    // #30: per-session sharing is opt-in; bob is the only grantable target.
+    sharing: { enabled: true, allowPublic: true, allowedUsers: ['bob'] },
     // Parallel browser workers share one IP; test buckets must not throttle
     // them (the production defaults stay unchanged).
     limits: {

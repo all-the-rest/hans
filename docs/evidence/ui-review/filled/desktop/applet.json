@@ -11,18 +11,24 @@
     "kind": "inner",
     "selector": "#messages"
   },
-  "sections": 1,
+  "sections": 2,
   "capturedSectionIndexes": [
-    0
+    0,
+    1
   ],
   "capturedSections": [
     {
       "index": 0,
       "scrollTop": 0,
       "file": "applet-sec0.png"
+    },
+    {
+      "index": 1,
+      "scrollTop": 6,
+      "file": "applet-sec1.png"
     }
   ],
   "footerReady": false,
   "footerSectionIndex": null,
-  "fullPageOverview": true
+  "fullPageOverview": false
 }
