@@ -1,6 +1,6 @@
 # Gates und Ratchets
 
-Stand: 2026-11-30. Die mechanischen Gates laufen in `.github/workflows/ci.yml`
+Stand: 2026-12-01. Die mechanischen Gates laufen in `.github/workflows/ci.yml`
 (Jobs `test`, `tui`, `tunnel`, `rune-clients`, `e2e`, `ratchet`). Dieses Dokument benennt
 die Defektklassen, die der Standard-Stack nicht sieht, und die offenen Flächen.
 
@@ -79,6 +79,20 @@ Nachrichten; 126 Rust-Tests, ui-blocks 10/10, Rune 13/13, TUI 23/23,
 Playwright 8/8, Screenshot-Set 6/6. Das App-Scaffold in `clients/mobile/`
 besteht aus iOS `WKWebView`/SwiftUI und Android `WebView`/Kotlin; statische
 Checks sind grün, SDK-/Signing-Builds nicht.
+
+Welle 7 (#23–#26) ergänzt 16 Rust-Integrationstests (`tests/fake_interactions.rs`,
+`tests/isolation_http.rs`: Tool-/Shortcut-Sequenzen, `ui`- und `task`-Blöcke,
+Abbruch; owner-scoped Lese-/Schreibpfade, Workspace-Grenzen, Revisionen,
+Ratenlimits und Cancel-Isolation) und vier Playwright-Tests für den
+wechselnden Senden/Stopp-Button und gespeichertes Block-Replay inklusive der
+geschlossenen `task`-Tool-Karte und getrennter unkeyter Blöcke. Die beiden
+unabhängigen Reviewrunden fanden eine Regression (hängende Tool-Karte) und
+einen Key-Konflikt zwischen verschiedenen `ui`-Nachrichten; beides ist im
+selben Commit behoben und mit Regressionstests belegt. Gemessen im
+Arbeitsbaum vor dem Commit: 149 Rust-Tests (`cargo test --all-targets`),
+Playwright 12/12, Screenshot-Set 6/6, `cargo fmt`/
+`clippy --all-targets -D warnings` und `git diff --check` grün, Ratchet
+`COHERENT 3/3` (Baseline 1427 unverändert, kein Sprung nach oben).
 
 ## Offene Flächen (mit Owner und Ticket)
 

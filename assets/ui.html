@@ -162,6 +162,51 @@
   .doc-diff { margin: 0; padding: 10px 12px; border-top: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; color: #c9d1d9; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
   .doc-diff:empty, .doc-error:empty { display: none; }
   .doc-error { padding: 0 12px 8px; color: #ff9d97; font-size: 12px; overflow-wrap: anywhere; }
+  /* One renderer for all eight wire-format block kinds. Every card stays
+     inside the transcript width, including 390px drawers. */
+  .block {
+    min-width: 0; max-width: 100%; overflow: hidden;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
+    padding: 11px 14px;
+  }
+  .block-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .block-head b { min-width: 0; overflow-wrap: anywhere; color: var(--text); font-size: 13px; }
+  .block-kind {
+    flex: 0 0 auto; color: var(--muted); font-size: 10px; text-transform: uppercase;
+    letter-spacing: 0.04em; border: 1px solid var(--line); border-radius: 999px; padding: 1px 6px;
+  }
+  .block-status { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+  .block-status.done { color: var(--ok); }
+  .block-status.error { color: var(--danger); }
+  .block-text-body, .block-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+  .block-body { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #c9d1d9; }
+  .block-code { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #c9d1d9; }
+  .sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .source-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px;
+    border: 1px solid #23446d; border-radius: 999px; color: #79c0ff;
+    font-size: 11px; text-decoration: none;
+  }
+  .source-chip:hover { border-color: var(--accent); }
+  .block-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .block-action, .block-send, .subagent-card button {
+    min-height: 30px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px;
+    text-decoration: none; cursor: pointer;
+  }
+  .block-action:hover, .block-send:hover, .subagent-card button:hover { border-color: var(--accent); }
+  .block-action.primary { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
+  .block-action.danger { background: #2d1517; border-color: #6e2a2e; color: #ffb3b0; }
+  .block-action:focus-visible, .block-send:focus-visible, .subagent-card button:focus-visible,
+  .block-answer:focus-visible, .block-freeform:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .block-choice { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); font-size: 12px; }
+  .block-freeform { width: 100%; min-width: 0; margin: 8px 0 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+  .progress-track { height: 6px; margin: 8px 0; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); }
+  .progress-steps { display: flex; flex-wrap: wrap; gap: 6px; }
+  .progress-step { color: var(--muted); font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; }
+  .progress-step.done { color: var(--ok); }
+  .progress-step.error { color: var(--danger); }
   form#composer { display: flex; gap: 10px; align-items: flex-end; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
     flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
@@ -169,11 +214,17 @@
     background: var(--bg); color: var(--text); font: inherit;
   }
   #input:focus { outline: none; border-color: var(--accent); }
-  #send {
-    padding: 0 18px; height: 46px; border: 0; border-radius: 9px;
-    background: var(--accent-2); color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+  .composer-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+  #send, #stop {
+    padding: 0 18px; height: 46px; border-radius: 9px;
+    font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
   }
-  #send:disabled { opacity: 0.5; cursor: default; }
+  #send { border: 0; background: var(--accent-2); color: #fff; }
+  #stop { border: 1px solid #6e2a2e; background: #2d1517; color: #ffb3b0; }
+  #send:disabled, #stop:disabled { opacity: 0.5; cursor: default; }
+  #send:focus-visible, #stop:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* Only the usable action is shown; `hidden` must win over the button styles. */
+  #send[hidden], #stop[hidden] { display: none; }
   /* Narrow screens: the session list is a drawer, not a column that steals
      width from the transcript. Desktop layout above is untouched. */
   @media (max-width: 767px) {
@@ -197,10 +248,11 @@
     #messages { padding: 14px; }
     #subagents { padding: 8px 14px 0; }
     form#composer { padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); gap: 8px; }
-    /* The placeholder wraps to three lines at 390px; give the textarea room
-       so it is not clipped before the first keystroke. */
-    #input { min-height: 88px; }
-    #send { padding: 0 14px; }
+    /* With a single action button, the placeholder wraps to two lines at
+       390px; give the textarea room so it is not clipped before typing. */
+    #input { min-height: 76px; }
+    #send, #stop { padding: 0 12px; }
+    .block { padding: 9px; }
     .doc-head, .doc-controls { padding: 8px; gap: 5px; }
     .doc-preview, .doc-diff { padding: 8px; }
   }
@@ -224,24 +276,29 @@
   <main>
     <header>
       <button id="menu" type="button" aria-label="Toggle session list" aria-controls="sessions-panel" aria-expanded="false">☰</button>
-      <h1 id="title">Hans</h1><span id="status"></span>
+      <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span>
     </header>
     <div id="subagents"></div>
     <section id="messages"></section>
-    <form id="composer">
+    <form id="composer" aria-busy="false">
       <textarea id="input" placeholder="Ask Hans to inspect, build or change something in your workspace…"></textarea>
-      <button id="send" type="submit">Send</button>
+      <div class="composer-actions">
+        <button id="stop" type="button" aria-label="Stop the running turn" title="Stop the running turn" hidden disabled>Stop</button>
+        <button id="send" type="submit">Send</button>
+      </div>
     </form>
   </main>
 </div>
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, busy: false, toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {} };
+  var state = { me: null, sessions: [], session: null, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0 };
   var $ = function (id) { return document.getElementById(id); };
   var messagesEl = $("messages");
   var inputEl = $("input");
   var sendEl = $("send");
+  var stopEl = $("stop");
+  var composerEl = $("composer");
   var statusEl = $("status");
   var agentEl = $("agent");
   var panelEl = $("sessions-panel");
@@ -305,12 +362,59 @@
 
   function setStatus(text) { statusEl.textContent = text || ""; }
 
+  // One place controls the single action button and the composer's busy
+  // semantics: Send while idle, Stop while a turn runs. They never appear
+  // together, so 390px users do not see a dead second action. No SSE exit
+  // path (done, error, abort, stream end, fetch failure) can leave the UI
+  // stuck with no way to send or stop.
+  function syncComposer() {
+    sendEl.hidden = state.busy;
+    stopEl.hidden = !state.busy;
+    sendEl.disabled = state.busy;
+    stopEl.disabled = !state.busy || state.stopping;
+    composerEl.setAttribute("aria-busy", String(state.busy));
+  }
+
+  function setBusy(busy) {
+    state.busy = !!busy;
+    if (!state.busy) state.stopping = false;
+    syncComposer();
+  }
+
+  function setStopStatus(text) {
+    state.stopStatus = text || "";
+    setStatus(state.stopStatus);
+  }
+
+  // Owner-scoped, same-origin endpoint; no new server state is involved.
+  function stopTurn() {
+    if (!state.busy || state.stopping || !state.session) return;
+    var sessionID = state.session.id;
+    state.stopping = true;
+    setStopStatus("stopping…");
+    syncComposer();
+    api("/api/sessions/" + encodeURIComponent(sessionID) + "/interrupt", { method: "POST" })
+      .then(function (result) {
+        setStopStatus(result && result.interrupted ? "stopped" : "no running turn");
+      })
+      .catch(function (error) {
+        setStopStatus("stop failed · " + (error && error.message ? error.message : String(error)));
+        showError(error);
+        setStatus(state.stopStatus);
+      })
+      .then(function () {
+        state.stopping = false;
+        syncComposer();
+      });
+  }
+
   function scrollDown() { messagesEl.scrollTop = messagesEl.scrollHeight; }
 
   function clearMessages() {
     messagesEl.textContent = "";
     state.toolEls = {};
     state.documents = {};
+    state.blocks = {};
     var wrap = el("div", "wrap");
     wrap.id = "wrap";
     messagesEl.appendChild(wrap);
@@ -341,6 +445,9 @@
     details.appendChild(body);
     wrapEl().appendChild(details);
     state.toolEls[id] = { details: details, summary: summary, output: output, name: name };
+    // Shared registry: a streamed tool_call and the same stored block id must
+    // never produce two cards when a transcript is reloaded.
+    state.blocks["tool:" + id] = { node: details, kind: "tool", id: id };
     scrollDown();
     return details;
   }
@@ -382,7 +489,7 @@
 
   function addAppCard(block) {
     var id = typeof block.id === "string" && block.id ? block.id : "app-" + Object.keys(state.apps).length;
-    if (state.apps[id]) return;
+    if (state.apps[id]) return state.apps[id].card;
     var raw = typeof block.src === "string" ? block.src : "";
     var title = typeof block.title === "string" && block.title ? block.title : "App";
     var url = null;
@@ -397,11 +504,12 @@
     card.appendChild(head);
     var entry = { id: id, card: card, frame: null };
     state.apps[id] = entry;
+    state.blocks["applet:" + id] = { node: card, kind: "applet", id: id };
     wrapEl().appendChild(card);
     scrollDown();
     if (!url || url.protocol !== "https:") {
       showAppFallback(card, raw, "only https URLs can be embedded");
-      return;
+      return card;
     }
     var frame = document.createElement("iframe");
     frame.setAttribute("sandbox", "allow-scripts");
@@ -420,6 +528,7 @@
     card.appendChild(frame);
     card.appendChild(el("div", "app-status"));
     entry.frame = frame;
+    return card;
   }
 
   function appForSource(source) {
@@ -582,10 +691,10 @@
     var title = block.title;
     var revision = Number(block.revision);
     var content = typeof block.content === "string" ? block.content : "";
-    if (typeof id !== "string" || Array.from(id).length < 1 || Array.from(id).length > 128) return;
-    if (typeof title !== "string" || Array.from(title).length < 1 || Array.from(title).length > 200) return;
-    if (!Number.isInteger(revision) || revision < 1) return;
-    if (Array.from(content).length > 200000) return;
+    if (typeof id !== "string" || Array.from(id).length < 1 || Array.from(id).length > 128) return null;
+    if (typeof title !== "string" || Array.from(title).length < 1 || Array.from(title).length > 200) return null;
+    if (!Number.isInteger(revision) || revision < 1) return null;
+    if (Array.from(content).length > 200000) return null;
     var entry = state.documents[id];
     if (!entry) {
       var card = el("div", "doc-card");
@@ -630,6 +739,7 @@
         diffEl: diffEl, errorEl: errorEl, diffRequested: false
       };
       state.documents[id] = entry;
+      state.blocks["document:" + id] = { node: card, kind: "document", id: id };
       fromSelect.addEventListener("change", function () {
         if (entry.diffRequested) renderDocumentDiff(entry);
       });
@@ -647,14 +757,311 @@
     }
     entry.revisions[revision] = { revision: revision, title: title, content: content };
     refreshDocument(entry);
+    return card;
   }
 
-  function handleBlocks(blocks) {
+  // Only http(s) links may become hrefs; model text never becomes code.
+  function safeLink(value) {
+    if (typeof value !== "string" || /\s|[\u0000-\u001f\u007f]/.test(value)) return null;
+    var url;
+    try { url = new URL(value, location.href); } catch (e) { return null; }
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  }
+
+  function statusLabel(status) {
+    if (status === "done") return "done";
+    if (status === "error") return "failed";
+    if (status === "pending" || status === "running") return "running";
+    return "";
+  }
+
+  function addSources(target, sources) {
+    if (!Array.isArray(sources) || !sources.length) return;
+    var box = el("div", "sources");
+    sources.forEach(function (source) {
+      if (!plainObject(source)) return;
+      var href = safeLink(source.url);
+      if (!href) return;
+      var chip = el("a", "source-chip", typeof source.label === "string" && source.label ? source.label : "source");
+      chip.href = href;
+      chip.target = "_blank";
+      chip.rel = "noopener noreferrer";
+      if (typeof source.quote === "string" && source.quote) chip.title = source.quote;
+      box.appendChild(chip);
+    });
+    if (box.childNodes.length) target.appendChild(box);
+  }
+
+  function blockHead(kind, title, status) {
+    var head = el("div", "block-head");
+    head.appendChild(el("b", "", title || ""));
+    head.appendChild(el("span", "block-kind", kind));
+    var label = statusLabel(status);
+    if (label) head.appendChild(el("span", "block-status " + (status === "error" ? "error" : status === "done" ? "done" : ""), label));
+    return head;
+  }
+
+  function renderTextBlock(block, context) {
+    var text = typeof block.text === "string" ? block.text : "";
+    // Stored prose keeps the chat-bubble shape the transcript already uses.
+    if (context && (context.role === "user" || context.role === "assistant")) {
+      var message = addMessage(context.role, text);
+      addSources(message, block.sources);
+      return message;
+    }
+    var card = el("div", "block block-text");
+    card.appendChild(blockHead("text", typeof block.language === "string" && block.language ? block.language : "Text"));
+    var body = typeof block.language === "string" && block.language
+      ? el("pre", "block-code", text)
+      : el("div", "block-text-body", text);
+    card.appendChild(body);
+    addSources(card, block.sources);
+    return card;
+  }
+
+  function renderToolBlock(block) {
+    var id = typeof block.id === "string" && block.id ? block.id : "tool";
+    var name = typeof block.name === "string" && block.name ? block.name : "tool";
+    var details = addToolCall(id, name, block.arguments === undefined ? {} : block.arguments);
+    if (block.status === "done" || block.status === "error") {
+      finishToolCall(id, block.status !== "error", typeof block.output === "string" ? block.output : "");
+    }
+    return details;
+  }
+
+  function renderSubagentBlock(block, context) {
+    var id = typeof block.session_id === "string" ? block.session_id : "";
+    var title = typeof block.description === "string" && block.description
+      ? block.description
+      : (typeof block.agent === "string" && block.agent ? block.agent : "Subagent");
+    var card = el("div", "block subagent-card");
+    card.dataset.sessionId = id;
+    card.appendChild(blockHead("subagent", title, block.status));
+    var open = el("button", "", "↳ Open session" + (id ? "" : " (unavailable)"));
+    open.type = "button";
+    open.disabled = !id;
+    open.addEventListener("click", function () { if (id) openSession(id); });
+    card.appendChild(open);
+    // A finished `task` is promoted from a tool result to this card; keep the
+    // result text visible on replay instead of losing it with the tool row.
+    if (context && typeof context.toolOutput === "string" && context.toolOutput) {
+      card.appendChild(el("div", "block-body", context.toolOutput));
+    }
+    if (typeof block.agent === "string" && block.agent) {
+      card.appendChild(el("span", "block-status", block.agent + (Number(block.depth) > 0 ? " · depth " + block.depth : "")));
+    }
+    return card;
+  }
+
+  function renderProgressBlock(block) {
+    var card = el("div", "block progress-card");
+    var label = typeof block.label === "string" && block.label ? block.label : "Progress";
+    var total = Number(block.total);
+    var current = Number(block.current);
+    var steps = Array.isArray(block.steps) ? block.steps : [];
+    if (!Number.isFinite(total) || total < 1) total = steps.length;
+    if (!Number.isFinite(current) || current < 0) current = 0;
+    if (total && current > total) current = total;
+    var head = blockHead("progress", label);
+    var count = el("span", "block-status", total ? current + "/" + total : String(current));
+    head.appendChild(count);
+    card.appendChild(head);
+    var track = el("div", "progress-track");
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", String(total || 0));
+    track.setAttribute("aria-valuenow", String(current));
+    var fill = el("div", "progress-fill");
+    fill.style.width = (total ? Math.round((current / total) * 100) : 0) + "%";
+    track.appendChild(fill);
+    card.appendChild(track);
+    var list = el("div", "progress-steps");
+    steps.forEach(function (step) {
+      if (!plainObject(step)) return;
+      var status = typeof step.status === "string" ? step.status : "";
+      list.appendChild(el("span", "progress-step " + (status === "done" ? "done" : status === "error" ? "error" : ""),
+        typeof step.label === "string" ? step.label : "step"));
+    });
+    if (list.childNodes.length) card.appendChild(list);
+    card.update = function (next) {
+      var nextTotal = Number(next.total);
+      var nextCurrent = Number(next.current);
+      var nextSteps = Array.isArray(next.steps) ? next.steps : [];
+      if (!Number.isFinite(nextTotal) || nextTotal < 1) nextTotal = nextSteps.length;
+      if (!Number.isFinite(nextCurrent) || nextCurrent < 0) nextCurrent = 0;
+      if (nextTotal && nextCurrent > nextTotal) nextCurrent = nextTotal;
+      count.textContent = nextTotal ? nextCurrent + "/" + nextTotal : String(nextCurrent);
+      fill.style.width = (nextTotal ? Math.round((nextCurrent / nextTotal) * 100) : 0) + "%";
+      track.setAttribute("aria-valuenow", String(nextCurrent));
+      track.setAttribute("aria-valuemax", String(nextTotal || 0));
+    };
+    return card;
+  }
+
+  function renderActionsBlock(block) {
+    var card = el("div", "block actions-card");
+    card.appendChild(blockHead("actions", typeof block.prompt === "string" ? block.prompt : "Actions"));
+    var options = el("div", "block-options");
+    var list = Array.isArray(block.options) ? block.options : [];
+    list.forEach(function (option) {
+      if (!plainObject(option)) return;
+      var label = typeof option.label === "string" ? option.label : "Action";
+      var href = safeLink(option.url);
+      if (href) {
+        var link = el("a", "block-action", label);
+        link.href = href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        options.appendChild(link);
+        return;
+      }
+      var value = typeof option.value === "string" ? option.value : "";
+      if (!value) return;
+      var button = el("button", "block-action " + (option.style === "primary" ? "primary" : option.style === "danger" ? "danger" : ""), label);
+      button.type = "button";
+      button.dataset.value = value;
+      button.addEventListener("click", function () { postMessageText(value); });
+      options.appendChild(button);
+    });
+    if (options.childNodes.length) card.appendChild(options);
+    return card;
+  }
+
+  function renderQuestionBlock(block) {
+    var id = typeof block.id === "string" ? block.id : "question";
+    var card = el("div", "block question-card");
+    card.dataset.questionId = id;
+    var title = typeof block.header === "string" && block.header ? block.header : "Question";
+    card.appendChild(blockHead("question", title));
+    card.appendChild(el("div", "block-text-body", typeof block.prompt === "string" ? block.prompt : ""));
+    var multiple = block.multiple === true;
+    var options = el("div", "block-options");
+    var values = [];
+    var list = Array.isArray(block.options) ? block.options : [];
+    list.forEach(function (option, index) {
+      if (!plainObject(option)) return;
+      var label = typeof option.label === "string" ? option.label : "Option";
+      var href = safeLink(option.url);
+      if (href) {
+        var link = el("a", "block-action", label);
+        link.href = href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        options.appendChild(link);
+        return;
+      }
+      var value = typeof option.value === "string" && option.value ? option.value
+        : (typeof option.id === "string" ? option.id : "");
+      if (!value) return;
+      values.push(value);
+      var choice = el("label", "block-choice");
+      var input = el("input");
+      input.type = multiple ? "checkbox" : "radio";
+      input.name = "question-" + id;
+      input.value = value;
+      input.dataset.answer = value;
+      input.className = "block-answer";
+      choice.appendChild(input);
+      choice.appendChild(el("span", "", label));
+      options.appendChild(choice);
+    });
+    if (options.childNodes.length) card.appendChild(options);
+    var freeform = null;
+    if (block.allowFreeform === true) {
+      freeform = el("input", "block-freeform");
+      freeform.type = "text";
+      freeform.placeholder = "Your answer";
+      freeform.setAttribute("aria-label", "Your answer");
+      card.appendChild(freeform);
+    }
+    var send = el("button", "block-send", "Send answer");
+    send.type = "button";
+    send.addEventListener("click", function () {
+      var chosen = [];
+      var checked = {};
+      Array.prototype.forEach.call(options.querySelectorAll("input.block-answer"), function (input) {
+        if (input.checked) checked[input.value] = true;
+      });
+      values.forEach(function (value) {
+        if (checked[value] && chosen.indexOf(value) < 0) chosen.push(value);
+      });
+      var typed = freeform ? freeform.value.trim() : "";
+      if (typed && !multiple) chosen = [typed];
+      else if (typed && chosen.indexOf(typed) < 0) chosen.push(typed);
+      if (!chosen.length) {
+        showError(new Error("Choose an answer before sending"));
+        return;
+      }
+      postMessageText("question:" + id + " → " + JSON.stringify(chosen));
+    });
+    card.appendChild(send);
+    return card;
+  }
+
+  function updateBlock(entry, block) {
+    if (!entry) return;
+    if (entry.kind === "tool" && block.kind === "tool") {
+      if (block.status === "done" || block.status === "error") {
+        var id = typeof block.id === "string" && block.id ? block.id : entry.id;
+        finishToolCall(id, block.status !== "error", typeof block.output === "string" ? block.output : "");
+      }
+    } else if (entry.kind === "progress" && block.kind === "progress" && typeof entry.update === "function") {
+      entry.update(block);
+    } else if (entry.kind === "document" && block.kind === "document") {
+      // A later revision adds content to the existing card, never a second one.
+      addDocumentCard(block);
+    }
+    // Applet, actions, question and text blocks are immutable after creation.
+  }
+
+  // The single renderer for SSE `ui` events AND stored message blocks.
+  // context.role keeps stored prose in the familiar chat bubble; context is
+  // absent for live widgets, which get a card instead.
+  function renderBlocks(blocks, context) {
     if (!Array.isArray(blocks)) return;
-    blocks.forEach(function (block) {
-      if (!plainObject(block)) return;
-      if (block.kind === "applet") addAppCard(block);
-      else if (block.kind === "document") addDocumentCard(block);
+    // Keyed blocks dedup globally (SSE + stored detail). Unkeyed ones only
+    // dedup inside their own message/event: two distinct `ui` messages with
+    // the same block index must not silently swallow the second widget.
+    var scope = context && typeof context.scope === "string" ? context.scope : "";
+    var textCount = 0;
+    blocks.forEach(function (block, index) {
+      if (!plainObject(block) || typeof block.kind !== "string") return;
+      var key;
+      if (block.kind === "text") {
+        if (context && (context.role === "user" || context.role === "assistant")) key = null;
+        else {
+          var textId = typeof block.id === "string" && block.id ? block.id : "";
+          key = textId ? "text:" + textId : (scope ? scope + ":" : "") + (textCount === 0 ? "text" : "text#" + textCount);
+          textCount += 1;
+        }
+      } else {
+        var id = typeof block.id === "string" && block.id ? block.id : "";
+        if (block.kind === "subagent" && !id && typeof block.session_id === "string") id = block.session_id;
+        key = id ? block.kind + ":" + id : (scope ? scope + ":" : "") + block.kind + "#" + index;
+      }
+      if (key && state.blocks[key]) { updateBlock(state.blocks[key], block); return; }
+      var node = null;
+      if (block.kind === "text") node = renderTextBlock(block, context);
+      else if (block.kind === "tool") node = renderToolBlock(block);
+      else if (block.kind === "subagent") node = renderSubagentBlock(block, context);
+      else if (block.kind === "progress") node = renderProgressBlock(block);
+      else if (block.kind === "actions") node = renderActionsBlock(block);
+      else if (block.kind === "question") node = renderQuestionBlock(block);
+      else if (block.kind === "applet") node = addAppCard(block);
+      else if (block.kind === "document") node = addDocumentCard(block);
+      if (!node) return;
+      // addToolCall/addAppCard/addDocumentCard append themselves; card
+      // renderers below do not, so attach them here exactly once.
+      if (!node.isConnected) wrapEl().appendChild(node);
+      if (key) {
+        var entry = state.blocks[key] || {};
+        entry.node = node;
+        entry.kind = block.kind;
+        entry.id = typeof block.id === "string" ? block.id
+          : (typeof block.session_id === "string" ? block.session_id : "");
+        if (typeof node.update === "function") entry.update = node.update;
+        state.blocks[key] = entry;
+      }
     });
   }
 
@@ -841,23 +1248,41 @@
 
   function renderStored(messages) {
     clearMessages();
-    messages.forEach(function (message) {
-      if (message.role === "user") {
-        addMessage("user", message.content);
-      } else if (message.role === "assistant") {
-        if (message.content) addMessage("assistant", message.content);
-        if (Array.isArray(message.tool_calls)) {
+    messages.forEach(function (message, index) {
+      if (!plainObject(message)) return;
+      var blocks = Array.isArray(message.blocks) ? message.blocks : null;
+      if (!blocks && message.role === "ui" && message.content) {
+        try {
+          var parsed = JSON.parse(message.content);
+          if (Array.isArray(parsed)) blocks = parsed;
+        } catch (e) {}
+      }
+      // Stored `ui` blocks and derived prose/tool blocks go through the same
+      // renderer as live SSE events, so reopening a transcript cannot drop a
+      // widget kind or duplicate a block that was already streamed.
+      if (blocks) {
+        var context = { role: message.role, scope: "stored:" + (message.id || index) };
+        if (message.role === "tool" && typeof message.content === "string") context.toolOutput = message.content;
+        renderBlocks(blocks, context);
+        // A finished `task` result is promoted to a subagent block, so the
+        // derived blocks no longer contain the tool card created by the
+        // assistant's call. Close that paired card here, otherwise a stored
+        // transcript shows it as "running…" forever next to the subagent.
+        if (message.role === "tool" && typeof message.tool_call_id === "string" && message.tool_call_id) {
+          var output = typeof message.content === "string" ? message.content : "";
+          finishToolCall(message.tool_call_id, !/^Error:/.test(output), output);
+        }
+        return;
+      }
+      if (message.role === "user" || message.role === "assistant") {
+        if (message.content) addMessage(message.role, message.content);
+        if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
           message.tool_calls.forEach(function (call) {
             addToolCall(call.id, call.name, call.arguments || {});
           });
         }
       } else if (message.role === "tool") {
         finishToolCall(message.tool_call_id, !/^Error:/.test(message.content), message.content);
-      }
-      if (Array.isArray(message.blocks)) {
-        handleBlocks(message.blocks);
-      } else if (message.role === "ui" && message.content) {
-        try { handleBlocks(JSON.parse(message.content)); } catch (e) {}
       }
     });
     scrollDown();
@@ -898,11 +1323,14 @@
     if (!event || typeof event !== "object" || event.type !== "ui") return;
     var message = event.message;
     if (!plainObject(message)) return;
-    handleBlocks(message.blocks);
+    renderBlocks(message.blocks, { scope: "event:" + (state.uiSeq += 1) });
   }
 
-  // E2E hook: feed an SSE-shaped `ui` event without running a provider.
+  // E2E hooks: feed an SSE-shaped `ui` event without running a provider, and
+  // replay stored blocks through the exact same renderer.
   window.hansAppEvent = handleUiEvent;
+  window.hansRenderBlocks = renderBlocks;
+  window.hansRenderStored = renderStored;
 
   function handleEvent(event) {
     if (!event || typeof event !== "object") return;
@@ -926,9 +1354,10 @@
         loadSessions();
       }
     } else if (event.type === "done") {
-      setStatus("");
-      state.busy = false;
-      sendEl.disabled = false;
+      // A stop notice stays visible even though the server closes the stream
+      // with an ordinary done event right after the interrupt was accepted.
+      setStatus(state.stopStatus || "");
+      setBusy(false);
       loadSessions().then(function () {
         if (state.session) {
           return api("/api/sessions/" + encodeURIComponent(state.session.id)).then(function (session) {
@@ -941,9 +1370,11 @@
       }).catch(function () {});
     } else if (event.type === "error") {
       addMessage("error", event.message || "unknown error");
-      setStatus("");
-      state.busy = false;
-      sendEl.disabled = false;
+      setStatus(state.stopStatus || "");
+      setBusy(false);
+    } else if (event.type === "abort") {
+      setStatus(state.stopStatus || "stopped");
+      setBusy(false);
     }
   }
 
@@ -970,7 +1401,9 @@
     var buffer = "";
     function pump() {
       return reader.read().then(function (result) {
-        if (result.done) return;
+        // Stream end without a done event is a disconnect: never leave the
+        // composer disabled with no running turn to stop.
+        if (result.done) { setBusy(false); return; }
         buffer += decoder.decode(result.value, { stream: true });
         var blocks = buffer.split("\n\n");
         buffer = blocks.pop();
@@ -997,8 +1430,8 @@
     }
     var sessionID = state.session.id;
     addMessage("user", text);
-    state.busy = true;
-    sendEl.disabled = true;
+    setStopStatus("");
+    setBusy(true);
     setStatus("working…");
 
     fetch("/api/sessions/" + encodeURIComponent(sessionID) + "/messages", {
@@ -1021,8 +1454,7 @@
     }).catch(function (error) {
       if (onError) onError(error && error.message ? error.message : String(error));
       showError(error);
-      state.busy = false;
-      sendEl.disabled = false;
+      setBusy(false);
     });
   }
 
@@ -1043,6 +1475,7 @@
     inputEl.style.height = Math.min(inputEl.scrollHeight, 210) + "px";
   });
   $("new").addEventListener("click", newSession);
+  stopEl.addEventListener("click", stopTurn);
   $("composer").addEventListener("submit", send);
 
   api("/api/me").then(function (me) {

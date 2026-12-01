@@ -1,6 +1,6 @@
 # Status v0.4.0 — Agenten, Subagenten und Clients
 
-Stand: 2026-11-30, Branch `main`, Welle 1 gepusht und CI-grün, Welle 2 im
+Stand: 2026-12-01, Branch `main`, v0.4.0 gepusht und CI-grün, Welle 7 im
 Build-Verify-Flow. Dieses Dokument beschreibt nur, was im Arbeitsbaum
 tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 „Offen“.
@@ -30,6 +30,10 @@ tatsächlich implementiert und getestet ist; geplante Punkte stehen unter
 | [#20](https://github.com/all-the-rest/hans/issues/20) | Native interaktive Widgets im geteilten Rune-View | **implementiert**, `question` in Rune + TUI, 7/7 ui-blocks, 10/10 Rune, 19/19 TUI; TUI bleibt |
 | [#21](https://github.com/all-the-rest/hans/issues/21) | App-SDK-artige Widget-Engine (Milestone 1) | **implementiert**, sandboxed Applet-iframe + Bridge, 8/8 Playwright |
 | [#22](https://github.com/all-the-rest/hans/issues/22) | App-Widgets Milestone 2 | **implementiert**, Bundle-Tool mit Admin-Allowliste, `document`-Blöcke mit Revisionen/Diff, Rune/TUI/HTML; 8/8 Playwright |
+| [#23](https://github.com/all-the-rest/hans/issues/23) | Testabdeckung Fake-Modell-Interaktionen | **implementiert**, 8 Tests: Tool-Sequenz + SSE-Reihenfolge, `shell:`/`write:`/`code:`, unbekannter Tool-Name, Historie, `ui`, `task`, Abbruch |
+| [#24](https://github.com/all-the-rest/hans/issues/24) | User-Isolation über HTTP | **implementiert**, 8 Tests: fremde Sessions/Suche/Mutationen, Workspace-Grenzen, Rename, Revisionen, `ui`-Blöcke, Ratenlimits, Cancel-Isolation |
+| [#25](https://github.com/all-the-rest/hans/issues/25) | UX: Stop-Steuerung | **implementiert**, ein wechselnder Aktionsbutton (Senden im Leerlauf, Stopp im Lauf), sichtbare Statusmeldungen, saubere Busy-Rücksetzung; `e2e/tests/interrupt.spec.js` |
+| [#26](https://github.com/all-the-rest/hans/issues/26) | UI-Blöcke beim Neuladen | **implementiert**, ein Renderer für alle acht Block-Kinds in SSE und Transkript, idempotent bei identischer ID, nachrichten-/event-scopierte Keys für unkeyte Blöcke, `task`-Tool-Karte wird geschlossen; `e2e/tests/block-replay.spec.js` |
 
 ## Umgesetzt in #2 — Agenten
 
