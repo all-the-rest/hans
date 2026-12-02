@@ -16,12 +16,29 @@ test('mobile drawer keeps the transcript and the composer usable', async ({ page
 
   await menu.click();
   await expect(menu).toHaveAttribute('aria-expanded', 'true');
-  await expect.poll(async () => (await panel.boundingBox()).x).toBeGreaterThanOrEqual(-1);
+  // The drawer slides in with a 160ms transform transition. Waiting only for
+  // boundingBox().x >= -1 can return while the ease curve is still moving, so
+  // a child button is momentarily outside the viewport and the click flakes.
+  // Wait for the transform itself to settle at the open position instead.
+  await expect
+    .poll(async () =>
+      panel.evaluate((element) => {
+        const transform = getComputedStyle(element).transform;
+        if (transform === 'none') return true;
+        const values = transform.match(/matrix\(([^)]+)\)/)?.[1].split(',');
+        return values ? Math.abs(Number(values[4])) < 0.5 : false;
+      }),
+    )
+    .toBe(true);
+  expect((await panel.boundingBox()).x).toBeGreaterThanOrEqual(-1);
 
   const seeded = page.locator('#sessions .session', { hasText: 'delegate the inspection' });
   await expect(seeded).toBeVisible();
   await expect(page.locator('#sessions .session.child')).toContainText('inspect workspace');
-
+  // The session list scrolls inside the drawer; bring the button into that
+  // container's view before clicking (Playwright's auto-scroll targets the
+  // document, which cannot move a fixed, transformed panel).
+  await seeded.scrollIntoViewIfNeeded();
   await seeded.click();
   await expect(menu).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#title')).toHaveText('delegate the inspection');
