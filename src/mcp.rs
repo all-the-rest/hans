@@ -511,9 +511,20 @@ impl McpManager {
             .find(|server| server.config.name == name)
     }
 
+    /// Fail-closed role gate: a server without `permission` keeps the old
+    /// behavior, while a gated server needs the exact permission or `"*"`.
+    fn may_use(&self, server: &Server, permissions: &[String]) -> bool {
+        match &server.config.permission {
+            None => true,
+            Some(required) => permissions
+                .iter()
+                .any(|granted| granted == "*" || granted == required),
+        }
+    }
+
     /// Tool definitions an agent may use. A server that is starting again
     /// after a failure is skipped until its backoff expires.
-    pub fn tool_definitions(&self, agent: &str) -> Vec<Value> {
+    pub fn tool_definitions(&self, agent: &str, permissions: &[String]) -> Vec<Value> {
         let Some(names) = self.allow.get(agent) else {
             return Vec::new();
         };
@@ -522,6 +533,9 @@ impl McpManager {
             let Some(server) = self.server(name) else {
                 continue;
             };
+            if !self.may_use(server, permissions) {
+                continue;
+            }
             if server.ensure(self.timeout).is_err() {
                 continue;
             }
@@ -546,6 +560,7 @@ impl McpManager {
         full_name: &str,
         arguments: &Value,
         cancel: &Arc<AtomicBool>,
+        permissions: &[String],
     ) -> Result<String, String> {
         let (server_name, tool) = parse_full_name(full_name)
             .ok_or_else(|| format!("invalid MCP tool name: {full_name}"))?;
@@ -557,6 +572,12 @@ impl McpManager {
         let server = self
             .server(&server_name)
             .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
+        if !self.may_use(server, permissions) {
+            let required = server.config.permission.as_deref().unwrap_or("");
+            return Err(format!(
+                "MCP server {server_name} requires permission {required}"
+            ));
+        }
         server.call(&tool, arguments, cancel, self.timeout)
     }
 
@@ -702,7 +723,7 @@ mod tests {
     #[test]
     fn an_agent_without_allowlist_gets_no_tools() {
         let manager = McpManager::empty();
-        assert!(manager.tool_definitions("general").is_empty());
+        assert!(manager.tool_definitions("general", &[]).is_empty());
         assert!(manager.server_names().is_empty());
     }
     #[test]
@@ -834,10 +855,17 @@ mod tests {
                 args: Vec::new(),
                 env: BTreeMap::new(),
                 url: Some(url.to_string()),
+                permission: None,
             }],
             agents,
             timeout_ms: 2000,
         }
+    }
+
+    fn gated_http_config(url: &str) -> McpConfig {
+        let mut config = http_config(url);
+        config.servers[0].permission = Some("mcp:web".to_string());
+        config
     }
 
     #[test]
@@ -848,7 +876,7 @@ mod tests {
             Arc::new(Mutex::new(HttpObservations::default())),
         );
         let manager = McpManager::new(&http_config(&url));
-        let definitions = manager.tool_definitions("general");
+        let definitions = manager.tool_definitions("general", &[]);
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
         let result = manager.call(
@@ -856,8 +884,44 @@ mod tests {
             "mcp__web__add",
             &json!({"a": 19, "b": 23}),
             &Arc::new(AtomicBool::new(false)),
+            &[],
         );
         assert_eq!(result.unwrap(), "42");
+    }
+
+    #[test]
+    fn gated_server_hides_tools_and_rejects_calls_without_permission() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (url, _server) =
+            spawn_http_server(fail, Arc::new(Mutex::new(HttpObservations::default())));
+        let manager = McpManager::new(&gated_http_config(&url));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        assert!(manager.tool_definitions("general", &[]).is_empty());
+        assert_eq!(
+            manager
+                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
+                .unwrap_err(),
+            "MCP server web requires permission mcp:web"
+        );
+
+        let granted = vec!["mcp:web".to_string()];
+        let definitions = manager.tool_definitions("general", &granted);
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
+        assert_eq!(
+            manager
+                .call("general", "mcp__web__add", &json!({}), &cancel, &granted)
+                .unwrap(),
+            "42"
+        );
+        let admin = vec!["*".to_string()];
+        assert_eq!(
+            manager
+                .call("general", "mcp__web__add", &json!({}), &cancel, &admin)
+                .unwrap(),
+            "42"
+        );
     }
 
     #[test]
@@ -872,14 +936,14 @@ mod tests {
 
         assert_eq!(
             manager
-                .call("general", "mcp__web__add", &json!({}), &cancel)
+                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
                 .unwrap(),
             "42"
         );
         fail.store(true, Ordering::Relaxed);
         assert!(
             manager
-                .call("general", "mcp__web__add", &json!({}), &cancel)
+                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
                 .is_err(),
             "dropped connection must fail"
         );
@@ -888,7 +952,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(
             manager
-                .call("general", "mcp__web__add", &json!({}), &cancel)
+                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
                 .unwrap(),
             "42"
         );
@@ -899,7 +963,7 @@ mod tests {
         let observed = Arc::new(Mutex::new(HttpObservations::default()));
         let (url, _server) = spawn_http_server(fail, observed.clone());
         let manager = McpManager::new(&http_config(&url));
-        assert_eq!(manager.tool_definitions("general").len(), 1);
+        assert_eq!(manager.tool_definitions("general", &[]).len(), 1);
         assert_eq!(
             manager
                 .call(
@@ -907,6 +971,7 @@ mod tests {
                     "mcp__web__add",
                     &json!({}),
                     &Arc::new(AtomicBool::new(false)),
+                    &[],
                 )
                 .unwrap(),
             "42"

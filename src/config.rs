@@ -124,6 +124,9 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     /// HTTP transport: JSON-RPC endpoint (response may be JSON or SSE).
     pub url: Option<String>,
+    /// Permission the session owner's role must hold. `None` keeps the
+    /// pre-issue-#39 behavior (agent allowlist only).
+    pub permission: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -160,6 +163,8 @@ pub struct Config {
     pub port: u16,
     pub db: PathBuf,
     pub users: Vec<User>,
+    /// Role name -> granted permissions. Built-ins: `user` = [], `admin` = ["*"].
+    pub permissions: BTreeMap<String, Vec<String>>,
     pub sandbox: SandboxConfig,
     pub provider: ProviderConfig,
     pub agent: AgentConfig,
@@ -176,6 +181,15 @@ pub struct Config {
 impl Config {
     pub fn user(&self, username: &str) -> Option<&User> {
         self.users.iter().find(|user| user.username == username)
+    }
+
+    /// Permissions of the session owner's role. Unknown users get none; the
+    /// caller must treat this as the only source of MCP grants.
+    pub fn permissions_for_user(&self, username: &str) -> Vec<String> {
+        self.user(username)
+            .and_then(|user| self.permissions.get(&user.role))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The single gate for naming a share target. Self-shares are rejected here
@@ -362,7 +376,32 @@ fn valid_username(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn parse_user(value: &Value, index: usize) -> Result<User, String> {
+/// Role names use the same lexical rule as usernames: a short, unambigous
+/// identifier that cannot smuggle in separators or whitespace.
+fn valid_role_name(name: &str) -> bool {
+    valid_username(name)
+}
+
+/// Permission strings are lowercase identifiers with `:`/`_`/`-` separators.
+/// `*` is intentionally not accepted here: it is the built-in admin wildcard.
+fn valid_permission(permission: &str) -> bool {
+    let bytes = permission.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b':' | b'_' | b'-')
+    })
+}
+
+fn parse_user(
+    value: &Value,
+    index: usize,
+    permissions: &BTreeMap<String, Vec<String>>,
+) -> Result<User, String> {
     let object = value
         .as_object()
         .ok_or_else(|| format!("users[{index}] must be an object"))?;
@@ -393,8 +432,10 @@ fn parse_user(value: &Value, index: usize) -> Result<User, String> {
         .and_then(Value::as_str)
         .unwrap_or("user")
         .to_string();
-    if role != "user" && role != "admin" {
-        return fail(format!("users[{index}].role must be \"user\" or \"admin\""));
+    if !permissions.contains_key(&role) {
+        return fail(format!(
+            "users[{index}].role must name a configured role: {role}"
+        ));
     }
     Ok(User {
         username: username.to_string(),
@@ -427,6 +468,52 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         return fail("config.secret must be a string with at least 16 characters");
     }
 
+    // Roles are parsed before users so `users[].role` can be validated against
+    // the real map. The built-ins always exist and cannot be redefined; custom
+    // roles only extend the map.
+    let mut permissions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    permissions.insert("user".to_string(), Vec::new());
+    permissions.insert("admin".to_string(), vec!["*".to_string()]);
+    if let Some(roles) = root.get("roles") {
+        let roles = roles
+            .as_object()
+            .ok_or_else(|| "config.roles must be an object".to_string())?;
+        for (name, value) in roles {
+            if !valid_role_name(name) {
+                return fail(format!(
+                    "config.roles.{name} must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}$"
+                ));
+            }
+            if name == "user" || name == "admin" {
+                return fail(format!(
+                    "config.roles.{name} is a built-in role and cannot be redefined"
+                ));
+            }
+            let granted = value
+                .as_array()
+                .ok_or_else(|| format!("config.roles.{name} must be an array of permissions"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut entries = Vec::with_capacity(granted.len());
+            for (index, entry) in granted.iter().enumerate() {
+                let permission = entry.as_str().ok_or_else(|| {
+                    format!("config.roles.{name}[{index}] must be a permission string")
+                })?;
+                if !valid_permission(permission) {
+                    return fail(format!(
+                        "config.roles.{name}[{index}] must match ^[a-z0-9][a-z0-9:_-]{{0,63}}$"
+                    ));
+                }
+                if !seen.insert(permission) {
+                    return fail(format!(
+                        "config.roles.{name}[{index}] duplicates permission {permission}"
+                    ));
+                }
+                entries.push(permission.to_string());
+            }
+            permissions.insert(name.clone(), entries);
+        }
+    }
+
     let users_value = root
         .get("users")
         .and_then(Value::as_array)
@@ -434,7 +521,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         .ok_or_else(|| "config.users must not be empty".to_string())?;
     let mut users = Vec::with_capacity(users_value.len());
     for (index, value) in users_value.iter().enumerate() {
-        users.push(parse_user(value, index)?);
+        users.push(parse_user(value, index, &permissions)?);
     }
     let mut seen = std::collections::HashSet::new();
     for user in &users {
@@ -620,6 +707,31 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         }
         Some(_) => return fail("sandbox.sharedFolders must be an array of absolute paths"),
     };
+
+    // The real config file carries password hashes, the server secret, the
+    // encryption key and MCP env values. The helper only guards the sentinel
+    // `dataDir/hans.json`, so validate the actual path here: a sandbox UID
+    // must never be able to read it through a shared folder or its workspace.
+    let config_path = absolutize(source);
+    let config_path = canonicalize_nearest(&config_path)?;
+    for folder in &shared_folders {
+        if paths_overlap(&config_path, folder) {
+            return fail(format!(
+                "config file must not be inside a sandbox.sharedFolders entry: {}",
+                config_path.display()
+            ));
+        }
+    }
+    for user in &users {
+        let workspace = canonicalize_nearest(&data_dir.join(&user.username).join("workspace"))?;
+        if paths_overlap(&config_path, &workspace) {
+            return fail(format!(
+                "config file must not be inside user {} workspace: {}",
+                user.username,
+                config_path.display()
+            ));
+        }
+    }
 
     if db == data_dir || db.starts_with(&data_dir) {
         return fail("config.db must not be inside sandbox.dataDir — sandboxed commands must not reach the database");
@@ -888,12 +1000,22 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             };
             env.insert(key.clone(), value.to_string());
         }
+        let permission = match entry.get("permission") {
+            None => None,
+            Some(Value::String(value)) if valid_permission(value) => Some(value.clone()),
+            Some(_) => {
+                return fail(format!(
+                    "mcp server {name} permission must match ^[a-z0-9][a-z0-9:_-]{{0,63}}$"
+                ))
+            }
+        };
         servers.push(McpServerConfig {
             name: name.to_string(),
             command,
             args,
             env,
             url,
+            permission,
         });
     }
     let mut mcp_agents = BTreeMap::new();
@@ -976,6 +1098,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         port: port as u16,
         db,
         users,
+        permissions,
         sandbox: SandboxConfig {
             runtime,
             data_dir,
@@ -1037,6 +1160,22 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
 }
 
 pub fn load_config(path: &Path) -> Result<Config, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|error| format!("cannot stat config {}: {error}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            // Fail closed: never silently chmod an operator's existing file,
+            // because a wider mode may have been deliberate (and too late).
+            return fail(format!(
+                "config file must be private: chmod 600 {}",
+                path.display()
+            ));
+        }
+    }
     let raw = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)
@@ -1045,370 +1184,4 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn base_config() -> Value {
-        serde_json::json!({
-            "secret": "0123456789abcdef",
-            "db": "/srv/hans/hans.db",
-            "users": [{"username": "admin", "passwordHash": "scrypt$16384$abc$def"}],
-            "sandbox": {"dataDir": "/srv/hans/sandboxes"}
-        })
-    }
-
-    #[test]
-    fn new_sections_have_safe_defaults() {
-        let config = validate_config(&base_config(), "test").unwrap();
-        assert_eq!(config.encryption.key, None);
-        assert_eq!(config.limits.login_per_minute, 10);
-        assert_eq!(config.limits.messages_per_minute, 60);
-        assert_eq!(config.limits.tool_calls_per_minute, 240);
-        assert_eq!(config.sso.mode, "off");
-        assert!(!config.sso.allow_basic);
-        assert_eq!(config.update.repository, "all-the-rest/hans");
-        assert!(config.update.enabled);
-        assert!(config.sandbox.cgroup_root.is_none());
-        assert!(!config.sandbox.allow_network);
-        assert!(config.mcp.servers.is_empty());
-        assert!(config.mcp.agents.is_empty());
-        assert_eq!(config.mcp.timeout_ms, 30_000);
-    }
-
-    #[test]
-    fn sharing_defaults_and_gate_fail_closed() {
-        let config = validate_config(&base_config(), "test").unwrap();
-        assert!(!config.sharing.enabled);
-        assert!(!config.sharing.allow_public);
-        assert!(config.sharing.allowed_users.is_empty());
-        let mut value = base_config();
-        value["sharing"] = serde_json::json!({"allowPublic": true});
-        assert!(validate_config(&value, "test").is_err());
-        value["sharing"] = serde_json::json!({"enabled": true, "allowedUsers": ["bob"]});
-        assert!(validate_config(&value, "test").is_err(), "unknown user");
-        value["users"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({
-                "username": "bob", "passwordHash": "scrypt$16384$abc$def"
-            }));
-        let config = validate_config(&value, "test").unwrap();
-        assert!(config.can_share_with("admin", "bob"));
-        assert!(!config.can_share_with("bob", "admin"));
-        assert!(!config.can_share_with("admin", "ghost"));
-    }
-
-    #[test]
-    fn sharing_rejects_bad_types_and_duplicate_targets() {
-        let mut value = base_config();
-        for key in ["enabled", "allowPublic", "allowedUsers"] {
-            value["sharing"][key] = serde_json::json!("yes");
-            assert!(validate_config(&value, "test").is_err(), "{key}");
-        }
-        value["sharing"] = serde_json::json!({"enabled": true, "allowedUsers": ["admin", "admin"]});
-        assert!(validate_config(&value, "test").is_err(), "duplicate");
-        value["sharing"]["allowedUsers"] = serde_json::json!([3]);
-        assert!(validate_config(&value, "test").is_err(), "non-string");
-        value["sharing"]["allowedUsers"] = serde_json::json!(null);
-        assert!(validate_config(&value, "test").is_err(), "null");
-    }
-
-    #[test]
-    fn sandbox_allow_network_is_opt_in_and_strict() {
-        let mut value = base_config();
-        value["sandbox"]["allowNetwork"] = serde_json::json!(true);
-        let config = validate_config(&value, "test").unwrap();
-        assert!(config.sandbox.allow_network);
-
-        value["sandbox"]["allowNetwork"] = serde_json::json!("yes");
-        let error = validate_config(&value, "test").unwrap_err();
-        assert!(
-            error.contains("sandbox.allowNetwork must be a boolean"),
-            "{error}"
-        );
-
-        value["sandbox"]["allowNetwork"] = serde_json::json!(null);
-        assert!(validate_config(&value, "test").is_err());
-    }
-
-    #[test]
-    fn validates_mcp_servers_and_allowlists() {
-        let mut value = base_config();
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "echo", "command": "hans", "args": ["mcp-echo"]}],
-            "agents": {"general": ["echo"]}
-        });
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(config.mcp.servers[0].name, "echo");
-        assert_eq!(config.mcp.servers[0].args, vec!["mcp-echo".to_string()]);
-        assert_eq!(config.mcp.agents["general"], vec!["echo".to_string()]);
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "remote", "url": "http://127.0.0.1:9000/mcp"}]
-        });
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(
-            config.mcp.servers[0].url.as_deref(),
-            Some("http://127.0.0.1:9000/mcp")
-        );
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "both", "command": "x", "url": "http://x"}]
-        });
-        assert!(
-            validate_config(&value, "test").is_err(),
-            "one transport only"
-        );
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "bad name", "command": "x"}]
-        });
-        assert!(validate_config(&value, "test").is_err(), "invalid name");
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "a__b", "command": "x"}]
-        });
-        assert!(
-            validate_config(&value, "test").is_err(),
-            "reserved separator"
-        );
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "echo", "command": " "}]
-        });
-        assert!(validate_config(&value, "test").is_err(), "empty command");
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "echo", "command": "hans"}],
-            "agents": {"plan": ["missing"]}
-        });
-        assert!(validate_config(&value, "test").is_err(), "unknown server");
-
-        value["mcp"] = serde_json::json!({
-            "servers": [{"name": "echo", "command": "hans"}],
-            "agents": {"root": []}
-        });
-        assert!(validate_config(&value, "test").is_err(), "unknown agent");
-    }
-
-    #[test]
-    fn validates_web_cors_origins() {
-        let mut value = base_config();
-        value["web"] = serde_json::json!({"corsOrigins": ["http://localhost:8790"]});
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(config.web.cors_origins, vec!["http://localhost:8790"]);
-
-        value["web"] = serde_json::json!({"corsOrigins": ["*"]});
-        assert!(validate_config(&value, "test").is_err(), "no wildcard");
-        value["web"] = serde_json::json!({"corsOrigins": ["http://x/y"]});
-        assert!(validate_config(&value, "test").is_err(), "origin only");
-    }
-
-    #[test]
-    fn web_app_bundles_default_empty_and_fail_closed() {
-        let config = validate_config(&base_config(), "test").unwrap();
-        assert!(config.web.app_bundles.is_empty());
-        assert!(config.agent.app_bundles.is_empty());
-
-        let hash = "a".repeat(64);
-        let mut value = base_config();
-        value["web"] = serde_json::json!({"appBundles": [
-            {"src": "https://example.test/app.js", "version": "v1.2.3", "sha256": hash}
-        ]});
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(config.web.app_bundles.len(), 1);
-        assert_eq!(config.agent.app_bundles, config.web.app_bundles);
-
-        for bad in [
-            serde_json::json!([{"src": "http://example.test/app.js", "version": "v1", "sha256": hash}]),
-            serde_json::json!([{"src": "ftp://example.test/app.js", "version": "v1", "sha256": hash}]),
-            serde_json::json!([{"src": "https://example.test/app.js", "version": "", "sha256": hash}]),
-            serde_json::json!([{"src": "https://example.test/app.js", "version": "v1", "sha256": "A".repeat(64)}]),
-            serde_json::json!([{"src": "https://example.test/app.js", "version": "v1", "sha256": "xyz"}]),
-            serde_json::json!([{"src": "https://example.test/app.js", "version": "v1"}]),
-        ] {
-            value["web"]["appBundles"] = bad;
-            assert!(validate_config(&value, "test").is_err());
-        }
-    }
-
-    #[test]
-    fn validates_new_sections() {
-        let mut value = base_config();
-        value["encryption"] = serde_json::json!({"key": "short"});
-        assert!(validate_config(&value, "test").is_err());
-
-        let mut value = base_config();
-        value["limits"] = serde_json::json!({"loginPerMinute": -1});
-        assert!(validate_config(&value, "test").is_err());
-
-        let mut value = base_config();
-        value["sso"] = serde_json::json!({"mode": "header"});
-        assert!(
-            validate_config(&value, "test").is_err(),
-            "trustedProxies required"
-        );
-        value["sso"] = serde_json::json!({
-            "mode": "header",
-            "header": "X-Forwarded-User",
-            "trustedProxies": ["127.0.0.1/32", "fd00::/8"]
-        });
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(config.sso.trusted_proxies.len(), 2);
-        value["sso"] = serde_json::json!({"mode": "header", "trustedProxies": ["10.0.0.0/33"]});
-        assert!(validate_config(&value, "test").is_err());
-
-        let mut value = base_config();
-        value["update"] = serde_json::json!({"repository": "not a repo"});
-        assert!(validate_config(&value, "test").is_err());
-        value["update"] = serde_json::json!({"apiBase": "ftp://example.com"});
-        assert!(validate_config(&value, "test").is_err());
-
-        let mut value = base_config();
-        value["sandbox"] = serde_json::json!({"cgroupMemoryMaxBytes": 1024});
-        assert!(
-            validate_config(&value, "test").is_err(),
-            "cgroupRoot is required"
-        );
-        value["sandbox"] = serde_json::json!({
-            "cgroupRoot": "/sys/fs/cgroup/hans",
-            "cgroupMemoryMaxBytes": 268435456,
-            "cgroupPidsMax": 64
-        });
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(config.sandbox.cgroup_pids_max, Some(64));
-    }
-
-    #[test]
-    fn rejects_db_inside_data_dir() {
-        let value = serde_json::json!({
-            "secret": "0123456789abcdef",
-            "db": "/srv/hans/sandboxes/hans.db",
-            "users": [{"username": "admin", "passwordHash": "scrypt$1$x$y"}],
-            "sandbox": {"dataDir": "/srv/hans/sandboxes"}
-        });
-        let error = validate_config(&value, "test").unwrap_err();
-        assert!(error.contains("must not be inside"));
-    }
-
-    fn shared_tmp(name: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!(
-            "hans-shared-{name}-{}-{}",
-            std::process::id(),
-            crate::db::now_ms()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[test]
-    fn shared_folders_default_empty() {
-        let config = validate_config(&base_config(), "test").unwrap();
-        assert!(config.sandbox.shared_folders.is_empty());
-    }
-
-    #[test]
-    fn shared_folders_reject_bad_json_shapes() {
-        let mut value = base_config();
-        for bad in [
-            serde_json::Value::Null,
-            serde_json::json!("/tmp/shared"),
-            serde_json::json!(42),
-            serde_json::json!({}),
-            serde_json::json!([1]),
-            serde_json::json!([null]),
-            serde_json::json!([["/tmp/shared"]]),
-        ] {
-            value["sandbox"]["sharedFolders"] = bad;
-            assert!(
-                validate_config(&value, "test").is_err(),
-                "bad shape must be a hard error: {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn shared_folders_accept_a_canonical_directory() {
-        let dir = shared_tmp("ok");
-        let mut value = base_config();
-        value["sandbox"]["sharedFolders"] = serde_json::json!([dir.to_string_lossy()]);
-        let config = validate_config(&value, "test").unwrap();
-        assert_eq!(config.sandbox.shared_folders, vec![dir.clone()]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn shared_folders_reject_unsafe_entries() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = shared_tmp("unsafe");
-        let real = dir.join("real");
-        std::fs::create_dir_all(&real).unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let file = dir.join("file.txt");
-        std::fs::write(&file, "x").unwrap();
-        let world = dir.join("world");
-        std::fs::create_dir_all(&world).unwrap();
-        std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
-
-        for bad in [
-            "relative/path".to_string(),
-            format!("{}/../etc", dir.display()),
-            format!("{}/file*", dir.display()),
-            format!("$HOME/{}", dir.display()),
-            link.to_string_lossy().into_owned(),
-            dir.join("missing").to_string_lossy().into_owned(),
-            file.to_string_lossy().into_owned(),
-            "/proc".to_string(),
-            "/etc".to_string(),
-            "/".to_string(),
-            world.to_string_lossy().into_owned(),
-        ] {
-            let mut value = base_config();
-            value["sandbox"]["sharedFolders"] = serde_json::json!([bad]);
-            assert!(
-                validate_config(&value, "test").is_err(),
-                "must reject shared folder {bad}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn shared_folders_reject_overlaps_and_duplicates() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = shared_tmp("overlap");
-        let shared = dir.join("shared");
-        let nested = shared.join("nested");
-        let db_dir = dir.join("hans.db");
-        let data_dir = dir.join("sandboxes");
-        for path in [&shared, &nested, &db_dir, &data_dir] {
-            std::fs::create_dir_all(path).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut value = base_config();
-        value["db"] = serde_json::json!(db_dir.to_string_lossy());
-        value["sandbox"]["dataDir"] = serde_json::json!(data_dir.to_string_lossy());
-
-        for folders in [
-            vec![shared.clone(), shared.clone()],
-            vec![shared.clone(), nested.clone()],
-            vec![nested.clone(), shared.clone()],
-            vec![dir.clone()],
-            vec![data_dir.clone()],
-            vec![nested.clone(), data_dir.clone()],
-            vec![db_dir.clone()],
-        ] {
-            value["sandbox"]["sharedFolders"] = serde_json::json!(folders);
-            assert!(
-                validate_config(&value, "test").is_err(),
-                "must reject overlapping shared folders: {folders:?}"
-            );
-        }
-        value["sandbox"]["sharedFolders"] = serde_json::json!([shared.to_string_lossy()]);
-        assert!(validate_config(&value, "test").is_ok());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
+mod tests;

@@ -133,7 +133,7 @@ default (no entry means no MCP tools).
 "mcp": {
   "timeoutMs": 30000,
   "servers": [
-    {"name": "echo", "command": "hans", "args": ["mcp-echo"]}
+    {"name": "echo", "command": "hans", "args": ["mcp-echo"], "permission": "mcp:echo"}
   ],
   "agents": {"general": ["echo"]}
 }
@@ -153,7 +153,38 @@ so treat them as fully trusted — do not install an untrusted MCP server or poi
 one at another user's workspace. Every call is written to the audit log with
 server, tool, duration and success, never with payloads.
 
-`hans mcp-echo` is a tiny built-in MCP server used by the test suite.
+`hans mcp-echo` is a tiny built-in MCP server used by the test suite. MCP
+`url`, `args` and `env` are operator-only configuration: no HTTP endpoint
+returns them (including `/api/me`, `/api/agents` and `/api/sessions`).
+
+## Roles and permissions
+
+Roles map to permission lists in `config.roles`; the built-ins always exist and
+cannot be redefined: `user` has no permissions, `admin` has `"*"`. Custom roles
+are additive, and `users[].role` must name a defined role.
+
+```json
+"roles": {
+  "search-user": ["mcp:search"]
+},
+"users": [
+  { "username": "admin", "passwordHash": "scrypt$...", "role": "admin" },
+  { "username": "dana", "passwordHash": "scrypt$...", "role": "search-user" }
+]
+```
+
+An MCP server with an optional `permission` (for example `"mcp:search"`) is
+offered and callable only when the session owner's role holds that exact
+permission or `"*"`. Without `permission`, only the existing `mcp.agents`
+allowlist applies, so older configurations keep their behavior. The gate comes
+from the authenticated session owner, not from the model: subagents inherit it,
+and a hallucinated tool call is rejected. `/api/me` reports the caller's
+`permissions` only — never any MCP configuration values.
+
+The config file itself must be private: `0600`, never inside a
+`sandbox.sharedFolders` entry or a user workspace. `load_config` fails closed
+on a group/other-readable file and on those path overlaps; no API returns the
+config file (or passwords) either.
 
 ## Code Mode (psychoscript)
 
@@ -259,6 +290,9 @@ A username is bound to the inode of its workspace the first time it is used. If 
     { "username": "admin", "passwordHash": "scrypt$...", "role": "admin" },
     { "username": "alice", "passwordHash": "scrypt$...", "role": "user" }
   ],
+  "roles": {
+    "search-user": ["mcp:search"]
+  },
   "sandbox": {
     "runtime": "auto",
     "dataDir": "/data/sandboxes",
@@ -298,7 +332,7 @@ A username is bound to the inode of its workspace the first time it is used. If 
   "mcp": {
     "timeoutMs": 30000,
     "servers": [
-      { "name": "files", "command": "mcp-files", "args": ["--root", "/srv/shared"], "env": {} }
+      { "name": "files", "command": "mcp-files", "args": ["--root", "/srv/shared"], "env": {}, "permission": "mcp:search" }
     ],
     "agents": { "general": ["files"], "build": ["files"] }
   },

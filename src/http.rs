@@ -31,6 +31,7 @@ pub struct App {
 
 impl App {
     pub fn create(config: Config, warn: &mut dyn FnMut(&str)) -> Result<Self, String> {
+        let config = Arc::new(config);
         let crypto = Crypto::from_config(
             config.encryption.key.as_deref(),
             &config.secret,
@@ -59,12 +60,13 @@ impl App {
             sandbox.clone(),
             provider,
             config.agent.clone(),
+            config.clone(),
             config.limits.clone(),
             limiter.clone(),
             mcp,
         ));
         Ok(Self {
-            config: Arc::new(config),
+            config,
             store,
             sandbox,
             agent,
@@ -549,6 +551,7 @@ fn route(
     match path {
         "/api/me" if request.method == "GET" => {
             let mut body = public_user(&app.config, &username);
+            body["permissions"] = json!(app.config.permissions_for_user(&username));
             body["sandbox"] = json!(app.sandbox_kind());
             body["sandboxNetwork"] = json!(app.config.sandbox.allow_network);
             body["provider"] = json!(app.config.provider.kind);

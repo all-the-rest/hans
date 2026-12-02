@@ -62,7 +62,8 @@ export default async function globalSetup() {
     },
   };
   const configPath = path.join(dir, 'hans.json');
-  writeFileSync(configPath, JSON.stringify(config));
+  // load_config requires a private config file (issue #39).
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
 
   const binary = process.env.HANS_BIN || path.resolve('../target/debug/hans');
   const child = spawn(binary, ['serve'], {

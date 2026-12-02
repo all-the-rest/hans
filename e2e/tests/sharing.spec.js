@@ -58,6 +58,8 @@ test.beforeAll(async ({ browser }) => {
         allowedUsers: ['bob'],
       },
     }),
+    // load_config requires a private config file (issue #39).
+    { mode: 0o600 },
   );
 
   const binary = process.env.HANS_BIN || path.resolve('../target/debug/hans');

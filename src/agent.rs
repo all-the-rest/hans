@@ -151,6 +151,8 @@ pub struct Agent {
     sandbox: Arc<Sandbox>,
     provider: Arc<dyn Provider>,
     config: AgentConfig,
+    /// Full operator config: the only source of role permissions for MCP gates.
+    app_config: Arc<crate::config::Config>,
     locks: Arc<Mutex<HashMap<String, u64>>>,
     /// Cancellation flags of running turns, keyed by session id so the HTTP
     /// layer can interrupt only a session its authenticated user owns.
@@ -175,11 +177,13 @@ fn queued_emit(events: Arc<Mutex<Vec<Value>>>) -> impl FnMut(&Value) -> bool {
 }
 
 impl Agent {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<Store>,
         sandbox: Arc<Sandbox>,
         provider: Arc<dyn Provider>,
         config: AgentConfig,
+        app_config: Arc<crate::config::Config>,
         limits: LimitsConfig,
         limiter: Arc<RateLimiter>,
         mcp: Arc<crate::mcp::McpManager>,
@@ -189,6 +193,7 @@ impl Agent {
             sandbox,
             provider,
             config,
+            app_config,
             locks: Arc::new(Mutex::new(HashMap::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             next_token: Arc::new(AtomicU64::new(1)),
@@ -632,8 +637,11 @@ impl Agent {
         });
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
         let can_spawn = spec.can_spawn && depth < self.config.max_subagent_depth;
+        // Subagents call `run_unlocked` with the same username, so they inherit
+        // the session owner's role permissions without a new parameter.
+        let permissions = self.app_config.permissions_for_user(username);
         let mut tools = tool_definitions_for_agent(spec, can_spawn);
-        tools.extend(self.mcp.tool_definitions(spec.id));
+        tools.extend(self.mcp.tool_definitions(spec.id, &permissions));
 
         for step in 1..=self.config.max_steps {
             if cancel.load(Ordering::Relaxed) {
@@ -850,8 +858,10 @@ impl Agent {
                     }
                 } else if call.name.starts_with(crate::mcp::PREFIX) {
                     // MCP tools are admin-configured helpers outside the sandbox.
-                    // The manager enforces the per-agent server allowlist.
-                    self.mcp.call(spec.id, &call.name, &call.arguments, cancel)
+                    // The manager enforces the per-agent allowlist and the
+                    // session owner's role permission derived above.
+                    self.mcp
+                        .call(spec.id, &call.name, &call.arguments, cancel, &permissions)
                 } else if !spec.tools.contains(&call.name.as_str()) {
                     // The model can hallucinate a tool that was not offered.
                     // Enforce the agent policy here as well, otherwise `plan`

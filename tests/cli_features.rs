@@ -48,6 +48,8 @@ fn write_config(dir: &Path, key: Option<&str>) -> PathBuf {
     });
     let path = dir.join("hans.json");
     std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    // load_config now fails closed on group/other-readable config files.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     path
 }
 
