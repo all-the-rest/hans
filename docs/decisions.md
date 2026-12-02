@@ -1,6 +1,6 @@
 # Entscheidungen
 
-Stand: v0.4.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
+Stand: v0.5.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
 
 ## Übersicht
 

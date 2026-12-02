@@ -3,7 +3,7 @@
 Multi-user agent harness: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent harness — not a fork and not a wrapper around OpenCode.
 
 - Repo: <https://github.com/all-the-rest/hans> (public)
-- Status: **v0.4.0** — Rust implementation; APIs may still change
+- Status: **v0.5.0** — Rust implementation; APIs may still change
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
@@ -50,8 +50,8 @@ Sharing exposes **complete transcript content**: there is no redaction, per-mess
 ## Quick start (standalone binary)
 
 ```sh
-tar xzf hans-0.4.0-linux-x86_64.tar.gz
-cd hans-0.4.0-linux-x86_64
+tar xzf hans-0.5.0-linux-x86_64.tar.gz
+cd hans-0.5.0-linux-x86_64
 ./hans init 'choose-a-password'      # writes hans.json + data paths
 ./hans sandbox probe                 # JSON; requires "ok": true and "abi" >= 1
 ./hans keys generate                 # optional: explicit encryption master key
@@ -74,7 +74,7 @@ docker run -d --name hans \
   -e HANS_PROVIDER_MODEL='your-model' \
   -e HANS_API_KEY='sk-...' \
   --memory 4g --pids-limit 1024 \
-  ghcr.io/all-the-rest/hans:0.4.0
+  ghcr.io/all-the-rest/hans:0.5.0
 ```
 
 On first boot the entrypoint creates `/data/hans.json` with the `admin` account. The supervisor runs as root **inside the container** only so every command gets its own unprivileged UID; agent commands never run as root, and `/proc` is not exposed to them. Use rootless Docker or user-namespace remapping so container root is not host root.
