@@ -133,6 +133,36 @@
     border-radius: 6px; background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
   }
   #share-button[hidden] { display: none; }
+  /* Slim goal bar directly under the header. Owner-only controls wrap on
+     narrow screens instead of forcing horizontal overflow. */
+  #goal {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    min-width: 0; padding: 6px 22px; border-bottom: 1px solid var(--line);
+    background: var(--panel-2); font-size: 12px;
+  }
+  #goal[hidden] { display: none; }
+  #goal-badge {
+    flex: 0 0 auto; padding: 1px 7px; border: 1px solid #23446d;
+    border-radius: 999px; color: var(--accent); font-size: 11px; font-weight: 600;
+  }
+  #goal-badge.paused { color: #ffb3b0; border-color: #6e2a2e; }
+  #goal-badge.verified { color: var(--ok); border-color: #2b6a3a; }
+  #goal-text {
+    flex: 1 1 120px; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--text);
+  }
+  #goal-check {
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--muted);
+  }
+  #goal button {
+    flex: 0 0 auto; min-height: 26px; padding: 3px 8px;
+    border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--text); font: inherit; font-size: 11px;
+    cursor: pointer;
+  }
+  #goal button:hover { border-color: var(--accent); }
+  #goal button[hidden] { display: none; }
   /* Share panel: hidden by default, never a second transcript scroll area. */
   section#sharing {
     display: grid; gap: 8px; min-width: 0; padding: 10px 22px;
@@ -287,6 +317,7 @@
     aside.open { transform: translateX(0); }
     #scrim.open { display: block; position: fixed; inset: 0; z-index: 19; background: rgba(0, 0, 0, 0.55); }
     header { padding: 10px 12px; gap: 8px; }
+    #goal { padding: 6px 12px; gap: 5px; }
     /* Avatar-only variant keeps the 390px header intact. */
     #user-tile { padding: 2px; gap: 0; border-radius: 50%; }
     #user-tile-name, #user-tile-role { display: none; }
@@ -333,6 +364,15 @@
       <span id="user-tile" aria-label="Current user"><span id="user-avatar" aria-hidden="true"></span><span id="user-tile-name"></span><span id="user-tile-role"></span></span>
       <button id="share-button" type="button" aria-controls="sharing" aria-expanded="false" title="Session sharing" hidden>Share</button>
     </header>
+    <div id="goal" aria-label="Current goal" aria-live="polite" hidden>
+      <span id="goal-badge"></span>
+      <span id="goal-text"></span>
+      <span id="goal-check"></span>
+      <button id="goal-pause" type="button" title="Pause the goal">Pause</button>
+      <button id="goal-resume" type="button" title="Resume the goal">Resume</button>
+      <button id="goal-verify" type="button" title="Run the verification command">Verify</button>
+      <button id="goal-clear" type="button" title="Clear the goal">Clear</button>
+    </div>
     <section id="sharing" aria-label="Session sharing" hidden>
       <div class="share-head"><b>Sharing</b><span id="share-role"></span></div>
       <div id="share-controls">
@@ -359,7 +399,18 @@
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0 };
+  var state = { me: null, sessions: [], session: null, goal: null, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0 };
+  // Only the most recently requested open may apply its response. The initial
+  // auto-open and a user click can overlap, and the older response would
+  // otherwise replace the transcript (or the subagent bar) of the newer one.
+  var openSeq = 0;
+  // The initial auto-open waits on `/api/agents`; a user click on a session
+  // row can land first. Once the user has chosen a session, do not auto-open
+  // a different one when that slower request finally resolves.
+  var userOpened = false;
+  // A live `goal` event is newer than a session refetch started before it;
+  // only the newest source may paint the bar.
+  var goalEventSeq = 0;
   var $ = function (id) { return document.getElementById(id); };
   var messagesEl = $("messages");
   var inputEl = $("input");
@@ -443,6 +494,9 @@
     sendEl.disabled = state.busy;
     stopEl.disabled = !state.busy || state.stopping;
     composerEl.setAttribute("aria-busy", String(state.busy));
+    ["goal-pause", "goal-resume", "goal-verify", "goal-clear"].forEach(function (id) {
+      $(id).disabled = state.busy;
+    });
   }
 
   function setBusy(busy) {
@@ -1188,6 +1242,33 @@
     return !!(state.me && state.session && state.session.username === state.me.username);
   }
 
+  // Out-of-band goal state: live `goal` events and `session.goal` on open both
+  // land here. Derived transcript rows stay in the transcript itself.
+  function renderGoal(goal) {
+    state.goal = goal || null;
+    var bar = $("goal");
+    bar.hidden = !state.goal;
+    if (!state.goal) return;
+    var status = state.goal.status || "active";
+    var badge = $("goal-badge");
+    badge.textContent = status;
+    badge.className = status;
+    $("goal-text").textContent = state.goal.text || "";
+    var check = $("goal-check");
+    var parts = [];
+    if (state.goal.verify) parts.push("verify: " + state.goal.verify);
+    var last = state.goal.lastCheck;
+    if (last) parts.push(last.ok ? "ok" : "exit " + (last.code === undefined ? "?" : last.code));
+    check.textContent = parts.join(" · ");
+    var output = last && last.output ? String(last.output) : "";
+    check.title = output ? output.slice(0, 2000) + (output.length > 2000 ? "…" : "") : "";
+    var owner = isOwner();
+    $("goal-pause").hidden = !owner || (status !== "active" && status !== "verified");
+    $("goal-resume").hidden = !owner || (status !== "paused" && status !== "verified");
+    $("goal-verify").hidden = !owner || !state.goal.verify;
+    $("goal-clear").hidden = !owner;
+  }
+
   function syncShareButton() {
     var enabled = !!(state.me && state.me.sharing && state.me.sharing.enabled);
     shareButton.hidden = !enabled || !state.session;
@@ -1295,7 +1376,7 @@
         });
         button.appendChild(del);
       }
-      button.addEventListener("click", function () { openSession(session.id); });
+      button.addEventListener("click", function () { userOpened = true; openSession(session.id); });
       list.appendChild(button);
     };
     var rendered = {};
@@ -1400,6 +1481,12 @@
       "Your browser may ask for the username and password from hans.json (HTTP Basic)."
     ];
     lines.forEach(function (line) { hints.appendChild(el("div", "", line)); });
+    var commands = el("div", "");
+    commands.appendChild(el("code", "", "/goal <text>"));
+    commands.appendChild(document.createTextNode(" sets a verifiable objective; "));
+    commands.appendChild(el("code", "", "/help"));
+    commands.appendChild(document.createTextNode(" lists the available commands."));
+    hints.appendChild(commands);
     box.appendChild(hints);
     wrap.appendChild(box);
   }
@@ -1432,13 +1519,16 @@
         }
         return;
       }
-      if (message.role === "user" || message.role === "assistant") {
-        if (message.content) addMessage(message.role, message.content);
+      if (message.role === "user" || message.role === "assistant" || message.role === "command") {
+        // Commands are the user's own input, just routed to the command API.
+        if (message.content) addMessage(message.role === "command" ? "user" : message.role, message.content);
         if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
           message.tool_calls.forEach(function (call) {
             addToolCall(call.id, call.name, call.arguments || {});
           });
         }
+      } else if (message.role === "note") {
+        if (message.content) addMessage("note", message.content);
       } else if (message.role === "tool") {
         finishToolCall(message.tool_call_id, !/^Error:/.test(message.content), message.content);
       }
@@ -1449,13 +1539,16 @@
   function openSession(id) {
     if (state.busy) return;
     setDrawer(false);
+    var seq = ++openSeq;
     return api("/api/sessions/" + encodeURIComponent(id)).then(function (session) {
+      if (seq !== openSeq) return;
       state.session = session;
       $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
       composerEl.hidden = !isOwner();
       sharingEl.hidden = true;
       shareStatus("");
       syncShareButton();
+      renderGoal(session.goal || null);
       renderSessions();
       renderStored(session.messages || []);
       loadSubagents(session.id);
@@ -1466,6 +1559,9 @@
 
   function newSession() {
     if (state.busy) return;
+    // Supersede any open still in flight so it cannot restore the old session.
+    userOpened = true;
+    openSeq += 1;
     var agent = agentEl.value || "general";
     api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
       state.session = session;
@@ -1473,6 +1569,7 @@
       sharingEl.hidden = true;
       shareStatus("");
       syncShareButton();
+      renderGoal(null);
       // On narrow viewports the list is an off-canvas drawer; leaving it open
       // would hide the new (empty) transcript and composer (#15).
       setDrawer(false);
@@ -1502,6 +1599,11 @@
   function handleEvent(event) {
     if (!event || typeof event !== "object") return;
     if (event.type === "ui") { handleUiEvent(event); return; }
+    if (event.type === "goal") { goalEventSeq += 1; renderGoal(event.goal); return; }
+    if (event.type === "note") {
+      if (event.message && event.message.content) addMessage("note", event.message.content);
+      return;
+    }
     if (event.type === "assistant" && event.message && event.message.content) {
       addMessage("assistant", event.message.content);
     } else if (event.type === "tool_call") {
@@ -1525,11 +1627,15 @@
       // with an ordinary done event right after the interrupt was accepted.
       setStatus(state.stopStatus || "");
       setBusy(false);
+      // Auto-verification emits `goal` after this `done`; if that live event
+      // arrived first, an older session snapshot must not repaint the bar.
+      var goalSeq = goalEventSeq;
       loadSessions().then(function () {
         if (state.session) {
           return api("/api/sessions/" + encodeURIComponent(state.session.id)).then(function (session) {
             state.session = session;
             $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
+            if (goalSeq === goalEventSeq) renderGoal(session.goal || null);
             renderSessions();
             loadSubagents(session.id);
           });
@@ -1586,9 +1692,9 @@
     return pump();
   }
 
-  // The one normal user-message path: same auth, ownership, rate limit and
-  // audit as the composer. Widget buttons (document accept/reject) call it too.
-  function postMessageText(text, onError) {
+  // One POST + SSE path for messages and commands: same auth, ownership, rate
+  // limit and audit. Widget buttons (document accept/reject) call it too.
+  function postStream(path, body, displayText, onError) {
     if (!state.session) {
       var error = new Error("No session is open — retry after a session is loaded");
       if (onError) onError(error.message);
@@ -1596,24 +1702,24 @@
       return;
     }
     var sessionID = state.session.id;
-    addMessage("user", text);
+    addMessage("user", displayText);
     setStopStatus("");
     setBusy(true);
     setStatus("working…");
 
-    fetch("/api/sessions/" + encodeURIComponent(sessionID) + "/messages", {
+    fetch("/api/sessions/" + encodeURIComponent(sessionID) + path, {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content: text })
+      body: JSON.stringify(body)
     }).then(function (response) {
       if (response.status === 409) {
         throw new Error("HTTP 409 — the run is still active; retry after it completes");
       }
       if (!response.ok) {
-        return response.text().then(function (body) {
+        return response.text().then(function (bodyText) {
           var message = "HTTP " + response.status;
-          try { message = JSON.parse(body).message || message; } catch (e) {}
+          try { message = JSON.parse(bodyText).message || message; } catch (e) {}
           throw new Error(message);
         });
       }
@@ -1623,6 +1729,34 @@
       showError(error);
       setBusy(false);
     });
+  }
+
+  // Slash commands never reach the model. `//` is the escape: one leading
+  // slash is removed and the rest goes to the normal messages endpoint.
+  function postCommand(name, args, displayText, onError) {
+    // Commands share the busy flag with message turns: a command stream's
+    // `done` would otherwise unlock the composer while the model still runs.
+    if (state.busy) {
+      setStatus("Wait for the current turn to finish");
+      return;
+    }
+    postStream("/command", { command: name, arguments: args }, displayText, onError);
+  }
+
+  function postMessageText(text, onError) {
+    var trimmed = text.trim();
+    if (trimmed.charAt(0) === "/") {
+      if (trimmed.slice(0, 2) === "//") {
+        text = trimmed.slice(1);
+      } else {
+        var parts = /^(\S+)\s*([\s\S]*)$/.exec(trimmed.slice(1));
+        var name = (parts ? parts[1] : "").toLowerCase();
+        var args = parts ? parts[2].trim() : "";
+        postCommand(name, args, text, onError);
+        return;
+      }
+    }
+    postStream("/messages", { content: text }, text, onError);
   }
 
   function submitText(text) {
@@ -1650,6 +1784,10 @@
     shareButton.setAttribute("aria-expanded", String(open));
     if (open) loadShares();
   });
+  $("goal-pause").addEventListener("click", function () { postCommand("goal", "pause", "/goal pause"); });
+  $("goal-resume").addEventListener("click", function () { postCommand("goal", "resume", "/goal resume"); });
+  $("goal-verify").addEventListener("click", function () { postCommand("goal", "verify", "/goal verify"); });
+  $("goal-clear").addEventListener("click", function () { postCommand("goal", "clear", "/goal clear"); });
   $("share-grant").addEventListener("click", grantShare);
   $("share-public").addEventListener("change", function (event) {
     if (!isOwner()) return;
@@ -1679,6 +1817,7 @@
   }).then(function () {
     return loadAgents();
   }).then(function () {
+    if (userOpened) return;
     if (state.sessions.length > 0) return openSession(state.sessions[0].id);
     showEmpty();
   }).catch(function (error) {

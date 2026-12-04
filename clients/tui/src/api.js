@@ -92,6 +92,12 @@ export function describeEvent(event) {
       return event.message && event.message.content
         ? { kind: "assistant", text: event.message.content }
         : null;
+    case "note":
+      return event.message && event.message.content
+        ? { kind: "note", text: event.message.content }
+        : null;
+    case "goal":
+      return { kind: "note", text: describeGoal(event.goal) };
     case "tool_call":
       return {
         kind: "tool",
@@ -121,6 +127,27 @@ export function describeEvent(event) {
     default:
       return null;
   }
+}
+
+/** A slash input is a command, `//` escapes one slash into a normal message,
+ * and everything else stays a normal message (`null`). */
+export function parseCommand(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("//")) return { command: null, text: trimmed.slice(1) };
+  if (!trimmed.startsWith("/")) return null;
+  const rest = trimmed.slice(1).trimStart();
+  const match = /^(\S+)\s+([\s\S]*)$/.exec(rest);
+  return match
+    ? { command: match[1].toLowerCase(), arguments: match[2].trim() }
+    : { command: rest.toLowerCase(), arguments: "" };
+}
+
+/** One transcript line for a goal event or a stored goal. */
+export function describeGoal(goal) {
+  if (!goal) return "goal cleared";
+  return `goal: ${goal.status || "unknown"} — ${goal.text || ""}`;
 }
 
 export function statusText(event) {
@@ -201,17 +228,31 @@ export class HansClient {
 
   /** Stream a message. `onEvent` is called for every SSE event. */
   async sendMessage(id, content, onEvent) {
-    const response = await this.fetchImpl(
-      buildUrl(this.baseUrl, `/api/sessions/${encodeURIComponent(id)}/messages`),
-      {
-        method: "POST",
-        headers: {
-          authorization: this.authorization,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ content }),
-      },
+    const response = await this.postStream(
+      `/api/sessions/${encodeURIComponent(id)}/messages`,
+      { content },
     );
+    await consumeStream(response, onEvent);
+  }
+
+  /** Run a slash command. Same auth and SSE framing as a message. */
+  async sendCommand(id, command, args, onEvent) {
+    const response = await this.postStream(
+      `/api/sessions/${encodeURIComponent(id)}/command`,
+      { command, arguments: args },
+    );
+    await consumeStream(response, onEvent);
+  }
+
+  async postStream(path, body) {
+    const response = await this.fetchImpl(buildUrl(this.baseUrl, path), {
+      method: "POST",
+      headers: {
+        authorization: this.authorization,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
     if (!response.ok) {
       const text = await response.text();
       let message = `HTTP ${response.status}`;
@@ -220,18 +261,23 @@ export class HansClient {
       } catch {}
       throw new HttpError(response.status, message, text);
     }
-    if (!response.body) throw new HttpError(0, "server returned no stream body");
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const parsed = parseSseChunk(buffer, decoder.decode(value, { stream: true }));
-      buffer = parsed.rest;
-      for (const event of parsed.events) onEvent(event);
-    }
-    const tail = parseSseChunk(buffer + "\n\n", "");
-    for (const event of tail.events) onEvent(event);
+    return response;
   }
+}
+
+/** The one SSE loop shared by messages and commands. */
+async function consumeStream(response, onEvent) {
+  if (!response.body) throw new HttpError(0, "server returned no stream body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const parsed = parseSseChunk(buffer, decoder.decode(value, { stream: true }));
+    buffer = parsed.rest;
+    for (const event of parsed.events) onEvent(event);
+  }
+  const tail = parseSseChunk(buffer + "\n\n", "");
+  for (const event of tail.events) onEvent(event);
 }

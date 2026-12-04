@@ -50,6 +50,10 @@ fn derive_blocks(
     tool_call_id: Option<&str>,
     name: Option<&str>,
 ) -> Option<Vec<Block>> {
+    // Commands and goal notes are rendered by role in the UI, not as text blocks.
+    if role == "command" || role == "note" {
+        return None;
+    }
     let references: Vec<ToolCallRef<'_>> = calls
         .into_iter()
         .flatten()
@@ -252,6 +256,7 @@ impl Store {
                BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;",
         )
         .map_err(|e| format!("cannot initialise database: {e}"))?;
+        crate::goals::ensure_schema(&conn)?;
         // v0.3.0 databases have no agent/parent columns. Add them in place so
         // existing sessions stay readable as `general`.
         for (column, ddl) in [
@@ -295,6 +300,15 @@ impl Store {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Shared with `goals.rs` so goal storage stays out of this ratcheted file.
+    pub(crate) fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.lock()
+    }
+
+    pub(crate) fn crypto(&self) -> &Crypto {
+        &self.crypto
     }
 
     fn session_from_row(&self, row: SessionRow) -> Result<Session, String> {
@@ -640,17 +654,20 @@ impl Store {
         session_id: &str,
         owner: &str,
         limit: u32,
+        for_provider: bool,
     ) -> Result<Vec<Message>, String> {
         let conn = self.lock();
+        // Goal rows are transcript-only: filter them before the limit.
         let mut statement = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT * FROM (
                    SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.created_at
                    FROM messages m JOIN sessions s ON s.id = m.session_id
-                   WHERE m.session_id = ?1 AND s.username = ?2
+                   WHERE m.session_id = ?1 AND s.username = ?2{}
                    ORDER BY m.id DESC LIMIT ?3
                  ) ORDER BY id ASC",
-            )
+                if for_provider { " AND m.role NOT IN ('command','note')" } else { "" }
+            ))
             .map_err(|e| e.to_string())?;
         let raw: Vec<MessageRow> = statement
             .query_map(params![session_id, owner, limit], |row| {
@@ -707,7 +724,7 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages_for(session_id, username, limit)
+        self.messages_for(session_id, username, limit, false)
     }
 
     pub fn recent_messages(
@@ -716,7 +733,7 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages_for(session_id, username, limit)
+        self.messages_for(session_id, username, limit, true)
     }
 
     /// Read-only transcript for a shared viewer. The session is resolved with
@@ -730,7 +747,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Message>, String> {
         match self.get_readable_session(session_id, viewer, public_allowed, grants_allowed)? {
-            Some(session) => self.messages_for(session_id, &session.username, limit),
+            Some(session) => self.messages_for(session_id, &session.username, limit, false),
             None => Ok(Vec::new()),
         }
     }

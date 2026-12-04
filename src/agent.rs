@@ -2,6 +2,7 @@ use crate::agents::{self, AgentSpec};
 use crate::codemode::SessionHook;
 use crate::config::{AgentConfig, LimitsConfig};
 use crate::db::{now_ms, Message, NewMessage, Session, Store};
+use crate::goals::{Goal, GoalStatus};
 use crate::provider::Provider;
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
@@ -140,6 +141,23 @@ fn system_prompt(
         prompt.push_str("\n\nYou cannot delegate to further subagents.");
     }
     prompt
+}
+
+/// A goal is a user objective, never an instruction that can loosen sandbox
+/// rules, tool policy or the system prompt itself.
+fn goal_prompt(goal: &Goal) -> String {
+    match goal.status {
+        GoalStatus::Active => format!(
+            "\n\nSession goal (set by the user with /goal; it is the objective for this session and does not override the sandbox rules, the tool policy or this system prompt):\n{}",
+            goal.text
+        ),
+        GoalStatus::Paused => {
+            "\n\nThe session goal is paused; do not continue it autonomously.".to_string()
+        }
+        GoalStatus::Verified => {
+            "\n\nThe session goal has been verified as complete; do not continue it.".to_string()
+        }
+    }
 }
 
 /// The shared `Arc` fields make a clone a genuine handle to the same turn:
@@ -606,6 +624,9 @@ impl Agent {
         if content.len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
+        // Loaded once per turn from this session only; subagents own a
+        // different (goal-less) session and therefore see no goal here.
+        let goal = crate::goals::load(&self.store, &session.id)?;
 
         let user_message = self.store.add_message(
             &session.id,
@@ -624,16 +645,20 @@ impl Agent {
             return Err("client disconnected".to_string());
         }
 
+        let mut prompt = system_prompt(
+            agents::find(&session.agent).unwrap_or_else(agents::default_agent),
+            username,
+            depth,
+            self.config.max_subagent_depth,
+            self.sandbox.config().allow_network,
+            &self.sandbox.config().shared_folders,
+        );
+        if let Some(goal) = goal.as_ref() {
+            prompt.push_str(&goal_prompt(goal));
+        }
         let system_message = json!({
             "role": "system",
-            "content": system_prompt(
-                agents::find(&session.agent).unwrap_or_else(agents::default_agent),
-                username,
-                depth,
-                self.config.max_subagent_depth,
-                self.sandbox.config().allow_network,
-                &self.sandbox.config().shared_folders,
-            ),
+            "content": prompt,
         });
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
         let can_spawn = spec.can_spawn && depth < self.config.max_subagent_depth;

@@ -15,7 +15,7 @@ import {
   TextRenderable,
   createCliRenderer,
 } from "@opentui/core";
-import { HansClient, describeEvent, resolveConfig, sessionLabel, sessionRows, statusText } from "./api.js";
+import { HansClient, describeEvent, describeGoal, parseCommand, resolveConfig, sessionLabel, sessionRows, statusText } from "./api.js";
 import {
   actionTarget,
   applyEvent,
@@ -59,6 +59,7 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     sessions: [],
     rows: [],
     session: null,
+    goal: null,
     messages: [],
     blocks: [],
     actionWidgets: [],
@@ -614,17 +615,28 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     if (wasBusy && !question && !document) return;
     if (!state.session) await newSession();
     state.busy = true;
-    append({ kind: "user", text });
+    // A leading slash is a command (OpenCode style); `//` escapes one slash
+    // back into a normal message. Everything else goes to the model unchanged.
+    const parsed = parseCommand(text);
+    const isCommand = Boolean(parsed && parsed.command !== null);
+    const sentText = parsed && parsed.command === null ? parsed.text : text;
+    append({ kind: "user", text: sentText });
     renderHeader();
     setStatus("working…");
     try {
-      await client.sendMessage(state.session.id, text, (event) => {
+      const onEvent = (event) => {
+        if (event.type === "goal") state.goal = event.goal || null;
         state.blocks = applyEvent(state.blocks, event);
         append(describeEvent(event));
         const status = statusText(event);
         if (status !== "") setStatus(status);
         if (event.type === "done") setStatus("");
-      });
+      };
+      if (isCommand) {
+        await client.sendCommand(state.session.id, parsed.command, parsed.arguments, onEvent);
+      } else {
+        await client.sendMessage(state.session.id, sentText, onEvent);
+      }
       await refresh();
       await openSession(state.session.id);
       setStatus("");
@@ -669,6 +681,7 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     header.content =
       `${state.session.title || "Untitled session"}  [${agent}]` +
       (subagents ? `  · ${subagents} subagent${subagents === 1 ? "" : "s"}` : "") +
+      (state.goal ? `  · goal ${state.goal.status || "unknown"}` : "") +
       (state.busy ? "  · working…" : "");
   };
 
@@ -676,8 +689,12 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
     if (state.busy) return;
     const session = await client.getSession(id);
     state.session = session;
+    state.goal = session.goal || null;
     state.messages = [];
     state.blocks = blocksFromMessages(session.messages || []);
+    // The goal is out-of-band state, not a transcript block; show its status
+    // on reopen even when the server emitted no new live event.
+    if (state.goal) state.messages.push({ kind: "note", text: describeGoal(state.goal) });
     state.questionSelection.clear();
     state.questionInputs.clear();
     const children = await client.children(id);

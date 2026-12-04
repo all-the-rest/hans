@@ -64,6 +64,14 @@ impl Api {
     }
 }
 
+/// Split the text after a leading `/` into command name and arguments.
+fn command_parts(rest: &str) -> (String, String) {
+    match rest.find(char::is_whitespace) {
+        Some(index) => (rest[..index].to_lowercase(), rest[index..].trim().to_string()),
+        None => (rest.to_lowercase(), String::new()),
+    }
+}
+
 impl HansApi for Api {
     fn refresh(&self, selected: Option<&str>) {
         let update = match selected {
@@ -82,12 +90,31 @@ impl HansApi for Api {
         let auth = self.auth.clone();
         let agent = self.agent.clone();
         let id = session_id.to_string();
-        let body = serde_json::json!({ "content": content }).to_string();
-        // The messages endpoint streams until the agent finishes; fire it off
-        // so a button press never blocks the UI thread. The poll refetches.
+        // Clients own the slash split: a command never reaches the model,
+        // while `//` escapes one slash back into a normal message.
+        let (path, body) = match content.trim().strip_prefix('/') {
+            Some(rest) if !rest.starts_with('/') => {
+                let (command, arguments) = command_parts(rest);
+                (
+                    format!("/api/sessions/{id}/command"),
+                    serde_json::json!({ "command": command, "arguments": arguments }),
+                )
+            }
+            Some(_) => (
+                format!("/api/sessions/{id}/messages"),
+                serde_json::json!({ "content": content.trim().strip_prefix('/').unwrap_or(content) }),
+            ),
+            None => (
+                format!("/api/sessions/{id}/messages"),
+                serde_json::json!({ "content": content }),
+            ),
+        };
+        let body = body.to_string();
+        // Both endpoints stream until the run finishes; fire it off so a
+        // button press never blocks the UI thread. The poll refetches.
         std::thread::spawn(move || {
             let _ = agent
-                .post(&format!("{base_url}/api/sessions/{id}/messages"))
+                .post(&format!("{base_url}{path}"))
                 .set("authorization", &auth)
                 .set("content-type", "application/json")
                 .send_string(&body);

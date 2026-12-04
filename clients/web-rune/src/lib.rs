@@ -174,7 +174,14 @@ async fn fetch_text(base_url: &str, auth: &str, path: &str) -> Result<String, St
         .ok_or_else(|| "response body is not text".to_string())
 }
 
-async fn post_message(base_url: &str, auth: &str, id: &str, content: &str) -> Result<(), String> {
+/// Shared POST framing for messages and slash commands. Both endpoints stream
+/// the same SSE shape, so the body only needs to be drained, not parsed.
+async fn post_json(
+    base_url: &str,
+    auth: &str,
+    path: &str,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
     let window = web_sys::window().ok_or("no browser window")?;
     let headers = web_sys::Headers::new().map_err(|_| "cannot build headers".to_string())?;
     headers
@@ -186,13 +193,9 @@ async fn post_message(base_url: &str, auth: &str, id: &str, content: &str) -> Re
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
     init.set_headers(&headers);
-    let body = serde_json::json!({ "content": content }).to_string();
-    init.set_body(&JsValue::from_str(&body));
-    let request = web_sys::Request::new_with_str_and_init(
-        &format!("{base_url}/api/sessions/{id}/messages"),
-        &init,
-    )
-    .map_err(|error| format!("request failed: {error:?}"))?;
+    init.set_body(&JsValue::from_str(&payload.to_string()));
+    let request = web_sys::Request::new_with_str_and_init(&format!("{base_url}{path}"), &init)
+        .map_err(|error| format!("request failed: {error:?}"))?;
     let value = JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(|error| format!("fetch failed: {error:?}"))?;
@@ -210,6 +213,41 @@ async fn post_message(base_url: &str, auth: &str, id: &str, content: &str) -> Re
     )
     .await;
     Ok(())
+}
+
+async fn post_message(base_url: &str, auth: &str, id: &str, content: &str) -> Result<(), String> {
+    let trimmed = content.trim();
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        if rest.starts_with('/') {
+            // `//text` is an escaped normal message with one slash removed.
+            let escaped = trimmed.strip_prefix('/').unwrap_or(content).to_string();
+            return post_json(
+                base_url,
+                auth,
+                &format!("/api/sessions/{id}/messages"),
+                &serde_json::json!({ "content": escaped }),
+            )
+            .await;
+        }
+        let (command, arguments) = match rest.find(char::is_whitespace) {
+            Some(index) => (rest[..index].to_lowercase(), rest[index..].trim().to_string()),
+            None => (rest.to_lowercase(), String::new()),
+        };
+        return post_json(
+            base_url,
+            auth,
+            &format!("/api/sessions/{id}/command"),
+            &serde_json::json!({ "command": command, "arguments": arguments }),
+        )
+        .await;
+    }
+    post_json(
+        base_url,
+        auth,
+        &format!("/api/sessions/{id}/messages"),
+        &serde_json::json!({ "content": content }),
+    )
+    .await
 }
 
 async fn fetch_sessions(base_url: &str, auth: &str) -> Result<Vec<SessionSummary>, String> {

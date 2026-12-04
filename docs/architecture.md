@@ -1,6 +1,6 @@
 # Architektur
 
-Stand: **v0.5.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
+Stand: **v0.6.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
 
 Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisions.md), die Voranalyse in [analysis.md](analysis.md).
 
@@ -12,6 +12,8 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/http.rs` | HTTP-/SSE-Server, Basic-Auth, Cookie, Ownership-Prüfungen, Web-UI. |
 | `src/agent.rs` | Agent-Schleife: Nachricht speichern, Provider aufrufen, Tool-Calls ausführen, Ergebnis speichern, bis zur Antwort oder `maxSteps`; `task` startet Subagenten-Sessions. |
 | `src/agents.rs` | Registry `general`/`build`/`plan`: Prompt, Tool-Allowlist, Spawn-Erlaubnis. |
+| `src/commands.rs` | Slash-Command-Registry (`/goal`, `/help`): Client sendet ein führendes `/` an den Command-Endpoint, nie an das Modell. |
+| `src/goals.rs` | Session-Goal (`active`/`paused`/`verified`), verschlüsselte Ablage, Sandbox-Verifikation und automatische Prüfung nach jedem Turn. |
 | `src/provider.rs` | OpenAI-kompatibler Client, deterministischer `fake`-Provider, `none` ohne Modell. |
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
 | `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`, `app_bundle`, `document`. |
@@ -181,7 +183,8 @@ Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nic
 
 ## 7. HTTP und Streaming
 
-- `POST /api/sessions/:id/messages` antwortet mit `text/event-stream`. Ereignisse: `user`, `step`, `assistant`, `tool_call`, `tool_result`, `done`, `error`.
+- `POST /api/sessions/:id/messages` antwortet mit `text/event-stream`. Ereignisse: `user`, `step`, `assistant`, `tool_call`, `tool_result`, `note`, `goal` (automatische Verifikation nach dem Turn), `done`, `error`.
+- `POST /api/sessions/:id/command` ist der getrennte Slash-Command-Weg (Owner-only, gleiche Auth/Rate-Limit/Audit, gleiches SSE-Framing, kein Session-Lock und kein Modellaufruf). Ereignisse: `note`, `goal`, `done`. Clients erkennen ein getrimmtes führendes `/` selbst; `//text` ist der Escape für einen wörtlichen Schrägstrich. Unbekannte Commands antworten `400` mit der Liste. `/goal` setzt ein Session-Ziel; `verified` schreibt nur der Server nach einem erfolgreichen Sandbox-Lauf des Verifikationsbefehls, ein Fehlschlag pausiert. Nach jedem erfolgreich beendeten Turn prüft der Server ein aktives Goal automatisch (grün oder pausiert); der Agent hat kein Goal-Tool und keine HTTP-Credentials. `GET /api/sessions/:id` liefert den Goal-Zustand mit.
 - Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
 - `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
 - `GET /api/agents` liefert die Agenten-Registry. `POST /api/sessions` akzeptiert `agent`; `GET /api/sessions/:id/children` listet die Subagenten einer Session.

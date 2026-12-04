@@ -3,7 +3,7 @@ use crate::agents;
 use crate::auth::{authenticate, parse_basic, Auth, AuthError, COOKIE_NAME, COOKIE_TTL_SECONDS};
 use crate::config::Config;
 use crate::crypto::Crypto;
-use crate::db::{now_ms, Session, Store};
+use crate::db::{now_ms, NewMessage, Session, Store};
 use crate::provider::create_provider;
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::{Sandbox, UidResolver};
@@ -706,8 +706,13 @@ fn route(
                             1000,
                         )
                         .map_err(|e| HttpError::new(500, e))?;
-                    let mut body = serde_json::to_value(session).unwrap_or(Value::Null);
+                    let mut body = serde_json::to_value(&session).unwrap_or(Value::Null);
                     body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
+                    // Decrypted with the row's owner, so readers of a shared
+                    // session can see the goal without owning its key.
+                    let goal = crate::goals::load(&app.store, &session.id)
+                        .map_err(|e| HttpError::new(500, e))?;
+                    body["goal"] = serde_json::to_value(goal).unwrap_or(Value::Null);
                     json_response(stream, 200, &body, cookie.as_deref())
                 }
                 (Some("children"), "GET") => {
@@ -1050,6 +1055,98 @@ fn route(
                         cookie.as_deref(),
                     )
                 }
+                (Some("command"), "POST") => {
+                    let Some(session) = app
+                        .store
+                        .get_readable_session(
+                            &session_id,
+                            &username,
+                            public_allowed,
+                            grants_allowed,
+                        )
+                        .map_err(|e| HttpError::new(500, e))?
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    if session.username != username {
+                        return forbidden(stream, cookie.as_deref());
+                    }
+                    let body = request.json()?;
+                    let Some(raw_name) = body.get("command").and_then(Value::as_str) else {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "command is required"}),
+                            cookie.as_deref(),
+                        );
+                    };
+                    let name = raw_name.trim().trim_start_matches('/');
+                    if name.is_empty() || name.contains(char::is_whitespace) {
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({"_tag": "BadRequest", "message": "invalid command name"}),
+                            cookie.as_deref(),
+                        );
+                    }
+                    let arguments = match body.get("arguments") {
+                        None | Some(Value::Null) => "",
+                        Some(Value::String(text)) => text.as_str(),
+                        Some(_) => {
+                            return json_response(
+                                stream,
+                                400,
+                                &json!({"_tag": "BadRequest", "message": "arguments must be a string"}),
+                                cookie.as_deref(),
+                            );
+                        }
+                    };
+                    if crate::commands::find(name).is_none() {
+                        let known = crate::commands::COMMANDS
+                            .iter()
+                            .map(|spec| format!("/{}", spec.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return json_response(
+                            stream,
+                            400,
+                            &json!({
+                                "_tag": "BadRequest",
+                                "message": format!("unknown command: /{name} (known: {known})"),
+                            }),
+                            cookie.as_deref(),
+                        );
+                    }
+                    if let Err(retry_after_ms) = app.limiter.check(
+                        &format!("messages:{username}"),
+                        app.config.limits.messages_per_minute,
+                        60_000,
+                        now_ms().max(0) as u64,
+                    ) {
+                        app.store.audit_best_effort(
+                            &username,
+                            "command",
+                            "rate-limited",
+                            ip_text.as_deref(),
+                        );
+                        return send_rate_limited(stream, retry_after_ms, cookie.as_deref());
+                    }
+                    app.store.audit_best_effort(
+                        &username,
+                        "command",
+                        &session.id,
+                        ip_text.as_deref(),
+                    );
+                    stream_command(
+                        app,
+                        stream,
+                        &session,
+                        &username,
+                        name,
+                        arguments,
+                        cookie.as_deref(),
+                    )
+                }
                 (Some(_), _) | (None, _) => json_response(
                     stream,
                     405,
@@ -1060,6 +1157,74 @@ fn route(
         }
         _ => Err(HttpError::new(404, "Not found")),
     }
+}
+
+/// Commands use the exact SSE framing of a message turn, but no session lock:
+/// they never run the model and only touch the goal row and note transcript.
+fn stream_command(
+    app: &App,
+    stream: &mut TcpStream,
+    session: &Session,
+    username: &str,
+    name: &str,
+    arguments: &str,
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    // The invocation itself is part of the transcript, rendered as the
+    // user's command input (and never sent to the model).
+    let invocation = if arguments.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {arguments}")
+    };
+    app.store
+        .add_message(
+            &session.id,
+            username,
+            NewMessage {
+                role: "command",
+                content: &invocation,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| HttpError::new(500, e))?;
+
+    let mut out = stream
+        .try_clone()
+        .map_err(|e| HttpError::new(500, e.to_string()))?;
+    let mut headers = String::from(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-store, no-transform\r\nconnection: keep-alive\r\nx-accel-buffering: no\r\nx-content-type-options: nosniff\r\n",
+    );
+    if let Some(cookie) = cookie {
+        headers.push_str(&format!("set-cookie: {cookie}\r\n"));
+    }
+    headers.push_str(&CORS.with(|cell| cell.borrow().clone()));
+    headers.push_str("\r\n: hans stream\n\n");
+    out.write_all(headers.as_bytes())
+        .map_err(|e| HttpError::new(500, e.to_string()))?;
+
+    let mut emit = |event: &Value| -> bool {
+        let line = format!("data: {event}\n\n");
+        out.write_all(line.as_bytes()).is_ok()
+    };
+    let result = {
+        let mut ctx = crate::commands::CommandContext {
+            store: &app.store,
+            sandbox: &app.sandbox,
+            session,
+            username,
+            emit: &mut emit,
+        };
+        crate::commands::run(&mut ctx, name, arguments)
+    };
+    if let Err(error) = result {
+        let message = error.replace('"', "'");
+        let _ = emit(&json!({"type": "error", "message": message}));
+    }
+    let _ = emit(&json!({"type": "done"}));
+    let _ = out.shutdown(Shutdown::Read);
+    let _ = out.flush();
+    Ok(())
 }
 
 struct SessionLock<'a> {
@@ -1133,13 +1298,19 @@ fn stream_messages(
         out.write_all(line.as_bytes()).is_ok()
     };
 
-    let result = app
+    match app
         .agent
-        .run(session, username, content, &mut emit, &cancel, Some(lock));
-    if let Err(error) = result {
-        if !cancel.load(Ordering::Relaxed) {
-            let message = error.replace('"', "'");
-            let _ = emit(&json!({"type": "error", "message": message}));
+        .run(session, username, content, &mut emit, &cancel, Some(lock))
+    {
+        Ok(_) => {
+            let _ =
+                crate::goals::auto_verify(&app.store, &app.sandbox, session, username, &mut emit);
+        }
+        Err(error) => {
+            if !cancel.load(Ordering::Relaxed) {
+                let message = error.replace('"', "'");
+                let _ = emit(&json!({"type": "error", "message": message}));
+            }
         }
     }
     done.store(true, Ordering::Relaxed);

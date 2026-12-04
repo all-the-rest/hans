@@ -1,0 +1,66 @@
+//! Slash-command registry (issue #42). Clients resolve a leading `/` into a
+//! dedicated POST; normal messages never reach this module.
+
+use crate::db::{Session, Store};
+use crate::goals::Goal;
+use crate::sandbox::Sandbox;
+use serde_json::Value;
+
+pub struct CommandContext<'a> {
+    pub store: &'a Store,
+    pub sandbox: &'a Sandbox,
+    pub session: &'a Session,
+    pub username: &'a str,
+    pub emit: &'a mut dyn FnMut(&Value) -> bool,
+}
+
+impl CommandContext<'_> {
+    /// Write a note row into the transcript and stream it to the client.
+    pub fn note(&mut self, text: &str) -> Result<(), String> {
+        crate::goals::emit_note(self.store, self.session, self.username, text, self.emit)
+    }
+
+    pub fn emit_goal(&mut self, goal: Option<&Goal>) -> Result<(), String> {
+        crate::goals::emit_goal(self.emit, goal)
+    }
+}
+
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub summary: &'static str,
+    pub run: fn(&mut CommandContext<'_>, &str) -> Result<(), String>,
+}
+
+fn help(ctx: &mut CommandContext<'_>, _args: &str) -> Result<(), String> {
+    let mut lines = vec!["Available commands:".to_string()];
+    for spec in COMMANDS {
+        lines.push(format!("/{} — {}", spec.usage, spec.summary));
+    }
+    ctx.note(&lines.join("\n"))
+}
+
+/// Adding a slash command is one entry here plus its implementation.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "goal",
+        usage: "goal <text>",
+        summary: "Set, show, pause, resume, verify or clear the session goal",
+        run: crate::goals::command,
+    },
+    CommandSpec {
+        name: "help",
+        usage: "help",
+        summary: "List available commands",
+        run: help,
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|spec| spec.name == name)
+}
+
+pub fn run(ctx: &mut CommandContext<'_>, name: &str, args: &str) -> Result<(), String> {
+    let spec = find(name).ok_or_else(|| format!("unknown command: /{name}"))?;
+    (spec.run)(ctx, args)
+}

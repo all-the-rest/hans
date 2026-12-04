@@ -1,6 +1,6 @@
 # Entscheidungen
 
-Stand: v0.5.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
+Stand: v0.6.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überholt**; sie bleibt unten als verworfene Alternative dokumentiert. v0.1.0 war die Node.js-Auslieferung; v0.2.0 ist die Rust-Neufassung. Änderungen an diesen Grundsätzen brauchen einen neuen Issue.
 
 ## Übersicht
 
@@ -165,6 +165,28 @@ Entschlüsselt wird mit `sessions.username`, nicht mit dem Namen des Betrachters
 Die Agent-Allowlist beantwortet nur „darf dieses Modell diesen Helper nutzen“, nicht „darf dieser Benutzer ihn nutzen“. Ein MCP-Server läuft außerhalb der per-User-Sandbox und kann deutlich mehr als `shell` im Workspace (Entscheidung 23); deshalb muss die Grenze an der authentifizierten Identität hängen und darf nicht vom Modell beeinflusst werden. `config.roles` ergänzt die hart codierten Rollen um benannte Rollen mit Berechtigungslisten; `user` bleibt leer, `admin` behält `"*"`, und Built-ins sind nicht überschreibbar. `mcp.servers[].permission` ist optional: ohne Wert gilt unverändert die alte Allowlist, mit Wert wird die Berechtigung der Session-Owner-Rolle beim Anbieten der Tool-Schemata **und** vor jedem `tools/call` geprüft. Ein fehlender oder falscher Wert führt zum Ausblenden bzw. zum Fehler — es gibt stillschweigende Erweiterung. Subagenten teilen den Username und damit dieselben Rechte; ein halluzinierter Tool-Name oder ein `task`-Aufruf kann die Grenze nicht umgehen.
 
 Fail-closed gilt auch für die Konfiguration selbst: sie enthält Passwort-Hashes, `secret`, Verschlüsselungskey und MCP-`env`-Werte. `load_config` lehnt Dateien mit Gruppen- oder Other-Bits ab (`chmod 600`), `validate_config` verweigert Pfade in `sandbox.sharedFolders` oder in `dataDir/<user>/workspace`, und kein HTTP-Endpoint liefert `config.mcp` oder die Datei zurück. `/api/me` nennt nur die Berechtigungen des Aufrufers; `hans doctor` bleibt lokal und zeigt weiterhin keine MCP-Werte.
+
+### 35. Slash-Befehle als eigener Endpoint, Goal nur server-verifiziert
+
+Ein führendes `/` ist eine andere Absicht als Chat-Text. Deshalb trennt Hans die
+Wege wie OpenCode: jeder Client erkennt ein getrimmtes `/` und ruft
+`POST /api/sessions/:id/command` mit `{command, arguments}` auf; der
+Nachrichten-Endpoint bleibt unverändert und behandelt `/goal …` als Text. Ein
+veralteter Client kann damit höchstens mit dem Modell reden, nie den Goal-State
+ändern. `//text` ist der Client-Escape für einen wörtlichen Schrägstrich. Die
+Registry in `src/commands.rs` ist eine Liste von `CommandSpec`; ein weiterer
+Befehl ist ein Eintrag, kein neuer Routing-Pfad.
+
+Das Goal ist ein Session-Objekt mit `active`, `paused`, `verified`. `verified`
+schreibt ausschließlich der Server, nachdem der vom Benutzer gesetzte
+Verifikationsbefehl mit Exit 0 endet; ein Fehlschlag setzt `paused`. Nach jedem
+erfolgreich beendeten Turn wird ein aktives Goal mit Verifikationsbefehl
+automatisch geprüft — entweder grün oder pausiert. Der arbeitende Agent hat
+kein Goal-Tool, keine HTTP-Credentials und standardmäßig kein Netz; er kann den
+Status nicht selbst setzen. Die Prüfung läuft als Session-Owner in derselben
+Sandbox wie `shell` (gleiche UID und Timeout, Ausgabe auf 4 KiB begrenzt). Gespeichert wird der
+Zustand verschlüsselt und owner-gebunden in `session_goals`; Pause/Resume/Clear
+sind owner-only und werden auditiert.
 
 ## Verworfene Alternativen
 

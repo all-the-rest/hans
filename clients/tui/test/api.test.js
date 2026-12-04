@@ -6,6 +6,7 @@ import {
   authHeader,
   buildUrl,
   describeEvent,
+  parseCommand,
   parseSseChunk,
   resolveConfig,
   sessionLabel,
@@ -54,6 +55,24 @@ test("CRLF frames and malformed data are tolerated", () => {
   assert.equal(parsed.events[0].type, "done");
 });
 
+test("parseCommand splits slash commands and escapes", () => {
+  assert.equal(parseCommand("just a normal message"), null);
+  assert.equal(parseCommand("   "), null);
+  assert.deepEqual(parseCommand("/goal ship v0.6.0"), {
+    command: "goal",
+    arguments: "ship v0.6.0",
+  });
+  assert.deepEqual(parseCommand("/goal"), { command: "goal", arguments: "" });
+  assert.deepEqual(parseCommand("  /GOAL   pause  "), {
+    command: "goal",
+    arguments: "pause",
+  });
+  assert.deepEqual(parseCommand("//literal /goal"), {
+    command: null,
+    text: "/literal /goal",
+  });
+});
+
 test("session rows put children under their parent recursively", () => {
   const sessions = [
     { id: "c", parentId: "b", title: "grandchild", agent: "plan" },
@@ -96,6 +115,20 @@ test("streamed events become transcript lines", () => {
   assert.match(failure.text, /shell failed/);
 });
 
+test("note and goal events become info lines", () => {
+  assert.deepEqual(describeEvent({ type: "note", message: { content: "goal set" } }), {
+    kind: "note",
+    text: "goal set",
+  });
+  const goal = describeEvent({
+    type: "goal",
+    goal: { status: "active", text: "ship v0.6.0" },
+  });
+  assert.equal(goal.kind, "note");
+  assert.equal(goal.text, "goal: active — ship v0.6.0");
+  assert.equal(describeEvent({ type: "goal", goal: null }).text, "goal cleared");
+});
+
 test("client sends basic auth and streams parsed events", async () => {
   const requests = [];
   const body =
@@ -118,6 +151,31 @@ test("client sends basic auth and streams parsed events", async () => {
   assert.equal(requests[0].options.method, "POST");
   assert.equal(requests[0].options.headers.authorization, authHeader("alice", "pw"));
   assert.equal(JSON.parse(requests[0].options.body).content, "hello");
+});
+
+test("client sends commands to the command endpoint", async () => {
+  const requests = [];
+  const body = 'data: {"type":"note","message":{"content":"goal set"}}\n\n' +
+    'data: {"type":"goal","goal":{"status":"active","text":"ship"}}\n\n' +
+    'data: {"type":"done"}\n\n';
+  const client = new HansClient({
+    baseUrl: "http://hans.test",
+    user: "alice",
+    password: "pw",
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return new Response(body, { status: 200 });
+    },
+  });
+  const events = [];
+  await client.sendCommand("ses_1", "goal", "ship", (event) => events.push(event.type));
+  assert.deepEqual(events, ["note", "goal", "done"]);
+  assert.equal(requests[0].url, "http://hans.test/api/sessions/ses_1/command");
+  assert.equal(requests[0].options.method, "POST");
+  assert.deepEqual(JSON.parse(requests[0].options.body), {
+    command: "goal",
+    arguments: "ship",
+  });
 });
 
 test("client surfaces HTTP errors with the server message", async () => {

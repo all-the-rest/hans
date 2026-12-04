@@ -3,7 +3,7 @@
 Multi-user agent harness: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent harness — not a fork and not a wrapper around OpenCode.
 
 - Repo: <https://github.com/all-the-rest/hans> (public)
-- Status: **v0.5.0** — Rust implementation; APIs may still change
+- Status: **v0.6.0** — Rust implementation; APIs may still change
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
@@ -50,8 +50,8 @@ Sharing exposes **complete transcript content**: there is no redaction, per-mess
 ## Quick start (standalone binary)
 
 ```sh
-tar xzf hans-0.5.0-linux-x86_64.tar.gz
-cd hans-0.5.0-linux-x86_64
+tar xzf hans-0.6.0-linux-x86_64.tar.gz
+cd hans-0.6.0-linux-x86_64
 ./hans init 'choose-a-password'      # writes hans.json + data paths
 ./hans sandbox probe                 # JSON; requires "ok": true and "abi" >= 1
 ./hans keys generate                 # optional: explicit encryption master key
@@ -74,7 +74,7 @@ docker run -d --name hans \
   -e HANS_PROVIDER_MODEL='your-model' \
   -e HANS_API_KEY='sk-...' \
   --memory 4g --pids-limit 1024 \
-  ghcr.io/all-the-rest/hans:0.5.0
+  ghcr.io/all-the-rest/hans:0.6.0
 ```
 
 On first boot the entrypoint creates `/data/hans.json` with the `admin` account. The supervisor runs as root **inside the container** only so every command gets its own unprivileged UID; agent commands never run as root, and `/proc` is not exposed to them. Use rootless Docker or user-namespace remapping so container root is not host root.
@@ -120,6 +120,44 @@ tool result. Child sessions appear in the normal session list and can be opened
 and messaged directly; deleting a parent deletes its descendants. The depth
 limit (`agent.maxSubagentDepth`, default 2, `0` disables subagents) is enforced
 both by not offering the tool and by rejecting a hallucinated call. `plan` cannot spawn at all, so it cannot reach a more privileged agent (or its MCP servers) through `task`.
+
+## Slash commands and goals
+
+Clients detect a message whose first non-space character is `/` and send it to
+the command endpoint instead of the message endpoint — the same split OpenCode
+uses. `//text` is the client escape for a literal leading slash.
+
+- `POST /api/sessions/:id/command` with `{"command":"goal","arguments":"…"}`.
+  Owner-only; the response is the same SSE stream as a message turn and ends
+  with `done`. Unknown commands answer `400` with the known list.
+- `POST /api/sessions/:id/messages` is unchanged: a `/goal …` sent there is
+  ordinary text and never changes state.
+- `GET /api/sessions/:id` includes `goal` (`null` when none) for every reader.
+- `/help` lists the commands. The registry is `src/commands.rs`; adding a
+  command is one `CommandSpec` entry.
+
+`/goal` stores an objective per session. It is encrypted at rest, bound to the
+owner, shown in the web UI as a bar with status and Pause/Resume/Verify/Clear,
+and injected into the system prompt **only while active**.
+
+| Input | Effect |
+|---|---|
+| `/goal <text>` | set or replace the objective (`active`, keeps the verify command) |
+| `/goal`, `/goal status` | show text, status, verify command and last check |
+| `/goal pause` / `/goal resume` | pause or resume the goal |
+| `/goal clear` | delete the goal |
+| `/goal verify <command>` | store the verification command (invalidates a previous `verified`) |
+| `/goal verify none` | remove the verification command |
+| `/goal verify` | run it now: exit 0 → `verified`, otherwise → `paused` |
+
+`verified` is written **only** by the server after the verification command
+exits 0; the model's words never change the status. After every successfully
+completed turn, an active goal with a verification command is checked
+automatically, so a goal is either verified green or paused. The working agent
+has no goal tool and no credentials for the HTTP API, and sandbox network
+access is off by default, so it cannot move the state itself. Verification runs
+as the session owner in the normal sandbox (same UID and timeout; output capped
+at 4 KiB).
 
 ## MCP servers
 
