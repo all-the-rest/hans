@@ -27,6 +27,7 @@ pub struct App {
     pub sandbox: Arc<Sandbox>,
     pub agent: Arc<Agent>,
     pub limiter: Arc<RateLimiter>,
+    pub automation: Arc<crate::automations::AutomationRuntime>,
 }
 
 impl App {
@@ -65,12 +66,21 @@ impl App {
             limiter.clone(),
             mcp,
         ));
+        let automation = Arc::new(crate::automations::AutomationRuntime {
+            store: store.clone(),
+            sandbox: sandbox.clone(),
+            agent: agent.clone(),
+            config: config.clone(),
+            limiter: limiter.clone(),
+            doorbell: Arc::new(crate::automations::Doorbell::new()),
+        });
         Ok(Self {
             config,
             store,
             sandbox,
             agent,
             limiter,
+            automation,
         })
     }
 
@@ -670,6 +680,27 @@ fn route(
                 cookie.as_deref(),
             )
         }
+        _ if path.starts_with("/api/automations") => {
+            let payload = request.json()?;
+            match crate::automation_http::handle(
+                app,
+                path,
+                &request.method,
+                &payload,
+                &username,
+                ip_text.as_deref(),
+            ) {
+                Ok(response) => {
+                    json_response(stream, response.status, &response.body, cookie.as_deref())
+                }
+                Err((status, message)) => json_response(
+                    stream,
+                    status,
+                    &json!({"_tag": "BadRequest", "message": message}),
+                    cookie.as_deref(),
+                ),
+            }
+        }
         _ if path.starts_with("/api/sessions/") => {
             let rest = &path["/api/sessions/".len()..];
             let (id_text, action) = match rest.split_once('/') {
@@ -713,6 +744,12 @@ fn route(
                     let goal = crate::goals::load(&app.store, &session.id)
                         .map_err(|e| HttpError::new(500, e))?;
                     body["goal"] = serde_json::to_value(goal).unwrap_or(Value::Null);
+                    if session.username == username {
+                        body["pendingAutomations"] = json!(app
+                            .store
+                            .pending_inbox_count(&session.id, &username)
+                            .map_err(|e| HttpError::new(500, e))?);
+                    }
                     json_response(stream, 200, &body, cookie.as_deref())
                 }
                 (Some("children"), "GET") => {
@@ -1213,6 +1250,7 @@ fn stream_command(
             sandbox: &app.sandbox,
             session,
             username,
+            automation: Some(app.automation.clone()),
             emit: &mut emit,
         };
         crate::commands::run(&mut ctx, name, arguments)

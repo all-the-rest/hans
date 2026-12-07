@@ -3,7 +3,7 @@
 Multi-user agent harness: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent harness — not a fork and not a wrapper around OpenCode.
 
 - Repo: <https://github.com/all-the-rest/hans> (public)
-- Status: **v0.6.0** — Rust implementation; APIs may still change
+- Status: **v0.7.0** — Rust implementation; APIs may still change
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
@@ -158,6 +158,44 @@ has no goal tool and no credentials for the HTTP API, and sandbox network
 access is off by default, so it cannot move the state itself. Verification runs
 as the session owner in the normal sandbox (same UID and timeout; output capped
 at 4 KiB).
+
+## Automations
+
+Automations run work in the background **without a hidden model loop**. The
+feature is fail-closed: with `automations.enabled` absent or `false`, the API
+answers `403`, `/automation` is inactive and no scheduler thread starts.
+
+- Triggers: `{"type":"at","at":"2026-12-08T09:00:00Z"}`,
+  `{"type":"every","seconds":60}` (15 s for `code`) and
+  `{"type":"cron","expr":"30 7 * * 1-5"}`. `event` is rejected — Hans' MCP
+  layer has no push subscriptions. `tz` is `UTC` (default) or a fixed offset
+  such as `+02:00`; there are no IANA timezones or DST rules in v1.
+- Actions: `prompt` queues text for a session (same owner only), `code` runs a
+  confined psychoscript program with `{state, now, runs, args}` and may return
+  `{state?, done?, send?}`, and `shell` runs one operator-authorized fixed
+  command. A `code` run creates **no session and no model call**; it only
+  escalates when its `send` says so (`{prompt}` steers the creating session,
+  `{prompt, to:{subagent:"build"}}` starts one silent child).
+- API: `POST /api/automations`, `GET /api/automations`,
+  `GET /api/automations/:id`, `POST /api/automations/:id/{pause,resume,run}`,
+  `DELETE /api/automations/:id`. All routes are owner-scoped; foreign ids
+  answer `404`. `GET /api/sessions/:id` reports `pendingAutomations` for the
+  owner. Create takes `name`, `trigger`, `action`, `sessionId` and optional
+  `tz`, `expires`, `runNow`, `args`.
+- Slash command: `/automation list|create|status|pause|resume|run|delete`.
+  `create` takes the same JSON object as the API. No client changes are
+  needed — clients already route a leading `/` to the command endpoint.
+- Delivery: queued prompts join an agent turn as `role: "user"` messages with
+  `metadata.automation` and are mirrored into the active SSE stream. The
+  deterministic id `msg_aut_<id>_<run>` makes retries idempotent. Sleeping
+  sessions receive the message on their next turn (there is no always-open
+  SSE connection in v1).
+
+Missed `every`/`cron` slots are skipped rather than replayed; `runNow` never
+changes `next_due_at`. Errors retry after five minutes, and a job whose user or
+session disappeared is paused and retried after one hour. Names, actions,
+arguments, state, outputs and inbox text are encrypted with the owner key and
+AEAD-bound to the username. See `docs/architecture.md` and `docs/privacy.md`.
 
 ## MCP servers
 
@@ -381,6 +419,14 @@ A username is bound to the inode of its workspace the first time it is used. If 
   },
   "web": {
     "corsOrigins": ["http://localhost:8790"]
+  },
+  "automations": {
+    "enabled": false,
+    "maxPerUser": 20,
+    "minIntervalSecs": 60,
+    "codeMinIntervalSecs": 15,
+    "tickSecs": 5,
+    "codeTimeoutMs": 30000
   }
 }
 ```

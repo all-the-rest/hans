@@ -1,3 +1,4 @@
+use crate::automations::AutomationConfig;
 use crate::sso::IpNet;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -175,6 +176,7 @@ pub struct Config {
     pub mcp: McpConfig,
     pub web: WebConfig,
     pub sharing: SharingConfig,
+    pub automations: AutomationConfig,
     pub source: String,
 }
 
@@ -1092,6 +1094,8 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         app_bundles: app_bundles.clone(),
     };
 
+    let automations = crate::automations::parse_config(&Value::Object(root.clone()))?;
+
     Ok(Config {
         secret,
         host,
@@ -1155,6 +1159,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             allow_public,
             allowed_users,
         },
+        automations,
         source: source.to_string(),
     })
 }

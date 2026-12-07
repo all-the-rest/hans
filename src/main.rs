@@ -162,6 +162,14 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "enabled": false,
             "allowPublic": false,
             "allowedUsers": []
+        },
+        "automations": {
+            "enabled": false,
+            "maxPerUser": 20,
+            "minIntervalSecs": 60,
+            "codeMinIntervalSecs": 15,
+            "tickSecs": 5,
+            "codeTimeoutMs": 30000
         }
     });
     std::fs::create_dir_all(base_dir)
@@ -300,6 +308,14 @@ fn doctor(config: &Config) -> Value {
         },
         "cgroup": cgroup,
         "workspaceBindings": bindings,
+        "automations": {
+            "enabled": config.automations.enabled,
+            "maxPerUser": config.automations.max_per_user,
+            "minIntervalSecs": config.automations.min_interval_secs,
+            "codeMinIntervalSecs": config.automations.code_min_interval_secs,
+            "tickSecs": config.automations.tick_secs,
+            "codeTimeoutMs": config.automations.code_timeout_ms,
+        },
     });
     if db_error || exit_failure || encryption_error || cgroup_error || binding_error {
         let mut report = report;
@@ -843,12 +859,16 @@ fn main() {
         );
     }
     let shutdown = Arc::new(AtomicBool::new(false));
+    hans::automations::spawn_scheduler(&app, shutdown.clone());
+    let waker = app.automation.clone();
     let watcher = shutdown.clone();
     std::thread::spawn(move || {
         while !SHUTDOWN.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         watcher.store(true, Ordering::Relaxed);
+        // Interrupt a sleeping scheduler instead of waiting up to 30 s.
+        waker.wake();
     });
     serve_listener(app, listener, shutdown);
 }

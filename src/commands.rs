@@ -5,12 +5,15 @@ use crate::db::{Session, Store};
 use crate::goals::Goal;
 use crate::sandbox::Sandbox;
 use serde_json::Value;
+use std::sync::Arc;
 
 pub struct CommandContext<'a> {
     pub store: &'a Store,
     pub sandbox: &'a Sandbox,
     pub session: &'a Session,
     pub username: &'a str,
+    /// Only the HTTP layer has the full runtime; standalone tests pass `None`.
+    pub automation: Option<Arc<crate::automations::AutomationRuntime>>,
     pub emit: &'a mut dyn FnMut(&Value) -> bool,
 }
 
@@ -47,6 +50,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "goal <text>",
         summary: "Set, show, pause, resume, verify or clear the session goal",
         run: crate::goals::command,
+    },
+    CommandSpec {
+        name: "automation",
+        usage: "automation list|create|status|pause|resume|run|delete",
+        summary: "Manage background automations (when enabled)",
+        run: crate::automations::command,
     },
     CommandSpec {
         name: "help",

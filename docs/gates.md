@@ -139,6 +139,26 @@ Screenshot-Set 6/6. Die Freigabe-Spec nutzt einen eigenen Server, damit die
 Grants die fixture-basierten Isolationstests auf dem geteilten Server nicht
 beeinflussen.
 
+Welle 11 (#43) ergänzt fail-closed Hintergrund-Automations: ohne
+`automations.enabled` gibt es keinen Scheduler-Thread, API `403` und kein
+Slash-Kommando. Der Scheduler reserviert Jobs per CAS mit Claim-Token statt Leader-Lease; ein
+`code`-Lauf erzeugt keine Session und keinen Provider-Call und darf nur die
+sieben Sandbox-Globals sehen. Zustellungen landen idempotent als
+`role:"user"` mit `metadata.automation` in der Owner-Session. Auf diesem Host
+gemessen (Arbeitsbaum vor Commit): **240 Tests** in
+`cargo test --locked --all-targets` (0 Fehler), `cargo fmt --all -- --check`,
+`cargo clippy --locked --all-targets -- -D warnings` und `git diff --check`
+grün, Ratchet `COHERENT 3/3` (längste Datei **1419 ≤ 1427**, Baseline
+unverändert). Die 35 neuen Tests liegen in `src/automation_tests.rs`,
+`tests/automations_runtime.rs` und `tests/automations_http.rs`; die
+Testauslagen von `db.rs` wurden dabei in `src/db_tests.rs` ausgelagert, damit
+die Ratchet-Grenze gilt. Ein Client/Browser-Smoke für das neue Slash-Kommando
+ist nicht nötig: alle Clients routen `/` bereits zum Command-Endpunkt; die
+E2E-/Screenshot-Suite wurde für diese Welle nicht verändert; zur Bestätigung
+der unveränderten Client-Grenze dennoch lokal gemessen: Playwright 14/14
+(`pnpm exec playwright test`) und Screenshots 6/6
+(`pnpm run test:screenshots`).
+
 ## Offene Flächen (mit Owner und Ticket)
 
 | Fläche | Grund | Ticket | Owner |

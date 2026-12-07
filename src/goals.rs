@@ -547,6 +547,7 @@ mod tests {
             sandbox,
             session,
             username: "alice",
+            automation: None,
             emit,
         }
     }

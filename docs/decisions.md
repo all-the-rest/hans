@@ -188,6 +188,50 @@ Sandbox wie `shell` (gleiche UID und Timeout, Ausgabe auf 4 KiB begrenzt). Gespe
 Zustand verschlüsselt und owner-gebunden in `session_goals`; Pause/Resume/Clear
 sind owner-only und werden auditiert.
 
+### 43. Warum Automations als SQLite-/VM-Schleife statt Agent pro Tick
+
+Der naheliegende Aufbau — pro Tick einen Agenten mit Modell aufrufen — würde
+Hintergrundarbeit mit Tokenverbrauch und einer zweiten, unkontrollierten
+Entscheidungsinstanz bezahlen. Hans nutzt deshalb dieselbe Trennung wie der
+Code Mode: Der „Orchestrator“ ist eine SQLite-Schleife mit atomarer
+Reservierung und Claim-Token, die Actions ausführt; ein Modell wird nur auf ausdrücklichen
+`send`-Wunsch des Programms über den bestehenden `task`-Pfad gestartet. Ein
+`code`-Lauf erzeugt keine Session, macht keinen Provider-Call und läuft mit den
+sieben Sandbox-Globals unter UID, Seccomp/Landlock und dem bestehenden
+Tool-Bucket. Automation-Tools, `code` und Session-Hooks sind in dieser VM
+bewusst nicht vorhanden; ein statischer Scan lehnt ihre Namen bereits bei der
+Erzeugung ab.
+
+Der Scheduler ist ein Thread in `hans serve`, der nur bei
+`automations.enabled = true` startet; der `Condvar`-Doorbell gehört zur
+`AutomationRuntime`-Instanz, damit ein Wake aus HTTP oder Slash-Kommando genau
+diesen Thread erreicht. Höchstens 30 s Schlaf halten Latenz und Leerlauf klein.
+Statt eines Leader-Lease genügt ein pro Lauf zufälliger Claim-Token: die
+CAS-Bedingung `id + status + run_count + next_due_at AND claim IS NULL`
+installiert ihn atomar, und erst der Token erlaubt das `settle`. Der Claim ist
+damit bis zum `settle` stabil: ein zweiter Prozess, der denselben Slot liest,
+findet `claim IS NOT NULL` und führt ihn nicht erneut aus. Die Lease deckt die
+maximale Laufzeit inklusive Eskalation ab — `provider.timeoutMs * maxSteps *
+(maxSubagentDepth + 1)`, maximum mit den Code-/Shell-Budgets, plus 60 s Marge,
+saturierend gerechnet und hart gekappt auf 24 h —, sodass ein noch laufender
+Turn seinen Claim nicht verliert. Erst nach Ablauf der Lease (z. B.
+Prozessabsturz) wird der Slot freigegeben und einmal nachgeholt. Verpasste
+Slots werden übersprungen, ein Fehler setzt nur `retry_at` auf fünf Minuten und
+lässt `next_due_at` stehen, ein verschwundener
+User oder eine gelöschte Session pausiert den Job mit Ein-Stunden-Retry.
+`runNow` verändert den Zeitplan nicht.
+
+Zustellung läuft über `session_inbox` mit deterministischer ID
+`msg_aut_<id>_<run>` und wird am Turn-Anfang sowie an Step-Grenzen in das
+Transkript der erzeugenden Session übernommen. Dort landet sie als
+`role: "user"` mit `metadata.automation` — nicht als Assistant- oder
+System-Injektion. `event`-Trigger bleiben aus, weil Hans' MCP-Schicht keine
+Push-Events kennt; IANA-Zeitzonen bleiben aus, weil sie ohne neue Abhängigkeit
+und ohne DST-Regeln nicht korrekt zu implementieren wären. Die
+Einmal-Autorisierung bei der Erzeugung nutzt vorhandene Agent-/Rollen-Gates
+und speichert keine „always“-Regel; zur Laufzeit gibt es keinen interaktiven
+Ask-Pfad, sondern fail-closed Deny.
+
 ## Verworfene Alternativen
 
 | Alternative | Warum verworfen |

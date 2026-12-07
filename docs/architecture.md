@@ -259,3 +259,58 @@ Weiterhin offen:
 - Key-Rotation ist eine Offline-CLI-Operation; eine Rotation im laufenden Betrieb mit Key-IDs ist nicht implementiert.
 - Rate-Limiter und Audit-Log liegen im Prozess bzw. in SQLite; für mehrere Instanzen wäre ein shared Backend nötig.
 - Verschlüsselung schützt die DB-Datei, nicht den entschlüsselten Speicher oder Backups, die der Operator außerhalb von Hans anlegt.
+
+## 11. Automations (Welle 11, #43)
+
+**Komponenten.** `src/config.rs` parst den fail-closed Block `automations`
+(Default `enabled: false`); `src/cron.rs` enthält den Fünf-Feld-Cron-Parser,
+Fixed-Offset-Zeitzonen und den RFC3339-Zeitstempel-Parser;
+`src/automation_store.rs` besitzt Schema, owner-scoped Queries, CAS-Reservierung
+mit Claim-Token, Settlement und Inbox; `src/automations.rs` enthält Validierung, Scheduler,
+Actions und Slash-Kommando; `src/automation_http.rs` die Routen. `src/db.rs`
+bekommt nur einen Schema-Aufruf und die nullable Spalte `messages.metadata`;
+`src/http.rs` nur einen Dispatch-Arm. Die Testlast liegt in
+`src/automation_tests.rs`, `tests/automations_runtime.rs` und
+`tests/automations_http.rs`.
+
+**Datenfluss.** Ein Tick liest fällige IDs
+(`status='active' AND claim IS NULL AND next_due_at<=now AND
+(retry_at IS NULL OR retry_at<=now)`) und reserviert jede Zeile mit
+`UPDATE … WHERE id=? AND username=? AND status='active' AND claim IS NULL AND
+run_count=? AND next_due_at=?`, das einen frischen Claim-Token und ein
+`lease_until` setzt; die Lease deckt die maximale Action-Dauer inklusive
+Eskalation ab (`provider.timeoutMs * maxSteps * (maxSubagentDepth + 1)`, maximum
+mit den Code-/Shell-Budgets, plus 60 s Marge, saturierend und hart auf 24 h
+gekappt), damit ein laufender Turn seinen Claim bis zum `settle` behält. Nur bei
+`changes()==1` wird die Zeile erneut gelesen, mit dem Owner-Key entschlüsselt
+und die Action ausgeführt. `settle()` schreibt nur bei unveränderter `run_count`,
+aktivem Status und übereinstimmendem Claim; abgelaufene Claim-Leases werden am
+Anfang jedes Ticks freigegeben und der Slot dann einmal nachgeholt. Der Scheduler
+wartet auf einen `Condvar`-Doorbell der `AutomationRuntime`-Instanz
+(create/resume/runNow über dieselbe Instanz) und sonst höchstens `tickSecs`
+bzw. 30 s; der Shutdown-Wecker in `main.rs` unterbricht den Schlaf.
+
+**Actions.** `code` läuft in einer eigenen psychoscript-`Runtime` ohne Session,
+ohne Provider und ohne die fünf Session-Hooks. Globals sind genau die sieben
+Sandbox-Tools plus `state`, `now`, `runs`, `args`; jeder Tool-Call zählt in den
+bestehenden `tools:<user>`-Bucket und läuft als Owner-UID durch
+`tools::execute_tool_value`. Das Ergebnis `send:{prompt}` stellt eine Nachricht
+in die Inbox der erzeugenden Session, `send:{prompt,to:{subagent}}` startet
+genau ein stummes Kind über `Agent::automation_subagent` (mit `can_spawn` und
+Tiefenlimit). `prompt` tut nichts als die Inbox-Zustellung; `shell` führt den
+einmal autorisierten Fixbefehl aus und speichert die gekürzte Ausgabe
+verschlüsselt in `last_output`.
+
+**Zustellung.** `session_inbox` nutzt die deterministische ID
+`msg_aut_<id>_<run>`; `INSERT OR IGNORE` und eine transaktionale
+`pending → delivered`-Reservierung verhindern Duplikate. `Agent::run` und jede
+Step-Grenze rufen `drain_inbox`; jede Zustellung wird als `role:"user"` mit
+`metadata.automation` gespeichert und in den aktiven SSE-Stream gespiegelt.
+`GET /api/sessions/:id` meldet `pendingAutomations` nur für den Owner. Für eine
+gerade nicht verbundene Session gibt es in v1 keinen Push-Kanal — die Nachricht
+erscheint beim nächsten Turn oder beim nächsten Detail-Refresh.
+
+**Grenzen.** Kein `event`-Trigger (MCP hat keine Push-Events), keine
+IANA-Timezones/DST, kein Leader-Lease (der Claim-Token pro Lauf genügt), keine Automation-Tools in
+der VM, kein interaktives Permission-Ask zur Laufzeit, keine sichtbaren
+Transkript-Badges in den Clients.

@@ -584,6 +584,72 @@ impl Agent {
         }
     }
 
+    /// Join pending automation deliveries as user-attributed transcript
+    /// messages. The inbox status is claimed atomically, so a repeated tick
+    /// cannot duplicate a message; the deterministic id also prevents
+    /// duplicates when the scheduler itself repeats a delivery.
+    fn drain_automation_inbox(
+        &self,
+        session: &Session,
+        username: &str,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<(), String> {
+        if !self.app_config.automations.enabled {
+            return Ok(());
+        }
+        for delivery in self.store.drain_inbox(&session.id, username)? {
+            let message = self.store.add_message(
+                &session.id,
+                username,
+                NewMessage {
+                    role: "user",
+                    content: &delivery.text,
+                    metadata: delivery.metadata.as_ref(),
+                    ..Default::default()
+                },
+            )?;
+            if !emit(&json!({"type": "user", "message": message, "automation": true})) {
+                return Err("client disconnected".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Silent subagent used by an automation's `send.to.subagent`: one child
+    /// session per run, no parent-stream events, same owner and depth gates as
+    /// the ordinary `task` path.
+    pub fn automation_subagent(
+        &self,
+        parent: &Session,
+        username: &str,
+        agent_id: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let spec = agents::find(agent_id).ok_or_else(|| format!("unknown agent: {agent_id}"))?;
+        let parent_spec = agents::find(&parent.agent).unwrap_or_else(agents::default_agent);
+        if !parent_spec.can_spawn || !spec.can_spawn {
+            return Err("subagent send requires can_spawn".to_string());
+        }
+        if self.config.max_subagent_depth < 1 {
+            return Err("subagent depth limit reached (agent.maxSubagentDepth = 0)".to_string());
+        }
+        let child = self.store.create_agent_session(
+            username,
+            &title_from(prompt),
+            spec.id,
+            Some(&parent.id),
+        )?;
+        let Some(lock) = self.reserve(&child.id) else {
+            return Err("subagent session is already running".to_string());
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = self.run_unlocked(&child, username, prompt, &mut |_| true, &cancel, 1);
+        self.release(&child.id, lock);
+        result
+            .map(|message| message.content)
+            .map_err(|error| format!("subagent failed: {error}"))
+    }
+
     pub fn run(
         &self,
         session: &Session,
@@ -644,6 +710,7 @@ impl Agent {
         if !emit(&json!({"type": "user", "message": user_message})) {
             return Err("client disconnected".to_string());
         }
+        self.drain_automation_inbox(session, username, emit)?;
 
         let mut prompt = system_prompt(
             agents::find(&session.agent).unwrap_or_else(agents::default_agent),
@@ -675,6 +742,7 @@ impl Agent {
             if !emit(&json!({"type": "step", "step": step})) {
                 return Err("client disconnected".to_string());
             }
+            self.drain_automation_inbox(session, username, emit)?;
             let history =
                 self.store
                     .recent_messages(&session.id, username, self.config.history_messages)?;
@@ -1093,6 +1161,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                metadata: None,
                 blocks: None,
                 created_at: 0,
             },
@@ -1107,6 +1176,7 @@ mod tests {
                 }]),
                 tool_call_id: None,
                 name: None,
+                metadata: None,
                 blocks: None,
                 created_at: 0,
             },
@@ -1117,6 +1187,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_1".to_string()),
                 name: Some("shell".to_string()),
+                metadata: None,
                 blocks: None,
                 created_at: 0,
             },

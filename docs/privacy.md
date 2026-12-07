@@ -116,6 +116,43 @@ Helfer**; sie sind keine Benutzer-Erweiterung. Ein Benutzer kann über den
 starten, und jeder Agent behält seine eigene Tool-Policy und seinen eigenen
 Benutzernamen.
 
+## Automations (Welle 11, #43)
+
+Automations speichern zusätzliche personenbezogene Daten: Name, Trigger,
+Action (Prompt-Text, Code-Quelltext oder Fixbefehl), `args`, Zustand, letzte
+Ausgabe und die Nachrichten der Session-Inbox. `name`, `action`, `args`,
+`state`, `last_output`, Inbox-Text und Inbox-Metadaten werden mit dem
+per-Benutzer abgeleiteten Owner-Key verschlüsselt; AEAD-AAD ist der Benutzername.
+Eine Zeile, die per SQL in einen anderen Account kopiert wird, lässt sich nicht
+mit dessen Schlüssel öffnen. `trigger` (Zeitplan), Zeitstempel, Status und
+`last_outcome` bleiben klartextfähig, weil sie keine Nachrichtentexte
+enthalten. `hans keys rotate` erfasst die neuen Spalten in derselben
+Transaktion wie Sessions und Nachrichten.
+
+Jede Abfrage ist owner-scoped: fremde Automations-IDs liefern `404`, fremde
+Session-IDs werden bei der Erzeugung abgelehnt und zur Laufzeit als `skipped`
+pausiert. Code- und Shell-Actions laufen unter der festen UID des Owners in
+dessen Sandbox; sie können keine fremde UID oder fremden Workspace erreichen.
+Code-Programme bekommen keine Automation-Tools, kein `code` und keine
+Session-Hooks; `send.to.subagent` erfordert `can_spawn` und genügend Tiefe und
+erzeugt genau ein Kind pro Lauf unter demselben Benutzernamen.
+
+Audit-Einträge (`automation.create`, `.run`, `.pause`, `.resume`, `.delete`)
+enthalten nur ID, Action-Typ, Status und IP — nie Prompt-Text, Code-Quelltext
+oder Inbox-Inhalte. Zustellungen werden als `role:"user"` mit
+`metadata.automation` im Transkript des Owners gespeichert und damit nicht als
+System- oder Assistant-Injektion getarnt. Die Skip-/Retry-Zustände
+(`error`, `skipped`) werden ebenfalls verschlüsselt bzw. als Status gespeichert;
+nur eine vom System pausierte Job-Zeile (`last_outcome='skipped'`) wird nach
+einer Stunde erneut geprüft; eine vom Benutzer pausierte Zeile
+(`last_outcome='paused'`) bleibt dauerhaft pausiert.
+
+Restrisiko: Der entschlüsselte Text liegt während eines Laufs im
+Serverprozess; Backups außerhalb von Hans sind wie bisher Sache des Betreibers.
+Bei aktiviertem `sandbox.allowNetwork` kann eine Code-/Shell-Action über
+`shell` wie jeder andere Tool-Call auf das Netz zugreifen — es gibt keine
+Zieladress-Allowlist (siehe `docs/architecture.md`).
+
 ## Offene Punkte
 
 - `#12`: Browser-/WebGPU-Smoke des Rune-Web-Bundles ist grün

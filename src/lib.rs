@@ -4,10 +4,17 @@
 pub mod agent;
 pub mod agents;
 pub mod auth;
+pub mod automation_http;
+pub mod automation_store;
+#[cfg(test)]
+#[path = "automation_tests.rs"]
+pub mod automation_tests;
+pub mod automations;
 pub mod cgroup;
 pub mod codemode;
 pub mod commands;
 pub mod config;
+pub mod cron;
 pub mod crypto;
 pub mod db;
 pub mod goals;

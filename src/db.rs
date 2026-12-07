@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use ui_blocks::{Block, ToolCallRef};
 
-/// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, created_at)`.
+/// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, metadata, created_at)`.
 type MessageRow = (
     i64,
     String,
@@ -14,8 +14,12 @@ type MessageRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     i64,
 );
+
+/// Row shape used by key rotation: id, owner, content, tool calls, metadata.
+type RekeyMessageRow = (i64, String, String, Option<String>, Option<String>);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -36,6 +40,10 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Encrypted-at-rest JSON Attributes attached by automations. Kept as a
+    /// nullable column so ordinary chat rows stay unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     /// Typed widgets derived from the row (or stored verbatim for `role: "ui"`).
     /// Serialized into `GET /api/sessions/:id`; no new database column needed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,6 +145,7 @@ pub struct NewMessage<'a> {
     pub tool_calls: Option<&'a [ToolCall]>,
     pub tool_call_id: Option<&'a str>,
     pub name: Option<&'a str>,
+    pub metadata: Option<&'a Value>,
 }
 
 pub fn now_ms() -> i64 {
@@ -223,6 +232,7 @@ impl Store {
                tool_calls TEXT,
                tool_call_id TEXT,
                name TEXT,
+               metadata TEXT,
                created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS messages_session_idx ON messages(session_id, id);
@@ -257,6 +267,7 @@ impl Store {
         )
         .map_err(|e| format!("cannot initialise database: {e}"))?;
         crate::goals::ensure_schema(&conn)?;
+        crate::automation_store::ensure_schema(&conn)?;
         // v0.3.0 databases have no agent/parent columns. Add them in place so
         // existing sessions stay readable as `general`.
         for (column, ddl) in [
@@ -285,6 +296,19 @@ impl Store {
                     .map_err(|e| format!("cannot migrate sessions.{column}: {e}"))?;
             }
         }
+        // Automation prompts add a nullable metadata column to existing
+        // messages; older rows remain readable without it.
+        let metadata_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'metadata')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("cannot inspect messages schema: {e}"))?;
+        if !metadata_exists {
+            conn.execute("ALTER TABLE messages ADD COLUMN metadata TEXT", [])
+                .map_err(|e| format!("cannot migrate messages.metadata: {e}"))?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sessions_parent_idx ON sessions(username, parent_id);
              CREATE INDEX IF NOT EXISTS sessions_public_idx ON sessions(shared_public, updated_at DESC);",
@@ -296,7 +320,7 @@ impl Store {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -600,9 +624,17 @@ impl Store {
             tool_calls,
             tool_call_id,
             name,
+            metadata,
         } = message;
         let blocks = derive_blocks(role, content, tool_calls, tool_call_id, name);
         let content = self.crypto.encrypt(username, content)?;
+        let metadata = match metadata {
+            Some(value) => Some(self.crypto.encrypt(
+                username,
+                &serde_json::to_string(value).map_err(|e| e.to_string())?,
+            )?),
+            None => None,
+        };
         let calls_text = match tool_calls {
             Some(calls) => Some(self.crypto.encrypt(
                 username,
@@ -613,9 +645,9 @@ impl Store {
         let conn = self.lock();
         let changes = conn
             .execute(
-                "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, name, created_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
-                 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND username = ?8)",
+                "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND username = ?9)",
                 params![
                     session_id,
                     role,
@@ -623,6 +655,7 @@ impl Store {
                     calls_text,
                     tool_call_id,
                     name,
+                    metadata,
                     now,
                     username
                 ],
@@ -644,6 +677,13 @@ impl Store {
             tool_calls: tool_calls.map(<[ToolCall]>::to_vec),
             tool_call_id: tool_call_id.map(str::to_string),
             name: name.map(str::to_string),
+            metadata: match metadata {
+                Some(value) => Some(
+                    serde_json::from_str(&self.crypto.decrypt(username, &value)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            },
             blocks,
             created_at: now,
         })
@@ -661,7 +701,7 @@ impl Store {
         let mut statement = conn
             .prepare(&format!(
                 "SELECT * FROM (
-                   SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.created_at
+                   SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at
                    FROM messages m JOIN sessions s ON s.id = m.session_id
                    WHERE m.session_id = ?1 AND s.username = ?2{}
                    ORDER BY m.id DESC LIMIT ?3
@@ -679,6 +719,7 @@ impl Store {
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -687,7 +728,7 @@ impl Store {
         drop(statement);
         drop(conn);
         let mut messages = Vec::with_capacity(raw.len());
-        for (id, role, content, calls, tool_call_id, name, created_at) in raw {
+        for (id, role, content, calls, tool_call_id, name, metadata, created_at) in raw {
             // Ciphertext is bound to the session owner, not to the viewer.
             let content = self.crypto.decrypt(owner, &content)?;
             let calls = match calls {
@@ -711,6 +752,13 @@ impl Store {
                 tool_calls: calls,
                 tool_call_id,
                 name,
+                metadata: match metadata {
+                    Some(value) => Some(
+                        serde_json::from_str(&self.crypto.decrypt(owner, &value)?)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    None => None,
+                },
                 blocks,
                 created_at,
             });
@@ -944,480 +992,51 @@ impl Store {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        let messages: Vec<(i64, String, String, Option<String>)> = {
+        let messages: Vec<RekeyMessageRow> = {
             let mut statement = transaction
                 .prepare(
-                    "SELECT m.id, s.username, m.content, m.tool_calls
+                    "SELECT m.id, s.username, m.content, m.tool_calls, m.metadata
                      FROM messages m JOIN sessions s ON s.id = m.session_id",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
             rows
         };
-        for (id, username, content, calls) in &messages {
+        for (id, username, content, calls, metadata) in &messages {
             let content = new.encrypt(username, &old.decrypt(username, content)?)?;
             let calls = match calls {
                 Some(text) => Some(new.encrypt(username, &old.decrypt(username, text)?)?),
                 None => None,
             };
+            let metadata = match metadata {
+                Some(text) => Some(new.encrypt(username, &old.decrypt(username, text)?)?),
+                None => None,
+            };
             transaction
                 .execute(
-                    "UPDATE messages SET content = ?1, tool_calls = ?2 WHERE id = ?3",
-                    params![content, calls, id],
+                    "UPDATE messages SET content = ?1, tool_calls = ?2, metadata = ?3 WHERE id = ?4",
+                    params![content, calls, metadata, id],
                 )
                 .map_err(|e| e.to_string())?;
         }
+        crate::automation_store::rekey(&transaction, old, new)?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok((sessions.len() as u64, messages.len() as u64))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn store() -> Store {
-        let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("t")));
-        Store::open(&path).unwrap()
-    }
-
-    #[test]
-    fn sessions_and_messages_are_owner_scoped() {
-        let store = store();
-        let alice = store.create_session("alice", "hello").unwrap();
-        assert!(store.get_session(&alice.id, "bob").unwrap().is_none());
-        assert!(store
-            .add_message(
-                &alice.id,
-                "bob",
-                NewMessage {
-                    role: "user",
-                    content: "stolen",
-                    ..Default::default()
-                }
-            )
-            .is_err());
-        assert!(store
-            .list_messages(&alice.id, "bob", 100)
-            .unwrap()
-            .is_empty());
-        let message = store
-            .add_message(
-                &alice.id,
-                "alice",
-                NewMessage {
-                    role: "user",
-                    content: "hi",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(message.role, "user");
-        assert_eq!(
-            store.list_messages(&alice.id, "alice", 100).unwrap().len(),
-            1
-        );
-        assert!(!store.delete_session(&alice.id, "bob").unwrap());
-        assert!(store.delete_session(&alice.id, "alice").unwrap());
-    }
-
-    #[test]
-    fn messages_carry_typed_blocks() {
-        let store = store();
-        let session = store.create_session("alice", "widgets").unwrap();
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({"path": "a.rs"}),
-        };
-        let assistant = store
-            .add_message(
-                &session.id,
-                "alice",
-                NewMessage {
-                    role: "assistant",
-                    content: "see [docs](https://example.test)",
-                    tool_calls: Some(std::slice::from_ref(&call)),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(assistant.blocks.as_ref().unwrap().len(), 2);
-        store
-            .add_message(
-                &session.id,
-                "alice",
-                NewMessage {
-                    role: "tool",
-                    content: "file body",
-                    tool_call_id: Some("c1"),
-                    name: Some("read_file"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let ui = r#"[{"kind":"actions","id":"a1","prompt":"Next?","options":[{"id":"go","label":"Go","value":"go"}]}]"#;
-        store
-            .add_message(
-                &session.id,
-                "alice",
-                NewMessage {
-                    role: "ui",
-                    content: ui,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let messages = store.list_messages(&session.id, "alice", 100).unwrap();
-        assert!(matches!(
-            messages[1].blocks.as_ref().unwrap()[0],
-            Block::Tool {
-                status: ui_blocks::Status::Done,
-                ..
-            }
-        ));
-        assert!(matches!(
-            messages[2].blocks.as_ref().unwrap()[0],
-            Block::Actions { .. }
-        ));
-        let json = serde_json::to_value(&messages[2]).unwrap();
-        assert_eq!(json["blocks"][0]["kind"], "actions");
-    }
-
-    fn encrypted_store() -> (Store, std::path::PathBuf, Crypto) {
-        let path = std::env::temp_dir().join(format!("hans-db-enc-{}.sqlite", random_id("t")));
-        let crypto = Crypto::new([7u8; 32]);
-        let store = Store::open_with_crypto(&path, crypto.clone()).unwrap();
-        (store, path, crypto)
-    }
-
-    #[test]
-    fn content_is_encrypted_at_rest_and_bound_to_the_owner() {
-        let (store, path, crypto) = encrypted_store();
-        let session = store.create_session("alice", "Top secret title").unwrap();
-        store
-            .add_message(
-                &session.id,
-                "alice",
-                NewMessage {
-                    role: "user",
-                    content: "very secret message body",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-
-        let raw = Connection::open(&path).unwrap();
-        let title: String = raw
-            .query_row(
-                "SELECT title FROM sessions WHERE id = ?1",
-                params![session.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let content: String = raw
-            .query_row(
-                "SELECT content FROM messages WHERE session_id = ?1",
-                params![session.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(title.starts_with(crate::crypto::PREFIX));
-        assert!(content.starts_with(crate::crypto::PREFIX));
-        assert!(!title.contains("Top secret"));
-        assert!(!content.contains("very secret"));
-
-        assert_eq!(
-            store
-                .get_session(&session.id, "alice")
-                .unwrap()
-                .unwrap()
-                .title,
-            "Top secret title"
-        );
-        assert_eq!(
-            store.list_messages(&session.id, "alice", 10).unwrap()[0].content,
-            "very secret message body"
-        );
-
-        // A different master key cannot read the row.
-        assert!(Store::open_with_crypto(&path, Crypto::new([8u8; 32]))
-            .unwrap()
-            .get_session(&session.id, "alice")
-            .is_err());
-
-        // A row copied to another user cannot be decrypted with that user's key.
-        raw.execute(
-            "UPDATE sessions SET username = 'bob' WHERE id = ?1",
-            params![session.id],
-        )
-        .unwrap();
-        assert!(store.get_session(&session.id, "bob").is_err());
-        assert!(store.get_session(&session.id, "alice").unwrap().is_none());
-
-        drop(raw);
-        let _ = crypto;
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn rekey_migrates_every_row_in_one_transaction() {
-        let (store, path, _) = encrypted_store();
-        let session = store.create_session("alice", "title").unwrap();
-        store
-            .add_message(
-                &session.id,
-                "alice",
-                NewMessage {
-                    role: "assistant",
-                    content: "answer",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let new = Crypto::new([9u8; 32]);
-        assert!(store.rekey(&Crypto::disabled(), &new).is_err());
-        // The wrong old key fails before changing anything.
-        assert_eq!(
-            store.list_messages(&session.id, "alice", 10).unwrap()[0].content,
-            "answer"
-        );
-
-        let old = Crypto::new([7u8; 32]);
-        assert_eq!(store.rekey(&old, &new).unwrap(), (1, 1));
-        assert!(store.get_session(&session.id, "alice").is_err());
-        let with_new = Store::open_with_crypto(&path, new).unwrap();
-        assert_eq!(
-            with_new
-                .get_session(&session.id, "alice")
-                .unwrap()
-                .unwrap()
-                .title,
-            "title"
-        );
-        assert_eq!(
-            with_new.list_messages(&session.id, "alice", 10).unwrap()[0].content,
-            "answer"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn audit_entries_are_ordered_and_admin_readable() {
-        let path = std::env::temp_dir().join(format!("hans-db-audit-{}.sqlite", random_id("t")));
-        let store = Store::open(&path).unwrap();
-        store
-            .audit("alice", "login", "password", Some("127.0.0.1"))
-            .unwrap();
-        store
-            .audit("bob", "tool", "shell ok=true 3ms", None)
-            .unwrap();
-        let entries = store.list_audit(10).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].action, "tool");
-        assert_eq!(entries[0].ip, None);
-        assert_eq!(entries[1].username, "alice");
-        assert_eq!(entries[1].ip.as_deref(), Some("127.0.0.1"));
-        assert_eq!(store.list_audit(1).unwrap().len(), 1);
-
-        // The audit log is append-only at the database level, not just by
-        // application convention.
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        assert!(raw
-            .execute("UPDATE audit_log SET action = 'tampered' WHERE id = 1", [])
-            .is_err());
-        assert!(raw
-            .execute("DELETE FROM audit_log WHERE id = 1", [])
-            .is_err());
-        assert_eq!(store.list_audit(10).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn workspace_bindings_reject_uid_and_inode_changes() {
-        let store = store();
-        store
-            .check_workspace_binding("alice", 20000, 10, 20)
-            .unwrap();
-        store
-            .check_workspace_binding("alice", 20000, 10, 20)
-            .unwrap();
-        assert!(store
-            .check_workspace_binding("alice", 20001, 10, 20)
-            .is_err());
-        assert!(store
-            .check_workspace_binding("alice", 20000, 10, 21)
-            .is_err());
-        // A UID cannot be shared with a second username.
-        assert!(store.check_workspace_binding("bob", 20000, 10, 20).is_err());
-        store.check_workspace_binding("bob", 20001, 10, 20).unwrap();
-        assert_eq!(
-            store.workspace_binding("alice").unwrap(),
-            Some((20000, 10, 20))
-        );
-        store.clear_binding("alice").unwrap();
-        assert_eq!(store.workspace_binding("alice").unwrap(), None);
-    }
-
-    #[test]
-    fn uids_are_stable_and_unique() {
-        let store = store();
-        let alice = store.allocate_uid("alice", 20000).unwrap();
-        let bob = store.allocate_uid("bob", 20000).unwrap();
-        assert_eq!(alice, 20000);
-        assert_eq!(bob, 20001);
-        assert_eq!(store.allocate_uid("alice", 20000).unwrap(), alice);
-    }
-
-    #[test]
-    fn sessions_carry_agent_and_parent() {
-        let store = store();
-        let parent = store.create_session("alice", "root").unwrap();
-        assert_eq!(parent.agent, "general");
-        assert_eq!(parent.parent_id, None);
-
-        let child = store
-            .create_agent_session("alice", "search", "build", Some(&parent.id))
-            .unwrap();
-        assert_eq!(child.agent, "build");
-        assert_eq!(child.parent_id.as_deref(), Some(parent.id.as_str()));
-
-        let listed = store.list_sessions("alice").unwrap();
-        let child_row = listed.iter().find(|row| row.id == child.id).unwrap();
-        assert_eq!(child_row.agent, "build");
-        assert_eq!(child_row.parent_id.as_deref(), Some(parent.id.as_str()));
-
-        let children = store.child_sessions(&parent.id, "alice").unwrap();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].id, child.id);
-        assert!(store.child_sessions(&parent.id, "bob").unwrap().is_empty());
-
-        assert!(store
-            .create_agent_session("alice", "nope", "root", None)
-            .is_err());
-        assert!(store
-            .create_agent_session("alice", "nope", "general", Some("ses_missing"))
-            .is_err());
-        assert!(store
-            .create_agent_session("bob", "nope", "general", Some(&parent.id))
-            .is_err());
-    }
-
-    #[test]
-    fn deleting_a_parent_removes_its_subagents() {
-        let store = store();
-        let parent = store.create_session("alice", "root").unwrap();
-        let child = store
-            .create_agent_session("alice", "child", "general", Some(&parent.id))
-            .unwrap();
-        let grandchild = store
-            .create_agent_session("alice", "grandchild", "plan", Some(&child.id))
-            .unwrap();
-        store
-            .add_message(
-                &child.id,
-                "alice",
-                NewMessage {
-                    role: "user",
-                    content: "hello",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-
-        assert!(store.delete_session(&parent.id, "alice").unwrap());
-        assert!(store.get_session(&parent.id, "alice").unwrap().is_none());
-        assert!(store.get_session(&child.id, "alice").unwrap().is_none());
-        assert!(store
-            .get_session(&grandchild.id, "alice")
-            .unwrap()
-            .is_none());
-        assert!(store
-            .list_messages(&child.id, "alice", 10)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn shared_sessions_are_readable_by_grantees_and_public_viewers() {
-        let store = store();
-        let session = store.create_session("alice", "shared title").unwrap();
-        store.add_message(&session.id, "alice", NewMessage { role: "user", content: "shared text", ..Default::default() }).unwrap();
-        let child = store.create_agent_session("alice", "child", "build", Some(&session.id)).unwrap();
-        assert!(store.get_readable_session(&session.id, "bob", true, true).unwrap().is_none());
-        assert!(store.grant_share(&session.id, "alice", "bob").unwrap());
-        let viewed = store.get_readable_session(&session.id, "bob", true, true).unwrap().unwrap();
-        assert_eq!(viewed.username, "alice");
-        assert_eq!(viewed.title, "shared title");
-        let readable = store.list_readable_messages(&session.id, "bob", true, true, 10).unwrap();
-        assert_eq!(readable[0].content, "shared text");
-        assert_eq!(store.list_readable_sessions("bob", true, true).unwrap().len(), 2, "parent and inherited child");
-        assert_eq!(store.readable_child_sessions(&session.id, "bob", true, true).unwrap()[0].id, child.id);
-        // Legacy owner-only methods are untouched by a grant.
-        assert!(store.get_session(&session.id, "bob").unwrap().is_none());
-        assert!(store.list_sessions("bob").unwrap().is_empty());
-        assert!(store.list_messages(&session.id, "bob", 10).unwrap().is_empty());
-        assert!(store.shares(&session.id, "bob").unwrap().is_none());
-        assert_eq!(store.shares(&session.id, "alice").unwrap().unwrap().0, vec!["bob"]);
-        // Switching the runtime flags off makes stored rows inert, not gone.
-        assert!(store.get_readable_session(&session.id, "bob", false, false).unwrap().is_none());
-        assert!(store.list_readable_sessions("bob", false, false).unwrap().is_empty());
-        assert!(!store.grant_share(&session.id, "bob", "carol").unwrap());
-        assert!(store.set_shared_public(&session.id, "alice", true).unwrap());
-        assert!(store.revoke_share(&session.id, "alice", "bob").unwrap());
-        assert!(store.get_readable_session(&session.id, "carol", true, true).unwrap().is_some());
-        assert!(store.get_readable_session(&session.id, "carol", false, true).unwrap().is_none());
-        let (users, public) = store.shares(&session.id, "alice").unwrap().unwrap();
-        assert!(users.is_empty());
-        assert!(public);
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn deleting_a_session_cascades_its_shares() {
-        let store = store();
-        let session = store.create_session("alice", "gone").unwrap();
-        store.grant_share(&session.id, "alice", "bob").unwrap();
-        assert!(store.delete_session(&session.id, "alice").unwrap());
-        let count: i64 = store.lock().query_row("SELECT COUNT(*) FROM session_shares", [], |row| row.get(0)).unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn v03_sessions_are_migrated_to_general() {
-        let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("t")));
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE sessions (
-                   id TEXT PRIMARY KEY,
-                   username TEXT NOT NULL,
-                   title TEXT NOT NULL DEFAULT '',
-                   created_at INTEGER NOT NULL,
-                   updated_at INTEGER NOT NULL
-                 );
-                 INSERT INTO sessions VALUES ('ses_legacy', 'alice', 'old', 1, 1);",
-            )
-            .unwrap();
-        }
-        let store = Store::open(&path).unwrap();
-        let session = store.get_session("ses_legacy", "alice").unwrap().unwrap();
-        assert_eq!(session.agent, "general");
-        assert_eq!(session.parent_id, None);
-        assert!(!session.shared_public);
-        assert_eq!(
-            store
-                .list_readable_sessions("bob", true, true)
-                .unwrap()
-                .len(),
-            0
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-}
+#[path = "db_tests.rs"]
+mod tests;
