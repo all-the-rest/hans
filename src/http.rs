@@ -680,6 +680,27 @@ fn route(
                 cookie.as_deref(),
             )
         }
+        _ if path.starts_with("/api/functions") => {
+            let payload = request.json()?;
+            match crate::function_http::handle(
+                app,
+                path,
+                &request.method,
+                &payload,
+                &username,
+                ip_text.as_deref(),
+            ) {
+                Ok(response) => {
+                    json_response(stream, response.status, &response.body, cookie.as_deref())
+                }
+                Err((status, message)) => json_response(
+                    stream,
+                    status,
+                    &json!({"_tag": "BadRequest", "message": message}),
+                    cookie.as_deref(),
+                ),
+            }
+        }
         _ if path.starts_with("/api/automations") => {
             let payload = request.json()?;
             match crate::automation_http::handle(

@@ -1,0 +1,121 @@
+# Chat, agents and commands
+
+You'll use this page when you send your first message and want to know
+which agent should run it, what its tools may do, how subagents show up,
+and how slash commands differ from ordinary chat text.
+
+## Sessions
+
+A session is one conversation owned by exactly one user, stored with an
+agent id, a title and a transcript. Other users' session ids answer `404`
+(never `403`), so their existence does not leak.
+
+- Create: `POST /api/sessions` with `{"title": "optional", "agent": "general"}`
+  (agent defaults to `general`).
+- Read: `GET /api/sessions/:id` returns the session, its messages, its
+  `goal` (`null` when none) and — for the owner only — `pendingAutomations`.
+- Rename: `PATCH /api/sessions/:id` with `{"title": "..."}`.
+- Delete: `DELETE /api/sessions/:id` also deletes all descendant subagent
+  sessions.
+- Send a message: `POST /api/sessions/:id/messages` with
+  `{"content": "..."}` returns an SSE stream (`user`, `step`, `assistant`,
+  `tool_call`, `tool_result`, `subagent`, `ui`, `done`, `error`).
+
+## Pick an agent
+
+The agent id is fixed in the session row; the prompt and tool allowlist
+live in the server (`src/agents.rs`), so a database row can never grant
+itself more rights. `GET /api/agents` lists the registry and the default.
+
+| Agent | Tools | Spawn (`task`) | Use for |
+|---|---|---|---|
+| `general` (default) | shell, read_file, write_file, edit_file, list_files, glob, grep, code, rename_session, ui (+ app_bundle, document) | yes | general work |
+| `build` | same full set as `general` | yes | implementation: edit, run, verify |
+| `plan` | read_file, list_files, glob, grep only | **no** | inspect and propose, never modify |
+
+`plan` is read-only by construction: no `shell`, `write_file`,
+`edit_file` or `code`, and no `task` tool, so it cannot delegate write
+work to a more privileged agent either. A hallucinated `task` call from
+`plan` is rejected by the server.
+
+## Subagents (`task`)
+
+`general` and `build` can delegate a self-contained subtask with the
+`task` tool (`description`, `prompt`, optional `agent`, default
+`general`). The subagent:
+
+- gets its **own session** with its own history and agent policy — it
+  cannot see your conversation, so every needed detail goes in `prompt`;
+- appears in the normal session list (indented under its parent in the
+  clients) and can be opened and messaged directly;
+- is listed by `GET /api/sessions/:id/children`;
+- returns its final answer to the parent as the `task` tool result.
+
+Depth is capped by `agent.maxSubagentDepth` (default `2`; `0` disables
+subagents entirely; allowed range 0–8). The cap is enforced both by not
+offering the tool at the limit and by rejecting a hallucinated call.
+Deleting a parent deletes its descendants.
+
+## Slash commands
+
+Clients detect a message whose first non-space character is `/` and send
+it to the command endpoint instead of the message endpoint — the same
+split OpenCode uses:
+
+- `POST /api/sessions/:id/command` with `{"command": "goal", "arguments": "…"}`
+  (owner-only; a shared reader gets `403`). The response is the same SSE
+  stream as a message turn and ends with `done`. Unknown commands answer
+  `400` with the known list.
+- `POST /api/sessions/:id/messages` is unchanged: a `/goal …` sent there
+  is ordinary text and never changes state.
+- `//text` is the client escape: one leading slash is removed and the
+  rest is sent as a literal message. Use it to discuss a command without
+  running it.
+
+| Command | Effect |
+|---|---|
+| `/help` | list the available commands |
+| `/goal …` | set, show, pause, resume, verify or clear the session goal (below) |
+| `/automation …` | manage background automations, when enabled — [Automations](automations.md) |
+| `/function …` | manage persisted functions, when enabled — [Code Mode](code-mode.md#persisted-functions-issue-44) |
+
+Commands never reach the model: they write a note row into the transcript
+and stream it back. The registry is `src/commands.rs`; adding a command
+is one `CommandSpec` entry.
+
+## Session goals (`/goal`)
+
+`/goal` stores one objective per session. It is encrypted at rest, bound
+to the owner, shown in clients as a bar with status and
+Pause/Resume/Verify/Clear controls, and injected into the system prompt
+**only while active** (text and verification command are capped at 8 KiB).
+
+| Input | Effect |
+|---|---|
+| `/goal <text>` | set or replace the objective: status `active`, keeps any existing verify command, clears the last check |
+| `/goal`, `/goal status` | show text, status, verify command and last check |
+| `/goal pause` / `/goal resume` | pause or resume the goal |
+| `/goal clear` | delete the goal |
+| `/goal verify <command>` | store the verification command; sets status `active` and invalidates a previous `verified` |
+| `/goal verify none` | remove the verification command |
+| `/goal verify` | run the verification command now (see below) |
+
+Verification semantics:
+
+1. The command runs as the session owner in the normal sandbox (same UID
+   and timeout; combined output capped at 4 KiB).
+2. Exit `0` → status `verified`; any other exit → status `paused`.
+3. After **every** successfully completed turn, an active goal with a
+   verification command is checked automatically — so a goal is either
+   verified green or paused, never silently stale.
+4. `verified` is written **only** by the server after exit 0. The model's
+   words never change the status: the working agent has no goal tool and
+   no API credentials, and sandbox network access is off by default.
+5. If you pause or clear the goal while a check is running, the stale
+   result is discarded instead of resurrecting the old state.
+
+Typical loop: `/goal ship the fix`, `/goal verify cargo test`, then chat
+normally — each finished turn re-runs the test suite for you.
+
+Next: schedule work in the background with [Automations](automations.md),
+or batch tool calls with [Code Mode](code-mode.md).

@@ -1,5 +1,5 @@
 use crate::agents::{self, AgentSpec};
-use crate::codemode::SessionHook;
+use crate::codemode::{FunctionHook, SessionHook};
 use crate::config::{AgentConfig, LimitsConfig};
 use crate::db::{now_ms, Message, NewMessage, Session, Store};
 use crate::goals::{Goal, GoalStatus};
@@ -575,12 +575,117 @@ impl Agent {
             })
         };
 
+        let invoke_function: Option<FunctionHook> = {
+            let (handle, username, rate_limit, cancel) = (
+                handle.clone(),
+                username.clone(),
+                rate_limit.clone(),
+                cancel.clone(),
+            );
+            Some(Arc::new(move |args: &Value| -> Result<Value, String> {
+                rate_limit("invoke_function")?;
+                if !spec.tools.contains(&"code") {
+                    return Err(format!(
+                        "tool 'code' is not available to the {} agent",
+                        spec.id
+                    ));
+                }
+                if !handle.app_config.functions.enabled {
+                    return Err("functions are disabled".to_string());
+                }
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| "name is required".to_string())?;
+                let project = match args.get("project") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(text)) => text.as_str(),
+                    Some(_) => return Err("project must be a string".to_string()),
+                };
+                let fn_args = match args.get("args") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(value) => value.clone(),
+                };
+                let host_call: crate::functions::HostCall = {
+                    let sandbox = handle.sandbox.clone();
+                    let username = username.clone();
+                    let rate_limit = rate_limit.clone();
+                    Arc::new(move |tool, arguments, cancel| {
+                        rate_limit(tool)?;
+                        crate::tools::execute_tool_value(
+                            &sandbox, &username, tool, arguments, cancel,
+                        )
+                    })
+                };
+                crate::functions::call_named(
+                    &handle.store,
+                    &handle.sandbox,
+                    &username,
+                    project,
+                    name,
+                    &fn_args,
+                    &cancel,
+                    handle.sandbox.config().code_timeout_ms,
+                    &host_call,
+                )
+            }))
+        };
+
+        let save_function: SessionHook = {
+            let (handle, username, rate_limit) =
+                (handle.clone(), username.clone(), rate_limit.clone());
+            Arc::new(move |args: &Value| -> Result<String, String> {
+                rate_limit("save_function")?;
+                if !spec.tools.contains(&"code") {
+                    return Err(format!(
+                        "tool 'code' is not available to the {} agent",
+                        spec.id
+                    ));
+                }
+                if !handle.app_config.functions.enabled {
+                    return Err("functions are disabled".to_string());
+                }
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "name must be a string".to_string())?;
+                let project = match args.get("project") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(text)) => text.as_str(),
+                    Some(_) => return Err("project must be a string".to_string()),
+                };
+                let source = args
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "source must be a string".to_string())?;
+                let item = crate::functions::save_named(
+                    &handle.store,
+                    &username,
+                    project,
+                    name,
+                    source,
+                    handle.app_config.functions.max_per_user,
+                )?;
+                handle
+                    .store
+                    .audit_best_effort(&username, "function.save", &item.id, None);
+                if project.is_empty() {
+                    Ok(format!("saved function {name} as {}", item.id))
+                } else {
+                    Ok(format!("saved function {project}/{name} as {}", item.id))
+                }
+            })
+        };
+
         crate::codemode::CodeHooks {
             rename_session,
             ui,
             app_bundle,
             document,
             task,
+            invoke_function,
+            save_function,
         }
     }
 

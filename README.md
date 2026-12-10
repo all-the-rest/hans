@@ -50,8 +50,8 @@ Sharing exposes **complete transcript content**: there is no redaction, per-mess
 ## Quick start (standalone binary)
 
 ```sh
-tar xzf hans-0.6.0-linux-x86_64.tar.gz
-cd hans-0.6.0-linux-x86_64
+tar xzf hans-0.7.0-linux-x86_64.tar.gz
+cd hans-0.7.0-linux-x86_64
 ./hans init 'choose-a-password'      # writes hans.json + data paths
 ./hans sandbox probe                 # JSON; requires "ok": true and "abi" >= 1
 ./hans keys generate                 # optional: explicit encryption master key
@@ -74,7 +74,7 @@ docker run -d --name hans \
   -e HANS_PROVIDER_MODEL='your-model' \
   -e HANS_API_KEY='sk-...' \
   --memory 4g --pids-limit 1024 \
-  ghcr.io/all-the-rest/hans:0.6.0
+  ghcr.io/all-the-rest/hans:0.7.0
 ```
 
 On first boot the entrypoint creates `/data/hans.json` with the `admin` account. The supervisor runs as root **inside the container** only so every command gets its own unprivileged UID; agent commands never run as root, and `/proc` is not exposed to them. Use rootless Docker or user-namespace remapping so container root is not host root.
@@ -82,6 +82,13 @@ On first boot the entrypoint creates `/data/hans.json` with the `admin` account.
 To run without container root, add `--user 1000`. Landlock and seccomp still isolate the filesystem (and network sockets by default), but all commands share one UID and a command can signal the server (a service-wide DoS). Keep the same mode on a given volume: a root-mode database/workspace is not readable by a later non-root run, and vice versa.
 
 Recommended for production: rootless Docker (or user-namespace remapping), a read-only root filesystem with a writable `/data` volume, and `--pids-limit`/`--memory` as a container-wide backstop. The per-user boundary is Landlock + seccomp + UID, not the container.
+
+## User guide
+
+New to Hans? Start with the task-oriented guide in [`docs/guide/`](docs/guide/README.md):
+getting started, chat/agents/commands, automations, Code Mode and persisted
+functions, access and security, and the clients. The sections below this one
+are the reference the guide builds on.
 
 ## Screenshots
 
@@ -112,7 +119,7 @@ Every session stores an agent id; the prompt and tool allowlist live in
 |---|---|---|
 | `general` (default) | shell, read/write/edit/list, code, task | general work |
 | `build` | same | implementation-focused prompt |
-| `plan` | read_file, list_files (no `task`) | inspect and propose, never modify |
+| `plan` | read_file, list_files, glob, grep (no `task`) | inspect and propose, never modify |
 
 The `task` tool creates a child session with `parentId`, runs it with the same
 cancellation flag and a separate history, and returns its final message as the
@@ -281,11 +288,22 @@ Host functions:
 | `write_file({ path, content })` | `{ path, bytes }` |
 | `edit_file({ path, old_text, new_text })` | `{ path, bytes }` |
 | `list_files({ path? })` | `ls -la` output |
+| `glob({ pattern, path?, hidden?, limit? })` | `{ files: [...] }` matching paths |
+| `grep({ pattern, path?, include?, limit? })` | `{ matches: [...] }` with paths, line numbers and previews |
 
 - There is no `fs`, `fetch`, `process`, `require` or timer API. `console.log` output is captured and returned as `logs`.
 - A thrown tool error is catchable in the program; an uncaught error fails the tool call with its diagnostic and source location.
 - Limits: 64 KiB program, 30 s CPU budget, 5 s between host handovers, 128 MiB heap, 256 KiB returned output (configurable under `sandbox`).
 - Code Mode runs inside the server process, but its tool calls execute in the user's kernel sandbox exactly like normal tool calls. The VM itself has no ambient authority; psychoscript is vendored under `vendor/psychoscript`.
+
+### Persisted functions
+
+Hans automations match the persisted code-action contract verified against OpenCode v2.5.1 (`action {type: code, code, args}` with state in the database); persisted functions build on that same psychoscript runtime with named, reusable programs — the analogue of OpenCode plugin tools. The feature is fail-closed like automations: with `functions.enabled` absent or `false`, the API answers `403`, the chat and automation `invoke_function`/`save_function` globals error, and `/function` is inactive.
+
+- A function is stored **per user**, under an optional project scope string (`project`, default `""`). Names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, projects use the same charset up to 100 characters, and the psychoscript source is at most 64 KiB. The source is encrypted with the owner key (AEAD-bound to the username); name and project stay plaintext identifiers. `functions.maxPerUser` (default 20) bounds new names per user; updating an existing `(project, name)` keeps its id and call counters.
+- Save from chat Code Mode with `save_function({name, project?, source})` (agents with the `code` tool only, i.e. `general`/`build`), via `POST /api/functions`, or with `/function create <JSON>`. Call with `invoke_function({name, project?, args?})` from chat Code Mode or from an automation `code` action; the stored program sees the value as its `args` global and its JSON return value comes back structured.
+- Depth is **0**: a stored function runs in a fresh VM with `args` plus only the seven sandbox globals (`shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`), routed through the caller's host path so the per-user tool rate limit applies. It has no `invoke_function`/`save_function` globals and cannot recurse or persist further functions. Limits follow Code Mode (sandbox code timeout — the automation code timeout inside automations — heap and output from the `sandbox` config, value depth 32); successful calls increment the persisted `callCount`/`lastCalledAt`.
+- API: `POST /api/functions` (upsert, returns the record including source), `GET /api/functions` (metadata only, no source), `GET /api/functions/:id` (with source), `DELETE /api/functions/:id`. All routes are owner-scoped; foreign ids answer `404`. Saves and deletes are audited as `function.save`/`function.delete` without source text. Slash command: `/function list|create|delete`.
 
 ## Security operations
 
@@ -427,6 +445,10 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "codeMinIntervalSecs": 15,
     "tickSecs": 5,
     "codeTimeoutMs": 30000
+  },
+  "functions": {
+    "enabled": false,
+    "maxPerUser": 20
   }
 }
 ```
@@ -495,8 +517,9 @@ Transcripts are structured, not just text. `GET /api/sessions/:id` returns a
 `blocks` array per message, and the `ui` tool lets an agent emit interactive
 widgets during a run (delivered as an SSE `ui` event). The canonical schema
 lives in `ui-blocks/` and is documented in [docs/ui-blocks.md](docs/ui-blocks.md).
-All three clients render the same six kinds — prose with source chips, tool
-cards, subagent cards, progress, action buttons and applet links — using native
+All three clients render the same eight kinds — prose with source chips, tool
+cards, subagent cards, progress, action buttons, applet links, questions and
+documents — using native
 widgets: Rune cards on desktop/web and OpenTUI renderables in the terminal.
 Choosing an action sends an ordinary user message, so auth, ownership, rate
 limits and the audit log are unchanged.

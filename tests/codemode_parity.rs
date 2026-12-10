@@ -69,7 +69,7 @@ fn code(f: &Local, source: &str, hooks: Option<CodeHooks>, flag: &Arc<AtomicBool
 fn hooks(on_rename: impl Fn() + Send + Sync + 'static) -> CodeHooks {
     let inert: SessionHook = Arc::new(|_| Ok("ok".into()));
     let rename: SessionHook = Arc::new(move |_| { on_rename(); Ok("renamed".into()) });
-    CodeHooks { rename_session: rename, ui: inert.clone(), app_bundle: inert.clone(), document: inert.clone(), task: inert }
+    CodeHooks { rename_session: rename, ui: inert.clone(), app_bundle: inert.clone(), document: inert.clone(), task: inert.clone(), invoke_function: None, save_function: inert }
 }
 
 struct Server {

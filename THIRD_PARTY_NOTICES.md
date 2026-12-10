@@ -16,7 +16,7 @@ The full MIT text is in `vendor/psychoscript/LICENSE`.
 The optional clients under `clients/` are not part of the server binary:
 
 - `clients/tui` depends on `@opentui/core` (MIT, Anomaly) via npm; the package
-  and its platform binary are recorded in `clients/tui/package-lock.json`.
+  and its platform binary are recorded in `clients/tui/pnpm-lock.yaml`.
 - `clients/desktop-rune` depends on Rune (MIT, Anomaly) at the pinned revision in
   its `Cargo.toml`; Rune vendors patched copies of winit, wgpu-hal, naga,
   sctk-adwaita, parley_engine and accesskit crates under their own licenses.

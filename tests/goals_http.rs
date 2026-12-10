@@ -365,7 +365,7 @@ fn unknown_command_is_rejected_without_a_transcript_entry() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(
         json_body(&body)["message"],
-        "unknown command: /bogus (known: /goal, /automation, /help)"
+        "unknown command: /bogus (known: /goal, /automation, /function, /help)"
     );
 
     let (status, body) = command(&server, &admin, &id, "", "");

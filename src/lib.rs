@@ -17,6 +17,12 @@ pub mod config;
 pub mod cron;
 pub mod crypto;
 pub mod db;
+pub mod function_http;
+pub mod function_store;
+#[cfg(test)]
+#[path = "function_tests.rs"]
+pub mod function_tests;
+pub mod functions;
 pub mod goals;
 pub mod http;
 pub mod mcp;

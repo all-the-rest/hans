@@ -170,7 +170,8 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "codeMinIntervalSecs": 15,
             "tickSecs": 5,
             "codeTimeoutMs": 30000
-        }
+        },
+        "functions": {"enabled": false, "maxPerUser": 20}
     });
     std::fs::create_dir_all(base_dir)
         .map_err(|e| format!("cannot create {}: {e}", base_dir.display()))?;

@@ -74,6 +74,9 @@ bleiben exklusiv dem Owner.
 | `tests/prompt_injection.rs::injection_text_is_data_and_never_becomes_a_tool_call` | Für jeden Fall aus `tests/fixtures/injections.json`: injizierter Modelltext erzeugt keine Tool-Calls, keine Workspace-Dateien, keine fremden Marker; fremder Nutzer bekommt 404. |
 | `tests/prompt_injection.rs::structured_tool_attempts_from_a_fake_model_stay_within_policy` | Auch ein **strukturierter** Tool-Call des Fake-Modells wird von `plan` abgelehnt (Schreibwerkzeuge, `task`, MCP und `ui`). |
 | `e2e/tests/injection.spec.js` | Das injizierte Transkript des zweiten Nutzers ist im Browser und über die API unsichtbar. |
+| `src/function_tests.rs::function_secrets_are_bound_to_the_owner_key`, `owner_scope_hides_foreign_rows`, `list_returns_metadata_without_source` | Funktions-Quelltext ist mit dem Owner-Key verschlüsselt und AEAD-an den Benutzernamen gebunden; fremde IDs/Namen sind unsichtbar, Listen enthalten keinen Quelltext. |
+| `tests/functions_http.rs::disabled_feature_has_no_api`, `functions_are_owner_scoped_and_list_hides_the_source`, `chat_code_tool_fails_closed_when_functions_are_disabled` | `functions.enabled=false` sperrt API und Chat-Globals fail-closed (403 bzw. ToolError); fremde Funktions-IDs liefern 404. |
+| `tests/functions_runtime.rs::stored_functions_run_at_depth_zero_without_function_globals`, `automation_invoke_fails_closed_when_functions_are_disabled` | Gespeicherte Funktionen erhalten keine `invoke_function`/`save_function`-Globals (Tiefe 0) und laufen nur mit den sieben Sandbox-Globals; Automations erben das Deaktiviert-Gate. |
 
 Die Negativtests für den Web-Client und den Tunnel laufen ohne echte
 Credentials: der Tunnel-Client injiziert einen falschen SDK-Client, der
@@ -146,6 +149,13 @@ System- oder Assistant-Injektion getarnt. Die Skip-/Retry-Zustände
 nur eine vom System pausierte Job-Zeile (`last_outcome='skipped'`) wird nach
 einer Stunde erneut geprüft; eine vom Benutzer pausierte Zeile
 (`last_outcome='paused'`) bleibt dauerhaft pausiert.
+
+Persistierte Funktionen (#44) speichern ihren Quelltext in derselben
+Verschlüsselung (Owner-Key, AEAD-AAD = Benutzername); Name, Projekt-Scope,
+Zeitstempel und Zähler bleiben Klartext-Kennung ohne Inhalt. Audit-Einträge
+(`function.save`, `.delete`) enthalten nur die Funktions-ID, nie den Quelltext,
+und Listen liefern Metadaten ohne Source. `hans keys rotate` erfasst die
+Funktions-Spalte in derselben Transaktion.
 
 Restrisiko: Der entschlüsselte Text liegt während eines Laufs im
 Serverprozess; Backups außerhalb von Hans sind wie bisher Sache des Betreibers.

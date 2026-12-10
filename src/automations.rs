@@ -885,6 +885,16 @@ impl AutomationRuntime {
             tool_calls_per_minute: self.config.limits.tool_calls_per_minute,
             cancel: Arc::new(AtomicBool::new(false)),
         });
+        let fn_context = Arc::new(FunctionContext {
+            store: self.store.clone(),
+            sandbox: self.sandbox.clone(),
+            username: automation.username.clone(),
+            limiter: self.limiter.clone(),
+            tool_calls_per_minute: self.config.limits.tool_calls_per_minute,
+            enabled: self.config.functions.enabled,
+            timeout_ms,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
         let state = automation.state.clone();
         let args = automation.args.clone();
         let runtime = Runtime::make()
@@ -905,6 +915,13 @@ impl AutomationRuntime {
                         })),
                     ));
                 }
+                let fn_context = fn_context.clone();
+                globals.push((
+                    "invoke_function",
+                    HostValue::Function(HostFunction::new(move |values, _call| {
+                        code_invoke_function(&fn_context, values)
+                    })),
+                ));
                 globals
             })
             .limits(Limits {
@@ -1088,6 +1105,113 @@ fn code_host_call(context: &CodeContext, name: &str, args: Vec<HostValue>) -> Ho
         name,
         &arguments,
         &context.cancel,
+    ) {
+        Ok(value) => Ok(HostValue::from_json(&value)),
+        Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
+    }
+}
+
+struct FunctionContext {
+    store: Arc<Store>,
+    sandbox: Arc<Sandbox>,
+    username: String,
+    limiter: Arc<RateLimiter>,
+    tool_calls_per_minute: u32,
+    enabled: bool,
+    timeout_ms: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+fn code_invoke_function(context: &FunctionContext, args: Vec<HostValue>) -> HostResult {
+    if context.cancel.load(Ordering::Relaxed) {
+        return Err(HostValue::from(Failure::new("AbortError", "run aborted")));
+    }
+    if !context.enabled {
+        return Err(HostValue::from(Failure::new(
+            "ToolError",
+            "functions are disabled",
+        )));
+    }
+    if args.len() != 1 {
+        return Err(HostValue::from(Failure::new(
+            "TypeError",
+            "invoke_function expects exactly one object argument",
+        )));
+    }
+    let arguments = args
+        .first()
+        .and_then(HostValue::to_json)
+        .unwrap_or(Value::Null);
+    if !arguments.is_object() {
+        return Err(HostValue::from(Failure::new(
+            "TypeError",
+            "invoke_function expects one object argument",
+        )));
+    }
+    context
+        .limiter
+        .check(
+            &format!("tools:{}", context.username),
+            context.tool_calls_per_minute,
+            60_000,
+            now_ms().max(0) as u64,
+        )
+        .map_err(|retry| {
+            HostValue::from(Failure::new(
+                "ToolError",
+                format!("tool rate limit exceeded; retry in {retry} ms"),
+            ))
+        })?;
+    let name = match arguments.get("name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => {
+            return Err(HostValue::from(Failure::new(
+                "ToolError",
+                "invoke_function requires a name",
+            )))
+        }
+    };
+    let project = match arguments.get("project") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => {
+            return Err(HostValue::from(Failure::new(
+                "ToolError",
+                "project must be a string",
+            )))
+        }
+    };
+    let fn_args = match arguments.get("args") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value.clone(),
+    };
+    let host_call: crate::functions::HostCall = {
+        let sandbox = context.sandbox.clone();
+        let username = context.username.clone();
+        let limiter = context.limiter.clone();
+        let limit = context.tool_calls_per_minute;
+        Arc::new(move |tool, tool_args, cancel| {
+            limiter
+                .check(
+                    &format!("tools:{username}"),
+                    limit,
+                    60_000,
+                    now_ms().max(0) as u64,
+                )
+                .map_err(|retry| format!("tool rate limit exceeded; retry in {retry} ms"))?;
+            crate::tools::execute_tool_value(&sandbox, &username, tool, tool_args, cancel)
+        })
+    };
+    match crate::functions::call_named(
+        &context.store,
+        &context.sandbox,
+        &context.username,
+        &project,
+        &name,
+        &fn_args,
+        &context.cancel,
+        context.timeout_ms,
+        &host_call,
     ) {
         Ok(value) => Ok(HostValue::from_json(&value)),
         Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),

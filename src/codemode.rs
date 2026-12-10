@@ -20,6 +20,10 @@ const MAX_PROGRAM_BYTES: usize = 64 * 1024;
 /// authenticated owner, the rate limiter and the turn's cancellation flag.
 pub type SessionHook = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 
+/// Structured-result hook for `invoke_function`: unlike session hooks it
+/// returns a JSON value, not a confirmation string.
+pub type FunctionHook = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
 /// Tools that need a session (and therefore cannot live in the generic sandbox
 /// executor). `code` is deliberately absent: Code Mode must not recurse.
 pub struct CodeHooks {
@@ -28,6 +32,10 @@ pub struct CodeHooks {
     pub app_bundle: SessionHook,
     pub document: SessionHook,
     pub task: SessionHook,
+    /// `None` withholds the `invoke_function` global (e.g. in tests that
+    /// never exercise persisted functions).
+    pub invoke_function: Option<FunctionHook>,
+    pub save_function: SessionHook,
 }
 
 struct Context {
@@ -87,12 +95,25 @@ fn invoke_hook(context: &Context, name: &str, args: Vec<HostValue>) -> HostResul
         .hooks
         .as_ref()
         .ok_or_else(|| HostValue::from(Failure::new("TypeError", "session tool has no hooks")))?;
+    if name == "invoke_function" {
+        let hook = hooks.invoke_function.as_ref().ok_or_else(|| {
+            HostValue::from(Failure::new(
+                "TypeError",
+                "invoke_function is not available in this context",
+            ))
+        })?;
+        return match hook(&arguments) {
+            Ok(value) => Ok(HostValue::from_json(&value)),
+            Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
+        };
+    }
     let hook = match name {
         "rename_session" => &hooks.rename_session,
         "ui" => &hooks.ui,
         "app_bundle" => &hooks.app_bundle,
         "document" => &hooks.document,
         "task" => &hooks.task,
+        "save_function" => &hooks.save_function,
         _ => return Err(HostValue::from(Failure::new("TypeError", "unknown tool"))),
     };
     match hook(&arguments) {
@@ -207,7 +228,15 @@ pub fn run(
                     global(&context, "app_bundle", true),
                     global(&context, "document", true),
                     global(&context, "task", true),
+                    global(&context, "save_function", true),
                 ]);
+                if context
+                    .hooks
+                    .as_ref()
+                    .is_some_and(|hooks| hooks.invoke_function.is_some())
+                {
+                    globals.push(global(&context, "invoke_function", true));
+                }
             }
             globals
         })

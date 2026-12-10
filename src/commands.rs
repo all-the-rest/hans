@@ -58,6 +58,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: crate::automations::command,
     },
     CommandSpec {
+        name: "function",
+        usage: "function list|create|delete",
+        summary: "Manage persisted functions (when enabled)",
+        run: crate::functions::command,
+    },
+    CommandSpec {
         name: "help",
         usage: "help",
         summary: "List available commands",
