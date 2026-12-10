@@ -1,7 +1,7 @@
 # Getting started
 
 You'll use this when you want a working Hans server and your first chat
-session. Hans is one binary (v0.7.0) serving HTTP on port 8787 by default;
+session. Hans is one binary (v0.8.0) serving HTTP on port 8787 by default;
 there is no Node, database server or per-user container to install.
 
 ## Option A: standalone binary
@@ -9,8 +9,8 @@ there is no Node, database server or per-user container to install.
 1. Unpack the release tarball and enter its directory:
 
    ```sh
-   tar xzf hans-0.7.0-linux-x86_64.tar.gz
-   cd hans-0.7.0-linux-x86_64
+   tar xzf hans-0.8.0-linux-x86_64.tar.gz
+   cd hans-0.8.0-linux-x86_64
    ```
 
    The tarball contains one executable (`hans`) plus README/license files.
@@ -70,7 +70,7 @@ docker run -d --name hans \
   -e HANS_PROVIDER_MODEL='your-model' \
   -e HANS_API_KEY='sk-...' \
   --memory 4g --pids-limit 1024 \
-  ghcr.io/all-the-rest/hans:0.7.0
+  ghcr.io/all-the-rest/hans:0.8.0
 ```
 
 On first boot the entrypoint creates `/data/hans.json` with the `admin`
