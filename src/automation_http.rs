@@ -32,7 +32,7 @@ fn forbidden() -> Response {
 
 /// Write a handler result as the JSON response `http.rs` expects. Kept here
 /// so the dispatcher arm in `http.rs` stays a one-line delegation.
-pub fn respond_http(
+pub(crate) fn respond_http(
     stream: &mut std::net::TcpStream,
     cookie: Option<&str>,
     result: Result<Response, (u16, String)>,
