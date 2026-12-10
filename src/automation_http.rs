@@ -30,6 +30,24 @@ fn forbidden() -> Response {
     }
 }
 
+/// Write a handler result as the JSON response `http.rs` expects. Kept here
+/// so the dispatcher arm in `http.rs` stays a one-line delegation.
+pub fn respond_http(
+    stream: &mut std::net::TcpStream,
+    cookie: Option<&str>,
+    result: Result<Response, (u16, String)>,
+) -> Result<(), crate::http::HttpError> {
+    match result {
+        Ok(r) => crate::http::json_response(stream, r.status, &r.body, cookie),
+        Err((s, m)) => crate::http::json_response(
+            stream,
+            s,
+            &json!({"_tag": "BadRequest", "message": m}),
+            cookie,
+        ),
+    }
+}
+
 /// Handle `/api/automations[/:id[/:action]]` for an authenticated user.
 /// Foreign ids return 404 — the owner scope is part of every store query.
 pub fn handle(

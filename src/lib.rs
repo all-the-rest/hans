@@ -25,6 +25,7 @@ pub mod function_tests;
 pub mod functions;
 pub mod goals;
 pub mod http;
+pub mod http_path;
 pub mod mcp;
 pub mod provider;
 pub mod ratelimit;

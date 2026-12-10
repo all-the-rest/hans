@@ -4,6 +4,7 @@ use crate::auth::{authenticate, parse_basic, Auth, AuthError, COOKIE_NAME, COOKI
 use crate::config::Config;
 use crate::crypto::Crypto;
 use crate::db::{now_ms, NewMessage, Session, Store};
+use crate::http_path::decode_segment;
 use crate::provider::create_provider;
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::{Sandbox, UidResolver};
@@ -120,7 +121,7 @@ impl Request {
     }
 }
 
-struct HttpError {
+pub(crate) struct HttpError {
     status: u16,
     message: String,
 }
@@ -307,7 +308,7 @@ fn response_headers(
     headers
 }
 
-fn json_response(
+pub(crate) fn json_response(
     stream: &mut TcpStream,
     status: u16,
     body: &Value,
@@ -362,23 +363,6 @@ fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
         &json!({"_tag": tag, "message": message}),
         None,
     );
-}
-
-fn decode_segment(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = value.get(index + 1..index + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 fn public_user(config: &Config, username: &str) -> Value {
@@ -682,45 +666,33 @@ fn route(
         }
         _ if path.starts_with("/api/functions") => {
             let payload = request.json()?;
-            match crate::function_http::handle(
-                app,
-                path,
-                &request.method,
-                &payload,
-                &username,
-                ip_text.as_deref(),
-            ) {
-                Ok(response) => {
-                    json_response(stream, response.status, &response.body, cookie.as_deref())
-                }
-                Err((status, message)) => json_response(
-                    stream,
-                    status,
-                    &json!({"_tag": "BadRequest", "message": message}),
-                    cookie.as_deref(),
+            crate::function_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::function_http::handle(
+                    app,
+                    path,
+                    &request.method,
+                    &payload,
+                    &username,
+                    ip_text.as_deref(),
                 ),
-            }
+            )
         }
         _ if path.starts_with("/api/automations") => {
             let payload = request.json()?;
-            match crate::automation_http::handle(
-                app,
-                path,
-                &request.method,
-                &payload,
-                &username,
-                ip_text.as_deref(),
-            ) {
-                Ok(response) => {
-                    json_response(stream, response.status, &response.body, cookie.as_deref())
-                }
-                Err((status, message)) => json_response(
-                    stream,
-                    status,
-                    &json!({"_tag": "BadRequest", "message": message}),
-                    cookie.as_deref(),
+            crate::automation_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::automation_http::handle(
+                    app,
+                    path,
+                    &request.method,
+                    &payload,
+                    &username,
+                    ip_text.as_deref(),
                 ),
-            }
+            )
         }
         _ if path.starts_with("/api/sessions/") => {
             let rest = &path["/api/sessions/".len()..];
