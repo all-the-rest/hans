@@ -524,6 +524,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tear-pbt",
  "ui-blocks",
  "ureq",
 ]
@@ -1801,6 +1802,35 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
+]
+
+[[package]]
+name = "tear-pbt"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15#45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15"
+dependencies = [
+ "serde_json",
+ "tear-pbt-core",
+ "tear-pbt-macros",
+]
+
+[[package]]
+name = "tear-pbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15#45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-pbt-macros"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15#45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
