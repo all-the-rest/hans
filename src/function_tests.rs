@@ -7,12 +7,18 @@ use crate::db::{now_ms, Store};
 use crate::functions::{parse_config, save_named};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_db(name: &str) -> PathBuf {
+    // Counter, not just timestamp: parallel store() calls within one
+    // millisecond must not share a database path ("database is locked").
     std::env::temp_dir().join(format!(
-        "hans-function-unit-{name}-{}-{}",
+        "hans-function-unit-{name}-{}-{}-{}",
         std::process::id(),
-        now_ms()
+        now_ms(),
+        TEMP_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
     ))
 }
 

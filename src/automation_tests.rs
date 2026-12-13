@@ -8,12 +8,19 @@ use crate::crypto::Crypto;
 use crate::db::{now_ms, Store};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_db(name: &str) -> PathBuf {
+    // The counter matters, not the timestamp: parallel tests calling
+    // store() within the same millisecond would otherwise share one path
+    // and fail Store::open with "database is locked" (CI flake).
     std::env::temp_dir().join(format!(
-        "hans-automation-unit-{name}-{}-{}",
+        "hans-automation-unit-{name}-{}-{}-{}",
         std::process::id(),
-        now_ms()
+        now_ms(),
+        TEMP_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
     ))
 }
 

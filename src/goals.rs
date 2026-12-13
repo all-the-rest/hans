@@ -524,11 +524,16 @@ mod tests {
     use crate::config::{SandboxConfig, SandboxRuntime};
     use crate::crypto::Crypto;
 
+    static TEMP_DB_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     fn store(name: &str) -> Store {
+        // Counter, not just timestamp: parallel store() calls within one
+        // millisecond must not share a database path ("database is locked").
         let path = std::env::temp_dir().join(format!(
-            "hans-goals-{name}-{}-{}.sqlite",
+            "hans-goals-{name}-{}-{}-{}.sqlite",
             std::process::id(),
-            now_ms()
+            now_ms(),
+            TEMP_DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let store = Store::open_with_crypto(&path, Crypto::new([7u8; 32])).unwrap();
         let session = store.create_session("alice", "goal test").unwrap();
