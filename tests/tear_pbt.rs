@@ -20,9 +20,7 @@ fn at(text: &str) -> i64 {
     parse_at(text).unwrap() / 1000
 }
 
-/// KNOWN BUG: stepped day-of-month marks the field unrestricted, so `*/2` fires daily.
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn cron_stepped_dom_fires_on_stepped_days_only() {
     property(
         (
@@ -65,13 +63,10 @@ fn cron_stepped_dom_fires_on_stepped_days_only() {
             );
         },
     )
-    .failure_dir("none")
     .check();
 }
 
-/// KNOWN BUG: both-restricted DOM/DOW uses AND where standard cron uses OR.
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn cron_both_dom_and_dow_restricted_use_or() {
     property(
         (
@@ -116,14 +111,10 @@ fn cron_both_dom_and_dow_restricted_use_or() {
             );
         },
     )
-    .failure_dir("none")
     .check();
 }
 
-/// KNOWN BUG: same any-flag root cause as stepped day-of-month — `*/2` in
-/// day-of-week also marks the field unrestricted, so the job fires daily.
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn cron_stepped_dow_fires_on_stepped_weekdays_only() {
     property(
         (
@@ -165,7 +156,6 @@ fn cron_stepped_dow_fires_on_stepped_weekdays_only() {
             );
         },
     )
-    .failure_dir("none")
     .check();
 }
 
@@ -192,9 +182,7 @@ fn cron_next_after_is_strictly_later_and_aligned() {
 
 // ---------- cron timestamps ----------
 
-/// KNOWN BUG: fractional seconds are parsed then discarded.
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn parse_at_keeps_fractional_seconds() {
     property(
         (
@@ -214,13 +202,10 @@ fn parse_at_keeps_fractional_seconds() {
             prop_assert_eq!(with_frac, whole + frac as i64, "{base}.{frac:03}");
         },
     )
-    .failure_dir("none")
     .check();
 }
 
-/// KNOWN BUG: negative clock fields such as `-1` minutes are accepted.
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn parse_at_rejects_out_of_range_clock_fields() {
     property(
         (
@@ -235,7 +220,6 @@ fn parse_at_rejects_out_of_range_clock_fields() {
             prop_assert_eq!(parse_at(&text).is_ok(), valid, "{text}");
         },
     )
-    .failure_dir("none")
     .check();
 }
 
@@ -252,9 +236,7 @@ fn parsers_never_panic_on_arbitrary_text() {
     .check();
 }
 
-/// KNOWN BUG: `parse_at` panics on a multi-byte char straddling the seconds field (cron.rs:234).
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn parse_at_never_panics_on_near_valid_unicode_timestamps() {
     property(
         gens::constant_from(['é', '€', 'Ā', '0', '9', '+', '-', ' ']),
@@ -266,7 +248,6 @@ fn parse_at_never_panics_on_near_valid_unicode_timestamps() {
             let _ = parse_at(&format!("2026-12-07T01:00:00{ch}Z"));
         },
     )
-    .failure_dir("none")
     .check();
 }
 

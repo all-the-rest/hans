@@ -48,6 +48,20 @@ impl Tz {
     }
 }
 
+/// Value of a byte slice that must consist entirely of ASCII digits.
+/// Byte-based so non-ASCII input can never cause a slicing panic and signs
+/// (`+`/`-`) are rejected, unlike `str::parse`.
+fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    let mut value: i64 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + i64::from(byte - b'0');
+    }
+    Some(value)
+}
+
 /// Fail closed on anything but `UTC`/`Z` and `±HH:MM`. A typo must never fall
 /// back to the server's local timezone.
 pub fn parse_tz(text: &str) -> Result<Tz, String> {
@@ -59,16 +73,14 @@ pub fn parse_tz(text: &str) -> Result<Tz, String> {
     if bytes.len() != 6 || !matches!(bytes[0], b'+' | b'-') || bytes[3] != b':' {
         return Err("tz must be \"UTC\" or a fixed offset like \"+02:00\" (IANA timezones are not supported)".to_string());
     }
-    let hours = value[1..3]
-        .parse::<i32>()
-        .map_err(|_| "tz offset must be ±HH:MM".to_string())?;
-    let minutes = value[4..6]
-        .parse::<i32>()
-        .map_err(|_| "tz offset must be ±HH:MM".to_string())?;
+    let hours =
+        parse_ascii_digits(&bytes[1..3]).ok_or_else(|| "tz offset must be ±HH:MM".to_string())?;
+    let minutes =
+        parse_ascii_digits(&bytes[4..6]).ok_or_else(|| "tz offset must be ±HH:MM".to_string())?;
     if hours > 23 || minutes > 59 {
         return Err("tz offset must be between -23:59 and +23:59".to_string());
     }
-    let offset = hours * 3600 + minutes * 60;
+    let offset = (hours * 3600 + minutes * 60) as i32;
     Ok(Tz::Fixed(if bytes[0] == b'-' { -offset } else { offset }))
 }
 
@@ -95,7 +107,10 @@ fn parse_field(input: &str, min: usize, max: usize) -> Result<(Vec<bool>, bool),
             None => (item, 1),
         };
         let (start, end) = if range == "*" {
-            any = true;
+            // Only a bare "*" (step 1) is unrestricted; "*/2" is restricted.
+            if step == 1 {
+                any = true;
+            }
             (min, max)
         } else if let Some((start, end)) = range.split_once('-') {
             let start = start
@@ -216,36 +231,46 @@ pub fn parse_at(text: &str) -> Result<i64, String> {
     {
         return Err("at must be an RFC3339 timestamp or epoch milliseconds".to_string());
     }
-    let year = value[0..4]
-        .parse::<i64>()
-        .map_err(|_| "invalid at timestamp".to_string())?;
-    let month = value[5..7]
-        .parse::<u32>()
-        .map_err(|_| "invalid at timestamp".to_string())?;
-    let day = value[8..10]
-        .parse::<u32>()
-        .map_err(|_| "invalid at timestamp".to_string())?;
-    let hour = value[11..13]
-        .parse::<i64>()
-        .map_err(|_| "invalid at timestamp".to_string())?;
-    let minute = value[14..16]
-        .parse::<i64>()
-        .map_err(|_| "invalid at timestamp".to_string())?;
-    let second = value[17..19]
-        .parse::<i64>()
-        .map_err(|_| "invalid at timestamp".to_string())?;
+    // Byte-based digit checks: signed fields such as "-1" are rejected and a
+    // multi-byte char straddling a field boundary errors instead of panicking
+    // on a non-char-boundary slice.
+    let invalid = || "invalid at timestamp".to_string();
+    let year = parse_ascii_digits(&bytes[0..4]).ok_or_else(invalid)?;
+    let month = parse_ascii_digits(&bytes[5..7]).ok_or_else(invalid)?;
+    let day = parse_ascii_digits(&bytes[8..10]).ok_or_else(invalid)?;
+    let hour = parse_ascii_digits(&bytes[11..13]).ok_or_else(invalid)?;
+    let minute = parse_ascii_digits(&bytes[14..16]).ok_or_else(invalid)?;
+    let second = parse_ascii_digits(&bytes[17..19]).ok_or_else(invalid)?;
     if hour > 23 || minute > 59 || second > 59 {
         return Err("invalid at timestamp".to_string());
     }
-    let days = days_from_civil(year, month, day)
+    let days = days_from_civil(year, month as u32, day as u32)
         .ok_or_else(|| "invalid at timestamp: no such date".to_string())?;
-    let mut rest = &value[19..];
+    let mut rest = value
+        .get(19..)
+        .ok_or_else(|| "invalid at timestamp".to_string())?;
+    let mut millis: i64 = 0;
     if let Some(stripped) = rest.strip_prefix('.') {
-        let digits: String = stripped
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        rest = &stripped[digits.len()..];
+        let fraction = stripped.as_bytes();
+        let digit_count = fraction
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digit_count == 0 {
+            return Err("invalid at timestamp".to_string());
+        }
+        // Milliseconds: first 3 fractional digits, right-padded with zeros
+        // (".5" -> 500, ".05" -> 50, ".1234" -> 123).
+        let taken = digit_count.min(3);
+        for &digit in &fraction[..taken] {
+            millis = millis * 10 + i64::from(digit - b'0');
+        }
+        for _ in taken..3 {
+            millis *= 10;
+        }
+        rest = stripped
+            .get(digit_count..)
+            .ok_or_else(|| "invalid at timestamp".to_string())?;
     }
     let offset = if matches!(rest, "Z" | "z") {
         0
@@ -253,12 +278,11 @@ pub fn parse_at(text: &str) -> Result<i64, String> {
         && matches!(rest.as_bytes()[0], b'+' | b'-')
         && rest.as_bytes()[3] == b':'
     {
-        let hours = rest[1..3]
-            .parse::<i64>()
-            .map_err(|_| "invalid at timezone offset".to_string())?;
-        let minutes = rest[4..6]
-            .parse::<i64>()
-            .map_err(|_| "invalid at timezone offset".to_string())?;
+        let rest_bytes = rest.as_bytes();
+        let hours = parse_ascii_digits(&rest_bytes[1..3])
+            .ok_or_else(|| "invalid at timezone offset".to_string())?;
+        let minutes = parse_ascii_digits(&rest_bytes[4..6])
+            .ok_or_else(|| "invalid at timezone offset".to_string())?;
         if hours > 23 || minutes > 59 {
             return Err("invalid at timezone offset".to_string());
         }
@@ -271,7 +295,7 @@ pub fn parse_at(text: &str) -> Result<i64, String> {
     } else {
         return Err("at timestamp must end in Z or ±HH:MM".to_string());
     };
-    Ok((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000)
+    Ok((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000 + millis)
 }
 
 impl Cron {
@@ -296,10 +320,12 @@ impl Cron {
             }
             let day_ok = self.dom[day];
             let weekday_ok = self.dow[weekday as usize];
-            let calendar_ok = if self.dom_any && self.dow_any {
-                day_ok || weekday_ok
+            let calendar_ok = if self.dom_any {
+                weekday_ok
+            } else if self.dow_any {
+                day_ok
             } else {
-                day_ok && weekday_ok
+                day_ok || weekday_ok
             };
             if calendar_ok {
                 return Some(index * 60);
@@ -418,10 +444,14 @@ mod tests {
         assert_eq!(parse_at("1970-01-01T02:00:00+02:00").unwrap(), 0);
         assert!(parse_at("2026-02-30T00:00:00Z").is_err());
         assert!(parse_at("tomorrow").is_err());
+        assert_eq!(parse_at("1970-01-01T00:00:00.500Z").unwrap(), 500);
+        assert!(parse_at("2026-12-07T00:-1:00Z").is_err());
+        assert!(parse_at("2026-12-07T01:00:0éZ").is_err());
         assert_eq!(parse_tz("UTC").unwrap(), Tz::Utc);
         assert_eq!(parse_tz("-05:30").unwrap(), Tz::Fixed(-19_800));
         assert!(parse_tz("Europe/Berlin").is_err());
         assert!(parse_tz("+24:00").is_err());
+        assert!(parse_tz("+-1:00").is_err());
     }
 
     #[test]
