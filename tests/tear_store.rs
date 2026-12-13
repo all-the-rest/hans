@@ -707,17 +707,10 @@ fn goal_command_sequence_follows_the_documented_transitions() {
     .check();
 }
 
-// ---------- glob `**` blow-up (known-bug probe) ----------
+// ---------- glob `**` performance ----------
 
-/// KNOWN BUG: `glob_matches` in tools.rs recurses over `**` segments with
-/// no memoization, so a model-supplied pattern such as ten `**/` segments
-/// against a 14-deep path takes seconds of CPU inside the server process
-/// (measured 0.55s at 8 segments, 3.2s at 10, in debug — roughly 2.4x per
-/// extra segment, i.e. exponential).
-/// This property is expected to fail until the matcher is memoized or the
-/// pattern is bounded; remove `#[should_panic]` when it is fixed.
+/// Many `**` segments against a deep path must stay fast.
 #[tear_pbt::test]
-#[should_panic(expected = "Minimal counterexample")]
 fn glob_many_star_star_segments_stay_fast() {
     use hans::config::{SandboxConfig, SandboxRuntime};
     use hans::sandbox::Sandbox;
@@ -786,6 +779,5 @@ fn glob_many_star_star_segments_stay_fast() {
     .example(10)
     .runs(1)
     .max_shrink_trials(3)
-    .failure_dir("none")
     .check();
 }

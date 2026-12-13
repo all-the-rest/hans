@@ -360,22 +360,30 @@ fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 fn glob_matches(pattern: &str, path: &str) -> bool {
-    fn segments(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern {
-            [] => path.is_empty(),
-            [first, rest @ ..] if *first == "**" => {
-                (0..=path.len()).any(|split| segments(rest, &path[split..]))
-            }
-            [first, rest @ ..] => {
-                !path.is_empty()
-                    && segment_matches(first.as_bytes(), path[0].as_bytes())
-                    && segments(rest, &path[1..])
-            }
-        }
-    }
     let pattern: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
     let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    segments(&pattern, &path)
+    // Iterative two-row DP over (pattern_index, path_index): match(i, j) with
+    // pattern[i] == "**" is match(i + 1, j) || (j < path_len && match(i, j + 1));
+    // otherwise segment_matches(pattern[i], path[j]) && match(i + 1, j + 1);
+    // base match(pattern_len, j) is j == path_len. No recursion: pattern
+    // length is model-supplied.
+    let mut next = vec![false; path.len() + 1];
+    next[path.len()] = true;
+    for segment in pattern.iter().rev() {
+        let mut current = vec![false; path.len() + 1];
+        if *segment == "**" {
+            current[path.len()] = next[path.len()];
+            for j in (0..path.len()).rev() {
+                current[j] = next[j] || current[j + 1];
+            }
+        } else {
+            for j in 0..path.len() {
+                current[j] = segment_matches(segment.as_bytes(), path[j].as_bytes()) && next[j + 1];
+            }
+        }
+        next = current;
+    }
+    next[0]
 }
 
 /// Structured tool execution shared by the chat tools and Code Mode host
@@ -720,6 +728,16 @@ mod tests {
             .iter()
             .any(|definition| definition["function"]["name"] == "task"));
         assert_eq!(with_task.len(), read_only.len() + 1);
+    }
+
+    #[test]
+    fn glob_double_star_matches_zero_or_more_segments() {
+        assert!(glob_matches("**/*.rs", "a.rs"));
+        assert!(glob_matches("a/**/b", "a/b"));
+        assert!(glob_matches("**/*.rs", "x/y/a.rs"));
+        assert!(glob_matches("a/**/b", "a/x/y/b"));
+        assert!(!glob_matches("**/*.rs", "a.txt"));
+        assert!(!glob_matches("a/**/b", "a/x/c"));
     }
 
     #[test]
