@@ -62,6 +62,25 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
     Some(value)
 }
 
+/// Parse a field number that must consist entirely of ASCII digits. Unlike
+/// `usize::from_str`, a leading `+` (or any sign) and empty/overflowing text
+/// are rejected.
+fn parse_field_usize(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: usize = 0;
+    for &byte in text.as_bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
 /// Fail closed on anything but `UTC`/`Z` and `±HH:MM`. A typo must never fall
 /// back to the server's local timezone.
 pub fn parse_tz(text: &str) -> Result<Tz, String> {
@@ -96,9 +115,8 @@ fn parse_field(input: &str, min: usize, max: usize) -> Result<(Vec<bool>, bool),
         }
         let (range, step) = match item.split_once('/') {
             Some((range, step)) => {
-                let step = step
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid cron step: {step}"))?;
+                let step =
+                    parse_field_usize(step).ok_or_else(|| format!("invalid cron step: {step}"))?;
                 if step == 0 {
                     return Err("cron step must be >= 1".to_string());
                 }
@@ -113,20 +131,17 @@ fn parse_field(input: &str, min: usize, max: usize) -> Result<(Vec<bool>, bool),
             }
             (min, max)
         } else if let Some((start, end)) = range.split_once('-') {
-            let start = start
-                .parse::<usize>()
-                .map_err(|_| format!("invalid cron range: {range}"))?;
-            let end = end
-                .parse::<usize>()
-                .map_err(|_| format!("invalid cron range: {range}"))?;
+            let start =
+                parse_field_usize(start).ok_or_else(|| format!("invalid cron range: {range}"))?;
+            let end =
+                parse_field_usize(end).ok_or_else(|| format!("invalid cron range: {range}"))?;
             if start < min || end > max || start > end {
                 return Err(format!("cron range out of bounds: {range}"));
             }
             (start, end)
         } else {
-            let start = range
-                .parse::<usize>()
-                .map_err(|_| format!("invalid cron value: {range}"))?;
+            let start =
+                parse_field_usize(range).ok_or_else(|| format!("invalid cron value: {range}"))?;
             if start < min || start > max {
                 return Err(format!("cron value out of bounds: {range}"));
             }
@@ -414,6 +429,11 @@ mod tests {
         ] {
             assert!(parse(expr).is_err(), "{expr}");
         }
+        assert!(parse("+5 * * * *").is_err());
+        assert!(parse("*/+2 * * * *").is_err());
+        assert!(parse("5-+10 * * * *").is_err());
+        assert!(parse("+5/+2 * * * *").is_err());
+        assert!(parse("5 * * * *").is_ok());
     }
 
     #[test]
