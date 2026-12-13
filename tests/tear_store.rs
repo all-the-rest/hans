@@ -781,3 +781,59 @@ fn glob_many_star_star_segments_stay_fast() {
     .max_shrink_trials(3)
     .check();
 }
+
+#[test]
+fn glob_overlong_pattern_is_rejected() {
+    use hans::config::{SandboxConfig, SandboxRuntime};
+    use hans::sandbox::Sandbox;
+    use hans::tools::execute_tool_value;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("hans-tear-glob-long-{}-{n}", std::process::id()));
+    let sandbox = Arc::new(
+        Sandbox::create(
+            SandboxConfig {
+                runtime: SandboxRuntime::Local,
+                data_dir: base.clone(),
+                uid_base: 27_700,
+                command_timeout_ms: 5_000,
+                max_output_bytes: 16 * 1024,
+                code_timeout_ms: 5_000,
+                code_max_output_bytes: 64 * 1024,
+                code_max_heap_bytes: 16 * 1024 * 1024,
+                cgroup_root: None,
+                cgroup_memory_max_bytes: None,
+                cgroup_pids_max: None,
+                allow_network: false,
+                shared_folders: Vec::new(),
+            },
+            None,
+            &mut |_| {},
+        )
+        .unwrap(),
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    execute_tool_value(
+        &sandbox,
+        "alice",
+        "write_file",
+        &json!({"path": "f.txt", "content": "x"}),
+        &cancel,
+    )
+    .unwrap();
+    let error = execute_tool_value(
+        &sandbox,
+        "alice",
+        "glob",
+        &json!({"pattern": "*".repeat(5000), "limit": 5}),
+        &cancel,
+    )
+    .unwrap_err();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        error.contains("too long") && error.contains("1024"),
+        "overlong glob pattern error should mention too long/1024: {error}"
+    );
+}

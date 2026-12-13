@@ -1,9 +1,8 @@
 use crate::codemode;
 use crate::sandbox::{Sandbox, MAX_FILE_BYTES};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Single-quote a model-supplied argument so it can never become shell syntax.
@@ -325,38 +324,37 @@ fn safe_path(sandbox: &Sandbox, username: &str, input: &str) -> Result<(PathBuf,
 }
 
 fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
-    let mut pending = vec![(0usize, 0usize)];
-    let mut seen = HashSet::new();
-    while let Some((pattern_index, text_index)) = pending.pop() {
-        if !seen.insert((pattern_index, text_index)) {
-            continue;
-        }
-        if pattern_index == pattern.len() {
-            if text_index == text.len() {
-                return true;
-            }
-            continue;
-        }
-        match pattern[pattern_index] {
-            b'*' => {
-                pending.push((pattern_index + 1, text_index));
-                if text_index < text.len() {
-                    pending.push((pattern_index, text_index + 1));
-                }
-            }
-            b'?' => {
-                if text_index < text.len() {
-                    pending.push((pattern_index + 1, text_index + 1));
-                }
-            }
-            byte => {
-                if text.get(text_index) == Some(&byte) {
-                    pending.push((pattern_index + 1, text_index + 1));
-                }
-            }
+    // Allocation-free greedy wildcard matcher with last-star backtracking:
+    // '*' matches any byte sequence (including empty), '?' exactly one byte,
+    // every other byte is literal. No allocation or recursion, so a hostile
+    // pattern cannot force quadratic state exploration.
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star_pattern: Option<usize> = None;
+    let mut star_text = 0usize;
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && pattern[pattern_index] != b'*'
+            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star_pattern = Some(pattern_index);
+            pattern_index += 1;
+            star_text = text_index;
+        } else if let Some(star) = star_pattern {
+            pattern_index = star + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
         }
     }
-    false
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 fn glob_matches(pattern: &str, path: &str) -> bool {
@@ -364,7 +362,7 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
     let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     // Iterative two-row DP over (pattern_index, path_index): match(i, j) with
     // pattern[i] == "**" is match(i + 1, j) || (j < path_len && match(i, j + 1));
-    // otherwise segment_matches(pattern[i], path[j]) && match(i + 1, j + 1);
+    // otherwise match(i + 1, j + 1) && segment_matches(pattern[i], path[j]);
     // base match(pattern_len, j) is j == path_len. No recursion: pattern
     // length is model-supplied.
     let mut next = vec![false; path.len() + 1];
@@ -378,7 +376,7 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
             }
         } else {
             for j in 0..path.len() {
-                current[j] = segment_matches(segment.as_bytes(), path[j].as_bytes()) && next[j + 1];
+                current[j] = next[j + 1] && segment_matches(segment.as_bytes(), path[j].as_bytes());
             }
         }
         next = current;
@@ -429,6 +427,12 @@ pub fn execute_tool_value(
         }
         "glob" => {
             let pattern = require_string(args, "pattern")?;
+            if pattern.len() > 1024 {
+                return Err(format!(
+                    "glob pattern too long: {} bytes (max 1024)",
+                    pattern.len()
+                ));
+            }
             let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
             let hidden = args.get("hidden").and_then(Value::as_bool).unwrap_or(false);
             let limit = positive_int(args, "limit", 100, 1000);
@@ -449,6 +453,9 @@ pub fn execute_tool_value(
             let mut files = Vec::new();
             let mut truncated = result.truncated;
             for line in result.stdout.lines() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("glob cancelled".to_string());
+                }
                 let Ok(relative) = Path::new(line).strip_prefix(&base_canonical) else {
                     continue;
                 };
@@ -738,6 +745,39 @@ mod tests {
         assert!(glob_matches("a/**/b", "a/x/y/b"));
         assert!(!glob_matches("**/*.rs", "a.txt"));
         assert!(!glob_matches("a/**/b", "a/x/c"));
+    }
+
+    #[test]
+    fn segment_matches_table_cases() {
+        assert!(segment_matches(b"*.rs", b"a.rs"));
+        assert!(!segment_matches(b"*.rs", b"a.txt"));
+        assert!(segment_matches(b"a?c", b"abc"));
+        assert!(!segment_matches(b"a?c", b"ac"));
+        assert!(segment_matches(b"", b""));
+        assert!(segment_matches(b"*", b""));
+        assert!(segment_matches(b"**", b"abc"));
+        assert!(!segment_matches(b"abc", b"abd"));
+        assert!(!segment_matches(b"abc", b"ab"));
+        assert!(!segment_matches(b"", b"a"));
+    }
+
+    #[test]
+    fn segment_matches_long_star_patterns_stay_fast() {
+        let text_255 = vec![b'a'; 255];
+        let stars = format!("{}b", "*".repeat(20_000));
+        assert!(!segment_matches(stars.as_bytes(), &text_255));
+        let star_a = format!("{}b", "*a".repeat(500));
+        assert!(!segment_matches(star_a.as_bytes(), &text_255));
+        // "`*a` x500 + b" has 500 literal `a`s, so a true match needs 500
+        // `a` bytes (a 254-`a` text can never match it).
+        let mut matching = vec![b'a'; 500];
+        matching.push(b'b');
+        assert!(segment_matches(star_a.as_bytes(), &matching));
+        let star_a_254 = format!("{}b", "*a".repeat(254));
+        let mut matching_255 = vec![b'a'; 254];
+        matching_255.push(b'b');
+        assert_eq!(matching_255.len(), 255);
+        assert!(segment_matches(star_a_254.as_bytes(), &matching_255));
     }
 
     #[test]
