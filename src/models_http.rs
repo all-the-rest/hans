@@ -2,8 +2,46 @@
 //! The catalogue never contains base URLs or API keys.
 
 use crate::automation_http::Response;
-use crate::http::App;
-use serde_json::json;
+use crate::http::{json_response, App, HttpError};
+use serde_json::{json, Value};
+use std::net::TcpStream;
+
+/// Session JSON with the effective model: legacy rows stored before
+/// per-session models show the registry default without rewriting the DB.
+pub(crate) fn session_value(app: &App, session: &crate::db::Session) -> Value {
+    let mut session = session.clone();
+    if session.model.is_none() {
+        let default = app.models.default_id();
+        if !default.is_empty() {
+            session.model = Some(default);
+        }
+    }
+    serde_json::to_value(session).unwrap_or(Value::Null)
+}
+
+/// Optional `"model"` field of a request body. `Ok(None)` = absent/null.
+pub(crate) fn requested_model(body: &Value) -> Result<Option<String>, String> {
+    match body.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+        Some(Value::String(_)) => Err("model must not be empty".to_string()),
+        Some(_) => Err("model must be a string".to_string()),
+    }
+}
+
+pub(crate) fn unknown_model(
+    stream: &mut TcpStream,
+    app: &App,
+    cookie: Option<&str>,
+    message: String,
+) -> Result<(), HttpError> {
+    json_response(
+        stream,
+        400,
+        &json!({"_tag": "BadRequest", "message": message, "models": app.models.ids()}),
+        cookie,
+    )
+}
 
 pub fn handle(app: &App, method: &str, username: &str) -> Result<Response, (u16, String)> {
     if method != "GET" {

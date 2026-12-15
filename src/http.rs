@@ -655,7 +655,11 @@ fn route(
                     sessions.clear();
                 }
             }
-            json_response(stream, 200, &json!({"data": sessions}), cookie.as_deref())
+            let data: Vec<Value> = sessions
+                .iter()
+                .map(|s| crate::models_http::session_value(app, s))
+                .collect();
+            json_response(stream, 200, &json!({"data": data}), cookie.as_deref())
         }
         "/api/sessions" if request.method == "POST" => {
             let body = request.json()?;
@@ -677,9 +681,35 @@ fn route(
                     cookie.as_deref(),
                 );
             }
+            let requested = match crate::models_http::requested_model(&body) {
+                Ok(value) => value,
+                Err(message) => {
+                    return crate::models_http::unknown_model(
+                        stream,
+                        app,
+                        cookie.as_deref(),
+                        message,
+                    );
+                }
+            };
+            if let Some(id) = &requested {
+                if !app.models.contains(id) {
+                    return crate::models_http::unknown_model(
+                        stream,
+                        app,
+                        cookie.as_deref(),
+                        format!("unknown model: {id}"),
+                    );
+                }
+            }
+            // Absent model: the registry default is stored explicitly.
+            let model_id = requested.or_else(|| {
+                let default = app.models.default_id();
+                (!default.is_empty()).then_some(default)
+            });
             let session = app
                 .store
-                .create_agent_session(&username, title, agent, None)
+                .create_agent_session_model(&username, title, agent, None, model_id.as_deref())
                 .map_err(|e| HttpError::new(500, e))?;
             app.store.audit_best_effort(
                 &username,
@@ -690,7 +720,7 @@ fn route(
             json_response(
                 stream,
                 201,
-                &serde_json::to_value(session).unwrap_or(Value::Null),
+                &crate::models_http::session_value(app, &session),
                 cookie.as_deref(),
             )
         }
@@ -792,7 +822,7 @@ fn route(
                             1000,
                         )
                         .map_err(|e| HttpError::new(500, e))?;
-                    let mut body = serde_json::to_value(&session).unwrap_or(Value::Null);
+                    let mut body = crate::models_http::session_value(app, &session);
                     body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
                     // Decrypted with the row's owner, so readers of a shared
                     // session can see the goal without owning its key.
@@ -829,7 +859,11 @@ fn route(
                             grants_allowed,
                         )
                         .map_err(|e| HttpError::new(500, e))?;
-                    json_response(stream, 200, &json!({"data": children}), cookie.as_deref())
+                    let data: Vec<Value> = children
+                        .iter()
+                        .map(|s| crate::models_http::session_value(app, s))
+                        .collect();
+                    json_response(stream, 200, &json!({"data": data}), cookie.as_deref())
                 }
                 (Some("shares"), "GET") => {
                     if !grants_allowed {
@@ -1012,15 +1046,23 @@ fn route(
                         return forbidden(stream, cookie.as_deref());
                     }
                     let body = request.json()?;
-                    let Some(title) = body.get("title").and_then(Value::as_str) else {
-                        return json_response(
-                            stream,
-                            400,
-                            &json!({"_tag": "BadRequest", "message": "title is required"}),
-                            cookie.as_deref(),
-                        );
+                    // Title and/or model. A body with neither keeps the
+                    // historical "title is required" contract; title-only
+                    // and model-only updates are both accepted. (W3 adds
+                    // pinned/archived on this same route.)
+                    let title = body.get("title").and_then(Value::as_str);
+                    let requested = match crate::models_http::requested_model(&body) {
+                        Ok(value) => value,
+                        Err(message) => {
+                            return crate::models_http::unknown_model(
+                                stream,
+                                app,
+                                cookie.as_deref(),
+                                message,
+                            );
+                        }
                     };
-                    if title.trim().is_empty() {
+                    if title.is_none() && requested.is_none() {
                         return json_response(
                             stream,
                             400,
@@ -1028,9 +1070,34 @@ fn route(
                             cookie.as_deref(),
                         );
                     }
-                    app.store
-                        .rename_session(&session_id, &username, title.trim())
-                        .map_err(|e| HttpError::new(500, e))?;
+                    if let Some(id) = &requested {
+                        if !app.models.contains(id) {
+                            return crate::models_http::unknown_model(
+                                stream,
+                                app,
+                                cookie.as_deref(),
+                                format!("unknown model: {id}"),
+                            );
+                        }
+                    }
+                    if let Some(title) = title {
+                        if title.trim().is_empty() {
+                            return json_response(
+                                stream,
+                                400,
+                                &json!({"_tag": "BadRequest", "message": "title is required"}),
+                                cookie.as_deref(),
+                            );
+                        }
+                        app.store
+                            .rename_session(&session_id, &username, title.trim())
+                            .map_err(|e| HttpError::new(500, e))?;
+                    }
+                    if let Some(id) = &requested {
+                        app.store
+                            .set_session_model(&session_id, &username, id)
+                            .map_err(|e| HttpError::new(500, e))?;
+                    }
                     app.store.audit_best_effort(
                         &username,
                         "session.update",
@@ -1041,12 +1108,15 @@ fn route(
                         .store
                         .get_session(&session_id, &username)
                         .map_err(|e| HttpError::new(500, e))?;
-                    json_response(
-                        stream,
-                        200,
-                        &serde_json::to_value(session).unwrap_or(Value::Null),
-                        cookie.as_deref(),
-                    )
+                    match session {
+                        Some(session) => json_response(
+                            stream,
+                            200,
+                            &crate::models_http::session_value(app, &session),
+                            cookie.as_deref(),
+                        ),
+                        None => Err(HttpError::new(404, "Not found")),
+                    }
                 }
                 (None, "DELETE") => {
                     let Some(session) = app
@@ -1112,6 +1182,29 @@ fn route(
                             cookie.as_deref(),
                         );
                     }
+                    // Per-turn override only: validated here, never stored
+                    // on the session (the agent resolves it for this turn).
+                    let model_override = match crate::models_http::requested_model(&body) {
+                        Ok(value) => value,
+                        Err(message) => {
+                            return crate::models_http::unknown_model(
+                                stream,
+                                app,
+                                cookie.as_deref(),
+                                message,
+                            );
+                        }
+                    };
+                    if let Some(id) = &model_override {
+                        if !app.models.contains(id) {
+                            return crate::models_http::unknown_model(
+                                stream,
+                                app,
+                                cookie.as_deref(),
+                                format!("unknown model: {id}"),
+                            );
+                        }
+                    }
                     if let Err(retry_after_ms) = app.limiter.check(
                         &format!("messages:{username}"),
                         app.config.limits.messages_per_minute,
@@ -1142,6 +1235,7 @@ fn route(
                         &session,
                         &username,
                         content,
+                        model_override,
                         lock,
                         cancel,
                         cookie.as_deref(),

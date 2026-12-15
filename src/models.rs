@@ -193,6 +193,18 @@ impl ModelRegistry {
         Self::default_id_inner(&inner, Some(user))
     }
 
+    pub fn ids(&self) -> Vec<String> {
+        self.read()
+            .entries
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.read().entries.iter().any(|entry| entry.id == id)
+    }
+
     pub fn resolve(&self, id: Option<&str>) -> Option<(String, Arc<dyn Provider>)> {
         self.resolve_as(id, None)
     }
