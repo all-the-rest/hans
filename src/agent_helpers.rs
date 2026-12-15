@@ -1,0 +1,218 @@
+//! Turn helpers kept out of `agent.rs` (ratchet): the merged inbox drain
+//! (#57), the compaction core (#54) and small accessors. This file is a
+//! child module of `agent`, so it can reach the agent's private fields and
+//! methods exactly like the code it replaced.
+
+use super::Agent;
+use crate::automation_store::InboxMessage;
+use crate::compaction_store::CompactOutcome;
+use crate::db::Session;
+use crate::queue_store::QueueEntry;
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// Cap on the transcript handed to the compaction provider call.
+const MAX_TRANSCRIPT_CHARS: usize = 100_000;
+/// Cap on the stored summary (UTF-8 bytes).
+const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+
+fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+enum DrainItem {
+    Automation(InboxMessage),
+    Queue(QueueEntry),
+}
+
+impl Agent {
+    pub fn history_messages(&self) -> u32 {
+        self.config.history_messages
+    }
+
+    /// Deliver pending automation inbox entries and queued user prompts as
+    /// user messages in one deterministic order: `created_at` ascending,
+    /// automation before user queue on ties, then entry id. Each entry is
+    /// claimed atomically, so a repeated drain cannot duplicate a message.
+    /// Called at run start, at every step boundary, and once on the success
+    /// path before `done` — so a prompt queued while a run is active lands
+    /// in the transcript (and the stream) when that run finishes. Entries
+    /// retained across an interrupt stay pending and drain at the next run.
+    pub(crate) fn drain_automation_inbox(
+        &self,
+        session: &Session,
+        username: &str,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<(), String> {
+        let mut items: Vec<(i64, u8, String, DrainItem)> = Vec::new();
+        if self.app_config.automations.enabled {
+            for message in self.store.pending_inbox(&session.id, username)? {
+                items.push((
+                    message.created_at,
+                    0,
+                    message.id.clone(),
+                    DrainItem::Automation(message),
+                ));
+            }
+        }
+        for entry in self.store.list_pending_queue(username, &session.id)? {
+            items.push((
+                entry.created_at,
+                1,
+                entry.id.clone(),
+                DrainItem::Queue(entry),
+            ));
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        items.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        for (_, _, _, item) in items {
+            match item {
+                DrainItem::Automation(peeked) => {
+                    let Some(claimed) =
+                        self.store.claim_inbox(&peeked.id, &session.id, username)?
+                    else {
+                        continue;
+                    };
+                    let message = self.store.add_message(
+                        &session.id,
+                        username,
+                        crate::db::NewMessage {
+                            role: "user",
+                            content: &claimed.text,
+                            metadata: claimed.metadata.as_ref(),
+                            ..Default::default()
+                        },
+                    )?;
+                    self.publish_message_added(username, &session.id, &message);
+                    if !emit(&json!({"type": "user", "message": message, "automation": true})) {
+                        return Err("client disconnected".to_string());
+                    }
+                }
+                DrainItem::Queue(entry) => {
+                    let Some(message) =
+                        self.store
+                            .deliver_queue_entry(username, &session.id, &entry.id)?
+                    else {
+                        continue;
+                    };
+                    self.publish_message_added(username, &session.id, &message);
+                    self.store.audit_best_effort(
+                        username,
+                        "queue.deliver",
+                        &format!("{}:{}:{}", session.id, entry.id, message.id),
+                        None,
+                    );
+                    self.publish_event(
+                        username,
+                        "queue.delivered",
+                        json!({
+                            "sessionId": session.id,
+                            "entryId": entry.id,
+                            "messageId": message.id,
+                        }),
+                    );
+                    if !emit(&json!({
+                        "type": "user", "message": message,
+                        "queued": true, "entryId": entry.id,
+                    })) {
+                        return Err("client disconnected".to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compact one session (#54): summarize every provider-visible message
+    /// older than the newest `historyMessages` rows into one sealed summary
+    /// row, without touching the originals. The caller-visible reservation
+    /// is taken here atomically, so a compaction never races a user turn;
+    /// a busy session answers [`CompactOutcome::Conflict`]. A repeated
+    /// idempotency key returns the stored record without a provider call.
+    /// Exactly one provider `chat` call is made, with the session's
+    /// effective model and no tools; no user turn is started.
+    pub fn compact_session(
+        &self,
+        session: &Session,
+        username: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<CompactOutcome, String> {
+        if let Some(key) = idempotency_key {
+            if let Some(existing) = self.store.compaction_by_key(&session.id, username, key)? {
+                return Ok(CompactOutcome::Existing(existing));
+            }
+        }
+        let Some(token) = self.reserve(&session.id) else {
+            return Ok(CompactOutcome::Conflict);
+        };
+        let result = self.compact_locked(session, username, idempotency_key);
+        self.release(&session.id, token);
+        result
+    }
+
+    fn compact_locked(
+        &self,
+        session: &Session,
+        username: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<CompactOutcome, String> {
+        let messages = self
+            .store
+            .recent_messages(&session.id, username, u32::MAX)?;
+        let keep = usize::try_from(self.config.history_messages.max(2)).unwrap_or(2);
+        if messages.len() <= keep {
+            return Ok(CompactOutcome::NothingToCompact);
+        }
+        let older = &messages[..messages.len() - keep];
+        let mut transcript = String::new();
+        for message in older {
+            transcript.push_str(&format!("{}: {}", message.role, message.content));
+            if let Some(calls) = &message.tool_calls {
+                if !calls.is_empty() {
+                    let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
+                    transcript.push_str(&format!(" [tool calls: {}]", names.join(", ")));
+                }
+            }
+            transcript.push('\n');
+            if transcript.chars().count() >= MAX_TRANSCRIPT_CHARS {
+                break;
+            }
+        }
+        let transcript: String = transcript.chars().take(MAX_TRANSCRIPT_CHARS).collect();
+        let (provider, _model) = self.resolve_model(session, username, None)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prompt_messages = vec![
+            json!({
+                "role": "system",
+                "content": "You summarize a coding-agent conversation. Write a concise factual summary of the transcript that follows: decisions made, facts established, files and commands touched, and anything still open. Do not add new instructions.",
+            }),
+            json!({"role": "user", "content": transcript}),
+        ];
+        let response = provider
+            .chat(&prompt_messages, &[], &cancel)
+            .map_err(|error| error.to_string())?;
+        let summary = truncate_bytes(response.content.trim(), MAX_SUMMARY_BYTES);
+        if summary.is_empty() {
+            return Err("compaction provider returned an empty summary".to_string());
+        }
+        let upto_message_id = older.last().map(|message| message.id).unwrap_or(0);
+        let record = self.store.insert_compaction(
+            username,
+            &session.id,
+            &summary,
+            upto_message_id,
+            idempotency_key,
+        )?;
+        Ok(CompactOutcome::Created(record))
+    }
+}

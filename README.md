@@ -493,16 +493,27 @@ PUT    /api/admin/providers/:modelId/key admin only; set/rotate a model API key 
 DELETE /api/admin/providers/:modelId/key admin only; revoke key -> model unconfigured
 GET    /api/audit                        admin only, ?limit=1..1000
 GET    /api/agents                       agent registry, default id
-GET    /api/sessions
+GET    /api/sessions                     ?archived=true|false, ?search=, ?parentID=
 POST   /api/sessions                     { "title": "optional", "agent": "general" }
-GET    /api/sessions/:id                 session + messages (agent, parentId)
+GET    /api/sessions/:id                 session + messages (agent, parentId, pinned, archived, forkOf)
 GET    /api/sessions/:id/children        subagent sessions of this session
-PATCH  /api/sessions/:id                 { "title": "..." }
+PATCH  /api/sessions/:id                 { "title"?, "model"?, "pinned"?, "archived"? }
 DELETE /api/sessions/:id                 also deletes subagent sessions
-POST   /api/sessions/:id/messages        { "content": "..." }  -> SSE stream
+POST   /api/sessions/:id/fork            { "beforeMessageId": 123 } -> new session
+GET    /api/sessions/:id/context         { usage|null, streaming, active, model, contextLimit?, compaction|null }
+POST   /api/sessions/:id/compact         { "reason"?, "idempotencyKey"? } -> compaction outcome
+POST   /api/sessions/:id/messages        { "content": "...", "model"?, "queue"? }  -> SSE stream, or 202 when queued
+GET    /api/sessions/:id/inbox           pending queued prompts, oldest first (owner only)
+DELETE /api/sessions/:id/inbox/:entryId  cancel one pending prompt
 ```
 
 The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `subagent`, `ui`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
+
+Compaction (#54): `POST .../compact` (owner-only) summarizes every provider-visible message older than the newest `historyMessages` rows with exactly one provider call on the session's effective model; the sealed summary (max 16 KiB, transcript input capped at 100k chars) is stored durably and later turns see it plus rows after its boundary — originals are never rewritten. A repeated `idempotencyKey` returns the stored record (200, no new call); a busy session answers `409 Conflict`; nothing older than the keep window answers `400`. `GET .../context` reports the latest persisted assistant usage in one read — consumer shape `{input, output, reasoning, cache:{read, write}}` with absent fields meaning not reported (never invented zeroes), plus `streaming` (mirrors `active`); extra fields are additive. `/compact` answers the outcome shape `{status, id, summary}` on success (`status:"compacted"`, 201; idempotent replay 200) and `{status, error}` on failure (`"conflict"`, `"nothing_to_compact"`, `"error"`).
+
+Fork/pin/archive (#55): `POST .../fork {"beforeMessageId":N}` (integer or string id) creates a new owned session (`branchOf`/`branchBefore` markers, also exposed as `forkOf`/`forkBeforeMessageId`, title suffixed ` (fork)`, no parent) containing copies of every source message older than the boundary, re-encrypted for the owner; the source is never modified and subagent children keep pointing at the source (they are not copied or re-parented). Unknown boundary answers `400`. `pinned`/`archived` are booleans PATCHable next to `title`/`model` (strict types, unknown keys rejected; an empty body keeps the `title is required` contract). `GET /api/sessions?archived=true|false` filters (absent = all readable, invalid = `400`); archived sessions stay addressable by id.
+
+Queued prompts (#57): while a run is active, `POST .../messages {"queue":true}` (or `"delivery":"queue"`) answers `202 {"id","status":"queued","position"}` instead of `409` (without the flag the busy error is unchanged; the flag is ignored when idle and the turn runs normally). Depth is bounded by `queue.maxDepthPerSession` (default 10) — overflow answers `409 queue is full`. Entries are sealed at rest, listed owner-only via `GET .../inbox` oldest-first and cancellable via `DELETE .../inbox/:entryId` (404 for unknown/cancelled/already-delivered). Delivery merges with the automation inbox in one order — `created_at` ascending, automation before user queue on ties, then entry id — each entry exactly once: at run/step boundaries and on the success path before `done`. Interrupt **retains** queued entries (documented choice); they drain at the next run.
 
 The same API is used by three optional clients:
 

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[path = "agent_helpers.rs"]
+mod helpers_impl;
+
 type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 const SYSTEM_PROMPT: &str = "You are Hans, a coding agent.
@@ -774,38 +777,6 @@ impl Agent {
         }
     }
 
-    /// Join pending automation deliveries as user-attributed transcript
-    /// messages. The inbox status is claimed atomically, so a repeated tick
-    /// cannot duplicate a message; the deterministic id also prevents
-    /// duplicates when the scheduler itself repeats a delivery.
-    fn drain_automation_inbox(
-        &self,
-        session: &Session,
-        username: &str,
-        emit: &mut dyn FnMut(&Value) -> bool,
-    ) -> Result<(), String> {
-        if !self.app_config.automations.enabled {
-            return Ok(());
-        }
-        for delivery in self.store.drain_inbox(&session.id, username)? {
-            let message = self.store.add_message(
-                &session.id,
-                username,
-                NewMessage {
-                    role: "user",
-                    content: &delivery.text,
-                    metadata: delivery.metadata.as_ref(),
-                    ..Default::default()
-                },
-            )?;
-            self.publish_message_added(username, &session.id, &message);
-            if !emit(&json!({"type": "user", "message": message, "automation": true})) {
-                return Err("client disconnected".to_string());
-            }
-        }
-        Ok(())
-    }
-
     /// Silent subagent used by an automation's `send.to.subagent`: one child
     /// session per run, no parent-stream events, same owner and depth gates as
     /// the ordinary `task` path.
@@ -910,9 +881,24 @@ impl Agent {
     /// Provider history for a session: recent transcript rows converted to
     /// provider messages (system prompt is prepended by the caller).
     fn build_history(&self, session: &Session, username: &str) -> Result<Vec<Value>, String> {
-        let history =
+        let mut history =
             self.store
                 .recent_messages(&session.id, username, self.config.history_messages)?;
+        // Latest compaction (#54): rows up to its boundary stay in the DB
+        // but leave the provider window; the sealed summary is injected
+        // once per history build, before the recent rows.
+        if let Some(compaction) = self.store.latest_compaction(&session.id, username)? {
+            history.retain(|message| message.id > compaction.upto_message_id);
+            let mut messages = vec![json!({
+                "role": "user",
+                "content": format!(
+                    "[Compacted conversation summary (messages up to #{})]\n{}",
+                    compaction.upto_message_id, compaction.summary
+                ),
+            })];
+            messages.extend(to_provider_messages(&history));
+            return Ok(messages);
+        }
         Ok(to_provider_messages(&history))
     }
 
@@ -1010,6 +996,9 @@ impl Agent {
                 if !emit(&json!({"type": "assistant", "message": assistant})) {
                     return Err("client disconnected".to_string());
                 }
+                // Queued prompts / automation inbox land in the transcript
+                // (and stream) as this run finishes, before `done` (#57).
+                self.drain_automation_inbox(session, username, emit)?;
                 emit(&json!({"type": "done", "steps": step}));
                 return Ok(assistant);
             }
@@ -1272,6 +1261,7 @@ impl Agent {
         if !emit(&json!({"type": "assistant", "message": limit_message})) {
             return Err("client disconnected".to_string());
         }
+        self.drain_automation_inbox(session, username, emit)?;
         emit(&json!({"type": "done", "steps": self.config.max_steps}));
         Ok(limit_message)
     }

@@ -21,9 +21,13 @@ use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
 use psychoscript::{Clock, HostFunction, HostValue, Limits, Runtime};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+
+#[path = "automations_scheduler.rs"]
+mod scheduler_impl;
+
+pub use scheduler_impl::spawn_scheduler;
 
 const MAX_NAME_BYTES: usize = 200;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -239,64 +243,6 @@ impl AutomationRuntime {
 pub struct Doorbell {
     pending: Mutex<bool>,
     wake: Condvar,
-}
-
-impl Doorbell {
-    pub fn new() -> Self {
-        Self {
-            pending: Mutex::new(false),
-            wake: Condvar::new(),
-        }
-    }
-
-    pub fn notify(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        *pending = true;
-        self.wake.notify_one();
-    }
-
-    fn wait(&self, max: Duration) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if *pending {
-            *pending = false;
-            return;
-        }
-        let (mut guard, _) = self
-            .wake
-            .wait_timeout(pending, max)
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = false;
-    }
-}
-
-impl Default for Doorbell {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Start one scheduler thread. Disabled configs start no thread at all.
-pub fn spawn_scheduler(app: &crate::http::App, shutdown: Arc<AtomicBool>) {
-    if !app.config.automations.enabled {
-        return;
-    }
-    let runtime = Arc::new(AutomationRuntime::from_app(app));
-    let bell = runtime.doorbell.clone();
-    let tick = Duration::from_secs(app.config.automations.tick_secs.min(MAX_SLEEP_SECS));
-    if let Err(error) = std::thread::Builder::new()
-        .name("hans-automations".to_string())
-        .spawn(move || {
-            while !shutdown.load(Ordering::Relaxed) {
-                if let Err(error) = runtime.tick() {
-                    eprintln!("hans: automation tick failed: {error}");
-                }
-                bell.wait(tick);
-            }
-            runtime.stop_event_listeners();
-        })
-    {
-        eprintln!("hans: cannot start automation scheduler: {error}");
-    }
 }
 
 /// Normalized creation request shared by the HTTP handler and slash command.

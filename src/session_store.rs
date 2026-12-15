@@ -123,6 +123,36 @@ impl Store {
         Ok(changes > 0)
     }
 
+    /// Set (or clear) `pinned`/`archived` for an owned session (#55).
+    /// `None` leaves that flag untouched. Returns `false` for
+    /// foreign/unknown sessions.
+    pub fn set_session_flags(
+        &self,
+        id: &str,
+        username: &str,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> Result<bool, String> {
+        let changes = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET
+                   pinned = COALESCE(?1, pinned),
+                   archived = COALESCE(?2, archived),
+                   updated_at = ?3
+                 WHERE id = ?4 AND username = ?5",
+                params![
+                    pinned.map(|value| value as i32),
+                    archived.map(|value| value as i32),
+                    now_ms(),
+                    id,
+                    username
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
+    }
+
     /// Delete one message owned by `username`. Foreign or unknown ids are
     /// simply `false` (existence must not leak).
     pub fn delete_message(&self, id: &str, username: &str) -> Result<bool, String> {

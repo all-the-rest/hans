@@ -1,0 +1,163 @@
+//! Fork-from-message (#55): one immediate transaction creates the new owned
+//! session and copies every source message older than the boundary. Copied
+//! fields are decrypted with the owner key and re-encrypted fresh, never
+//! byte-copied. The source session and its rows are never modified; child
+//! (subagent) sessions keep pointing at the source — a fork has no parent.
+
+use crate::db::{now_ms, random_id, Session, Store};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+
+type RawMessage = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+impl Store {
+    /// Fork `source_id` at `before_message_id`. Returns `Ok(None)` when the
+    /// boundary message does not belong to the source session (the caller
+    /// already verified the source is owned by `username`, so `None` is a
+    /// plain 400, never an existence leak). The new session keeps the
+    /// source agent and stored model, a ` (fork)` title suffix, and
+    /// `fork_of`/`fork_before_message_id` markers pointing at the source.
+    pub fn fork_session(
+        &self,
+        username: &str,
+        source_id: &str,
+        before_message_id: i64,
+    ) -> Result<Option<Session>, String> {
+        let crypto = self.crypto().clone();
+        let new_id = random_id("ses_");
+        let now = now_ms();
+        {
+            let mut conn = self.lock();
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let source: Option<(String, String, Option<String>)> = transaction
+                .query_row(
+                    "SELECT title, agent, model FROM sessions WHERE id = ?1 AND username = ?2",
+                    params![source_id, username],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let Some((sealed_title, agent, model)) = source else {
+                return Ok(None);
+            };
+            let boundary_ok: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2)",
+                    params![before_message_id, source_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !boundary_ok {
+                return Ok(None);
+            }
+            let raw: Vec<RawMessage> = {
+                let mut statement = transaction
+                    .prepare(
+                        "SELECT role, content, tool_calls, tool_call_id, name, metadata,
+                                created_at, model, usage
+                           FROM messages WHERE session_id = ?1 AND id < ?2 ORDER BY id ASC",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let collected = statement
+                    .query_map(params![source_id, before_message_id], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| error.to_string())?;
+                collected
+            };
+            let title_plain = crypto.decrypt(username, &sealed_title)?;
+            let base = title_plain.trim();
+            let fork_title: String = if base.is_empty() {
+                "(fork)".to_string()
+            } else {
+                format!("{base} (fork)")
+            };
+            let fork_title: String = fork_title.chars().take(200).collect();
+            let sealed_fork_title = crypto.encrypt(username, &fork_title)?;
+            transaction
+                .execute(
+                    "INSERT INTO sessions
+                     (id, username, title, agent, parent_id, shared_public, model,
+                      pinned, archived, fork_of, fork_before_message_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, 0, 0, ?6, ?7, ?8, ?8)",
+                    params![
+                        new_id,
+                        username,
+                        sealed_fork_title,
+                        agent,
+                        model,
+                        source_id,
+                        before_message_id,
+                        now
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            for (role, content, calls, call_id, name, metadata, created_at, msg_model, usage) in raw
+            {
+                let content = crypto.encrypt(username, &crypto.decrypt(username, &content)?)?;
+                let calls = match calls {
+                    Some(text) => {
+                        Some(crypto.encrypt(username, &crypto.decrypt(username, &text)?)?)
+                    }
+                    None => None,
+                };
+                let metadata = match metadata {
+                    Some(text) => {
+                        Some(crypto.encrypt(username, &crypto.decrypt(username, &text)?)?)
+                    }
+                    None => None,
+                };
+                let usage = match usage {
+                    Some(text) => {
+                        Some(crypto.encrypt(username, &crypto.decrypt(username, &text)?)?)
+                    }
+                    None => None,
+                };
+                transaction
+                    .execute(
+                        "INSERT INTO messages
+                         (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            new_id,
+                            role,
+                            content,
+                            calls,
+                            call_id,
+                            name,
+                            metadata,
+                            created_at,
+                            msg_model,
+                            usage
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            transaction.commit().map_err(|error| error.to_string())?;
+        }
+        self.get_session(&new_id, username)
+    }
+}

@@ -28,7 +28,11 @@ error bodies, automation payloads or keys.
 | type | data | emitted when |
 | --- | --- | --- |
 | `session.created` | `{"sessionId", "agent"}` | `POST /api/sessions` succeeds (user HTTP create only) |
-| `session.updated` | `{"sessionId", "fields": ["title"]}` | `PATCH /api/sessions/:id` succeeds; field names only, never values |
+| `session.updated` | `{"sessionId", "fields": ["title"]}` | `PATCH /api/sessions/:id` succeeds; changed field names only (deterministic order `title`, `model`, `pinned`, `archived`), never values |
+| `session.compacted` | `{"sessionId", "compactionId"}` | a new compaction summary was stored (`POST /api/sessions/:id/compact`); idempotent replays publish nothing |
+| `queue.enqueued` | `{"sessionId", "entryId"}` | a prompt was queued for a busy session; never the text |
+| `queue.delivered` | `{"sessionId", "entryId", "messageId"}` | a queued prompt was delivered as a user message (also publishes `message.added`) |
+| `queue.cancelled` | `{"sessionId", "entryId"}` | a pending queued prompt was cancelled |
 | `session.deleted` | `{"sessionId"}` | `DELETE /api/sessions/:id` succeeds |
 | `message.added` | `{"sessionId", "messageId", "role"}` | a durable `user`, `assistant` or `tool` message is persisted (including automation inbox deliveries drained into a transcript) |
 | `run.started` | `{"sessionId"}` | a turn actually starts (session lock acquired); subagent child sessions publish for their own session id under the same owner |
@@ -38,9 +42,7 @@ error bodies, automation payloads or keys.
 | `automation.delivered` | `{"sessionId", "automationId"}` | an automation prompt (including a `decide` prompt branch and code `send.prompt`) was enqueued into a session inbox |
 | `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
 
-Reserved for later waves (not emitted yet): `permission.asked|replied`,
-`form.asked|replied`, `queue.enqueued|delivered|cancelled`, session
-fork/pin/archive events.
+Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names. Reserved for later waves (not emitted by these routes): `permission.asked`, `form.asked`.
 
 ## Owner routing, replay and reconnect
 

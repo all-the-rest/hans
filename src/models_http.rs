@@ -16,7 +16,16 @@ pub(crate) fn session_value(app: &App, session: &crate::db::Session) -> Value {
             session.model = Some(default);
         }
     }
-    serde_json::to_value(session).unwrap_or(Value::Null)
+    let mut value = serde_json::to_value(session).unwrap_or(Value::Null);
+    // OpenChat branch markers (#55): additive aliases of the stored
+    // forkOf/forkBeforeMessageId columns, in every session payload.
+    if let Some(fork_of) = value.get("forkOf").cloned() {
+        value["branchOf"] = fork_of;
+    }
+    if let Some(before) = value.get("forkBeforeMessageId").cloned() {
+        value["branchBefore"] = before;
+    }
+    value
 }
 
 /// Optional `"model"` field of a request body. `Ok(None)` = absent/null.
