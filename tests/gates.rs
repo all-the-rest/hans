@@ -213,7 +213,7 @@ fn bus_types(server: &TestServer, owner: &str) -> Vec<Value> {
     let sub = server.app.events.subscribe(owner, Some(0));
     let mut events = Vec::new();
     while let Ok(event) = sub.rx.recv_timeout(Duration::from_millis(300)) {
-        events.push(event);
+        events.push(event.as_ref().clone());
     }
     events
 }

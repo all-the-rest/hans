@@ -97,7 +97,7 @@ impl Store {
         let model_text = model.or(stored_model.as_deref());
         let now = now_ms();
         conn.execute(
-            "UPDATE messages SET role = 'assistant', content = ?1, tool_calls = ?2, usage = ?3, model = ?4 WHERE id = ?5",
+            "UPDATE messages SET role = 'assistant', content = ?1, tool_calls = ?2, usage = ?3, model = ?4, metadata = NULL WHERE id = ?5",
             params![sealed_content, calls_text, usage_text, model_text, id],
         )
         .map_err(|e| e.to_string())?;
