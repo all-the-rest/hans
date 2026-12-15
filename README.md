@@ -33,7 +33,7 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 
 ### Network access and residual risk
 
-Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser tool.
+Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser tool. The browser/computer-surface evaluation (takeover and sign-in handoff, issue #66) is a documented deferral for v0.9.0 — see [docs/browser-surface.md](docs/browser-surface.md).
 
 Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders.
 

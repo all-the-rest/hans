@@ -172,7 +172,7 @@ Ein explizit konfiguriertes, absolutes Verzeichnis erhält zusätzlich zum Works
 - `webfetch`, `websearch` und `generate_image` sind ausgeschlossen: Die VM hat keinen direkten Netzwerkzugriff. Bei aktiviertem `sandbox.allowNetwork` kann `shell` zwar HTTP-Werkzeuge aufrufen, einen dedizierten Web-Fetch-Tool und Bildgenerierung gibt es weiterhin nicht.
 - Benutzerkonfigurierbare MCP-Tools sind ausgeschlossen, weil MCP eine Admin-Vertrauensgrenze außerhalb der Sandbox bleibt.
 - Worktrees und `session.move` sind ausgeschlossen, weil die Workspace-Bindung an UID und Inode gilt.
-- Ein Browser-Namespace ist ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt.
+- Ein Browser-Namespace ist ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Die Evaluierung zu Browser-Oberfläche, Takeover und Sign-in-Handoff (Issue #66) steht in [docs/browser-surface.md](browser-surface.md): Entscheidung ist ein dokumentierter Aufschub für v0.9.0, bis die Workspace-Modell-Entscheidung auf der OpenChat-Seite (#66) und die übrigen dort gelisteten Voraussetzungen vorliegen; gebaut ist davon nichts.
 - Attachments und References sind ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 - Limits: 64 KiB Programm, `codeTimeoutMs` (Default 30 s) CPU-Budget, 5 s zwischen Host-Übergaben (`slice_ms`), 128 MiB Heap, `codeMaxOutputBytes` (Default 256 KiB) Ergebnis/Logs.
 - `console.log` wird als `logs` zurückgegeben. Das Ergebnis wird als JSON gerendert; die Chat-Tool-Ausgabe enthält `result`/`code failed` und die Logs.
