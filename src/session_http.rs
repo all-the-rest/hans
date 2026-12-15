@@ -255,7 +255,10 @@ pub(crate) fn patch_session(
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return bad_request(stream, cookie, "archived must be a boolean"),
     };
-    let title_present = object.contains_key("title");
+    // A null title is not a change: `{"title":null}` alone must answer
+    // 400 (title is required), never a silent 200 no-op with a
+    // `session.updated` event claiming a rename that did not happen.
+    let title_present = matches!(object.get("title"), Some(Value::String(_)));
     let title = match object.get("title") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.clone()),

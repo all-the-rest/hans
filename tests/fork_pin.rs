@@ -276,7 +276,7 @@ fn pin_archive_patch_list_filter_and_scoping() {
     assert_eq!(body["archived"], true);
 
     // Strict types and unknown keys.
-    for bad in ["{\"pinned\":\"yes\"}", "{\"archived\":1}", "{\"nope\":true}", "{\"title\":\"  \"}", "{\"pinned\":null}"] {
+    for bad in ["{\"pinned\":\"yes\"}", "{\"archived\":1}", "{\"nope\":true}", "{\"title\":\"  \"}", "{\"pinned\":null}", "{\"title\":null}"] {
         let (status, _) = rj(&f, "PATCH", &format!("/api/sessions/{}", a.id), &alice, bad);
         assert_eq!(status, 400, "{bad}");
     }
@@ -340,6 +340,8 @@ fn pin_archive_patch_list_filter_and_scoping() {
     assert!(field_sets.contains(&json!(["title", "archived"])), "{field_sets:?}");
     assert!(field_sets.contains(&json!(["model", "pinned"])), "{field_sets:?}");
     assert!(field_sets.contains(&json!(["archived"])), "{field_sets:?}");
+    // #71: the null-title PATCH above must not have published a rename.
+    assert!(!field_sets.contains(&json!(["title"])), "{field_sets:?}");
     let joined = events.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
     assert!(!joined.contains("Renamed") && !joined.contains("alpha message"), "no values on the bus");
 }
