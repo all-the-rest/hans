@@ -139,6 +139,25 @@ pub fn list_pending_permissions(
         .collect()
 }
 
+/// Owner/session-scoped `(tool, detail)` for one request (#64 standing
+/// rules derive their action pattern from the stored detail).
+pub fn get_permission_detail(
+    store: &Store,
+    username: &str,
+    session_id: &str,
+    id: &str,
+) -> Result<Option<(String, Value)>, String> {
+    let row: Option<(String, String)> = store.lock().query_row(
+        "SELECT tool, detail FROM permission_requests WHERE id = ?1 AND username = ?2 AND session_id = ?3",
+        params![id, username, session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    match row {
+        Some((tool, sealed)) => Ok(Some((tool, open(store, username, &sealed)?))),
+        None => Ok(None),
+    }
+}
+
 pub fn get_permission_status(
     store: &Store,
     username: &str,

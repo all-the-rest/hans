@@ -99,12 +99,42 @@ pub(crate) fn reply_permission(
     if let Err(error) = scope_check(app, session_id, username, public_allowed, grants_allowed) {
         return send_error(stream, cookie, error);
     }
+    for key in body
+        .as_object()
+        .map(|o| o.keys().collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        if !["decision", "allowAsRule"].contains(&key.as_str()) {
+            return send_error(stream, cookie, (400, format!("{key} is not a known key")));
+        }
+    }
+    let allow_as_rule = match body.get("allowAsRule") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return send_error(
+                stream,
+                cookie,
+                (400, "allowAsRule must be a boolean".to_string()),
+            );
+        }
+    };
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
     if !matches!(decision, "allow" | "deny") {
         return send_error(
             stream,
             cookie,
             (400, "decision must be \"allow\" or \"deny\"".to_string()),
+        );
+    }
+    if allow_as_rule && decision != "allow" {
+        return send_error(
+            stream,
+            cookie,
+            (
+                400,
+                "allowAsRule is only allowed with decision \"allow\"".to_string(),
+            ),
         );
     }
     match gate_store::reply_permission(&app.store, username, session_id, request_id, decision) {
@@ -127,12 +157,21 @@ pub(crate) fn reply_permission(
                 ),
                 ip,
             );
-            json_response(
-                stream,
-                200,
-                &json!({"id": request_id, "decision": decision}),
-                cookie,
-            )
+            let mut response = json!({"id": request_id, "decision": decision});
+            if allow_as_rule {
+                // Standing rule (#64): derive the pattern from the stored
+                // request (tool/server + exact resource), mode `auto`.
+                if let Ok(Some(rule)) = standing_rule(app, username, session_id, request_id) {
+                    app.store.audit_best_effort(
+                        username,
+                        "rule.create",
+                        &format!("{}:{}", rule.id, request_id),
+                        ip,
+                    );
+                    response["rule"] = serde_json::to_value(&rule).unwrap_or(Value::Null);
+                }
+            }
+            json_response(stream, 200, &response, cookie)
         }
         Ok((ReplyOutcome::NotFound, _)) => {
             send_error(stream, cookie, (404, "Not found".to_string()))
@@ -144,6 +183,40 @@ pub(crate) fn reply_permission(
         ),
         Err(error) => send_error(stream, cookie, (500, error)),
     }
+}
+
+/// Build the `auto` standing rule for an approved request: MCP tools keep
+/// server+tool, other tools keep the tool name, and the resource is the
+/// exact (glob-escaped, length-capped) resource from the stored detail.
+fn standing_rule(
+    app: &App,
+    username: &str,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Option<crate::policy_store::CustomRule>, String> {
+    let Some((tool, detail)) =
+        gate_store::get_permission_detail(&app.store, username, session_id, request_id)?
+    else {
+        return Ok(None);
+    };
+    let arguments = detail.get("arguments").cloned().unwrap_or(json!({}));
+    let resource = crate::policy_store::resource_string(&tool, &arguments);
+    let resource = (resource.chars().count() <= 256 && !resource.is_empty())
+        .then(|| crate::policy_store::glob_escape(&resource));
+    let pattern = match crate::mcp::parse_full_name(&tool) {
+        Some((server, bare)) => crate::policy_store::ActionPattern {
+            tool: Some(bare),
+            server: Some(server),
+            resource,
+        },
+        None => crate::policy_store::ActionPattern {
+            tool: Some(tool),
+            server: None,
+            resource,
+        },
+    };
+    let note = format!("Created from permission request {request_id}");
+    crate::policy_store::create_rule(&app.store, username, pattern, "auto", Some(note)).map(Some)
 }
 
 /// `POST /api/sessions/:id/forms/:formId/reply` `{answers}`.

@@ -41,9 +41,14 @@ error bodies, automation payloads or keys.
 | `run.interrupted` | `{"sessionId"}` | the turn was cancelled, aborted or its client disconnected — emitted instead of `run.failed` |
 | `automation.delivered` | `{"sessionId", "automationId"}` | an automation prompt (including a `decide` prompt branch and code `send.prompt`) was enqueued into a session inbox |
 | `automation.run.finished` | `{"automationId", "run", "outcome", "trigger", "action", "durationMs"}` | a claimed automation run settled (#61), including lease-expiry `failed` settlements; ids/metadata only — never output/error/preview text (clients fetch `GET /api/automations/:id/runs` for detail) |
+| `permission.asked` | `{"sessionId", "requestId", "tool"}` | the gate opened a permission request (#56) |
+| `permission.replied` | `{"sessionId", "requestId", "decision"}` | a permission request was allowed/denied/expired/cancelled (decision only) |
+| `form.asked` | `{"sessionId", "formId"}` | the question tool opened a form (#56); never the question body |
+| `form.replied` | `{"sessionId", "formId", "decision"}` | a question form was answered/expired/cancelled; never the answer text |
+| `handoff.requested` | `{"sessionId", "handoffId", "ruleId"}` | a custom `handoff` rule (#64) stopped a tool call and persisted a handoff item for the owner; ids only, never tool arguments |
 | `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
 
-Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names. Reserved for later waves (not emitted by these routes): `permission.asked`, `form.asked`.
+Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names. Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`).
 
 ## Owner routing, replay and reconnect
 

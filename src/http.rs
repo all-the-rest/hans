@@ -438,6 +438,37 @@ fn route(
                 ),
             )
         }
+        _ if path.starts_with("/api/agents/") => {
+            let _ = ip_text;
+            let payload = request.json()?;
+            crate::policy_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::policy_http::handle_instructions(
+                    app,
+                    path,
+                    &request.method,
+                    &payload,
+                    &username,
+                    ip_text.as_deref(),
+                ),
+            )
+        }
+        _ if path == "/api/rules" || path.starts_with("/api/rules/") => {
+            let payload = request.json()?;
+            crate::policy_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::policy_http::handle_rules(
+                    app,
+                    path,
+                    &request.method,
+                    &payload,
+                    &username,
+                    ip_text.as_deref(),
+                ),
+            )
+        }
         _ if path.starts_with("/api/sessions/") => {
             let rest = &path["/api/sessions/".len()..];
             let (id_text, action) = match rest.split_once('/') {
@@ -822,6 +853,44 @@ fn route(
                             );
                         }
                     }
+                    // Dedicated explicit-action marker (#64): strict shape,
+                    // scoped to this single turn, never derived from text.
+                    let explicit_actions: Vec<String> = match body.get("explicitActions") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(items)) => {
+                            let mut markers = Vec::with_capacity(items.len());
+                            let mut valid = items.len() <= 20;
+                            for item in items {
+                                match item.as_str() {
+                                    Some(text)
+                                        if !text.is_empty()
+                                            && text.chars().count() <= 128
+                                            && !text.chars().any(char::is_whitespace) =>
+                                    {
+                                        markers.push(text.to_string());
+                                    }
+                                    _ => valid = false,
+                                }
+                            }
+                            if !valid {
+                                return json_response(
+                                    stream,
+                                    400,
+                                    &json!({"_tag": "BadRequest", "message": "explicitActions must be an array of at most 20 non-empty strings without whitespace"}),
+                                    cookie.as_deref(),
+                                );
+                            }
+                            markers
+                        }
+                        Some(_) => {
+                            return json_response(
+                                stream,
+                                400,
+                                &json!({"_tag": "BadRequest", "message": "explicitActions must be an array of strings"}),
+                                cookie.as_deref(),
+                            );
+                        }
+                    };
                     if let Err(retry_after_ms) = app.limiter.check(
                         &format!("messages:{username}"),
                         app.config.limits.messages_per_minute,
@@ -863,6 +932,9 @@ fn route(
                         return Err(HttpError::new(409, "session is already running"));
                     };
                     let cancel = app.agent.begin_turn(&session_id);
+                    if !explicit_actions.is_empty() {
+                        app.agent.set_turn_explicit(&session_id, explicit_actions);
+                    }
                     app.store.audit_best_effort(
                         &username,
                         "message",
@@ -971,6 +1043,36 @@ fn route(
                         name,
                         arguments,
                         cookie.as_deref(),
+                    )
+                }
+                (Some("handoffs"), "GET") => crate::policy_http::respond_http(
+                    stream,
+                    cookie.as_deref(),
+                    crate::policy_http::handle_handoffs(
+                        app,
+                        &session_id,
+                        None,
+                        &request.method,
+                        &json!({}),
+                        &username,
+                        ip_text.as_deref(),
+                    ),
+                ),
+                (Some(action), "PATCH") if action.starts_with("handoffs/") => {
+                    let sub = &action["handoffs/".len()..];
+                    let body = request.json()?;
+                    crate::policy_http::respond_http(
+                        stream,
+                        cookie.as_deref(),
+                        crate::policy_http::handle_handoffs(
+                            app,
+                            &session_id,
+                            Some(sub),
+                            &request.method,
+                            &body,
+                            &username,
+                            ip_text.as_deref(),
+                        ),
                     )
                 }
                 (Some("permissions"), "GET") => crate::gate_http::list_permissions(
