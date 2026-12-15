@@ -96,6 +96,7 @@ impl App {
             listeners: crate::automation_events::ListenerRegistry::new(),
             models: Some(models.clone()),
             events: events.clone(),
+            jobs: Some(jobs.clone()),
         });
         Ok(Self {
             config,
@@ -754,11 +755,39 @@ fn route(
             cookie.as_deref(),
             crate::models_http::handle(app, &request.method, &username),
         ),
+        _ if path == "/api/jobs" => crate::automation_http::respond_http(
+            stream,
+            cookie.as_deref(),
+            crate::jobs_http::handle(app, &request.method, &request.query, &username),
+        ),
+        _ if path == "/api/worktrees" => {
+            let payload = request.json()?;
+            crate::automation_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::workspaces_http::handle(
+                    app,
+                    path,
+                    &request.method,
+                    &request.query,
+                    &payload,
+                    &username,
+                ),
+            )
+        }
+        _ if path == "/api/search" => {
+            let payload = request.json()?;
+            crate::automation_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::search_http::handle(app, &request.method, &payload, &username),
+            )
+        }
         _ if path == "/api/mcp/servers" || path.starts_with("/api/mcp/servers/") => {
             crate::automation_http::respond_http(
                 stream,
                 cookie.as_deref(),
-                crate::mcp_http::handle(app, path, &request.method, &username),
+                crate::mcp_http::handle(app, path, &request.method, &username, ip_text.as_deref()),
             )
         }
         _ if path.starts_with("/api/functions") => {

@@ -167,6 +167,7 @@ pub struct AutomationRuntime {
     pub listeners: crate::automation_events::ListenerRegistry,
     pub models: Option<Arc<crate::models::ModelRegistry>>,
     pub events: Arc<crate::events::EventBus>,
+    pub jobs: Option<Arc<crate::jobs::JobRegistry>>,
 }
 
 impl AutomationRuntime {
@@ -184,6 +185,7 @@ impl AutomationRuntime {
             listeners: app.automation.listeners.clone(),
             models: Some(app.models.clone()),
             events: app.events.clone(),
+            jobs: Some(app.jobs.clone()),
         }
     }
 
@@ -760,7 +762,30 @@ impl AutomationRuntime {
             return Ok(RunOutcome::NotRun);
         }
         let run_count = automation.run_count;
+        // One top-level job per run (#59): shell actions are `shell` jobs,
+        // everything else is an `automation` job. Label is the bounded
+        // automation name only — never prompt/code/output content.
+        let action_kind = automation
+            .action
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let job_id = self.jobs.as_ref().map(|jobs| {
+            jobs.begin(
+                username,
+                if action_kind == "shell" {
+                    "shell"
+                } else {
+                    "automation"
+                },
+                Some(&automation.session_id),
+                &automation.name.chars().take(80).collect::<String>(),
+            )
+        });
         let result = self.execute(&automation, run_count, now, event);
+        if let (Some(jobs), Some(job_id)) = (&self.jobs, &job_id) {
+            jobs.finish(job_id, if result.is_ok() { "finished" } else { "failed" });
+        }
         match result {
             Ok(action) => {
                 let (next_due, status) = if action.done || action.paused {

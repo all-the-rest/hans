@@ -462,6 +462,10 @@ impl Backoff {
 struct Server {
     config: McpServerConfig,
     events_enabled: bool,
+    /// Runtime-only disconnect (#58): reset on restart, never persisted.
+    /// Checked before `ensure` everywhere so a disabled server never
+    /// resurrects on a tool lookup or call.
+    disabled: AtomicBool,
     connection: Mutex<Option<Connection>>,
     tools: Mutex<Vec<McpTool>>,
     /// Cached `events/list` result for the current connection; cleared
@@ -482,6 +486,10 @@ pub struct McpServerInfo {
     pub events_capable: bool,
     pub permission: Option<String>,
     pub connected: bool,
+    /// Deterministic runtime status: `disabled`, `ready`, `backing-off`,
+    /// `failed` (a previous start warned) or `starting`.
+    pub status: String,
+    pub disabled: bool,
 }
 
 impl Server {
@@ -489,6 +497,7 @@ impl Server {
         Self {
             config,
             events_enabled,
+            disabled: AtomicBool::new(false),
             connection: Mutex::new(None),
             tools: Mutex::new(Vec::new()),
             events_cache: Mutex::new(None),
@@ -521,25 +530,86 @@ impl Server {
             .clone()
     }
 
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+
     /// Snapshot of negotiated state without holding the lock afterwards.
     fn info(&self) -> McpServerInfo {
+        let disabled = self.is_disabled();
         let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(connection) => McpServerInfo {
-                name: self.config.name.clone(),
-                protocol_version: Some(connection.protocol_version.clone()),
-                events_capable: connection.events_capable,
-                permission: self.config.permission.clone(),
-                connected: true,
-            },
-            None => McpServerInfo {
-                name: self.config.name.clone(),
-                protocol_version: None,
-                events_capable: false,
-                permission: self.config.permission.clone(),
-                connected: false,
-            },
+        let (protocol_version, events_capable, connected) = match guard.as_ref() {
+            Some(connection) if !disabled => (
+                Some(connection.protocol_version.clone()),
+                connection.events_capable,
+                true,
+            ),
+            _ => (None, false, false),
+        };
+        let status = if disabled {
+            "disabled"
+        } else if connected {
+            "ready"
+        } else if self
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cooling_down()
+        {
+            "backing-off"
+        } else if *self.warned.lock().unwrap_or_else(|e| e.into_inner()) {
+            "failed"
+        } else {
+            "starting"
+        };
+        McpServerInfo {
+            name: self.config.name.clone(),
+            protocol_version,
+            events_capable,
+            permission: self.config.permission.clone(),
+            connected,
+            status: status.to_string(),
+            disabled,
         }
+    }
+
+    /// Tool (name, description) pairs for the sanitized inventory. Empty
+    /// unless connected, so stale tools of a dead/disabled server never show.
+    fn tool_infos(&self) -> Vec<(String, String)> {
+        if self.is_disabled() || !self.info().connected {
+            return Vec::new();
+        }
+        self.tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|tool| (tool.name.clone(), tool.description.clone()))
+            .collect()
+    }
+
+    /// Runtime connect/disconnect (#58). Disabling sets the flag first, then
+    /// takes the connection: an in-flight RPC holds the connection mutex, so
+    /// taking it waits for that call to finish (documented semantics) and
+    /// dropping the connection kills a stdio child. Backoff is kept on
+    /// disable; enabling resets backoff/warned state and tries to reconnect,
+    /// with any failure reflected in `info().status`, never as an error here.
+    fn set_enabled(&self, enabled: bool, timeout: Duration) -> McpServerInfo {
+        if enabled {
+            self.disabled.store(false, Ordering::Relaxed);
+            *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
+            *self.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let _ = self.ensure(timeout);
+        } else {
+            self.disabled.store(true, Ordering::Relaxed);
+            let old = {
+                let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            drop(old);
+            *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            self.clear_events_cache();
+        }
+        self.info()
     }
 
     fn invalidate(&self) {
@@ -699,6 +769,9 @@ impl Server {
     }
 
     fn ensure(&self, timeout: Duration) -> Result<(), String> {
+        if self.is_disabled() {
+            return Err(format!("MCP server {} is disconnected", self.config.name));
+        }
         if self
             .backoff
             .lock()
@@ -855,7 +928,7 @@ impl McpManager {
             let Some(server) = self.server(name) else {
                 continue;
             };
-            if !self.may_use(server, permissions) {
+            if !self.may_use(server, permissions) || server.is_disabled() {
                 continue;
             }
             if server.ensure(self.timeout).is_err() {
@@ -900,6 +973,9 @@ impl McpManager {
                 "MCP server {server_name} requires permission {required}"
             ));
         }
+        if server.is_disabled() {
+            return Err(format!("MCP server {server_name} is disconnected"));
+        }
         server.call(&tool, arguments, cancel, self.timeout)
     }
 
@@ -926,6 +1002,31 @@ impl McpManager {
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
         server.ensure(self.timeout)?;
         Ok(server.info())
+    }
+
+    /// Runtime connect/disconnect (#58). Unknown names are the only error;
+    /// a failed reconnect after enabling is reported via `status`.
+    pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<McpServerInfo, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| "MCP server not found".to_string())?;
+        Ok(server.set_enabled(enabled, self.timeout))
+    }
+
+    /// Sanitized (name, description) tool pairs for the inventory endpoint.
+    pub fn server_tool_infos(&self, name: &str) -> Vec<(String, String)> {
+        self.server(name)
+            .map(Server::tool_infos)
+            .unwrap_or_default()
+    }
+
+    /// Configured agent ids whose allowlist includes this server.
+    pub fn agents_for_server(&self, name: &str) -> Vec<String> {
+        self.allow
+            .iter()
+            .filter(|(_, servers)| servers.iter().any(|server| server == name))
+            .map(|(agent, _)| agent.clone())
+            .collect()
     }
 
     /// Whether the role permissions pass this server's permission gate.
