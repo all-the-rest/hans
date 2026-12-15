@@ -388,8 +388,8 @@ fn case_http_error_surfaces_status_without_leaking_key() {
     )
     .unwrap_err();
     assert!(error.contains("HTTP 401"), "{error}");
-    assert!(error.contains("denied"), "{error}");
-    assert!(error.contains("[redacted]"), "{error}");
+    assert!(!error.contains("denied"), "{error}");
+    assert!(!error.contains("[redacted]"), "{error}");
     assert!(!error.contains("unit-test-key"), "{error}");
     assert_eq!(only(&stub).path, "/v1/messages");
 }

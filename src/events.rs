@@ -40,7 +40,9 @@ struct BusInner {
     /// Per-owner replay ring: one noisy owner cannot evict another's history.
     rings: BTreeMap<String, VecDeque<RingEntry>>,
     next_sub: u64,
-    next_seq: u64,
+    /// Per-owner monotonic sequence (default 0): one user's seq reveals
+    /// no other user's event volume.
+    next_seq: BTreeMap<String, u64>,
 }
 
 pub struct Subscription {
@@ -81,7 +83,7 @@ impl EventBus {
                 subs: Vec::new(),
                 rings: BTreeMap::new(),
                 next_sub: 1,
-                next_seq: 0,
+                next_seq: BTreeMap::new(),
             })),
         }
     }
@@ -97,8 +99,11 @@ impl EventBus {
             data
         };
         let mut inner = lock(&self.inner);
-        inner.next_seq += 1;
-        let seq = inner.next_seq;
+        let seq = {
+            let entry = inner.next_seq.entry(owner.to_string()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
         let event = Arc::new(envelope(seq, ty, data));
         {
             let ring = inner.rings.entry(owner.to_string()).or_default();
@@ -146,8 +151,11 @@ impl EventBus {
             }
         }
         if gap {
-            inner.next_seq += 1;
-            let seq = inner.next_seq;
+            let seq = {
+                let entry = inner.next_seq.entry(owner.to_string()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
             pending.push(Arc::new(envelope(seq, "resync_required", json!({}))));
         }
         let cap = CHANNEL_CAP.max(pending.len());

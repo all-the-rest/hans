@@ -64,13 +64,19 @@ approved without an explicit owner mode, the default is derived from
 its classification: `read` → `allow`, `write` → `ask`,
 `unknown` → `ask` (an owner-set mode always wins and persists).
 
-**Bootstrap exception:** the first successful `tools/list` for a
-server with no recorded snapshot (the operator configured the server)
-becomes the approved snapshot, enabled with mode `allow`. This keeps
-pre-#63 behaviour for operator-configured servers working; every later
-addition or change follows the pending-review rules above, and the
-classification defaults apply at approval time. `DELETE …/tools`
-(reset) is the way back to "everything pending".
+**Bootstrap exception (operator-file servers only):** the first
+successful `tools/list` for an operator-file server with no recorded
+snapshot becomes the approved snapshot, enabled with mode `allow`.
+Rationale: the operator who placed the server in the config has
+already vouched for its initial tool set, so bootstrap preserves
+pre-#63 behaviour for those servers. Every later addition or change
+follows the pending-review rules above, and the classification
+defaults apply at approval time. **API-created servers are seeded
+with a policy server row at creation**, so their first sync is
+non-bootstrap pending-review (tools start disabled until an admin
+approves them) — an API caller must not bootstrap-approve tools by
+creating a server. `DELETE …/tools` (reset) is the way back to
+"everything pending".
 
 ## Classification honesty
 

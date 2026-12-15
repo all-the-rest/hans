@@ -6,9 +6,10 @@
 //! goal but cannot decrypt or change another user's rows.
 
 use crate::commands::CommandContext;
+use crate::crypto::Crypto;
 use crate::db::{now_ms, Message, NewMessage, Session, Store};
 use crate::sandbox::{ExecOptions, Sandbox};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -77,6 +78,31 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
          );",
     )
     .map_err(|e| format!("cannot initialise session_goals: {e}"))
+}
+
+/// Re-encrypt every goal with a new key, inside the caller's transaction.
+pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), String> {
+    let rows: Vec<(String, String, String)> = {
+        let mut statement = conn
+            .prepare("SELECT session_id, owner, goal FROM session_goals")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
+    for (session_id, owner, sealed) in &rows {
+        let plaintext = old.decrypt(owner, sealed)?;
+        let resealed = new.encrypt(owner, &plaintext)?;
+        conn.execute(
+            "UPDATE session_goals SET goal = ?1 WHERE session_id = ?2",
+            params![resealed, session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Corrupt or undecryptable rows are a hard error, never an absent goal.

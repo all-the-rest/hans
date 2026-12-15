@@ -239,6 +239,22 @@ impl ModelRegistry {
         self.read().entries.iter().any(|entry| entry.id == id)
     }
 
+    pub fn ids_for_user(&self, user: &str) -> Vec<String> {
+        self.read()
+            .entries
+            .iter()
+            .filter(|entry| Self::allowed(entry, Some(user)))
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    pub fn contains_for_user(&self, id: &str, user: &str) -> bool {
+        self.read()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && Self::allowed(entry, Some(user)))
+    }
+
     pub fn resolve(&self, id: Option<&str>) -> Option<(String, Arc<dyn Provider>)> {
         self.resolve_as(id, None)
     }

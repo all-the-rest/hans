@@ -11,7 +11,7 @@ use std::net::TcpStream;
 pub(crate) fn session_value(app: &App, session: &crate::db::Session) -> Value {
     let mut session = session.clone();
     if session.model.is_none() {
-        let default = app.models.default_id();
+        let default = app.models.default_id_for_user(&session.username);
         if !default.is_empty() {
             session.model = Some(default);
         }
@@ -43,11 +43,12 @@ pub(crate) fn unknown_model(
     app: &App,
     cookie: Option<&str>,
     message: String,
+    username: &str,
 ) -> Result<(), HttpError> {
     json_response(
         stream,
         400,
-        &json!({"_tag": "BadRequest", "message": message, "models": app.models.ids()}),
+        &json!({"_tag": "BadRequest", "message": message, "models": app.models.ids_for_user(username)}),
         cookie,
     )
 }

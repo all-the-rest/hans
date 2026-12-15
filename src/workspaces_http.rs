@@ -276,8 +276,20 @@ fn create(app: &App, username: &str, body: &Value) -> Response {
         Err(message) => return error(500, "BadRequest", &sanitize(&root, &message)),
     };
     if result.code != 0 {
-        // Clean up a partially created target directory.
-        let _ = std::fs::remove_dir_all(&target);
+        // Clean up a partially created target directory only if it is a
+        // real directory (not a symlink) under <workspace>/.worktrees.
+        if let (Ok(meta), Ok(canon_target), Ok(canon_root)) = (
+            std::fs::symlink_metadata(&target),
+            std::fs::canonicalize(&target),
+            std::fs::canonicalize(&worktrees_root),
+        ) {
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && canon_target.starts_with(&canon_root)
+            {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+        }
         let detail = sanitize(&root, &result.stderr);
         let message = if detail.is_empty() {
             "git worktree add failed".to_string()

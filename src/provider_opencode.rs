@@ -32,6 +32,9 @@ use std::time::{Duration, Instant};
 
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
 const FIXED_FAIL: &str = "opencode connector request failed";
+/// Caps for connector response bodies (total / single SSE frame).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Last observed reachability per base URL (in-memory only; never returned
 /// with the URL itself). Lets `/api/me` report cached status without probing.
@@ -199,7 +202,15 @@ fn read_all(
         }
         match reader.read(&mut chunk) {
             Ok(0) => return Ok(out),
-            Ok(count) => out.extend_from_slice(&chunk[..count]),
+            Ok(count) => {
+                if out.len() + count > MAX_BODY_BYTES {
+                    return Err(CallError {
+                        status: None,
+                        message: FIXED_FAIL.to_string(),
+                    });
+                }
+                out.extend_from_slice(&chunk[..count]);
+            }
             Err(error) if is_timeout(&error) => {
                 if Instant::now() > deadline {
                     return Err(CallError {
@@ -668,6 +679,7 @@ impl OpenCodeProvider {
             let mut buffer: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut finished = false;
+            let mut total: usize = 0;
             'outer: loop {
                 if cancel.load(Ordering::Relaxed) {
                     self.abort_best_effort(session_id);
@@ -675,7 +687,16 @@ impl OpenCodeProvider {
                 }
                 match reader.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+                    Ok(count) => {
+                        total += count;
+                        if total > MAX_BODY_BYTES {
+                            return Err(FIXED_FAIL.to_string());
+                        }
+                        buffer.extend_from_slice(&chunk[..count]);
+                        if buffer.len() > MAX_FRAME_BYTES && take_frame(&buffer).is_none() {
+                            return Err(FIXED_FAIL.to_string());
+                        }
+                    }
                     Err(error) if is_timeout(&error) => {
                         if Instant::now() > deadline {
                             return Err(FIXED_FAIL.to_string());
@@ -685,6 +706,9 @@ impl OpenCodeProvider {
                     Err(_) => return Err(FIXED_FAIL.to_string()),
                 }
                 while let Some((frame, rest)) = take_frame(&buffer) {
+                    if frame.len() > MAX_FRAME_BYTES {
+                        return Err(FIXED_FAIL.to_string());
+                    }
                     buffer = rest;
                     if cancel.load(Ordering::Relaxed) {
                         self.abort_best_effort(session_id);

@@ -199,10 +199,30 @@ fn standing_rule(
     else {
         return Ok(None);
     };
+    if tool == "code" {
+        return Ok(None);
+    }
     let arguments = detail.get("arguments").cloned().unwrap_or(json!({}));
-    let resource = crate::policy_store::resource_string(&tool, &arguments);
-    let resource = (resource.chars().count() <= 256 && !resource.is_empty())
-        .then(|| crate::policy_store::glob_escape(&resource));
+    // Raw resource before any truncation: >256 chars must abort, not widen.
+    let raw_resource: Option<String> = ["path", "command", "url", "pattern"]
+        .iter()
+        .find_map(|key| {
+            arguments
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let a = crate::gates::action_string(&tool, &arguments);
+            Some(a)
+        });
+    let Some(raw_resource) = raw_resource else {
+        return Ok(None);
+    };
+    if raw_resource.is_empty() || raw_resource.chars().count() > 256 {
+        return Ok(None);
+    }
+    let resource = Some(crate::policy_store::glob_escape(&raw_resource));
     let pattern = match crate::mcp::parse_full_name(&tool) {
         Some((server, bare)) => crate::policy_store::ActionPattern {
             tool: Some(bare),

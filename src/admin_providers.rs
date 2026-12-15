@@ -20,6 +20,17 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+/// Shared lock serializing operator-config load->validate->write->apply
+/// sequences (provider keys and MCP admin create/delete).
+pub(crate) static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn config_write_guard() -> MutexGuard<'static, ()> {
+    CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const MAX_KEY_BYTES: usize = 4096;
 const KEY_RATE_MAX: u32 = 10;
@@ -354,6 +365,7 @@ pub(crate) fn handle(
     if !app.models.contains(&model_id) {
         return fixed(stream, 404, "NotFoundError", "unknown model", cookie);
     }
+    let _config_guard = config_write_guard();
     let Some(config_path) = app.config.config_path.clone() else {
         return fixed(
             stream,

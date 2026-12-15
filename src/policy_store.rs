@@ -703,6 +703,9 @@ pub fn mark_handoff_handled(
 
 /// Owner-wipe cleanup for the policy layer: instructions, rules and
 /// handoffs for one user. (Session deletion also cascades handoffs.)
+///
+/// No user-removal surface exists yet; any future user-removal MUST call
+/// this so sealed policy rows do not outlive their owner.
 pub fn wipe_user_policy(store: &Store, username: &str) -> Result<(), String> {
     let conn = store.lock();
     conn.execute(

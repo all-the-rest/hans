@@ -147,21 +147,22 @@ pub(crate) fn create_session(
     let requested = match crate::models_http::requested_model(body) {
         Ok(value) => value,
         Err(message) => {
-            return crate::models_http::unknown_model(stream, app, cookie, message);
+            return crate::models_http::unknown_model(stream, app, cookie, message, username);
         }
     };
     if let Some(id) = &requested {
-        if !app.models.contains(id) {
+        if !app.models.contains_for_user(id, username) {
             return crate::models_http::unknown_model(
                 stream,
                 app,
                 cookie,
                 format!("unknown model: {id}"),
+                username,
             );
         }
     }
     let model_id = requested.or_else(|| {
-        let default = app.models.default_id();
+        let default = app.models.default_id_for_user(username);
         (!default.is_empty()).then_some(default)
     });
     let session = app
@@ -263,7 +264,7 @@ pub(crate) fn patch_session(
     let requested = match crate::models_http::requested_model(body) {
         Ok(value) => value,
         Err(message) => {
-            return crate::models_http::unknown_model(stream, app, cookie, message);
+            return crate::models_http::unknown_model(stream, app, cookie, message, username);
         }
     };
     // Changed-field names in deterministic order for the bus event.
@@ -284,12 +285,13 @@ pub(crate) fn patch_session(
         return bad_request(stream, cookie, "title is required");
     }
     if let Some(id) = &requested {
-        if !app.models.contains(id) {
+        if !app.models.contains_for_user(id, username) {
             return crate::models_http::unknown_model(
                 stream,
                 app,
                 cookie,
                 format!("unknown model: {id}"),
+                username,
             );
         }
     }

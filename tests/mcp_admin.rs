@@ -398,6 +398,34 @@ fn lifecycle_create_test_connect_reconnect_delete() {
         None,
     );
     seen(&mut bodies, s, h, b, 200);
+    // API-created server: first sync is pending-review, not bootstrap.
+    let data = inventory(server.port, &alice());
+    let apiweb = data.iter().find(|e| e["name"] == "apiweb").unwrap();
+    let add_tool = apiweb["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "add")
+        .expect("add tool pending in inventory");
+    assert_eq!(add_tool["pending"], true, "{add_tool}");
+    assert_eq!(add_tool["enabled"], false, "{add_tool}");
+    // Approve and allow it before agent use.
+    let (s, h, b) = request(
+        server.port,
+        "POST",
+        "/api/mcp/servers/apiweb/approve",
+        &alice(),
+        Some(&json!({"all": true}).to_string()),
+    );
+    seen(&mut bodies, s, h, b, 200);
+    let (s, h, b) = request(
+        server.port,
+        "PATCH",
+        "/api/mcp/servers/apiweb/tools/add",
+        &alice(),
+        Some(&json!({"mode": "allow"}).to_string()),
+    );
+    seen(&mut bodies, s, h, b, 200);
     let result = turn(server.port, &alice(), "mcp__apiweb__add");
     assert_eq!(
         (result["ok"].clone(), result["output"].clone()),

@@ -239,6 +239,21 @@ impl Store {
             let transaction = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
+            // Gate the claim itself on the pause state, read under the
+            // same lock/transaction hold: a pause landing between the
+            // drain's per-item recheck and this claim must not deliver.
+            let paused: bool = transaction
+                .query_row(
+                    "SELECT paused_at IS NOT NULL FROM sessions WHERE id = ?1 AND username = ?2",
+                    params![session_id, username],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .unwrap_or(false);
+            if paused {
+                return Ok(None);
+            }
             let row: Option<(String, Option<String>)> = transaction
                 .query_row(
                     "SELECT text, model FROM session_queue

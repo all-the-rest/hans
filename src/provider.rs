@@ -2,6 +2,7 @@ use crate::config::ProviderConfig;
 use crate::db::ToolCall;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -162,24 +163,30 @@ fn text(value: Option<&Value>) -> String {
     }
 }
 
-/// Shared JSON POST. Diagnostics never echo the configured key, even when an
-/// endpoint reflects it in an error body.
+/// Shared JSON POST. Diagnostics never echo the upstream body (it may
+/// reflect the configured key or other secrets): only a fixed status
+/// message is returned, and the body is capped at 16 MiB.
+const MAX_PROVIDER_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
 #[rustfmt::skip]
 fn http_json(url: &str, config: &ProviderConfig, headers: &[(&str, &str)], body: &Value) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(config.timeout_ms)).build();
     let mut request = agent.post(url).set("content-type", "application/json");
     for (name, value) in headers { request = request.set(name, value); }
-    let redact = |text: String| text.replace(config.api_key.as_deref().unwrap_or("\0"), "[redacted]");
-    let text = match request.send_string(&body.to_string()) {
-        Ok(response) => response.into_string().map_err(|e| format!("provider request failed: {e}"))?,
-        Err(ureq::Error::Status(status, response)) => {
-            let detail = redact(response.into_string().unwrap_or_default());
-            return Err(format!("provider returned HTTP {status}: {}", detail.chars().take(500).collect::<String>()));
+    let response = match request.send_string(&body.to_string()) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, _response)) => {
+            return Err(format!("provider request failed (HTTP {status})"));
         }
         Err(error) => return Err(format!("provider request failed: {error}")),
     };
-    let text = redact(text);
-    serde_json::from_str(&text).map_err(|_| format!("provider returned invalid JSON: {}", text.chars().take(200).collect::<String>()))
+    let mut bytes = Vec::new();
+    response.into_reader().take(MAX_PROVIDER_BODY_BYTES + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("provider request failed: {e}"))?;
+    if bytes.len() as u64 > MAX_PROVIDER_BODY_BYTES {
+        return Err("provider request failed: response too large".to_string());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "provider returned invalid JSON".to_string())
 }
 
 #[rustfmt::skip]

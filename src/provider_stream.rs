@@ -48,9 +48,9 @@ struct ToolAcc {
     args: String,
 }
 
-fn redact(config: &ProviderConfig, text: String) -> String {
-    text.replace(config.api_key.as_deref().unwrap_or("\0"), "[redacted]")
-}
+/// Caps for upstream streaming bodies (M5): total and per-frame.
+const MAX_STREAM_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STREAM_FRAME_BYTES: usize = 1024 * 1024;
 
 /// POST and return the response reader. A short read timeout lets the read
 /// loop poll cancellation; the overall deadline is enforced by the caller.
@@ -70,12 +70,8 @@ fn post_stream(
     }
     match request.send_string(&body.to_string()) {
         Ok(response) => Ok(response.into_reader()),
-        Err(ureq::Error::Status(status, response)) => {
-            let detail = redact(config, response.into_string().unwrap_or_default());
-            Err(format!(
-                "provider returned HTTP {status}: {}",
-                detail.chars().take(500).collect::<String>()
-            ))
+        Err(ureq::Error::Status(status, _response)) => {
+            Err(format!("provider request failed (HTTP {status})"))
         }
         Err(error) => Err(format!("provider request failed: {error}")),
     }
@@ -92,13 +88,28 @@ fn read_frames(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut total: usize = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("aborted".to_string());
         }
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Ok(count) => {
+                total += count;
+                if total > MAX_STREAM_TOTAL_BYTES || buffer.len() + count > MAX_STREAM_FRAME_BYTES {
+                    // Buffer cap applies only while no frame boundary found yet;
+                    // total cap is unconditional. Check frame after extend below
+                    // via buffer length when no complete frame is present.
+                    if total > MAX_STREAM_TOTAL_BYTES {
+                        return Err("provider request failed: response too large".to_string());
+                    }
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() > MAX_STREAM_FRAME_BYTES && take_frame(&buffer).is_none() {
+                    return Err("provider request failed: response too large".to_string());
+                }
+            }
             Err(error)
                 if error.kind() == std::io::ErrorKind::TimedOut
                     || error.kind() == std::io::ErrorKind::WouldBlock =>
@@ -113,6 +124,9 @@ fn read_frames(
             Err(error) => return Err(format!("provider request failed: {error}")),
         }
         while let Some((frame, rest)) = take_frame(&buffer) {
+            if frame.len() > MAX_STREAM_FRAME_BYTES {
+                return Err("provider request failed: response too large".to_string());
+            }
             buffer = rest;
             if cancel.load(Ordering::Relaxed) {
                 return Err("aborted".to_string());

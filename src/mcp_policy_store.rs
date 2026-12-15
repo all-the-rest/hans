@@ -147,12 +147,22 @@ pub fn scrub_text(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// Scrub a JSON value by replacing secret occurrences in its serialized
-/// form; falls back to a truncated marker object if that cannot parse.
+/// Scrub a JSON value by replacing secret occurrences in every string
+/// and object key (recursive walk — serialized-form replacement would
+/// miss secrets whose JSON-escaped form differs from the raw secret).
 pub fn scrub_value(value: &Value, secrets: &[String]) -> Value {
-    let text = value.to_string();
-    let scrubbed = scrub_text(&text, secrets);
-    serde_json::from_str(&scrubbed).unwrap_or_else(|_| json!({"_truncated": true}))
+    match value {
+        Value::String(text) => Value::String(scrub_text(text, secrets)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| scrub_value(v, secrets)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (scrub_text(k, secrets), scrub_value(v, secrets)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn bounded_description(text: &str, secrets: &[String]) -> String {
@@ -200,8 +210,39 @@ pub fn server_initialized(store: &Store, server: &str) -> bool {
 
 type ToolRow = (String, i64, String, i64, i64, String, String, String);
 
-fn load_rows(store: &Store, server: &str) -> Result<Vec<ToolRow>, String> {
+/// Create the server row if absent (operator owner), so the next sync is
+/// non-bootstrap (pending-review). INSERT OR IGNORE keeps an existing owner.
+/// Whether a policy server row exists for `server` (owner-scoped read).
+pub fn server_row_exists(store: &Store, server: &str) -> bool {
     let conn = store.lock();
+    server_owner(&conn, server).ok().flatten().is_some()
+}
+
+pub fn ensure_server_row(store: &Store, server: &str, owner: &str) -> Result<(), String> {
+    store
+        .lock()
+        .execute(
+            "INSERT OR IGNORE INTO mcp_tool_servers (server, owner, updated_at) VALUES (?1, ?2, ?3)",
+            params![server, owner, now_ms()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Plaintext classification column for one tool, or None for unknown.
+pub fn tool_classification(store: &Store, server: &str, tool: &str) -> Option<String> {
+    let conn = store.lock();
+    conn.query_row(
+        "SELECT classification FROM mcp_tools WHERE server = ?1 AND tool = ?2",
+        params![server, tool],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn load_rows_conn(conn: &Connection, server: &str) -> Result<Vec<ToolRow>, String> {
     let mut statement = conn
         .prepare(
             "SELECT tool, enabled, mode, mode_explicit, pending, classification, sealed_live, sealed_approved
@@ -224,6 +265,10 @@ fn load_rows(store: &Store, server: &str) -> Result<Vec<ToolRow>, String> {
         .map_err(|error| error.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
+}
+
+fn load_rows(store: &Store, server: &str) -> Result<Vec<ToolRow>, String> {
+    load_rows_conn(&store.lock(), server)
 }
 
 fn open_payload(store: &Store, owner: &str, sealed: &str) -> Result<Option<Value>, String> {
@@ -338,11 +383,11 @@ pub fn sync_tools(
     secrets: &[String],
     live_tools: &[LiveTool],
 ) -> Result<(), String> {
+    let crypto = store.crypto().clone();
     let conn = store.lock();
     let existing_owner = server_owner(&conn, server)?;
     let bootstrap = existing_owner.is_none();
-    let owner = existing_owner.unwrap_or_else(|| owner_hint.to_string());
-    drop(conn);
+    let existing: Vec<ToolRow> = load_rows_conn(&conn, server)?;
     let now = now_ms();
     // Prepare scrubbed/bounded live payloads (dedupe by name, bounded).
     let mut live: Vec<(String, String, String)> = Vec::new(); // name, payload, classification
@@ -355,19 +400,18 @@ pub fn sync_tools(
         let payload = payload_text(&description, &schema, &tool.classification);
         live.push((tool.name.clone(), payload, tool.classification.clone()));
     }
-    let existing: Vec<ToolRow> = load_rows(store, server)?;
-    let sealed_live: Vec<String> = live
-        .iter()
-        .map(|(_, payload, _)| store.crypto().encrypt(&owner, payload))
-        .collect::<Result<Vec<_>, _>>()?;
-    let conn = store.lock();
     if bootstrap {
         conn.execute(
-            "INSERT INTO mcp_tool_servers (server, owner, updated_at) VALUES (?1, ?2, ?3)",
-            params![server, owner, now],
+            "INSERT INTO mcp_tool_servers (server, owner, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(server) DO NOTHING",
+            params![server, owner_hint, now],
         )
         .map_err(|error| error.to_string())?;
     }
+    let owner = server_owner(&conn, server)?.unwrap_or_else(|| owner_hint.to_string());
+    let sealed_live: Vec<String> = live
+        .iter()
+        .map(|(_, payload, _)| crypto.encrypt(&owner, payload))
+        .collect::<Result<Vec<_>, _>>()?;
     // Removed live tools drop their rows and permission state.
     for row in &existing {
         if !live.iter().any(|(name, _, _)| name == &row.0) {
@@ -402,7 +446,7 @@ pub fn sync_tools(
                 let approved_text = if sealed_approved.is_empty() {
                     None
                 } else {
-                    Some(store.crypto().decrypt(&owner, sealed_approved)?)
+                    Some(crypto.decrypt(&owner, sealed_approved)?)
                 };
                 let (new_enabled, new_pending) = match &approved_text {
                     None => (0i64, 1i64),
@@ -417,7 +461,7 @@ pub fn sync_tools(
                 let new_mode = mode.clone();
                 let _ = pending;
                 if row.6.is_empty()
-                    || store.crypto().decrypt(&owner, &row.6)? != *payload
+                    || crypto.decrypt(&owner, &row.6)? != *payload
                     || new_enabled != *enabled
                     || new_pending != *pending
                     || new_mode != *mode
@@ -447,16 +491,26 @@ pub fn sync_tools(
 /// `"unknown tool"`) before anything is mutated. Already-approved tools
 /// keep their enabled state.
 pub fn approve_tools(store: &Store, server: &str, tools: &[String]) -> Result<(), String> {
-    let Some(owner) = server_owner(&store.lock(), server)? else {
+    let crypto = store.crypto().clone();
+    let conn = store.lock();
+    let Some(owner) = server_owner(&conn, server)? else {
         return fail("unknown tool");
     };
+    // Validate all tools exist before mutating anything (same lock hold).
     for tool in tools {
-        if get_tool(store, server, tool)?.is_none() {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM mcp_tools WHERE server = ?1 AND tool = ?2",
+                params![server, tool],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if exists.is_none() {
             return fail("unknown tool");
         }
     }
     let now = now_ms();
-    let conn = store.lock();
     for tool in tools {
         let row: Option<(i64, String, i64, i64, String, String)> = conn
             .query_row(
@@ -483,8 +537,8 @@ pub fn approve_tools(store: &Store, server: &str, tools: &[String]) -> Result<()
         }
         // Copy the raw live payload string so later sync comparisons
         // against freshly built payloads stay byte-stable.
-        let live_text = store.crypto().decrypt(&owner, &sealed_live)?;
-        let approved_sealed = store.crypto().encrypt(&owner, &live_text)?;
+        let live_text = crypto.decrypt(&owner, &sealed_live)?;
+        let approved_sealed = crypto.encrypt(&owner, &live_text)?;
         let was_pending = pending != 0;
         let new_enabled = if was_pending { 1 } else { enabled };
         let new_mode = if mode_explicit != 0 || !was_pending {
@@ -524,32 +578,45 @@ pub fn patch_tool(
     enabled: Option<bool>,
     mode: Option<String>,
 ) -> Result<ToolPolicy, String> {
-    let Some(policy) = get_tool(store, server, tool)? else {
+    let conn = store.lock();
+    if server_owner(&conn, server)?.is_none() {
+        return fail("unknown tool");
+    }
+    let row: Option<ToolRow> = conn
+        .query_row(
+            "SELECT tool, enabled, mode, mode_explicit, pending, classification, sealed_live, sealed_approved FROM mcp_tools WHERE server = ?1 AND tool = ?2",
+            params![server, tool],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(row) = row else {
         return fail("unknown tool");
     };
-    if enabled == Some(true) && policy.pending {
+    let pending = row.4 != 0;
+    if enabled == Some(true) && pending {
         return fail("pending tool cannot be enabled before approval");
     }
-    let new_enabled = enabled.unwrap_or(policy.enabled);
-    let new_mode = mode.clone().unwrap_or_else(|| policy.mode.clone());
-    // A mode patch records an explicit owner choice; a bare enable/disable
-    // keeps the previous explicitness.
-    let new_explicit = mode.is_some() || policy.mode_explicit;
-    store
-        .lock()
-        .execute(
-            "UPDATE mcp_tools SET enabled = ?1, mode = ?2, mode_explicit = ?3, updated_at = ?4
-         WHERE server = ?5 AND tool = ?6",
-            params![
-                new_enabled as i32,
-                new_mode,
-                new_explicit as i32,
-                now_ms(),
-                server,
-                tool
-            ],
-        )
-        .map_err(|error| error.to_string())?;
+    let new_enabled = enabled.unwrap_or(row.1 != 0);
+    let new_mode = mode.clone().unwrap_or_else(|| row.2.clone());
+    let new_explicit = mode.is_some() || row.3 != 0;
+    conn.execute(
+        "UPDATE mcp_tools SET enabled = ?1, mode = ?2, mode_explicit = ?3, updated_at = ?4 WHERE server = ?5 AND tool = ?6",
+        params![new_enabled as i32, new_mode, new_explicit as i32, now_ms(), server, tool],
+    )
+    .map_err(|error| error.to_string())?;
+    drop(conn);
     get_tool(store, server, tool)?.ok_or_else(|| "unknown tool".to_string())
 }
 

@@ -513,4 +513,38 @@ fn plan_and_static_deny_cannot_be_overridden_by_auto_rules() {
     assert!(result["output"].as_str().unwrap().contains("not available to the plan agent"), "{result}");
     assert!(!server.dir.join("sandboxes/alice/workspace/hard.txt").exists());
 }
+
+#[test]
+fn standing_rule_not_created_for_long_resource_or_code() {
+    let long_cmd = format!("echo {} > long.txt", "x".repeat(300));
+    let script = json!([
+        {"tool": "shell", "args": {"command": long_cmd}}, {"content": "done"},
+        {"tool": "code", "args": {"source": "return 1;"}}, {"content": "done"}
+    ]);
+    let gates = json!({"enabled": true, "timeoutSecs": 120, "rules": [
+        {"agent": "*", "tool": "shell", "actionPattern": "xxx", "decision": "ask"},
+        {"agent": "*", "tool": "code", "actionPattern": "return", "decision": "ask"}
+    ]});
+    let server = start("standing-long-code", script, Some(gates));
+    let id = session(&server, &alice(), "general");
+    let rx = spawn_turn(&server, &alice(), &id, json!({"content": "run"}));
+    let pending = wait_pending(&server, &alice(), &id);
+    let request_id = pending["id"].as_str().unwrap().to_string();
+    let (status, body) = reply(&server, &alice(), &id, &request_id, json!({"decision": "allow", "allowAsRule": true}));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("rule").is_none(), "long resource must not create rule: {body}");
+    let _ev = collect(&rx);
+    let (_status, rules) = req(&server, "GET", "/api/rules", &alice(), None);
+    assert_eq!(rules["data"], json!([]), "{rules}");
+
+    let rx = spawn_turn(&server, &alice(), &id, json!({"content": "again"}));
+    let pending = wait_pending(&server, &alice(), &id);
+    let request_id = pending["id"].as_str().unwrap().to_string();
+    let (status, body) = reply(&server, &alice(), &id, &request_id, json!({"decision": "allow", "allowAsRule": true}));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("rule").is_none(), "code approval must not create rule: {body}");
+    let _ev = collect(&rx);
+    let (_status, rules) = req(&server, "GET", "/api/rules", &alice(), None);
+    assert_eq!(rules["data"], json!([]), "{rules}");
+}
 }

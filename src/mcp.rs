@@ -1046,14 +1046,17 @@ impl McpManager {
                 if !self.tool_offered(name, &tool.name) {
                     continue;
                 }
-                definitions.push(json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.full_name(),
-                        "description": format!("{} (MCP server {})", tool.description, tool.server),
-                        "parameters": tool.schema,
-                    }
-                }));
+                if agent == "plan"
+                    && !self.plan_mcp_allowed(name, &tool.name, Some(tool.classification()))
+                {
+                    continue;
+                }
+                definitions.push(crate::mcp_policy_gate::scrubbed_tool_definition(
+                    &server.config,
+                    &tool.full_name(),
+                    &format!("{} (MCP server {})", tool.description, tool.server),
+                    &tool.schema,
+                ));
             }
         }
         definitions
@@ -1088,7 +1091,28 @@ impl McpManager {
         }
         self.sync_tool_policy(&server_name);
         self.check_tool_callable(&server_name, &tool)?;
-        server.call(&tool, arguments, cancel, self.timeout)
+        if agent == "plan" {
+            let live = self
+                .live_tools_for_policy(&server_name)
+                .iter()
+                .find(|candidate| candidate.name == tool)
+                .map(|candidate| candidate.classification().to_string());
+            if !self.plan_mcp_allowed(&server_name, &tool, live.as_deref()) {
+                return Err("MCP tool is not available to the plan agent".to_string());
+            }
+        }
+        let result = server.call(&tool, arguments, cancel, self.timeout);
+        let secrets = crate::mcp_policy_gate::server_secrets(&server.config);
+        match result {
+            Ok(text) => Ok(crate::mcp_policy_store::scrub_text(
+                text.chars().take(32 * 1024).collect::<String>().as_str(),
+                &secrets,
+            )
+            .chars()
+            .take(32 * 1024)
+            .collect()),
+            Err(error) => Err(crate::mcp_policy_store::scrub_text(&error, &secrets)),
+        }
     }
 
     pub fn server_names(&self) -> Vec<String> {
