@@ -38,6 +38,7 @@ pub mod gate_store;
 pub mod gates;
 pub mod goals;
 pub mod http;
+pub(crate) mod http_io;
 pub mod http_path;
 pub mod jobs;
 pub mod jobs_http;
