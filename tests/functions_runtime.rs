@@ -78,8 +78,9 @@ fn fixture(functions_enabled: bool) -> Fixture {
     let calls = Arc::new(AtomicUsize::new(0));
     let provider = Arc::new(CountingProvider { calls: calls.clone() });
     let limiter = Arc::new(RateLimiter::new());
-    let agent = Arc::new(Agent::new(store.clone(), sandbox.clone(), provider, config.agent.clone(), Arc::new(config.clone()), config.limits.clone(), limiter.clone(), Arc::new(McpManager::new(&config.mcp))));
-    let runtime = AutomationRuntime { store: store.clone(), sandbox: sandbox.clone(), agent, config: Arc::new(config), limiter, doorbell: Arc::new(hans::automations::Doorbell::new()) };
+    let mcp = Arc::new(McpManager::new(&config.mcp));
+    let agent = Arc::new(Agent::new(store.clone(), sandbox.clone(), provider, config.agent.clone(), Arc::new(config.clone()), config.limits.clone(), limiter.clone(), mcp.clone()));
+    let runtime = AutomationRuntime { store: store.clone(), sandbox: sandbox.clone(), agent, config: Arc::new(config), limiter, doorbell: Arc::new(hans::automations::Doorbell::new()), mcp, listeners: hans::automation_events::ListenerRegistry::new() };
     Fixture { dir, store, sandbox, runtime, calls }
 }
 

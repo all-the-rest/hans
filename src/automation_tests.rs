@@ -87,30 +87,56 @@ fn trigger_and_action_validation_is_strict() {
     let config = validate_config(&minimal_config(), "unit").unwrap();
     let body = json!({
         "name": "test",
-        "trigger": {"type": "event"},
+        "trigger": {"type": "event", "server": "web", "event": "ping"},
         "action": {"type": "prompt", "prompt": "hello"}
     });
-    assert!(prepare(&body, &session, &store, &config)
-        .unwrap_err()
-        .contains("no push events"));
+    // An empty MCP manager knows no servers: event creation fails closed.
+    assert!(prepare(
+        &body,
+        &session,
+        &store,
+        &config,
+        &crate::mcp::McpManager::empty()
+    )
+    .unwrap_err()
+    .contains("unknown MCP server"));
 
     let mut body = json!({
         "name": "test",
         "trigger": {"type": "every", "seconds": 10},
         "action": {"type": "prompt", "prompt": "hello"}
     });
-    assert!(prepare(&body, &session, &store, &config)
-        .unwrap_err()
-        .contains(">= 60 seconds"));
+    assert!(prepare(
+        &body,
+        &session,
+        &store,
+        &config,
+        &crate::mcp::McpManager::empty()
+    )
+    .unwrap_err()
+    .contains(">= 60 seconds"));
 
     body["trigger"] = json!({"type": "every", "seconds": 60});
     body["action"] = json!({"type": "code", "source": "return automation.run()"});
-    assert!(prepare(&body, &session, &store, &config)
-        .unwrap_err()
-        .contains("automation tools"));
+    assert!(prepare(
+        &body,
+        &session,
+        &store,
+        &config,
+        &crate::mcp::McpManager::empty()
+    )
+    .unwrap_err()
+    .contains("automation tools"));
 
     body["action"] = json!({"type": "code", "source": "return state.count + 1"});
-    let prepared = prepare(&body, &session, &store, &config).unwrap();
+    let prepared = prepare(
+        &body,
+        &session,
+        &store,
+        &config,
+        &crate::mcp::McpManager::empty(),
+    )
+    .unwrap();
     assert_eq!(prepared.action_type, "code");
     assert!(prepared.next_due_at > now_ms());
 
@@ -121,9 +147,23 @@ fn trigger_and_action_validation_is_strict() {
         "action": {"type": "prompt", "prompt": "hello"},
         "sessionId": foreign.id,
     });
-    assert!(prepare(&body, &session, &store, &config).is_err());
+    assert!(prepare(
+        &body,
+        &session,
+        &store,
+        &config,
+        &crate::mcp::McpManager::empty()
+    )
+    .is_err());
     body["sessionId"] = json!(session.id);
-    assert!(prepare(&body, &session, &store, &config).is_ok());
+    assert!(prepare(
+        &body,
+        &session,
+        &store,
+        &config,
+        &crate::mcp::McpManager::empty()
+    )
+    .is_ok());
 }
 
 #[test]

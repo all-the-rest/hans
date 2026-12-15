@@ -350,13 +350,18 @@ impl Cron {
     }
 }
 
-/// Trigger shape accepted by the API and the slash command. `event` is
-/// deliberately absent: Hans' MCP layer has no push subscriptions.
+/// Trigger shape accepted by the API and the slash command. `Event` subscribes
+/// to one push event type on one HTTP MCP server; it is never time-due.
 #[derive(Clone, Debug)]
 pub enum Trigger {
     At(i64),
     Every(i64),
     Cron(Cron),
+    Event {
+        server: String,
+        event: String,
+        args: Value,
+    },
 }
 
 pub fn parse_trigger(value: &Value) -> Result<Trigger, String> {
@@ -389,10 +394,31 @@ pub fn parse_trigger(value: &Value) -> Result<Trigger, String> {
                 .ok_or_else(|| "trigger.expr must be a string".to_string())?;
             Ok(Trigger::Cron(parse(expr)?))
         }
-        "event" => Err(
-            "trigger type \"event\" is not available: Hans MCP has no push events; use at, every or cron"
-                .to_string(),
-        ),
+        "event" => {
+            let server = value
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty() && text.len() <= 128)
+                .ok_or_else(|| "trigger.server must be a non-empty string".to_string())?;
+            let event = value
+                .get("event")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty() && text.len() <= 256)
+                .ok_or_else(|| "trigger.event must be a non-empty string".to_string())?;
+            let args = match value.get("args") {
+                None | Some(Value::Null) => Value::Object(Default::default()),
+                Some(args @ Value::Object(_)) => args.clone(),
+                Some(_) => return Err("trigger.args must be an object".to_string()),
+            };
+            if args.to_string().len() > 16 * 1024 {
+                return Err("trigger.args must be <= 16 KiB".to_string());
+            }
+            Ok(Trigger::Event {
+                server: server.to_string(),
+                event: event.to_string(),
+                args,
+            })
+        }
         other => Err(format!("unknown trigger type: {other}")),
     }
 }
@@ -475,8 +501,29 @@ mod tests {
     }
 
     #[test]
-    fn event_trigger_is_rejected() {
-        let error = parse_trigger(&serde_json::json!({"type": "event"})).unwrap_err();
-        assert!(error.contains("no push events"));
+    fn event_trigger_parsing_is_strict() {
+        let parsed = parse_trigger(&serde_json::json!({
+            "type": "event", "server": "web", "event": "ping", "args": {"topic": "x"}
+        }))
+        .unwrap();
+        match parsed {
+            Trigger::Event {
+                server,
+                event,
+                args,
+            } => {
+                assert_eq!(server, "web");
+                assert_eq!(event, "ping");
+                assert_eq!(args["topic"], "x");
+            }
+            _ => panic!("expected event trigger"),
+        }
+        // Missing fields default args to {} but server/event are required.
+        assert!(parse_trigger(&serde_json::json!({"type": "event"})).is_err());
+        assert!(parse_trigger(&serde_json::json!({"type": "event", "server": "web"})).is_err());
+        assert!(parse_trigger(&serde_json::json!({
+            "type": "event", "server": "web", "event": "ping", "args": [1]
+        }))
+        .is_err());
     }
 }

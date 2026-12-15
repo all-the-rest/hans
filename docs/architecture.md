@@ -18,7 +18,12 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
 | `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`, `app_bundle`, `document`. |
 | `ui-blocks/src/apps.rs`, `ui-blocks/src/diff.rs` | Geteilte Validierung für gepinnte Bundles/Dokumente und deterministischer `line_diff`; Wire-Schema-Version 3. |
-| `src/mcp.rs` | MCP-Client (stdio und HTTP/SSE, JSON-RPC): Server-Lebenszyklus mit Backoff, `tools/list`, `tools/call`, Allowlist pro Agent, Rollenberechtigung pro Server. |
+| `src/mcp.rs` | MCP-Client (stdio und HTTP/SSE, JSON-RPC): Server-Lebenszyklus mit Backoff, `tools/list`, `tools/call`, Allowlist pro Agent, Rollenberechtigung pro Server. Modernes Event-Negotiating (`2026-07-28`) nur bei `automations.enabled`, sonst Legacy-Handshake byte-identisch, mit einmaligem Legacy-Retry bei fehlgeschlagenem modernem `initialize`. |
+| `src/mcp_events.rs` | MCP-Events (SEP-3415): Capability-Check, `events/list`-Parsing (unsupported Schemata werden pro Event übersprungen), `events/stream`-SSE-Client mit Heartbeat-Watchdog; re-exportiert den Schema-Validator. |
+| `src/mcp_schema.rs` | Strikte Teilmenge JSON-Schema-Validator (fail-closed); Fehlermeldungen nur mit JSON-Pointer + Constraint, nie mit Payload-Werten. |
+| `src/mcp_event_store.rs` | Persistenz der Event-Subscriptions/Inbox (verschlüsselte Payloads), einziger Cursor-Store mit 4096-Byte-Cap, atomares Record (Cursor+Inbox in einer Transaktion), Orphan-Sweep beim Öffnen, Retention-Prune (7 Tage, Batch 1000). |
+| `src/automation_events.rs` | Listener-Supervisor (max. 64 Listener, JOIN-Reconcile ohne N+1, Backoff mit deterministischem Jitter, Reset nur nach echtem Event) und Inbox-Dispatch mit Dispatch-zeitiger Re-Checks (Allowlist/Permission/Ablauf). |
+| `src/mcp_http.rs` | `GET /api/mcp/servers/{name}/events`-Discovery; bei deaktivierten Automations `403`, bei fehlender Permission `protocolVersion: null` (nie Protokolldetails). |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
 | `src/crypto.rs` | Per-User-Schlüssel (HKDF), ChaCha20-Poly1305, Schlüsselrotation. |
@@ -267,7 +272,11 @@ Weiterhin offen:
 Fixed-Offset-Zeitzonen und den RFC3339-Zeitstempel-Parser;
 `src/automation_store.rs` besitzt Schema, owner-scoped Queries, CAS-Reservierung
 mit Claim-Token, Settlement und Inbox; `src/automations.rs` enthält Validierung, Scheduler,
-Actions und Slash-Kommando; `src/automation_http.rs` die Routen. `src/db.rs`
+Actions und Slash-Kommando; `src/automation_http.rs` die Routen; Trigger schließen jetzt zusätzlich
+`event` ein (`src/cron.rs`: MCP-Push-Events von HTTP-Servern, siehe
+`docs/mcp-events.md`; `src/mcp_event_store.rs`, `src/automation_events.rs`,
+`src/mcp_http.rs`), Actions bleiben `prompt`/`code`/`shell` (`shell` nie für
+Event-Trigger, auch nicht per `runNow` auf gespeicherte Zeilen). `src/db.rs`
 bekommt nur einen Schema-Aufruf und die nullable Spalte `messages.metadata`;
 `src/http.rs` nur einen Dispatch-Arm. Die Testlast liegt in
 `src/automation_tests.rs`, `tests/automations_runtime.rs` und
@@ -310,7 +319,11 @@ Step-Grenze rufen `drain_inbox`; jede Zustellung wird als `role:"user"` mit
 gerade nicht verbundene Session gibt es in v1 keinen Push-Kanal — die Nachricht
 erscheint beim nächsten Turn oder beim nächsten Detail-Refresh.
 
-**Grenzen.** Kein `event`-Trigger (MCP hat keine Push-Events), keine
+**Grenzen.** MCP-Push-Events sind auf aktivierte Automations, HTTP-Server,
+64 gleichzeitige Listener und 256 pending Events je Automation begrenzt
+(siehe `docs/mcp-events.md`); keine
 IANA-Timezones/DST, kein Leader-Lease (der Claim-Token pro Lauf genügt), keine Automation-Tools in
 der VM, kein interaktives Permission-Ask zur Laufzeit, keine sichtbaren
-Transkript-Badges in den Clients.
+Transkript-Badges in den Clients. Downgrade/Rollback (Code vor #48 auf einer
+DB mit Event-Tabellen): die Tabellen bleiben ungenutzt liegen; beim nächsten
+Start mit Event-Code löscht der Orphan-Sweep Zeilen ohne passende Automation.

@@ -173,9 +173,11 @@ feature is fail-closed: with `automations.enabled` absent or `false`, the API
 answers `403`, `/automation` is inactive and no scheduler thread starts.
 
 - Triggers: `{"type":"at","at":"2026-12-08T09:00:00Z"}`,
-  `{"type":"every","seconds":60}` (15 s for `code`) and
-  `{"type":"cron","expr":"30 7 * * 1-5"}`. `event` is rejected — Hans' MCP
-  layer has no push subscriptions. `tz` is `UTC` (default) or a fixed offset
+  `{"type":"every","seconds":60}` (15 s for `code`),
+  `{"type":"cron","expr":"30 7 * * 1-5"}` and
+  `{"type":"event","server":"web","event":"ping","args":{...}}` for MCP push
+  events from HTTP servers (beta, protocol `2026-07-28`; see
+  `docs/mcp-events.md`). `tz` is `UTC` (default) or a fixed offset
   such as `+02:00`; there are no IANA timezones or DST rules in v1.
 - Actions: `prompt` queues text for a session (same owner only), `code` runs a
   confined psychoscript program with `{state, now, runs, args}` and may return
@@ -189,7 +191,8 @@ answers `403`, `/automation` is inactive and no scheduler thread starts.
   answer `404`. `GET /api/sessions/:id` reports `pendingAutomations` for the
   owner. Create takes `name`, `trigger`, `action`, `sessionId` and optional
   `tz`, `expires`, `runNow`, `args`.
-- Slash command: `/automation list|create|status|pause|resume|run|delete`.
+- Slash command:
+  `/automation list|create|events|status|pause|resume|run|delete`.
   `create` takes the same JSON object as the API. No client changes are
   needed — clients already route a leading `/` to the command endpoint.
 - Delivery: queued prompts join an agent turn as `role: "user"` messages with
@@ -224,7 +227,15 @@ default (no entry means no MCP tools).
 
 Each server has exactly one transport: `command`/`args`/`env` for stdio, or
 `url` for HTTP (JSON-RPC POST answered with JSON or SSE `data:` frames). Both
-speak `initialize`, `tools/list` and `tools/call`. Configured servers are
+speak `initialize`, `tools/list` and `tools/call`. HTTP servers may also
+offer push events (SEP-3415) — but only when `automations.enabled` is set:
+then Hans negotiates the
+`io.modelcontextprotocol/events` extension and protocol `2026-07-28`, lists
+event types with `events/list`, and can drive `event` automations from
+`events/stream` — see `docs/mcp-events.md`. With automations disabled (the
+default) every server sees the byte-identical legacy handshake, and if a
+modern `initialize` fails Hans retries once with legacy. Legacy servers
+simply negotiate down and keep serving tools. Configured servers are
 started with Hans; a failure is logged once, the server backs off exponentially
 (500 ms → 30 s) and its tools are absent until a restart succeeds. An agent call
 after a crash drops the dead connection and triggers that retry.

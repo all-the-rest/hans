@@ -631,8 +631,11 @@ impl Store {
         username: &str,
         status: &str,
     ) -> Result<bool, String> {
-        let changes = self
-            .lock()
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let changes = tx
             .execute(
                 "UPDATE automations SET status=?1, retry_at=NULL,
                   claim=NULL, lease_until=NULL,
@@ -641,6 +644,13 @@ impl Store {
                 params![status, now_ms(), id, username],
             )
             .map_err(|error| error.to_string())?;
+        if changes == 1 && status == "active" {
+            // Only manual recovery from a terminal event state (gap/error)
+            // clears the subscription, in the same transaction; a healthy
+            // pause->resume preserves the persisted cursor.
+            crate::mcp_event_store::clear_terminal_subscription_tx(&tx, id, username)?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
         Ok(changes == 1)
     }
 
@@ -655,12 +665,17 @@ impl Store {
                 params![id, username],
             )
             .map_err(|error| error.to_string())?;
-        transaction
-            .execute(
-                "DELETE FROM session_inbox WHERE automation_id=?1 AND username=?2",
-                params![id, username],
-            )
-            .map_err(|error| error.to_string())?;
+        // Event rows are removed only when the owner-scoped delete matched:
+        // a foreign/nonexistent id must leave the victim's rows intact.
+        if changes == 1 {
+            transaction
+                .execute(
+                    "DELETE FROM session_inbox WHERE automation_id=?1 AND username=?2",
+                    params![id, username],
+                )
+                .map_err(|error| error.to_string())?;
+            crate::mcp_event_store::delete_automation_event_rows_tx(&transaction, id)?;
+        }
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(changes == 1)
     }

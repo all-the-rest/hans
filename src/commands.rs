@@ -53,7 +53,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "automation",
-        usage: "automation list|create|status|pause|resume|run|delete",
+        usage: "automation list|create|events|status|pause|resume|run|delete",
         summary: "Manage background automations (when enabled)",
         run: crate::automations::command,
     },

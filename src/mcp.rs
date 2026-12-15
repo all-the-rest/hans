@@ -55,6 +55,20 @@ struct Connection {
     /// Streamable HTTP servers return this on `initialize` and expect it on
     /// every subsequent request.
     session_id: Option<String>,
+    /// Negotiated protocol version from the server's `initialize` result.
+    protocol_version: String,
+    /// True only for HTTP servers that negotiated >= 2026-07-28 and declared
+    /// the events extension. Stdio never gets event support.
+    events_capable: bool,
+}
+
+impl Connection {
+    fn modern(&self) -> bool {
+        crate::mcp_events::version_at_least(
+            &self.protocol_version,
+            crate::mcp_events::EVENTS_PROTOCOL_VERSION,
+        )
+    }
 }
 
 /// Extract the JSON-RPC result with the expected id. Handles both plain JSON
@@ -90,7 +104,11 @@ fn result_from(text: &str, id: u64) -> Result<Value, String> {
 }
 
 impl Connection {
-    fn start(config: &McpServerConfig, timeout: Duration) -> Result<(Self, Vec<McpTool>), String> {
+    fn start(
+        config: &McpServerConfig,
+        timeout: Duration,
+        events_enabled: bool,
+    ) -> Result<(Self, Vec<McpTool>), String> {
         let transport = match (&config.url, &config.command) {
             (Some(url), None) => Transport::Http {
                 url: url.clone(),
@@ -139,36 +157,92 @@ impl Connection {
                 ))
             }
         };
-        let mut connection = Self {
-            transport,
-            next_id: 1,
-            timeout,
-            session_id: None,
+        // Modern negotiation is offered ONLY when event support is enabled
+        // (automations gate). Disabled/stdio/default = byte-identical legacy
+        // handshake. When enabled and modern initialize fails, retry once
+        // with a fresh legacy connection (strict legacy servers that reject
+        // the unknown protocol version must keep serving tools).
+        let http = matches!(transport, Transport::Http { .. });
+        let modern_offer = http && events_enabled;
+        let modern_caps = json!({"extensions": {crate::mcp_events::EVENTS_EXTENSION: {}}});
+        let offers: Vec<(&str, Value)> = if modern_offer {
+            vec![
+                (crate::mcp_events::EVENTS_PROTOCOL_VERSION, modern_caps),
+                ("2024-11-05", json!({})),
+            ]
+        } else {
+            vec![("2024-11-05", json!({}))]
         };
-        connection
-            .request(
+        let last = offers.len() - 1;
+        let mut transport_opt = Some(transport);
+        for (index, (offered_version, offered_capabilities)) in offers.into_iter().enumerate() {
+            let fresh = match transport_opt.take() {
+                Some(existing) => existing,
+                None => match &config.url {
+                    Some(url) => Transport::Http {
+                        url: url.clone(),
+                        agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+                    },
+                    None => {
+                        return Err(format!(
+                            "MCP {} initialize failed: no transport",
+                            config.name
+                        ))
+                    }
+                },
+            };
+            let mut connection = Self {
+                transport: fresh,
+                next_id: 1,
+                timeout,
+                session_id: None,
+                protocol_version: "2024-11-05".to_string(),
+                events_capable: false,
+            };
+            let initialized = match connection.request(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
+                    "protocolVersion": offered_version,
+                    "capabilities": offered_capabilities,
                     "clientInfo": {"name": "hans", "version": env!("CARGO_PKG_VERSION")}
                 }),
                 None,
-            )
-            .map_err(|error| format!("MCP {} initialize failed: {error}", config.name))?;
-        connection
-            .notify("notifications/initialized", json!({}))
-            .map_err(|error| {
-                format!(
-                    "MCP {} initialized notification failed: {error}",
-                    config.name
-                )
-            })?;
-        let listed = connection
-            .request("tools/list", json!({}), None)
-            .map_err(|error| format!("MCP {} tools/list failed: {error}", config.name))?;
-        let tools = parse_tools(&config.name, &listed);
-        Ok((connection, tools))
+            ) {
+                Ok(value) => value,
+                Err(_) if index < last => continue,
+                Err(error) => {
+                    return Err(format!("MCP {} initialize failed: {error}", config.name))
+                }
+            };
+            connection.protocol_version = initialized
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05")
+                .to_string();
+            let server_capabilities = initialized
+                .get("capabilities")
+                .cloned()
+                .unwrap_or(Value::Null);
+            connection.events_capable = crate::mcp_events::is_events_capable(
+                http && modern_offer,
+                &connection.protocol_version,
+                &server_capabilities,
+            );
+            connection
+                .notify("notifications/initialized", json!({}))
+                .map_err(|error| {
+                    format!(
+                        "MCP {} initialized notification failed: {error}",
+                        config.name
+                    )
+                })?;
+            let listed = connection
+                .request("tools/list", json!({}), None)
+                .map_err(|error| format!("MCP {} tools/list failed: {error}", config.name))?;
+            let tools = parse_tools(&config.name, &listed);
+            return Ok((connection, tools));
+        }
+        unreachable!("at least one handshake offer")
     }
 
     fn write_value(&mut self, value: &Value) -> Result<(), String> {
@@ -192,6 +266,11 @@ impl Connection {
                     .set("accept", "application/json, text/event-stream");
                 if let Some(session) = &self.session_id {
                     request = request.set("Mcp-Session-Id", session);
+                }
+                if self.modern() {
+                    request = request
+                        .set("MCP-Protocol-Version", &self.protocol_version)
+                        .set("Mcp-Method", method);
                 }
                 request
                     .send_string(&payload.to_string())
@@ -228,6 +307,16 @@ impl Connection {
                     .set("accept", "application/json, text/event-stream");
                 if let Some(session) = &self.session_id {
                     request = request.set("Mcp-Session-Id", session);
+                }
+                if self.modern() {
+                    request = request
+                        .set("MCP-Protocol-Version", &self.protocol_version)
+                        .set("Mcp-Method", method);
+                    if method == "tools/call" {
+                        if let Some(name) = params.get("name").and_then(Value::as_str) {
+                            request = request.set("Mcp-Name", name);
+                        }
+                    }
                 }
                 let response = request
                     .send_string(&payload.to_string())
@@ -372,20 +461,233 @@ impl Backoff {
 
 struct Server {
     config: McpServerConfig,
+    events_enabled: bool,
     connection: Mutex<Option<Connection>>,
     tools: Mutex<Vec<McpTool>>,
+    /// Cached `events/list` result for the current connection; cleared
+    /// whenever the connection is (re)started or invalidated.
+    events_cache: Mutex<Option<Arc<Vec<crate::mcp_events::EventType>>>>,
+    events_unsupported: Mutex<Vec<String>>,
+    /// Single-flight lock for `events/list` fetches (separate from cache).
+    events_fetch: Mutex<()>,
     warned: Mutex<bool>,
     backoff: Mutex<Backoff>,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInfo {
+    pub name: String,
+    pub protocol_version: Option<String>,
+    pub events_capable: bool,
+    pub permission: Option<String>,
+    pub connected: bool,
+}
+
 impl Server {
-    fn new(config: McpServerConfig) -> Self {
+    fn new(config: McpServerConfig, events_enabled: bool) -> Self {
         Self {
             config,
+            events_enabled,
             connection: Mutex::new(None),
             tools: Mutex::new(Vec::new()),
+            events_cache: Mutex::new(None),
+            events_unsupported: Mutex::new(Vec::new()),
+            events_fetch: Mutex::new(()),
             warned: Mutex::new(false),
             backoff: Mutex::new(Backoff::default()),
+        }
+    }
+
+    fn clear_events_cache(&self) {
+        *self.events_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.events_unsupported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn cached_events(&self) -> Option<Arc<Vec<crate::mcp_events::EventType>>> {
+        self.events_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn unsupported_events(&self) -> Vec<String> {
+        self.events_unsupported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Snapshot of negotiated state without holding the lock afterwards.
+    fn info(&self) -> McpServerInfo {
+        let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(connection) => McpServerInfo {
+                name: self.config.name.clone(),
+                protocol_version: Some(connection.protocol_version.clone()),
+                events_capable: connection.events_capable,
+                permission: self.config.permission.clone(),
+                connected: true,
+            },
+            None => McpServerInfo {
+                name: self.config.name.clone(),
+                protocol_version: None,
+                events_capable: false,
+                permission: self.config.permission.clone(),
+                connected: false,
+            },
+        }
+    }
+
+    fn invalidate(&self) {
+        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_events_cache();
+        self.record_failure();
+    }
+
+    /// One JSON-RPC request against the live connection. Used for
+    /// `events/list`; a failure invalidates the connection like `call` does.
+    fn request_value(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &Arc<AtomicBool>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.ensure(timeout)?;
+        let result = {
+            let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+            let connection = guard
+                .as_mut()
+                .ok_or_else(|| format!("MCP server {} is not running", self.config.name))?;
+            connection.request(method, params, Some(cancel))
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                // Application-level JSON-RPC errors (`events/list` rejected)
+                // must not invalidate the shared tool connection or trigger
+                // backoff for tools; only transport failures do.
+                if error != "MCP call aborted" && !error.starts_with("MCP error:") {
+                    self.invalidate();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Paginated `events/list`, cached per connection until forced refresh.
+    /// Single-flight: concurrent callers share one fetch (fetch lock held
+    /// only across the fetch; cache lock is separate and brief).
+    fn list_events(
+        &self,
+        timeout: Duration,
+        force: bool,
+    ) -> Result<Vec<crate::mcp_events::EventType>, String> {
+        Ok((*self.list_events_arc(timeout, force)?).clone())
+    }
+
+    fn list_events_arc(
+        &self,
+        timeout: Duration,
+        force: bool,
+    ) -> Result<Arc<Vec<crate::mcp_events::EventType>>, String> {
+        if !force {
+            if let Some(cached) = self.cached_events() {
+                return Ok(cached);
+            }
+        }
+        let _fetch = self.events_fetch.lock().unwrap_or_else(|e| e.into_inner());
+        if !force {
+            if let Some(cached) = self.cached_events() {
+                return Ok(cached);
+            }
+        }
+        self.ensure(timeout)?;
+        if !self.info().events_capable {
+            return Err(format!(
+                "MCP server {} offers no push events",
+                self.config.name
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut all = Vec::new();
+        let mut unsupported: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut finished = false;
+        for _ in 0..100 {
+            let mut params = json!({});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = self.request_value("events/list", params, &cancel, timeout)?;
+            let (mut types, mut skipped) = crate::mcp_events::parse_event_types_detailed(&page)?;
+            unsupported.append(&mut skipped);
+            all.append(&mut types);
+            let next = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            match next {
+                None => {
+                    finished = true;
+                    break;
+                }
+                Some(next) if cursor.as_deref() == Some(next.as_str()) => {
+                    return Err(format!(
+                        "MCP server {} repeated an events/list cursor",
+                        self.config.name
+                    ))
+                }
+                Some(next) => cursor = Some(next),
+            }
+        }
+        if !finished {
+            return Err(format!(
+                "MCP server {} exceeded 100 events/list pages",
+                self.config.name
+            ));
+        }
+        let shared = Arc::new(all);
+        *self.events_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
+        *self
+            .events_unsupported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = unsupported;
+        Ok(shared)
+    }
+
+    /// Clone the HTTP endpoint facts a listener thread needs, without holding
+    /// the connection mutex across the long-lived stream.
+    fn stream_endpoint(
+        &self,
+        timeout: Duration,
+    ) -> Result<crate::mcp_events::StreamEndpoint, String> {
+        self.ensure(timeout)?;
+        let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = guard
+            .as_ref()
+            .ok_or_else(|| format!("MCP server {} is not running", self.config.name))?;
+        if !connection.events_capable {
+            return Err(format!(
+                "MCP server {} offers no push events",
+                self.config.name
+            ));
+        }
+        match &connection.transport {
+            Transport::Http { url, .. } => Ok(crate::mcp_events::StreamEndpoint {
+                url: url.clone(),
+                session_id: connection.session_id.clone(),
+                protocol_version: connection.protocol_version.clone(),
+            }),
+            Transport::Stdio(_) => Err(format!(
+                "MCP server {} offers no push events (stdio)",
+                self.config.name
+            )),
         }
     }
 
@@ -412,10 +714,11 @@ impl Server {
         if connection.is_some() {
             return Ok(());
         }
-        match Connection::start(&self.config, timeout) {
+        match Connection::start(&self.config, timeout, self.events_enabled) {
             Ok((started, tools)) => {
                 *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = tools;
                 *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
+                self.clear_events_cache();
                 *connection = Some(started);
                 Ok(())
             }
@@ -459,8 +762,7 @@ impl Server {
                 if error != "MCP call aborted" {
                     // A dead child/HTTP error invalidates the cached connection;
                     // the next call restarts the server after backoff.
-                    *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    self.record_failure();
+                    self.invalidate();
                 }
                 Err(error)
             }
@@ -472,12 +774,26 @@ pub struct McpManager {
     servers: Vec<Server>,
     allow: BTreeMap<String, Vec<String>>,
     timeout: Duration,
+    events_enabled: bool,
 }
 
 impl McpManager {
+    /// Legacy-compatible constructor: event negotiation is OFF, so HTTP
+    /// servers see the byte-identical legacy handshake as before #48.
     pub fn new(config: &McpConfig) -> Self {
+        Self::with_events_enabled(config, false)
+    }
+
+    /// `events_enabled` must mirror `automations.enabled`: only then do
+    /// HTTP servers get the modern offer (with legacy retry on failure).
+    pub fn with_events_enabled(config: &McpConfig, events_enabled: bool) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let servers: Vec<Server> = config.servers.iter().cloned().map(Server::new).collect();
+        let servers: Vec<Server> = config
+            .servers
+            .iter()
+            .cloned()
+            .map(|server| Server::new(server, events_enabled))
+            .collect();
         // Lifecycle per issue #9: start every configured server with the Hans
         // process. A broken server is logged once and retried later with
         // backoff; it never prevents Hans from starting.
@@ -488,7 +804,12 @@ impl McpManager {
             servers,
             allow: config.agents.clone(),
             timeout,
+            events_enabled,
         }
+    }
+
+    pub fn events_enabled(&self) -> bool {
+        self.events_enabled
     }
 
     pub fn empty() -> Self {
@@ -496,6 +817,7 @@ impl McpManager {
             servers: Vec::new(),
             allow: BTreeMap::new(),
             timeout: Duration::from_secs(30),
+            events_enabled: false,
         }
     }
 
@@ -587,6 +909,170 @@ impl McpManager {
             .map(|server| server.config.name.as_str())
             .collect()
     }
+
+    /// Negotiated state for one server without forcing a reconnect.
+    pub fn server_info(&self, name: &str) -> Option<McpServerInfo> {
+        self.server(name).map(Server::info)
+    }
+
+    pub fn all_server_infos(&self) -> Vec<McpServerInfo> {
+        self.servers.iter().map(Server::info).collect()
+    }
+
+    /// Attempt to (re)start one server and report its negotiated state.
+    pub fn ensure_server(&self, name: &str) -> Result<McpServerInfo, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+        server.ensure(self.timeout)?;
+        Ok(server.info())
+    }
+
+    /// Whether the role permissions pass this server's permission gate.
+    /// `None` means the server does not exist.
+    pub fn permission_allows(&self, name: &str, permissions: &[String]) -> Option<bool> {
+        self.server(name)
+            .map(|server| self.may_use(server, permissions))
+    }
+
+    /// Pure allowlist + permission check (no network): `None` = unknown server.
+    pub fn can_access(
+        &self,
+        agent: &str,
+        server_name: &str,
+        permissions: &[String],
+    ) -> Option<bool> {
+        let server = self.server(server_name)?;
+        Some(self.allowed(agent, server_name) && self.may_use(server, permissions))
+    }
+
+    /// Whether any configured agent has this server in its allowlist. The
+    /// agent-less HTTP discovery endpoint uses this as its fail-closed gate.
+    pub fn allowlisted_for_any_agent(&self, name: &str) -> bool {
+        self.allow
+            .values()
+            .any(|servers| servers.iter().any(|server| server == name))
+    }
+
+    /// Cached (or freshly listed) event types for a capable server. Never
+    /// calls `events/list` on a server that did not negotiate the extension.
+    pub fn list_events(
+        &self,
+        name: &str,
+        force: bool,
+    ) -> Result<Vec<crate::mcp_events::EventType>, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+        server.list_events(self.timeout, force)
+    }
+
+    pub fn list_events_arc(
+        &self,
+        name: &str,
+        force: bool,
+    ) -> Result<Arc<Vec<crate::mcp_events::EventType>>, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+        server.list_events_arc(self.timeout, force)
+    }
+
+    /// Current payload schema for one event, freshly listed (`force`).
+    /// Fail-closed: absent event, unsupported schema, or a server that
+    /// offers no events all error — callers must not dispatch unvalidated.
+    pub fn payload_schema_for(&self, server_name: &str, event: &str) -> Result<Value, String> {
+        if !self.events_enabled {
+            return Err(format!(
+                "MCP server {server_name} offers no push events (events disabled)"
+            ));
+        }
+        let server = self
+            .server(server_name)
+            .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
+        server.ensure(self.timeout)?;
+        if !server.info().events_capable {
+            return Err(format!("MCP server {server_name} offers no push events"));
+        }
+        let types = server.list_events_arc(self.timeout, true)?;
+        if let Some(found) = types.iter().find(|candidate| candidate.name == event) {
+            return Ok(found.payload_schema.clone());
+        }
+        if server.unsupported_events().iter().any(|name| name == event) {
+            return Err(format!(
+                "event {event} on MCP server {server_name} has an unsupported schema"
+            ));
+        }
+        Err(format!(
+            "event {event} on MCP server {server_name} is no longer available"
+        ))
+    }
+
+    /// Endpoint facts for one listener thread; does not hold any lock.
+    pub fn stream_endpoint(&self, name: &str) -> Result<crate::mcp_events::StreamEndpoint, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+        server.stream_endpoint(self.timeout)
+    }
+
+    /// Fail-closed validation for an `event` automation trigger: the server
+    /// must exist, be allowlisted for the session's agent, pass the owner's
+    /// permission gate, offer push events, and the trigger args must match
+    /// the event's input schema (strict subset, fail-closed).
+    pub fn validate_event_trigger(
+        &self,
+        agent: &str,
+        permissions: &[String],
+        server_name: &str,
+        event: &str,
+        args: &Value,
+    ) -> Result<crate::mcp_events::EventType, String> {
+        let server = self
+            .server(server_name)
+            .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
+        if !self.allowed(agent, server_name) {
+            return Err(format!(
+                "MCP server {server_name} is not available to the {agent} agent"
+            ));
+        }
+        if !self.may_use(server, permissions) {
+            let required = server.config.permission.as_deref().unwrap_or("");
+            return Err(format!(
+                "MCP server {server_name} requires permission {required}"
+            ));
+        }
+        server.ensure(self.timeout)?;
+        if !server.info().events_capable {
+            return Err(format!("MCP server {server_name} offers no push events"));
+        }
+        if !self.events_enabled {
+            return Err(format!(
+                "MCP server {server_name} offers no push events (events disabled)"
+            ));
+        }
+        let types = server.list_events(self.timeout, false)?;
+        let found = match types.into_iter().find(|candidate| candidate.name == event) {
+            Some(found) => found,
+            None => {
+                if server.unsupported_events().iter().any(|name| name == event) {
+                    return Err(format!(
+                        "event {event} on MCP server {server_name} has an unsupported schema"
+                    ));
+                }
+                return Err(format!("MCP server {server_name} has no event {event}"));
+            }
+        };
+        if !found.delivery.iter().any(|kind| kind == "push") {
+            return Err(format!(
+                "event {event} on MCP server {server_name} does not offer push delivery"
+            ));
+        }
+        crate::mcp_events::validate_schema(args, &found.input_schema).map_err(|error| {
+            format!("event args do not match the inputSchema of {event}: {error}")
+        })?;
+        Ok(found)
+    }
 }
 
 /// Internal test helper: a tiny MCP server over stdio (`hans mcp-echo`).
@@ -664,320 +1150,5 @@ pub fn echo_server() -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_names_round_trip_and_reject_junk() {
-        let tool = McpTool {
-            server: "echo".to_string(),
-            name: "add".to_string(),
-            description: String::new(),
-            schema: json!({}),
-        };
-        assert_eq!(tool.full_name(), "mcp__echo__add");
-        assert_eq!(
-            parse_full_name("mcp__echo__add"),
-            Some(("echo".to_string(), "add".to_string()))
-        );
-        assert_eq!(
-            parse_full_name("mcp__echo__nested__name"),
-            Some(("echo".to_string(), "nested__name".to_string()))
-        );
-        assert_eq!(parse_full_name("mcp__echo"), None);
-        assert_eq!(parse_full_name("shell"), None);
-    }
-
-    #[test]
-    fn results_are_flattened_and_errors_marked() {
-        let text = flatten_result(&json!({
-            "content": [{"type": "text", "text": "42"}]
-        }));
-        assert_eq!(text, "42");
-        let error = flatten_result(&json!({
-            "isError": true,
-            "content": [{"type": "text", "text": "boom"}]
-        }));
-        assert_eq!(error, "Error: boom");
-        assert_eq!(
-            flatten_result(&json!({"content": []})),
-            "(empty MCP result)"
-        );
-    }
-
-    #[test]
-    fn tools_are_parsed_with_schema() {
-        let tools = parse_tools(
-            "echo",
-            &json!({"tools": [{
-                "name": "add",
-                "description": "Add",
-                "inputSchema": {"type": "object"}
-            }]}),
-        );
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].full_name(), "mcp__echo__add");
-        assert_eq!(tools[0].schema["type"], "object");
-    }
-
-    #[test]
-    fn an_agent_without_allowlist_gets_no_tools() {
-        let manager = McpManager::empty();
-        assert!(manager.tool_definitions("general", &[]).is_empty());
-        assert!(manager.server_names().is_empty());
-    }
-    #[test]
-    fn sse_responses_are_parsed_by_id() {
-        let sse =
-            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"ok\":true}}\n\n";
-        assert_eq!(result_from(sse, 9).unwrap()["ok"], true);
-        assert!(result_from(sse, 8).is_err());
-        assert_eq!(
-            result_from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":42}", 1).unwrap(),
-            json!(42)
-        );
-    }
-
-    /// Tiny HTTP MCP server: always advertises `add`, can be told to drop the
-    /// next tools/call connection so the client has to recover.
-    #[derive(Default)]
-    struct HttpObservations {
-        notifications: usize,
-        session_header_seen: bool,
-    }
-
-    fn spawn_http_server(
-        fail_call: Arc<AtomicBool>,
-        observed: Arc<Mutex<HttpObservations>>,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut buffer = [0u8; 4096];
-                let mut data: Vec<u8> = Vec::new();
-                let header_end = loop {
-                    let read = stream.read(&mut buffer).unwrap_or(0);
-                    if read == 0 {
-                        break data.len();
-                    }
-                    data.extend_from_slice(&buffer[..read]);
-                    if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-                        break at + 4;
-                    }
-                };
-                let header = String::from_utf8_lossy(&data[..header_end]).to_string();
-                let length = header
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        if name.eq_ignore_ascii_case("content-length") {
-                            value.trim().parse::<usize>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                while data.len() < header_end + length {
-                    let read = stream.read(&mut buffer).unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    data.extend_from_slice(&buffer[..read]);
-                }
-                let request: Value = serde_json::from_slice(
-                    &data[header_end..header_end + length.min(data.len() - header_end)],
-                )
-                .unwrap_or(json!({}));
-                let method = request
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if method == "tools/call" && fail_call.swap(false, Ordering::Relaxed) {
-                    drop(stream);
-                    continue;
-                }
-                {
-                    let mut view = observed.lock().unwrap_or_else(|e| e.into_inner());
-                    if method.starts_with("notifications/") {
-                        view.notifications += 1;
-                    }
-                    if method == "tools/list" || method == "tools/call" {
-                        view.session_header_seen |= header.lines().any(|line| {
-                            line.to_ascii_lowercase()
-                                .contains("mcp-session-id: hans-test-session")
-                        });
-                    }
-                }
-                let result = match method.as_str() {
-                    "initialize" => json!({"protocolVersion": "2024-11-05", "capabilities": {}}),
-                    "tools/list" => json!({"tools": [{
-                        "name": "add",
-                        "description": "Add two numbers",
-                        "inputSchema": {"type": "object"}
-                    }]}),
-                    "tools/call" => json!({"content": [{"type": "text", "text": "42"}]}),
-                    _ => json!({}),
-                };
-                let body = json!({
-                    "jsonrpc": "2.0",
-                    "id": request.get("id").cloned().unwrap_or(Value::Null),
-                    "result": result
-                })
-                .to_string();
-                let session = if method == "initialize" {
-                    "mcp-session-id: hans-test-session\r\n"
-                } else {
-                    ""
-                };
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{session}content-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(body.as_bytes());
-            }
-        });
-        (url, handle)
-    }
-
-    fn http_config(url: &str) -> McpConfig {
-        let mut agents = BTreeMap::new();
-        agents.insert("general".to_string(), vec!["web".to_string()]);
-        McpConfig {
-            servers: vec![McpServerConfig {
-                name: "web".to_string(),
-                command: None,
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                url: Some(url.to_string()),
-                permission: None,
-            }],
-            agents,
-            timeout_ms: 2000,
-        }
-    }
-
-    fn gated_http_config(url: &str) -> McpConfig {
-        let mut config = http_config(url);
-        config.servers[0].permission = Some("mcp:web".to_string());
-        config
-    }
-
-    #[test]
-    fn http_transport_lists_and_calls_tools() {
-        let fail = Arc::new(AtomicBool::new(false));
-        let (url, _server) = spawn_http_server(
-            fail.clone(),
-            Arc::new(Mutex::new(HttpObservations::default())),
-        );
-        let manager = McpManager::new(&http_config(&url));
-        let definitions = manager.tool_definitions("general", &[]);
-        assert_eq!(definitions.len(), 1);
-        assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
-        let result = manager.call(
-            "general",
-            "mcp__web__add",
-            &json!({"a": 19, "b": 23}),
-            &Arc::new(AtomicBool::new(false)),
-            &[],
-        );
-        assert_eq!(result.unwrap(), "42");
-    }
-
-    #[test]
-    fn gated_server_hides_tools_and_rejects_calls_without_permission() {
-        let fail = Arc::new(AtomicBool::new(false));
-        let (url, _server) =
-            spawn_http_server(fail, Arc::new(Mutex::new(HttpObservations::default())));
-        let manager = McpManager::new(&gated_http_config(&url));
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        assert!(manager.tool_definitions("general", &[]).is_empty());
-        assert_eq!(
-            manager
-                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
-                .unwrap_err(),
-            "MCP server web requires permission mcp:web"
-        );
-
-        let granted = vec!["mcp:web".to_string()];
-        let definitions = manager.tool_definitions("general", &granted);
-        assert_eq!(definitions.len(), 1);
-        assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
-        assert_eq!(
-            manager
-                .call("general", "mcp__web__add", &json!({}), &cancel, &granted)
-                .unwrap(),
-            "42"
-        );
-        let admin = vec!["*".to_string()];
-        assert_eq!(
-            manager
-                .call("general", "mcp__web__add", &json!({}), &cancel, &admin)
-                .unwrap(),
-            "42"
-        );
-    }
-
-    #[test]
-    fn a_crashed_server_reconnects_after_backoff() {
-        let fail = Arc::new(AtomicBool::new(false));
-        let (url, _server) = spawn_http_server(
-            fail.clone(),
-            Arc::new(Mutex::new(HttpObservations::default())),
-        );
-        let manager = McpManager::new(&http_config(&url));
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        assert_eq!(
-            manager
-                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
-                .unwrap(),
-            "42"
-        );
-        fail.store(true, Ordering::Relaxed);
-        assert!(
-            manager
-                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
-                .is_err(),
-            "dropped connection must fail"
-        );
-        // First failure backs off 500 ms; the retry must re-run initialize and
-        // tools/list and succeed instead of offering stale tools forever.
-        std::thread::sleep(Duration::from_millis(700));
-        assert_eq!(
-            manager
-                .call("general", "mcp__web__add", &json!({}), &cancel, &[])
-                .unwrap(),
-            "42"
-        );
-    }
-    #[test]
-    fn http_handshake_sends_notification_and_session_id() {
-        let fail = Arc::new(AtomicBool::new(false));
-        let observed = Arc::new(Mutex::new(HttpObservations::default()));
-        let (url, _server) = spawn_http_server(fail, observed.clone());
-        let manager = McpManager::new(&http_config(&url));
-        assert_eq!(manager.tool_definitions("general", &[]).len(), 1);
-        assert_eq!(
-            manager
-                .call(
-                    "general",
-                    "mcp__web__add",
-                    &json!({}),
-                    &Arc::new(AtomicBool::new(false)),
-                    &[],
-                )
-                .unwrap(),
-            "42"
-        );
-        let view = observed.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(view.notifications, 1, "initialized notification on HTTP");
-        assert!(view.session_header_seen, "Mcp-Session-Id is forwarded");
-    }
-}
+#[path = "mcp_tests.rs"]
+mod tests;
