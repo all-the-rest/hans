@@ -8,13 +8,18 @@
 //! running agent turn as `role: "user"` messages with `metadata.automation`.
 
 use crate::agent::Agent;
+pub(crate) use crate::automation_code::ActionResult;
+use crate::automation_code::{
+    code_host_call, code_invoke_function, new_id, truncate, CodeContext, FunctionContext,
+    CODE_GLOBALS, MAX_OUTPUT_BYTES,
+};
 use crate::automation_store::{Automation, NewAutomation};
 use crate::config::Config;
 use crate::cron::{self, Trigger, Tz};
 use crate::db::{now_ms, Session, Store};
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
-use psychoscript::{Clock, Failure, HostFunction, HostResult, HostValue, Limits, Runtime};
+use psychoscript::{Clock, HostFunction, HostValue, Limits, Runtime};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,7 +29,6 @@ const MAX_NAME_BYTES: usize = 200;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_CODE_BYTES: usize = 64 * 1024;
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
-const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const DISABLED_RETRY_MS: i64 = 60 * 60 * 1000;
 const MAX_SLEEP_SECS: u64 = 30;
@@ -1198,266 +1202,5 @@ impl AutomationRuntime {
     }
 }
 
-const CODE_GLOBALS: &[&str] = &[
-    "shell",
-    "read_file",
-    "write_file",
-    "edit_file",
-    "list_files",
-    "glob",
-    "grep",
-];
-
-struct CodeContext {
-    sandbox: Arc<Sandbox>,
-    username: String,
-    limiter: Arc<RateLimiter>,
-    tool_calls_per_minute: u32,
-    cancel: Arc<AtomicBool>,
-}
-
-fn code_host_call(context: &CodeContext, name: &str, args: Vec<HostValue>) -> HostResult {
-    if context.cancel.load(Ordering::Relaxed) {
-        return Err(HostValue::from(Failure::new("AbortError", "run aborted")));
-    }
-    if !CODE_GLOBALS.contains(&name) {
-        return Err(HostValue::from(Failure::new(
-            "TypeError",
-            "tool is not available in automations",
-        )));
-    }
-    if args.len() != 1 {
-        return Err(HostValue::from(Failure::new(
-            "TypeError",
-            format!("{name} expects exactly one object argument"),
-        )));
-    }
-    let arguments = args
-        .first()
-        .and_then(HostValue::to_json)
-        .unwrap_or(Value::Null);
-    if !arguments.is_object() {
-        return Err(HostValue::from(Failure::new(
-            "TypeError",
-            format!("{name} expects one object argument"),
-        )));
-    }
-    context
-        .limiter
-        .check(
-            &format!("tools:{}", context.username),
-            context.tool_calls_per_minute,
-            60_000,
-            now_ms().max(0) as u64,
-        )
-        .map_err(|retry| {
-            HostValue::from(Failure::new(
-                "ToolError",
-                format!("tool rate limit exceeded; retry in {retry} ms"),
-            ))
-        })?;
-    match crate::tools::execute_tool_value(
-        &context.sandbox,
-        &context.username,
-        name,
-        &arguments,
-        &context.cancel,
-    ) {
-        Ok(value) => Ok(HostValue::from_json(&value)),
-        Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
-    }
-}
-
-struct FunctionContext {
-    store: Arc<Store>,
-    sandbox: Arc<Sandbox>,
-    username: String,
-    limiter: Arc<RateLimiter>,
-    tool_calls_per_minute: u32,
-    enabled: bool,
-    timeout_ms: u64,
-    cancel: Arc<AtomicBool>,
-}
-
-fn code_invoke_function(context: &FunctionContext, args: Vec<HostValue>) -> HostResult {
-    if context.cancel.load(Ordering::Relaxed) {
-        return Err(HostValue::from(Failure::new("AbortError", "run aborted")));
-    }
-    if !context.enabled {
-        return Err(HostValue::from(Failure::new(
-            "ToolError",
-            "functions are disabled",
-        )));
-    }
-    if args.len() != 1 {
-        return Err(HostValue::from(Failure::new(
-            "TypeError",
-            "invoke_function expects exactly one object argument",
-        )));
-    }
-    let arguments = args
-        .first()
-        .and_then(HostValue::to_json)
-        .unwrap_or(Value::Null);
-    if !arguments.is_object() {
-        return Err(HostValue::from(Failure::new(
-            "TypeError",
-            "invoke_function expects one object argument",
-        )));
-    }
-    context
-        .limiter
-        .check(
-            &format!("tools:{}", context.username),
-            context.tool_calls_per_minute,
-            60_000,
-            now_ms().max(0) as u64,
-        )
-        .map_err(|retry| {
-            HostValue::from(Failure::new(
-                "ToolError",
-                format!("tool rate limit exceeded; retry in {retry} ms"),
-            ))
-        })?;
-    let name = match arguments.get("name").and_then(Value::as_str) {
-        Some(name) if !name.is_empty() => name.to_string(),
-        _ => {
-            return Err(HostValue::from(Failure::new(
-                "ToolError",
-                "invoke_function requires a name",
-            )))
-        }
-    };
-    let project = match arguments.get("project") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(_) => {
-            return Err(HostValue::from(Failure::new(
-                "ToolError",
-                "project must be a string",
-            )))
-        }
-    };
-    let fn_args = match arguments.get("args") {
-        None | Some(Value::Null) => json!({}),
-        Some(value) => value.clone(),
-    };
-    let host_call: crate::functions::HostCall = {
-        let sandbox = context.sandbox.clone();
-        let username = context.username.clone();
-        let limiter = context.limiter.clone();
-        let limit = context.tool_calls_per_minute;
-        Arc::new(move |tool, tool_args, cancel| {
-            limiter
-                .check(
-                    &format!("tools:{username}"),
-                    limit,
-                    60_000,
-                    now_ms().max(0) as u64,
-                )
-                .map_err(|retry| format!("tool rate limit exceeded; retry in {retry} ms"))?;
-            crate::tools::execute_tool_value(&sandbox, &username, tool, tool_args, cancel)
-        })
-    };
-    match crate::functions::call_named(
-        &context.store,
-        &context.sandbox,
-        &context.username,
-        &project,
-        &name,
-        &fn_args,
-        &context.cancel,
-        context.timeout_ms,
-        &host_call,
-    ) {
-        Ok(value) => Ok(HostValue::from_json(&value)),
-        Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ActionResult {
-    pub(crate) outcome: &'static str,
-    pub(crate) output: Option<String>,
-    pub(crate) state: Option<String>,
-    pub(crate) done: bool,
-    pub(crate) paused: bool,
-}
-
-impl ActionResult {
-    fn ok(output: Option<String>) -> Self {
-        Self {
-            outcome: "ok",
-            output,
-            state: None,
-            done: false,
-            paused: false,
-        }
-    }
-
-    fn paused(output: &str) -> Self {
-        Self {
-            outcome: "skipped",
-            output: Some(truncate(output)),
-            state: None,
-            done: false,
-            paused: true,
-        }
-    }
-}
-
-fn truncate(text: &str) -> String {
-    let mut end = text.len().min(MAX_OUTPUT_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
-}
-
-fn new_id(prefix: &str) -> String {
-    let mut bytes = [0u8; 12];
-    getrandom::fill(&mut bytes).expect("operating system random source");
-    let mut out = String::with_capacity(prefix.len() + 24);
-    out.push_str(prefix);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-/// Next slot after a run. Missed `every`/`cron` slots are skipped rather than
-/// replayed in a burst. `runNow` never calls this.
-pub fn next_due(automation: &Automation, now: i64) -> Option<i64> {
-    if let Some(expires) = automation.expires_at {
-        if expires <= now {
-            return None;
-        }
-    }
-    let tz = cron::parse_tz(&automation.tz).unwrap_or(Tz::Utc);
-    let parsed = cron::parse_trigger(&automation.trigger).ok()?;
-    match parsed {
-        Trigger::At(at) => (at > now).then_some(at),
-        Trigger::Every(seconds) => {
-            let interval = seconds.saturating_mul(1000).max(1);
-            let last = automation.next_due_at.min(now);
-            let steps = (now - last) / interval + 1;
-            let next = (last as i128 + steps as i128 * interval as i128).min(i64::MAX as i128);
-            let next = next as i64;
-            automation
-                .expires_at
-                .map_or(Some(next), |expires| (next <= expires).then_some(next))
-        }
-        Trigger::Cron(expression) => {
-            let offset = tz.offset_secs() as i64 * 1000;
-            let local = now + offset;
-            expression
-                .next_after(local / 1000)
-                .map(|due| due * 1000 - offset)
-                .filter(|due| *due > now)
-                .filter(|due| automation.expires_at.is_none_or(|expires| *due <= expires))
-        }
-        Trigger::Event { .. } => None,
-    }
-}
-
+pub use crate::automation_code::next_due;
 pub use crate::automation_slash::command;

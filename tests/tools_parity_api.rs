@@ -146,8 +146,8 @@ fn session(server: &TestServer, auth: &str, title: &str) -> String {
 fn agent_policy_offers_search_tools_to_planners_but_no_write_or_rename() {
     assert_eq!(
         tool_definitions().len(),
-        12,
-        "10 base schemas plus app_bundle/document and conditional task"
+        13,
+        "10 base schemas plus app_bundle, question, document and conditional task"
     );
     assert_eq!(find("general").unwrap().tools.len(), 10);
     assert_eq!(find("build").unwrap().tools.len(), 10);

@@ -6,6 +6,7 @@ pub mod agent_events;
 pub mod agent_stream;
 pub mod agents;
 pub mod auth;
+pub mod automation_code;
 pub mod automation_events;
 pub mod automation_http;
 pub mod automation_slash;
