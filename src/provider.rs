@@ -178,11 +178,11 @@ fn http_json(url: &str, config: &ProviderConfig, headers: &[(&str, &str)], body:
         Err(ureq::Error::Status(status, _response)) => {
             return Err(format!("provider request failed (HTTP {status})"));
         }
-        Err(error) => return Err(format!("provider request failed: {error}")),
+        Err(_error) => return Err("provider request failed".to_string()),
     };
     let mut bytes = Vec::new();
     response.into_reader().take(MAX_PROVIDER_BODY_BYTES + 1).read_to_end(&mut bytes)
-        .map_err(|e| format!("provider request failed: {e}"))?;
+        .map_err(|_| "provider request failed".to_string())?;
     if bytes.len() as u64 > MAX_PROVIDER_BODY_BYTES {
         return Err("provider request failed: response too large".to_string());
     }

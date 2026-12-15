@@ -51,6 +51,9 @@ struct ToolAcc {
 /// Caps for upstream streaming bodies (M5): total and per-frame.
 const MAX_STREAM_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_FRAME_BYTES: usize = 1024 * 1024;
+/// Cap on simultaneously accumulated OpenAI tool calls: a frame's
+/// `index` is attacker-controlled and must never size an allocation.
+const MAX_STREAM_TOOL_CALLS: u64 = 128;
 
 /// POST and return the response reader. A short read timeout lets the read
 /// loop poll cancellation; the overall deadline is enforced by the caller.
@@ -73,7 +76,7 @@ fn post_stream(
         Err(ureq::Error::Status(status, _response)) => {
             Err(format!("provider request failed (HTTP {status})"))
         }
-        Err(error) => Err(format!("provider request failed: {error}")),
+        Err(_error) => Err("provider request failed".to_string()),
     }
 }
 
@@ -121,7 +124,7 @@ fn read_frames(
                 }
                 continue;
             }
-            Err(error) => return Err(format!("provider request failed: {error}")),
+            Err(_error) => return Err("provider request failed".to_string()),
         }
         while let Some((frame, rest)) = take_frame(&buffer) {
             if frame.len() > MAX_STREAM_FRAME_BYTES {
@@ -243,7 +246,11 @@ fn stream_openai(
                 let index = entry
                     .get("index")
                     .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64) as usize;
+                    .unwrap_or(pos as u64);
+                if index >= MAX_STREAM_TOOL_CALLS {
+                    return Err("provider request failed: tool call index out of range".to_string());
+                }
+                let index = index as usize;
                 while calls.len() <= index {
                     calls.push(ToolAcc {
                         id: None,
@@ -312,14 +319,7 @@ fn stream_anthropic(
             .or(event)
             .unwrap_or("");
         match kind {
-            "error" => {
-                let message = payload
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("provider stream error");
-                return Err(format!("provider stream error: {message}"));
-            }
+            "error" => return Err("provider stream error".to_string()),
             "message_start" => merge_usage(
                 &mut usage,
                 payload.get("message").and_then(|m| m.get("usage")),

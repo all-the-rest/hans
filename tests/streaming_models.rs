@@ -801,3 +801,46 @@ fn restricted_model_hidden_from_foreign_user_and_default_binds_allowed() {
     assert_eq!(body["model"], "private-model");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn anthropic_error_frame_never_echoes_upstream_message() {
+    // #69 F1: an upstream error message may reflect request material
+    // (e.g. the API key) — it must never reach the caller verbatim.
+    let frames = vec![format!(
+        "event: error\ndata: {}\n\n",
+        json!({"type": "error", "error": {"message": "bad key SENTINEL-SECRET-123", "type": "authentication_error"}})
+    )];
+    let stub = sse_stub(frames, None);
+    let provider = create_provider(&provider_config("anthropic", &stub.url));
+    let (_deltas, result) = collect(
+        provider.as_ref(),
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error, "provider stream error");
+    assert!(!error.contains("SENTINEL-SECRET-123"), "{error}");
+}
+
+#[test]
+fn openai_tool_call_huge_index_is_rejected_without_allocation() {
+    // #69 F3: a ~100-byte frame with index=10^8 must not size a Vec.
+    let frames = vec![
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 100_000_000, "id": "tc_x", "function": {"name": "shell", "arguments": "{}"}}]}}]})
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let stub = sse_stub(frames, None);
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let (_deltas, result) = collect(
+        provider.as_ref(),
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        "provider request failed: tool call index out of range"
+    );
+}
