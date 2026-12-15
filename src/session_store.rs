@@ -153,6 +153,64 @@ impl Store {
         Ok(changes > 0)
     }
 
+    /// Set (pause) or clear (resume) the paused state of an owned session
+    /// (#65). Returns the updated session plus whether the state actually
+    /// changed; `Ok(None)` for foreign/unknown ids so the HTTP layer can
+    /// answer 404 without leaking existence. `paused_at` is a plain
+    /// timestamp (not secret text), so it needs no rekey. The check and
+    /// the update happen under one lock hold, racing callers see the
+    /// settled state.
+    pub fn set_paused(
+        &self,
+        username: &str,
+        id: &str,
+        paused: bool,
+    ) -> Result<Option<(crate::db::Session, bool)>, String> {
+        let now = now_ms();
+        let changed = {
+            let conn = self.lock();
+            let current: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT paused_at FROM sessions WHERE id = ?1 AND username = ?2",
+                    params![id, username],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            let changed = current.is_some() != paused;
+            if changed {
+                conn.execute(
+                    "UPDATE sessions SET paused_at = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                    params![paused.then_some(now), now, id, username],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            changed
+        };
+        let session = self
+            .get_session(id, username)?
+            .ok_or_else(|| "session not found".to_string())?;
+        Ok(Some((session, changed)))
+    }
+
+    /// Fresh paused check by session id (any owner): the agent re-reads
+    /// this at run entry and at every drain because the `Session` snapshot
+    /// a turn started with may predate a pause. Unknown ids are not paused.
+    pub fn session_is_paused(&self, id: &str) -> Result<bool, String> {
+        self.lock()
+            .query_row(
+                "SELECT paused_at IS NOT NULL FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+            .map(|value| value.unwrap_or(false))
+    }
+
     /// Delete one message owned by `username`. Foreign or unknown ids are
     /// simply `false` (existence must not leak).
     pub fn delete_message(&self, id: &str, username: &str) -> Result<bool, String> {

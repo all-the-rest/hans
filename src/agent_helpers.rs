@@ -38,6 +38,12 @@ impl Agent {
         self.config.history_messages
     }
 
+    /// Fresh paused check for this session's own row (#65); used by the
+    /// run-entry guard in `agent_events.rs`, which cannot see `store`.
+    pub(crate) fn session_paused(&self, session_id: &str) -> Result<bool, String> {
+        self.store.session_is_paused(session_id)
+    }
+
     /// Deliver pending automation inbox entries and queued user prompts as
     /// user messages in one deterministic order: `created_at` ascending,
     /// automation before user queue on ties, then entry id. Each entry is
@@ -52,6 +58,13 @@ impl Agent {
         username: &str,
         emit: &mut dyn FnMut(&Value) -> bool,
     ) -> Result<(), String> {
+        // Held while paused (#65): automation inbox entries and queued
+        // user prompts stay pending (never claimed, never dropped) and
+        // drain at the next run after resume. Fresh row read, not the
+        // possibly-stale session snapshot.
+        if self.store.session_is_paused(&session.id)? {
+            return Ok(());
+        }
         let mut items: Vec<(i64, u8, String, DrainItem)> = Vec::new();
         if self.app_config.automations.enabled {
             for message in self.store.pending_inbox(&session.id, username)? {

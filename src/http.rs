@@ -703,6 +703,36 @@ fn route(
                         cookie.as_deref(),
                     )
                 }
+                (Some("pause"), "POST") => {
+                    let body = request.json()?;
+                    crate::pause_http::handle_pause(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                        &body,
+                        true,
+                    )
+                }
+                (Some("resume"), "POST") => {
+                    let body = request.json()?;
+                    crate::pause_http::handle_pause(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                        &body,
+                        false,
+                    )
+                }
                 (Some("context"), "GET") => crate::compact_http::handle_context(
                     app,
                     stream,
@@ -833,6 +863,9 @@ fn route(
                     if session.username != username {
                         return forbidden(stream, cookie.as_deref());
                     }
+                    if session.paused {
+                        return crate::pause_http::paused_conflict(stream, cookie.as_deref());
+                    }
                     let body = request.json()?;
                     let Some(content) = body.get("content").and_then(Value::as_str) else {
                         return json_response(
@@ -936,6 +969,15 @@ fn route(
                             );
                         }
                     };
+                    // Fresh re-check: a pause that landed after the session
+                    // fetch above must still fail closed (no queue, no turn).
+                    if app
+                        .store
+                        .session_is_paused(&session_id)
+                        .map_err(|e| HttpError::new(500, e))?
+                    {
+                        return crate::pause_http::paused_conflict(stream, cookie.as_deref());
+                    }
                     if queue_requested && app.agent.is_busy(&session_id) {
                         return crate::queue_http::enqueue_for_busy(
                             app,
@@ -988,6 +1030,9 @@ fn route(
                     };
                     if session.username != username {
                         return forbidden(stream, cookie.as_deref());
+                    }
+                    if session.paused {
+                        return crate::pause_http::paused_conflict(stream, cookie.as_deref());
                     }
                     let body = request.json()?;
                     let Some(raw_name) = body.get("command").and_then(Value::as_str) else {
@@ -1048,6 +1093,13 @@ fn route(
                             ip_text.as_deref(),
                         );
                         return send_rate_limited(stream, retry_after_ms, cookie.as_deref());
+                    }
+                    if app
+                        .store
+                        .session_is_paused(&session_id)
+                        .map_err(|e| HttpError::new(500, e))?
+                    {
+                        return crate::pause_http::paused_conflict(stream, cookie.as_deref());
                     }
                     app.store.audit_best_effort(
                         &username,

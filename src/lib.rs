@@ -55,6 +55,7 @@ pub mod mcp_http;
 pub mod mcp_schema;
 pub mod models;
 pub mod models_http;
+pub mod pause_http;
 pub mod policy_http;
 pub mod policy_store;
 pub mod provider;
