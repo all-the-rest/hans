@@ -31,6 +31,7 @@ pub mod function_store;
 #[path = "function_tests.rs"]
 pub mod function_tests;
 pub mod functions;
+pub mod gate_http;
 pub mod gate_store;
 pub mod gates;
 pub mod goals;

@@ -178,6 +178,8 @@ pub struct Config {
     pub sharing: SharingConfig,
     pub automations: AutomationConfig,
     pub functions: FunctionsConfig,
+    /// Optional interactive turn gates (`toolGates`); disabled by default.
+    pub tool_gates: crate::gates::ToolGatesConfig,
     pub source: String,
 }
 
@@ -1079,6 +1081,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
 
     let automations = crate::automations::parse_config(&Value::Object(root.clone()))?;
     let functions = crate::functions::parse_config(&Value::Object(root.clone()))?;
+    let tool_gates = crate::gates::parse_tool_gates(root.get("toolGates"))?;
 
     // Queue depth: strict object/integer shape, default 10, range 1..=100.
     // Unknown keys inside `queue` are ignored for forward compatibility.
@@ -1165,6 +1168,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         },
         automations,
         functions,
+        tool_gates,
         source: source.to_string(),
     })
 }

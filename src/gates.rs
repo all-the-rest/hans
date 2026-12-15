@@ -1,7 +1,14 @@
-//! Turn-gate seam: later waves may ask/deny before a tool runs or ask a
-//! structured question mid-turn. No call sites yet in Wave 0.
+//! Turn gates: optional per-agent permission rules (`toolGates` config)
+//! and the `question` tool. When `toolGates.enabled` is false the gate
+//! never asks and never denies, so behaviour is identical to no gate.
+//! The `question` tool is offered to `general`/`build` regardless of
+//! `toolGates.enabled` (it is inert until the agent calls it) and never
+//! to `plan`. Deny is fail-closed: user deny, timeout and interrupt all
+//! deny. Approval can never widen an agent's tool allowlist — the
+//! existing allowlist checks run after any approval.
 
-use serde_json::Value;
+use crate::db::Store;
+use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -11,7 +18,9 @@ pub struct GateContext<'a> {
     pub agent: &'a str,
     pub tool: &'a str,
     pub arguments: &'a Value,
+    pub tool_call_id: Option<&'a str>,
     pub cancel: &'a Arc<AtomicBool>,
+    pub events: Arc<crate::events::EventBus>,
 }
 
 pub enum GateDecision {
@@ -20,19 +29,727 @@ pub enum GateDecision {
 }
 
 pub trait TurnGate: Send + Sync {
-    fn before_tool(&self, ctx: &GateContext<'_>) -> GateDecision;
-    fn ask_question(&self, ctx: &GateContext<'_>, fields: &[Value]) -> Result<Value, String>;
+    fn before_tool(
+        &self,
+        ctx: &GateContext<'_>,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> GateDecision;
+    fn ask_question(
+        &self,
+        ctx: &GateContext<'_>,
+        question: &str,
+        fields: &[Value],
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<Value, String>;
 }
 
 pub struct NoopGate;
 
 impl TurnGate for NoopGate {
-    fn before_tool(&self, _ctx: &GateContext<'_>) -> GateDecision {
+    fn before_tool(
+        &self,
+        _ctx: &GateContext<'_>,
+        _emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> GateDecision {
         GateDecision::Allow
     }
-
-    fn ask_question(&self, _ctx: &GateContext<'_>, _fields: &[Value]) -> Result<Value, String> {
+    fn ask_question(
+        &self,
+        _ctx: &GateContext<'_>,
+        _question: &str,
+        _fields: &[Value],
+        _emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<Value, String> {
         Err("question tool unavailable".to_string())
+    }
+}
+
+/// One `toolGates.rules[]` entry. First matching rule wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateRule {
+    pub agent: String,
+    pub tool: String,
+    pub action_pattern: Option<String>,
+    pub decision: GateRuleDecision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateRuleDecision {
+    Ask,
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolGatesConfig {
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub rules: Vec<GateRule>,
+}
+
+impl Default for ToolGatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_secs: 120,
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl ToolGatesConfig {
+    pub fn timeout_ms(&self) -> i64 {
+        (self.timeout_secs * 1000) as i64
+    }
+
+    /// First rule matching agent, tool and (optional) action substring.
+    pub fn decision_for(
+        &self,
+        agent: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Option<GateRuleDecision> {
+        let action = action_string(tool, arguments);
+        self.rules
+            .iter()
+            .find(|rule| {
+                (rule.agent == "*" || rule.agent == agent)
+                    && (rule.tool == "*" || rule.tool == tool)
+                    && rule
+                        .action_pattern
+                        .as_deref()
+                        .is_none_or(|pattern| action.contains(pattern))
+            })
+            .map(|rule| rule.decision)
+    }
+}
+
+/// The string an `actionPattern` matches against, bounded to 512 chars.
+pub fn action_string(tool: &str, args: &Value) -> String {
+    let raw: String = if tool.starts_with("mcp__") {
+        tool.to_string()
+    } else {
+        let key = match tool {
+            "shell" => "command",
+            "read_file" | "write_file" | "edit_file" | "list_files" => "path",
+            "glob" | "grep" => "pattern",
+            "code" => "source",
+            "task" => "agent",
+            _ => "",
+        };
+        let value = if key.is_empty() {
+            tool.to_string()
+        } else {
+            args.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        if tool == "code" {
+            value.chars().take(200).collect()
+        } else {
+            value
+        }
+    };
+    raw.chars().take(512).collect()
+}
+
+fn fail<T>(message: impl Into<String>) -> Result<T, String> {
+    Err(message.into())
+}
+
+fn reject_unknown_keys(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    where_: &str,
+) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return fail(format!("{where_}.{key} is not a known key"));
+        }
+    }
+    Ok(())
+}
+
+/// Strict `toolGates` parsing (config.rs conventions): absent = disabled
+/// with the 120s default; present keys must have the right types, a rule
+/// must name `decision` explicitly, and unknown keys are rejected so a
+/// typo cannot silently disable a gate.
+pub fn parse_tool_gates(value: Option<&Value>) -> Result<ToolGatesConfig, String> {
+    let mut config = ToolGatesConfig::default();
+    let Some(value) = value else {
+        return Ok(config);
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| "toolGates must be an object".to_string())?;
+    reject_unknown_keys(object, &["enabled", "timeoutSecs", "rules"], "toolGates")?;
+    if let Some(enabled) = object.get("enabled") {
+        config.enabled = enabled
+            .as_bool()
+            .ok_or_else(|| "toolGates.enabled must be a boolean".to_string())?;
+    }
+    if let Some(timeout) = object.get("timeoutSecs") {
+        let secs = timeout.as_i64().ok_or_else(|| {
+            "toolGates.timeoutSecs must be an integer between 10 and 240".to_string()
+        })?;
+        if !(10..=240).contains(&secs) {
+            return fail("toolGates.timeoutSecs must be an integer between 10 and 240");
+        }
+        config.timeout_secs = secs as u64;
+    }
+    if let Some(rules) = object.get("rules") {
+        let rules = rules
+            .as_array()
+            .ok_or_else(|| "toolGates.rules must be an array".to_string())?;
+        for (index, rule) in rules.iter().enumerate() {
+            config.rules.push(parse_rule(rule, index)?);
+        }
+    }
+    Ok(config)
+}
+
+fn parse_rule(value: &Value, index: usize) -> Result<GateRule, String> {
+    let where_ = format!("toolGates.rules[{index}]");
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{where_} must be an object"))?;
+    reject_unknown_keys(
+        object,
+        &["agent", "tool", "actionPattern", "decision"],
+        &where_,
+    )?;
+    let string = |key: &str, required: bool| -> Result<Option<String>, String> {
+        match object.get(key) {
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => fail(format!("{where_}.{key} must be a string")),
+            None if required => fail(format!("{where_}.{key} is required")),
+            None => Ok(None),
+        }
+    };
+    let agent = string("agent", true)?.unwrap();
+    if agent != "*" && !crate::agents::is_valid(&agent) {
+        return fail(format!(
+            "{where_}.agent must be a known agent id or \"*\": {agent}"
+        ));
+    }
+    let tool = string("tool", true)?.unwrap();
+    if tool.is_empty() || tool.len() > 256 || tool.chars().any(char::is_whitespace) {
+        return fail(format!(
+            "{where_}.tool must be a non-empty tool name without whitespace"
+        ));
+    }
+    let action_pattern = string("actionPattern", false)?;
+    if let Some(pattern) = &action_pattern {
+        if pattern.is_empty() || pattern.len() > 256 {
+            return fail(format!("{where_}.actionPattern must be 1..=256 characters"));
+        }
+    }
+    let decision = match string("decision", true)?.unwrap().as_str() {
+        "ask" => GateRuleDecision::Ask,
+        "allow" => GateRuleDecision::Allow,
+        "deny" => GateRuleDecision::Deny,
+        other => {
+            return fail(format!(
+                "{where_}.decision must be \"ask\", \"allow\" or \"deny\": {other}"
+            ))
+        }
+    };
+    Ok(GateRule {
+        agent,
+        tool,
+        action_pattern,
+        decision,
+    })
+}
+
+/// Validate `question` tool arguments; returns the normalized fields.
+pub fn parse_question_args(args: &Value) -> Result<(String, Vec<Value>), String> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| "question arguments must be an object".to_string())?;
+    reject_unknown_keys(object, &["question", "fields"], "question")?;
+    let question = object.get("question").and_then(Value::as_str).unwrap_or("");
+    if question.trim().is_empty() || question.len() > 1024 {
+        return fail("question.question must be a non-empty string of at most 1 KiB");
+    }
+    let raw_fields = object
+        .get("fields")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "question.fields must be an array".to_string())?;
+    if raw_fields.is_empty() || raw_fields.len() > 10 {
+        return fail("question.fields must contain 1..=10 fields");
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut fields = Vec::with_capacity(raw_fields.len());
+    for (index, raw) in raw_fields.iter().enumerate() {
+        fields.push(parse_field(raw, index, &mut seen)?);
+    }
+    Ok((question.to_string(), fields))
+}
+
+fn parse_field(
+    raw: &Value,
+    index: usize,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<Value, String> {
+    let where_ = format!("question.fields[{index}]");
+    let object = raw
+        .as_object()
+        .ok_or_else(|| format!("{where_} must be an object"))?;
+    reject_unknown_keys(
+        object,
+        &["id", "label", "type", "options", "required"],
+        &where_,
+    )?;
+    let id = object.get("id").and_then(Value::as_str).unwrap_or("");
+    let id_ok = !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !id_ok {
+        return fail(format!("{where_}.id must match [A-Za-z0-9_-]{{1,32}}"));
+    }
+    if !seen.insert(id.to_string()) {
+        return fail(format!("{where_}.id duplicates field id: {id}"));
+    }
+    let label = object.get("label").and_then(Value::as_str).unwrap_or("");
+    if label.trim().is_empty() || label.len() > 200 {
+        return fail(format!(
+            "{where_}.label must be a non-empty string of at most 200 characters"
+        ));
+    }
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(kind, "text" | "select" | "multi") {
+        return fail(format!(
+            "{where_}.type must be \"text\", \"select\" or \"multi\""
+        ));
+    }
+    let required = match object.get("required") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return fail(format!("{where_}.required must be a boolean")),
+    };
+    let mut field = json!({"id": id, "label": label, "type": kind, "required": required});
+    let options = object.get("options");
+    if kind == "text" {
+        if options.is_some() {
+            return fail(format!("{where_}.options must not be set for text fields"));
+        }
+    } else {
+        let options = options
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{where_}.options is required for {kind} fields"))?;
+        if options.is_empty() || options.len() > 100 {
+            return fail(format!("{where_}.options must contain 1..=100 options"));
+        }
+        let mut texts = Vec::with_capacity(options.len());
+        for option in options {
+            let text = option
+                .as_str()
+                .ok_or_else(|| format!("{where_}.options must be strings"))?;
+            if text.is_empty() || text.len() > 200 {
+                return fail(format!(
+                    "{where_}.options entries must be 1..=200 characters"
+                ));
+            }
+            texts.push(text.to_string());
+        }
+        field["options"] = json!(texts);
+    }
+    Ok(field)
+}
+
+/// Validate reply answers against the stored schema and return the
+/// normalized answers (unknown ids, wrong types and missing required
+/// fields are rejected; the caller must leave the form pending).
+pub fn validate_answers(fields: &[Value], answers: &Value) -> Result<Value, String> {
+    let object = answers
+        .as_object()
+        .ok_or_else(|| "answers must be an object".to_string())?;
+    let mut normalized = serde_json::Map::new();
+    for key in object.keys() {
+        if !fields.iter().any(|field| field["id"] == *key) {
+            return fail(format!("unknown field id: {key}"));
+        }
+    }
+    for field in fields {
+        let id = field["id"].as_str().unwrap_or_default();
+        let required = field["required"].as_bool().unwrap_or(false);
+        let Some(value) = object.get(id) else {
+            if required {
+                return fail(format!("field {id} is required"));
+            }
+            continue;
+        };
+        match field["type"].as_str().unwrap_or("") {
+            "text" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("field {id} must be a string"))?;
+                if text.len() > 4096 {
+                    return fail(format!("field {id} exceeds 4 KiB"));
+                }
+                if required && text.trim().is_empty() {
+                    return fail(format!("field {id} is required"));
+                }
+                normalized.insert(id.to_string(), value.clone());
+            }
+            "select" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("field {id} must be a string"))?;
+                let options = field["options"].as_array().cloned().unwrap_or_default();
+                if !options.iter().any(|option| option == text) {
+                    return fail(format!("field {id} must be one of the configured options"));
+                }
+                normalized.insert(id.to_string(), value.clone());
+            }
+            "multi" => {
+                let values = value
+                    .as_array()
+                    .ok_or_else(|| format!("field {id} must be an array"))?;
+                let options = field["options"].as_array().cloned().unwrap_or_default();
+                let mut picked = Vec::with_capacity(values.len());
+                for entry in values {
+                    let text = entry
+                        .as_str()
+                        .ok_or_else(|| format!("field {id} entries must be strings"))?;
+                    if !options.iter().any(|option| option == text) {
+                        return fail(format!(
+                            "field {id} entries must be among the configured options"
+                        ));
+                    }
+                    if picked.iter().any(|seen: &String| seen == text) {
+                        return fail(format!("field {id} entries must not repeat"));
+                    }
+                    picked.push(text.to_string());
+                }
+                if required && picked.is_empty() {
+                    return fail(format!("field {id} is required"));
+                }
+                normalized.insert(id.to_string(), value.clone());
+            }
+            _ => return fail(format!("field {id} has an unknown type")),
+        }
+    }
+    Ok(Value::Object(normalized))
+}
+
+/// Choke-point helper: `None` allows, `Some(message)` denies.
+#[allow(clippy::too_many_arguments)]
+pub fn check_before_tool(
+    gate: &dyn TurnGate,
+    username: &str,
+    session_id: &str,
+    agent: &str,
+    tool: &str,
+    arguments: &Value,
+    tool_call_id: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    events: Arc<crate::events::EventBus>,
+    emit: &mut dyn FnMut(&Value) -> bool,
+) -> Option<String> {
+    let ctx = GateContext {
+        username,
+        session_id,
+        agent,
+        tool,
+        arguments,
+        tool_call_id,
+        cancel,
+        events,
+    };
+    match gate.before_tool(&ctx, emit) {
+        GateDecision::Allow => None,
+        GateDecision::Deny(message) => Some(message),
+    }
+}
+
+/// Code Mode / nested host-call helper: `Err` surfaces as a tool error.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_check(
+    gate: &dyn TurnGate,
+    events: Arc<crate::events::EventBus>,
+    username: &str,
+    session_id: &str,
+    agent: &str,
+    tool: &str,
+    arguments: &Value,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(&Value) -> bool,
+) -> Result<(), String> {
+    match check_before_tool(
+        gate, username, session_id, agent, tool, arguments, None, cancel, events, emit,
+    ) {
+        None => Ok(()),
+        Some(message) => Err(message),
+    }
+}
+
+/// The `question` dispatch branch: strict-parse, ask, serialize answers.
+#[allow(clippy::too_many_arguments)]
+pub fn run_question(
+    gate: &dyn TurnGate,
+    username: &str,
+    session_id: &str,
+    agent: &str,
+    tool_call_id: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    events: Arc<crate::events::EventBus>,
+    args: &Value,
+    emit: &mut dyn FnMut(&Value) -> bool,
+) -> Result<String, String> {
+    let (question, fields) = parse_question_args(args)?;
+    let ctx = GateContext {
+        username,
+        session_id,
+        agent,
+        tool: "question",
+        arguments: args,
+        tool_call_id,
+        cancel,
+        events,
+    };
+    gate.ask_question(&ctx, &question, &fields, emit)
+        .map(|value| value.to_string())
+}
+
+/// `Agent` glue kept here so `agent.rs` stays under the line ceiling.
+/// Only the public `gate()`/`events()` accessors are used.
+impl crate::agent::Agent {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_check_queued(
+        &self,
+        username: &str,
+        session_id: &str,
+        agent: &str,
+        tool: &str,
+        args: &Value,
+        cancel: &Arc<AtomicBool>,
+        events: &Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> Result<(), String> {
+        let queued = events.clone();
+        let mut emit = move |event: &Value| {
+            queued
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event.clone());
+            true
+        };
+        gate_check(
+            &*self.gate(),
+            self.events(),
+            username,
+            session_id,
+            agent,
+            tool,
+            args,
+            cancel,
+            &mut emit,
+        )
+    }
+
+    pub(crate) fn gate_denied_for(
+        &self,
+        session: &crate::db::Session,
+        username: &str,
+        call: &crate::db::ToolCall,
+        cancel: &Arc<AtomicBool>,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Option<String> {
+        if call.name == "question" {
+            return None;
+        }
+        check_before_tool(
+            &*self.gate(),
+            username,
+            &session.id,
+            &session.agent,
+            &call.name,
+            &call.arguments,
+            Some(&call.id),
+            cancel,
+            self.events().clone(),
+            emit,
+        )
+    }
+
+    pub(crate) fn run_question_call(
+        &self,
+        session: &crate::db::Session,
+        username: &str,
+        call: &crate::db::ToolCall,
+        cancel: &Arc<AtomicBool>,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<String, String> {
+        run_question(
+            &*self.gate(),
+            username,
+            &session.id,
+            &session.agent,
+            Some(&call.id),
+            cancel,
+            self.events().clone(),
+            &call.arguments,
+            emit,
+        )
+    }
+}
+
+pub fn agent_gate_hook(
+    handle: crate::agent::Agent,
+    username: String,
+    session_id: String,
+    agent: &'static str,
+    cancel: Arc<AtomicBool>,
+    events: Arc<std::sync::Mutex<Vec<Value>>>,
+) -> crate::codemode::GateHook {
+    Arc::new(move |tool: &str, args: &Value| {
+        handle.gate_check_queued(&username, &session_id, agent, tool, args, &cancel, &events)
+    })
+}
+
+/// DB-backed gate installed by `App::create`. Permission rules apply
+/// only when `enabled`; question forms work regardless (the `question`
+/// tool is gated by the agent allowlist, never by `toolGates`).
+pub struct ConfigGate {
+    store: Arc<Store>,
+    config: ToolGatesConfig,
+    timeout_ms: i64,
+}
+
+impl ConfigGate {
+    pub fn new(store: Arc<Store>, config: ToolGatesConfig) -> Self {
+        let timeout_ms = config.timeout_ms();
+        Self {
+            store,
+            config,
+            timeout_ms,
+        }
+    }
+
+    pub fn config(&self) -> &ToolGatesConfig {
+        &self.config
+    }
+}
+
+fn bounded_detail(tool: &str, arguments: &Value) -> Value {
+    let serialized = arguments.to_string();
+    if serialized.len() <= 16 * 1024 {
+        json!({"tool": tool, "arguments": arguments})
+    } else {
+        json!({"tool": tool, "arguments": {"_truncated": true, "preview": serialized.chars().take(2000).collect::<String>()}})
+    }
+}
+
+impl TurnGate for ConfigGate {
+    fn before_tool(
+        &self,
+        ctx: &GateContext<'_>,
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> GateDecision {
+        // Plan invariant (double defence): a write tool is denied before
+        // any request row exists, and the agent allowlist still applies
+        // after an approval, so approval can never add a tool.
+        if ctx.agent == "plan" && crate::agents::WRITE_TOOLS.contains(&ctx.tool) {
+            return GateDecision::Deny(format!(
+                "tool '{}' is not available to the plan agent",
+                ctx.tool
+            ));
+        }
+        if ctx.tool == "question" || !self.config.enabled {
+            return GateDecision::Allow;
+        }
+        match self.config.decision_for(ctx.agent, ctx.tool, ctx.arguments) {
+            None | Some(GateRuleDecision::Allow) => GateDecision::Allow,
+            Some(GateRuleDecision::Deny) => {
+                GateDecision::Deny("permission denied by policy".to_string())
+            }
+            Some(GateRuleDecision::Ask) => {
+                let detail = bounded_detail(ctx.tool, ctx.arguments);
+                let expires_at = crate::db::now_ms() + self.timeout_ms;
+                let request_id = match crate::gate_store::create_permission(
+                    &self.store,
+                    ctx.username,
+                    ctx.session_id,
+                    ctx.tool,
+                    &detail,
+                    expires_at,
+                ) {
+                    Ok(id) => id,
+                    Err(_) => return GateDecision::Deny("permission denied".to_string()),
+                };
+                self.store.audit_best_effort(
+                    ctx.username,
+                    "permission.ask",
+                    &format!("{}:{}:{}", ctx.session_id, request_id, ctx.tool),
+                    None,
+                );
+                ctx.events.publish(
+                    ctx.username,
+                    "permission.asked",
+                    json!({
+                        "sessionId": ctx.session_id, "requestId": request_id, "tool": ctx.tool,
+                    }),
+                );
+                emit(
+                    &json!({"type": "permission_asked", "sessionId": ctx.session_id, "requestId": request_id, "tool": ctx.tool}),
+                );
+                match crate::gate_store::wait_permission(&self.store, ctx, &request_id, emit) {
+                    crate::gate_store::PermissionOutcome::Allowed => GateDecision::Allow,
+                    crate::gate_store::PermissionOutcome::Denied => {
+                        GateDecision::Deny("permission denied".to_string())
+                    }
+                    crate::gate_store::PermissionOutcome::TimedOut => {
+                        GateDecision::Deny("permission denied (timed out)".to_string())
+                    }
+                    crate::gate_store::PermissionOutcome::Cancelled => {
+                        GateDecision::Deny("permission denied (cancelled)".to_string())
+                    }
+                }
+            }
+        }
+    }
+
+    fn ask_question(
+        &self,
+        ctx: &GateContext<'_>,
+        question: &str,
+        fields: &[Value],
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<Value, String> {
+        if ctx.agent == "plan" {
+            return Err("plan agent is read-only".to_string());
+        }
+        let payload = json!({"question": question, "fields": fields});
+        let expires_at = crate::db::now_ms() + self.timeout_ms;
+        let form_id = crate::gate_store::create_form(
+            &self.store,
+            ctx.username,
+            ctx.session_id,
+            ctx.tool_call_id,
+            &payload,
+            expires_at,
+        )?;
+        self.store.audit_best_effort(
+            ctx.username,
+            "form.ask",
+            &format!("{}:{}", ctx.session_id, form_id),
+            None,
+        );
+        ctx.events.publish(
+            ctx.username,
+            "form.asked",
+            json!({
+                "sessionId": ctx.session_id, "formId": form_id,
+            }),
+        );
+        emit(
+            &json!({"type": "form_asked", "sessionId": ctx.session_id, "formId": form_id, "question": question, "fields": fields}),
+        );
+        crate::gate_store::wait_form(&self.store, ctx, &form_id, emit)
     }
 }
 
@@ -40,23 +757,278 @@ impl TurnGate for NoopGate {
 mod tests {
     use super::*;
 
+    fn ctx<'a>(
+        agent: &'a str,
+        tool: &'a str,
+        args: &'a Value,
+        cancel: &'a Arc<AtomicBool>,
+    ) -> GateContext<'a> {
+        GateContext {
+            username: "alice",
+            session_id: "ses_1",
+            agent,
+            tool,
+            arguments: args,
+            tool_call_id: Some("call_1"),
+            cancel,
+            events: Arc::new(crate::events::EventBus::new()),
+        }
+    }
+
     #[test]
     fn noop_gate_allows_and_refuses_questions() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let args = serde_json::json!({});
-        let ctx = GateContext {
-            username: "alice",
-            session_id: "ses_1",
-            agent: "general",
-            tool: "shell",
-            arguments: &args,
-            cancel: &cancel,
-        };
+        let args = json!({});
+        let mut emit = |_: &Value| true;
         let gate = NoopGate;
-        assert!(matches!(gate.before_tool(&ctx), GateDecision::Allow));
+        assert!(matches!(
+            gate.before_tool(&ctx("general", "shell", &args, &cancel), &mut emit),
+            GateDecision::Allow
+        ));
         assert_eq!(
-            gate.ask_question(&ctx, &[]).unwrap_err(),
+            gate.ask_question(
+                &ctx("general", "question", &args, &cancel),
+                "q?",
+                &[],
+                &mut emit
+            )
+            .unwrap_err(),
             "question tool unavailable"
         );
+    }
+
+    #[test]
+    fn parse_defaults_and_strictness() {
+        let default = parse_tool_gates(None).unwrap();
+        assert!(!default.enabled && default.timeout_secs == 120 && default.rules.is_empty());
+        let parsed = parse_tool_gates(Some(&json!({"enabled": true, "timeoutSecs": 30, "rules": [
+            {"agent": "*", "tool": "shell", "actionPattern": "rm", "decision": "ask"},
+            {"agent": "build", "tool": "read_file", "decision": "allow"},
+        ]})))
+        .unwrap();
+        assert!(parsed.enabled && parsed.timeout_secs == 30 && parsed.rules.len() == 2);
+        for bad in [
+            json!({"enabled": "yes"}),
+            json!({"timeoutSecs": 9}),
+            json!({"timeoutSecs": 241}),
+            json!({"timeoutSecs": 1.5}),
+            json!({"bogus": true}),
+            json!({"rules": [{"agent": "root", "tool": "shell", "decision": "ask"}]}),
+            json!({"rules": [{"agent": "*", "tool": "shell"}]}),
+            json!({"rules": [{"agent": "*", "tool": "shell", "decision": "maybe"}]}),
+            json!({"rules": [{"agent": "*", "tool": "shell", "decision": "ask", "actionPattern": ""}]}),
+            json!({"rules": [{"agent": "*", "tool": "shell", "decision": "ask", "extra": 1}]}),
+        ] {
+            assert!(parse_tool_gates(Some(&bad)).is_err(), "{bad}");
+        }
+        assert!(parse_tool_gates(Some(&json!({"rules": [{"agent": "*", "tool": "shell", "decision": "ask", "actionPattern": "x".repeat(257)}]}))).is_err());
+    }
+
+    #[test]
+    fn first_matching_rule_wins_and_action_strings_are_bounded() {
+        let config = parse_tool_gates(Some(&json!({"enabled": true, "rules": [
+            {"agent": "general", "tool": "shell", "actionPattern": "echo marker", "decision": "ask"},
+            {"agent": "*", "tool": "*", "decision": "deny"},
+        ]}))).unwrap();
+        let echo = json!({"command": "echo marker"});
+        assert_eq!(
+            config.decision_for("general", "shell", &echo),
+            Some(GateRuleDecision::Ask)
+        );
+        assert_eq!(
+            config.decision_for("build", "shell", &echo),
+            Some(GateRuleDecision::Deny)
+        );
+        assert_eq!(
+            config.decision_for("general", "read_file", &json!({"path": "a.txt"})),
+            Some(GateRuleDecision::Deny)
+        );
+        assert_eq!(
+            action_string("code", &json!({"source": "x".repeat(500)}))
+                .chars()
+                .count(),
+            200
+        );
+        assert_eq!(
+            action_string("mcp__srv__tool", &json!({})),
+            "mcp__srv__tool"
+        );
+        assert_eq!(action_string("task", &json!({"agent": "build"})), "build");
+        assert_eq!(
+            action_string("glob", &json!({"pattern": "**/*.rs"})),
+            "**/*.rs"
+        );
+    }
+
+    #[test]
+    fn question_args_and_answers_are_validated() {
+        let (question, fields) = parse_question_args(&json!({"question": "Pick", "fields": [
+            {"id": "color", "label": "Color", "type": "select", "options": ["red", "blue"], "required": true},
+            {"id": "note", "label": "Note", "type": "text"},
+            {"id": "tags", "label": "Tags", "type": "multi", "options": ["a", "b"]},
+        ]})).unwrap();
+        assert_eq!(question, "Pick");
+        assert!(validate_answers(&fields, &json!({"color": "red", "tags": ["a", "b"]})).is_ok());
+        assert!(validate_answers(&fields, &json!({"color": "green"})).is_err());
+        assert!(
+            validate_answers(&fields, &json!({"tags": ["a"]})).is_err(),
+            "required missing"
+        );
+        assert!(validate_answers(&fields, &json!({"color": "red", "bogus": 1})).is_err());
+        assert!(validate_answers(&fields, &json!({"color": "red", "tags": ["z"]})).is_err());
+        assert!(validate_answers(&fields, &json!({"color": "red", "note": 3})).is_err());
+        for bad in [
+            json!({"question": "", "fields": [{"id": "a", "label": "A", "type": "text"}]}),
+            json!({"question": "q", "fields": []}),
+            json!({"question": "q", "fields": [{"id": "a b", "label": "A", "type": "text"}]}),
+            json!({"question": "q", "fields": [{"id": "a", "label": "A", "type": "text"}, {"id": "a", "label": "B", "type": "text"}]}),
+            json!({"question": "q", "fields": [{"id": "a", "label": "A", "type": "select"}]}),
+            json!({"question": "q", "fields": [{"id": "a", "label": "A", "type": "text", "options": ["x"]}]}),
+            json!({"question": "q", "fields": [{"id": "a", "label": "A", "type": "bogus"}]}),
+        ] {
+            assert!(parse_question_args(&bad).is_err(), "{bad}");
+        }
+    }
+
+    fn temp_store(name: &str) -> (Arc<Store>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hans-gates-unit-{name}-{}-{}",
+            std::process::id(),
+            crate::db::now_ms()
+        ));
+        let store = Arc::new(Store::open(&dir.join("hans.db")).unwrap());
+        (store, dir)
+    }
+
+    #[test]
+    fn plan_write_tool_is_denied_without_creating_a_request() {
+        let (store, dir) = temp_store("plan");
+        let config = parse_tool_gates(Some(
+            &json!({"enabled": true, "rules": [{"agent": "*", "tool": "*", "decision": "ask"}]}),
+        ))
+        .unwrap();
+        let gate = ConfigGate::new(store.clone(), config);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let args = json!({"command": "echo hi"});
+        let mut emit = |_: &Value| true;
+        match gate.before_tool(&ctx("plan", "shell", &args, &cancel), &mut emit) {
+            GateDecision::Deny(message) => {
+                assert_eq!(message, "tool 'shell' is not available to the plan agent")
+            }
+            GateDecision::Allow => panic!("plan write tool must be denied"),
+        }
+        assert!(crate::gate_store::list_pending_permissions(
+            &store,
+            "alice",
+            "ses_1",
+            crate::db::now_ms()
+        )
+        .unwrap()
+        .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn permission_timeout_is_fail_closed_and_expires_the_row() {
+        let (store, dir) = temp_store("timeout");
+        let config = parse_tool_gates(Some(&json!({"enabled": true, "rules": [{"agent": "*", "tool": "shell", "decision": "ask"}]}))).unwrap();
+        let mut gate = ConfigGate::new(store.clone(), config);
+        gate.timeout_ms = 60;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let args = json!({"command": "echo hi"});
+        let mut emit = |_: &Value| true;
+        match gate.before_tool(&ctx("general", "shell", &args, &cancel), &mut emit) {
+            GateDecision::Deny(message) => assert_eq!(message, "permission denied (timed out)"),
+            GateDecision::Allow => panic!("timeout must deny"),
+        }
+        let id = crate::gate_store::list_all_permission_ids(&store, "alice", "ses_1").unwrap();
+        assert_eq!(id.len(), 1);
+        assert_eq!(
+            crate::gate_store::get_permission_status(&store, "alice", "ses_1", &id[0])
+                .unwrap()
+                .as_deref(),
+            Some("expired")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn question_tool_is_offered_to_full_agents_only() {
+        for id in ["general", "build"] {
+            let spec = crate::agents::find(id).unwrap();
+            let names: Vec<String> = crate::tools::tool_definitions_for_agent(spec, false)
+                .iter()
+                .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+                .collect();
+            assert!(names.iter().any(|name| name == "question"), "{id}");
+            assert!(crate::tools::question_tool_allowed(spec));
+        }
+        let plan = crate::agents::find("plan").unwrap();
+        let names: Vec<String> = crate::tools::tool_definitions_for_agent(plan, false)
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(!names.iter().any(|name| name == "question"));
+        assert!(!crate::tools::question_tool_allowed(plan));
+    }
+
+    #[test]
+    fn question_timeout_fails_closed_and_expires_the_form() {
+        let (store, dir) = temp_store("qtimeout");
+        let mut gate = ConfigGate::new(store.clone(), ToolGatesConfig::default());
+        gate.timeout_ms = 60;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let args = json!({});
+        let mut emit = |_: &Value| true;
+        let fields = vec![json!({"id": "a", "label": "A", "type": "text", "required": false})];
+        assert_eq!(
+            gate.ask_question(
+                &ctx("general", "question", &args, &cancel),
+                "Q?",
+                &fields,
+                &mut emit
+            )
+            .unwrap_err(),
+            "question timed out"
+        );
+        let forms = crate::gate_store::list_all_form_ids(&store, "alice", "ses_1").unwrap();
+        assert_eq!(
+            crate::gate_store::get_form(&store, "alice", "ses_1", &forms[0])
+                .unwrap()
+                .unwrap()
+                .status,
+            "expired"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_question_expires_the_form() {
+        let (store, dir) = temp_store("qcancel");
+        let gate = ConfigGate::new(store.clone(), ToolGatesConfig::default());
+        let cancel = Arc::new(AtomicBool::new(true));
+        let args = json!({});
+        let mut emit = |_: &Value| true;
+        let fields = vec![json!({"id": "a", "label": "A", "type": "text", "required": false})];
+        assert_eq!(
+            gate.ask_question(
+                &ctx("general", "question", &args, &cancel),
+                "Q?",
+                &fields,
+                &mut emit
+            )
+            .unwrap_err(),
+            "question cancelled"
+        );
+        let forms = crate::gate_store::list_all_form_ids(&store, "alice", "ses_1").unwrap();
+        assert_eq!(forms.len(), 1);
+        assert_eq!(
+            crate::gate_store::get_form(&store, "alice", "ses_1", &forms[0])
+                .unwrap()
+                .unwrap()
+                .status,
+            "expired"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
