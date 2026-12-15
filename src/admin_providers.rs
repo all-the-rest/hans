@@ -281,6 +281,9 @@ pub(crate) fn handle_request(
     cookie: Option<&str>,
     ip: Option<&str>,
 ) -> Result<(), HttpError> {
+    if !is_admin(&app.config, username) {
+        return forbidden_admin(stream, cookie);
+    }
     let body = if request.method == "PUT" {
         request.json()?
     } else {
@@ -314,16 +317,15 @@ pub(crate) fn handle(
     if !is_admin(&app.config, username) {
         return forbidden_admin(stream, cookie);
     }
-    // Rate-limit key attempts before any further work (fixed 429 body, no ids).
-    if path != "/api/admin/providers/status" {
-        if let Err(retry_after_ms) = app.limiter.check(
-            &format!("provider_key:{username}"),
-            KEY_RATE_MAX,
-            KEY_RATE_WINDOW_MS,
-            now_ms().max(0) as u64,
-        ) {
-            return send_rate_limited(stream, retry_after_ms, cookie);
-        }
+    // Rate-limit key attempts (and the status probe, which actively
+    // probes every OpenCode base URL) before any further work.
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("provider_key:{username}"),
+        KEY_RATE_MAX,
+        KEY_RATE_WINDOW_MS,
+        now_ms().max(0) as u64,
+    ) {
+        return send_rate_limited(stream, retry_after_ms, cookie);
     }
 
     if path == "/api/admin/providers/status" {

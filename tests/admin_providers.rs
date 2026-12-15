@@ -593,3 +593,26 @@ fn key_attempts_are_rate_limited() {
     }
     assert!(saw_429, "repeated key attempts must be rate limited");
 }
+
+#[test]
+fn admin_status_probe_is_rate_limited() {
+    // #70 F4: status actively probes every OpenCode base URL, so it
+    // shares the 10/min provider bucket instead of being exempt.
+    let server = start("statusrl", true);
+    let mut saw_429 = false;
+    for _ in 0..15 {
+        let (status, _) = request(
+            server.port,
+            "GET",
+            "/api/admin/providers/status",
+            Some(&alice()),
+            None,
+        );
+        if status == 429 {
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(status, 200);
+    }
+    assert!(saw_429, "repeated status probes must be rate limited");
+}

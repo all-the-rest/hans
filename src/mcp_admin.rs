@@ -26,6 +26,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 
 const CREATE_RATE_MAX: u32 = 10;
 const CREATE_RATE_WINDOW_MS: u64 = 60_000;
+const PROBE_RATE_MAX: u32 = 10;
+const PROBE_RATE_WINDOW_MS: u64 = 60_000;
 
 fn fixed(
     stream: &mut TcpStream,
@@ -48,6 +50,28 @@ fn forbidden(stream: &mut TcpStream, cookie: Option<&str>) -> Result<(), HttpErr
 
 fn not_found(stream: &mut TcpStream, cookie: Option<&str>) -> Result<(), HttpError> {
     fixed(stream, 404, "NotFoundError", "Not found", cookie)
+}
+
+/// Rate-limit probe endpoints (test/reconnect/refresh), which each pay
+/// a full handshake plus `tools/list`. Answers `429` when limited.
+fn probe_rate_limited(
+    app: &App,
+    stream: &mut TcpStream,
+    username: &str,
+    cookie: Option<&str>,
+) -> Result<bool, HttpError> {
+    match app.limiter.check(
+        &format!("mcp_probe:{username}"),
+        PROBE_RATE_MAX,
+        PROBE_RATE_WINDOW_MS,
+        now_ms().max(0) as u64,
+    ) {
+        Ok(()) => Ok(false),
+        Err(retry_after_ms) => {
+            send_rate_limited(stream, retry_after_ms, cookie)?;
+            Ok(true)
+        }
+    }
 }
 
 /// A validated create request. `auth` is `none` unless a credential was
@@ -224,11 +248,13 @@ fn is_loopback_or_lan(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
+        // Link-local (169.254.0.0/16, fe80::/10) is deliberately excluded:
+        // it reaches cloud metadata endpoints (169.254.169.254) from
+        // hosts that run an API admin here, so `http` creation must
+        // never target it.
         return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat(v4)
-            }
-            IpAddr::V6(v6) => v6.is_loopback() || is_unique_local(v6) || is_link_local6(v6),
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || is_cgnat(v4),
+            IpAddr::V6(v6) => v6.is_loopback() || is_unique_local(v6),
         };
     }
     // A single-label hostname can only resolve inside the operator's own
@@ -244,10 +270,6 @@ fn is_cgnat(v4: Ipv4Addr) -> bool {
 fn is_unique_local(v6: Ipv6Addr) -> bool {
     // fc00::/7
     v6.segments()[0] & 0xfe00 == 0xfc00
-}
-
-fn is_link_local6(v6: Ipv6Addr) -> bool {
-    v6.segments()[0] & 0xffc0 == 0xfe80
 }
 
 fn load_root(
@@ -536,6 +558,9 @@ fn test_server(
     if !is_admin(&app.config, username) {
         return forbidden(stream, cookie);
     }
+    if probe_rate_limited(app, stream, username, cookie)? {
+        return Ok(());
+    }
     let Some(config) = app.mcp.server_config(name) else {
         return not_found(stream, cookie);
     };
@@ -586,6 +611,9 @@ fn reconnect(
 ) -> Result<(), HttpError> {
     if !is_admin(&app.config, username) {
         return forbidden(stream, cookie);
+    }
+    if probe_rate_limited(app, stream, username, cookie)? {
+        return Ok(());
     }
     let Some(config) = app.mcp.server_config(name) else {
         return not_found(stream, cookie);
@@ -759,6 +787,9 @@ pub(crate) fn try_handle(
         _ => None,
     }?;
     let result = (|| {
+        if !is_admin(&app.config, username) {
+            return forbidden(stream, cookie);
+        }
         if action == "method" {
             return fixed(stream, 405, "BadRequest", "method not allowed", cookie);
         }
@@ -772,4 +803,21 @@ pub(crate) fn try_handle(
         }
     })();
     Some(result)
+}
+
+#[cfg(test)]
+mod create_url_tests {
+    use super::valid_create_url;
+
+    #[test]
+    fn http_create_rejects_link_local_targets() {
+        // #70 F5: link-local reaches cloud metadata (169.254.169.254)
+        // and other hop-local services; http creation must refuse it.
+        assert!(!valid_create_url("http://169.254.169.254/latest/meta-data"));
+        assert!(!valid_create_url("http://169.254.1.1/mcp"));
+        assert!(!valid_create_url("http://[fe80::1]/mcp"));
+        assert!(valid_create_url("http://127.0.0.1:8080/mcp"));
+        assert!(valid_create_url("http://10.0.0.5/mcp"));
+        assert!(valid_create_url("https://mcp.example.com/mcp"));
+    }
 }
