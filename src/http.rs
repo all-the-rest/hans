@@ -30,6 +30,7 @@ pub struct App {
     pub mcp: Arc<crate::mcp::McpManager>,
     pub automation: Arc<crate::automations::AutomationRuntime>,
     pub events: Arc<crate::events::EventBus>,
+    pub gates: Arc<crate::gates::ConfigGate>,
     pub models: Arc<crate::models::ModelRegistry>,
     pub jobs: Arc<crate::jobs::JobRegistry>,
 }
@@ -84,6 +85,11 @@ impl App {
         agent.set_models(Some(models.clone()));
         agent.set_events(events.clone());
         agent.set_jobs(Some(jobs.clone()));
+        let gates = Arc::new(crate::gates::ConfigGate::new(
+            store.clone(),
+            config.tool_gates.clone(),
+        ));
+        agent.set_gate(gates.clone());
         let agent = Arc::new(agent);
         let automation = Arc::new(crate::automations::AutomationRuntime {
             store: store.clone(),
@@ -107,6 +113,7 @@ impl App {
             mcp,
             automation,
             events,
+            gates,
             models,
             jobs,
         })
@@ -1375,6 +1382,59 @@ fn route(
                         name,
                         arguments,
                         cookie.as_deref(),
+                    )
+                }
+                (Some("permissions"), "GET") => crate::gate_http::list_permissions(
+                    app,
+                    stream,
+                    cookie.as_deref(),
+                    &session_id,
+                    &username,
+                    ip_text.as_deref(),
+                    public_allowed,
+                    grants_allowed,
+                ),
+                (Some(action), "POST")
+                    if action.starts_with("permissions/") && action.ends_with("/reply") =>
+                {
+                    let request_id = &action["permissions/".len()..action.len() - "/reply".len()];
+                    let Some(request_id) = decode_segment(request_id).filter(|id| !id.is_empty())
+                    else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let body = request.json()?;
+                    crate::gate_http::reply_permission(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &request_id,
+                        &body,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                    )
+                }
+                (Some(action), "POST")
+                    if action.starts_with("forms/") && action.ends_with("/reply") =>
+                {
+                    let form_id = &action["forms/".len()..action.len() - "/reply".len()];
+                    let Some(form_id) = decode_segment(form_id).filter(|id| !id.is_empty()) else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    let body = request.json()?;
+                    crate::gate_http::reply_form(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &form_id,
+                        &body,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
                     )
                 }
                 (Some(_), _) | (None, _) => json_response(

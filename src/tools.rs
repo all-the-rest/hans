@@ -203,6 +203,22 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "question",
+                "description": "Ask the user a structured question and pause the turn until they answer (POST /api/sessions/:id/forms/:formId/reply), the form expires, or the turn is interrupted. `fields` is 1..10 entries of {id, label, type: text|select|multi, options?: string[], required?: boolean}; select/multi fields require 1..100 options. The answers object is returned as the tool result. Only `general` and `build` may call it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "The question to pose to the user (non-empty, at most 1 KiB)."},
+                        "fields": {"type": "array", "description": "1..10 fields; each id is unique [A-Za-z0-9_-]{1,32}, label non-empty, type text|select|multi.", "items": {"type": "object"}}
+                    },
+                    "required": ["question", "fields"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "document",
                 "description": "Store a revisionable document as a ui block in the session transcript. The revision is 1 + the number of earlier ui messages in this session containing a document with the same id (owner-scoped). There is no server-side widget state; accept/reject are ordinary user messages. Only `general` and `build` may call it.",
                 "parameters": {
@@ -247,6 +263,14 @@ pub fn app_tool_allowed(spec: &crate::agents::AgentSpec) -> bool {
     spec.id != "plan"
 }
 
+/// The `question` tool pauses the turn for a user answer, so it is
+/// offered to the full agents only — never to read-only `plan`.
+pub fn question_tool_allowed(spec: &crate::agents::AgentSpec) -> bool {
+    spec.id != "plan"
+}
+
+pub const QUESTION_TOOL_NAME: &str = "question";
+
 /// Definitions for one agent. Any schema added to `ALL_TOOLS` by the registry
 /// is picked up here; the app tools are appended exactly once for full agents.
 pub fn tool_definitions_for_agent(spec: &crate::agents::AgentSpec, can_spawn: bool) -> Vec<Value> {
@@ -257,6 +281,9 @@ pub fn tool_definitions_for_agent(spec: &crate::agents::AgentSpec, can_spawn: bo
                 allowed.push(name);
             }
         }
+    }
+    if question_tool_allowed(spec) && !allowed.contains(&QUESTION_TOOL_NAME) {
+        allowed.push(QUESTION_TOOL_NAME);
     }
     tool_definitions_for(&allowed, can_spawn)
 }
@@ -687,10 +714,10 @@ mod tests {
         let definitions = tool_definitions();
         assert_eq!(
             definitions.len(),
-            12,
-            "original 10 plus app_bundle/document"
+            13,
+            "original 10 plus app_bundle/document/question"
         );
-        for name in ["code", "shell", "ui", "app_bundle", "document"] {
+        for name in ["code", "shell", "ui", "app_bundle", "document", "question"] {
             assert!(definitions
                 .iter()
                 .any(|definition| { definition["function"]["name"] == name }));
@@ -706,7 +733,7 @@ mod tests {
                 .iter()
                 .filter_map(|definition| definition["function"]["name"].as_str())
                 .collect();
-            assert_eq!(names.len(), 12, "{id} gets every schema");
+            assert_eq!(names.len(), 13, "{id} gets every schema");
             for name in APP_TOOL_NAMES {
                 assert_eq!(names.iter().filter(|offered| *offered == name).count(), 1);
             }

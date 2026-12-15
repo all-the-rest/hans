@@ -24,6 +24,11 @@ pub type SessionHook = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Syn
 /// returns a JSON value, not a confirmation string.
 pub type FunctionHook = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
+/// Turn-gate check run before every host call (global name + arguments).
+/// `Err` becomes a `ToolError`, so a denied/asked-out call fails closed
+/// inside the program exactly like a direct tool denial.
+pub type GateHook = Arc<dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync>;
+
 /// Tools that need a session (and therefore cannot live in the generic sandbox
 /// executor). `code` is deliberately absent: Code Mode must not recurse.
 pub struct CodeHooks {
@@ -36,6 +41,8 @@ pub struct CodeHooks {
     /// never exercise persisted functions).
     pub invoke_function: Option<FunctionHook>,
     pub save_function: SessionHook,
+    /// Turn gate applied to every host call in this context.
+    pub gate: Option<GateHook>,
 }
 
 struct Context {
@@ -73,9 +80,18 @@ fn object_argument(args: Vec<HostValue>, name: &str) -> Result<Value, HostValue>
     Ok(arguments)
 }
 
+fn gate_check(context: &Context, name: &str, arguments: &Value) -> Result<(), HostValue> {
+    if let Some(gate) = context.hooks.as_ref().and_then(|hooks| hooks.gate.as_ref()) {
+        gate(name, arguments)
+            .map_err(|message| HostValue::from(Failure::new("ToolError", message)))?;
+    }
+    Ok(())
+}
+
 fn invoke(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
     check_cancel(&context.cancel)?;
     let arguments = object_argument(args, name)?;
+    gate_check(context, name, &arguments)?;
     match tools::execute_tool_value(
         &context.sandbox,
         &context.username,
@@ -95,6 +111,7 @@ fn invoke_hook(context: &Context, name: &str, args: Vec<HostValue>) -> HostResul
         .hooks
         .as_ref()
         .ok_or_else(|| HostValue::from(Failure::new("TypeError", "session tool has no hooks")))?;
+    gate_check(context, name, &arguments)?;
     if name == "invoke_function" {
         let hook = hooks.invoke_function.as_ref().ok_or_else(|| {
             HostValue::from(Failure::new(

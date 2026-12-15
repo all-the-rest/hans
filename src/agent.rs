@@ -211,6 +211,10 @@ impl Agent {
         mcp: Arc<crate::mcp::McpManager>,
     ) -> Self {
         Self {
+            gate: Arc::new(crate::gates::ConfigGate::new(
+                store.clone(),
+                app_config.tool_gates.clone(),
+            )),
             store,
             sandbox,
             provider,
@@ -224,7 +228,6 @@ impl Agent {
             mcp,
             models: None,
             events: Arc::new(crate::events::EventBus::new()),
-            gate: Arc::new(crate::gates::NoopGate),
             jobs: None,
         }
     }
@@ -634,12 +637,23 @@ impl Agent {
             })
         };
 
+        let gate_hook = crate::gates::agent_gate_hook(
+            handle.clone(),
+            username.clone(),
+            session_id.clone(),
+            spec.id,
+            cancel.clone(),
+            events.clone(),
+        );
+
         let invoke_function: Option<FunctionHook> = {
-            let (handle, username, rate_limit, cancel) = (
+            let (handle, username, rate_limit, cancel, events, session_id) = (
                 handle.clone(),
                 username.clone(),
                 rate_limit.clone(),
                 cancel.clone(),
+                events.clone(),
+                session_id.clone(),
             );
             Some(Arc::new(move |args: &Value| -> Result<Value, String> {
                 rate_limit("invoke_function")?;
@@ -670,8 +684,19 @@ impl Agent {
                     let sandbox = handle.sandbox.clone();
                     let username = username.clone();
                     let rate_limit = rate_limit.clone();
+                    let (handle, session_id, events) =
+                        (handle.clone(), session_id.clone(), events.clone());
                     Arc::new(move |tool, arguments, cancel| {
                         rate_limit(tool)?;
+                        handle.gate_check_queued(
+                            &username,
+                            &session_id,
+                            spec.id,
+                            tool,
+                            arguments,
+                            cancel,
+                            &events,
+                        )?;
                         crate::tools::execute_tool_value(
                             &sandbox, &username, tool, arguments, cancel,
                         )
@@ -745,6 +770,7 @@ impl Agent {
             task,
             invoke_function,
             save_function,
+            gate: Some(gate_hook),
         }
     }
 
@@ -1042,8 +1068,15 @@ impl Agent {
                     }
                     continue;
                 }
+                // Turn gate after the rate limit, before dispatch (`question`
+                // exempt); an approval never widens the allowlist below.
+                let mut gate_emit = |event: &Value| emit(event);
+                let gate_denied =
+                    self.gate_denied_for(session, username, &call, cancel, &mut gate_emit);
                 let started = Instant::now();
-                let result = if call.name == "task" {
+                let result = if let Some(message) = gate_denied {
+                    Err(message)
+                } else if call.name == "task" {
                     if !spec.can_spawn {
                         Err(format!("the {} agent cannot spawn subagents", spec.id))
                     } else if depth >= self.config.max_subagent_depth {
@@ -1091,6 +1124,16 @@ impl Agent {
                             }
                         }
                         result
+                    }
+                } else if call.name == "question" {
+                    if !crate::tools::question_tool_allowed(spec) {
+                        Err(format!(
+                            "tool 'question' is not available to the {} agent",
+                            spec.id
+                        ))
+                    } else {
+                        let mut gate_emit = |event: &Value| emit(event);
+                        self.run_question_call(session, username, &call, cancel, &mut gate_emit)
                     }
                 } else if call.name == "ui" {
                     // Typed widgets: validate, persist as a `role: "ui"` message
