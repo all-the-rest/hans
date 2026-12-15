@@ -163,7 +163,7 @@ pub fn handle(
             "GET" => inventory(app, username),
             _ => Response {
                 status: 405,
-                body: json!({"_tag": "BadRequest", "message": "method not allowed"}),
+                body: json!({"_tag": crate::http_io::tag_for_status(405), "message": "method not allowed"}),
             },
         });
     }
@@ -183,7 +183,7 @@ pub fn handle(
             if method != "POST" {
                 return Ok(Response {
                     status: 405,
-                    body: json!({"_tag": "BadRequest", "message": "method not allowed"}),
+                    body: json!({"_tag": crate::http_io::tag_for_status(405), "message": "method not allowed"}),
                 });
             }
             if !is_admin(app, username) {
@@ -207,9 +207,9 @@ pub fn handle(
                     Ok(body(entry))
                 }
                 Err(error) if error == "MCP server not found" => Ok(not_found()),
-                Err(error) => Ok(Response {
+                Err(_error) => Ok(Response {
                     status: 500,
-                    body: json!({"_tag": "BadRequest", "message": error}),
+                    body: json!({"_tag": crate::http_io::tag_for_status(500), "message": "internal error"}),
                 }),
             }
         }
@@ -222,7 +222,7 @@ fn events(app: &App, name: &str, method: &str, username: &str) -> Result<Respons
     if method != "GET" {
         return Ok(Response {
             status: 405,
-            body: json!({"_tag": "BadRequest", "message": "method not allowed"}),
+            body: json!({"_tag": crate::http_io::tag_for_status(405), "message": "method not allowed"}),
         });
     }
     // Fail closed when automations (and thus event support) are disabled,
@@ -230,7 +230,7 @@ fn events(app: &App, name: &str, method: &str, username: &str) -> Result<Respons
     if !app.config.automations.enabled {
         return Ok(Response {
             status: 403,
-            body: json!({"_tag": "ForbiddenError", "message": "automations are disabled"}),
+            body: json!({"_tag": "AutomationsDisabled", "message": "automations are disabled"}),
         });
     }
     let permissions = app.config.permissions_for_user(username);

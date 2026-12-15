@@ -274,15 +274,35 @@ pub(crate) fn send_rate_limited(
         .map_err(|e| HttpError::new(500, e.to_string()))
 }
 
-pub(crate) fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
-    let tag = match status {
+/// Central `_tag` for an HTTP status (issue #72): the one mapping every
+/// module uses instead of per-module status→tag matches. Catalogued in
+/// `docs/errors.md`; clients key on status + `_tag`, never on message
+/// text. Context-specific variants stay explicit at their call sites —
+/// the automation-disabled `403` (`AutomationsDisabled`), the
+/// session-busy `409` (`SessionBusy` in `send_error` below) and the
+/// MCP-run approval `409` (`ApprovalRequired`).
+pub(crate) fn tag_for_status(status: u16) -> &'static str {
+    match status {
+        400 => "BadRequest",
         401 => "UnauthorizedError",
         403 => "ForbiddenError",
         404 => "NotFoundError",
-        409 => "SessionBusy",
+        405 => "MethodNotAllowed",
+        409 => "Conflict",
         413 => "PayloadTooLarge",
+        429 => "RateLimited",
         500 => "InternalError",
+        502 => "BadGateway",
+        503 => "ServiceUnavailable",
         _ => "BadRequest",
+    }
+}
+
+pub(crate) fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
+    let tag = if status == 409 {
+        "SessionBusy"
+    } else {
+        tag_for_status(status)
     };
     let _ = json_response(
         stream,
@@ -327,4 +347,23 @@ pub(crate) fn cookie_for(auth: &Auth, request: &Request) -> Option<String> {
     Some(format!(
         "{COOKIE_NAME}={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={COOKIE_TTL_SECONDS}{secure}"
     ))
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::tag_for_status;
+
+    #[test]
+    fn central_tag_mapping_is_stable() {
+        assert_eq!(tag_for_status(400), "BadRequest");
+        assert_eq!(tag_for_status(401), "UnauthorizedError");
+        assert_eq!(tag_for_status(403), "ForbiddenError");
+        assert_eq!(tag_for_status(404), "NotFoundError");
+        assert_eq!(tag_for_status(405), "MethodNotAllowed");
+        assert_eq!(tag_for_status(409), "Conflict");
+        assert_eq!(tag_for_status(413), "PayloadTooLarge");
+        assert_eq!(tag_for_status(429), "RateLimited");
+        assert_eq!(tag_for_status(500), "InternalError");
+        assert_eq!(tag_for_status(502), "BadGateway");
+    }
 }

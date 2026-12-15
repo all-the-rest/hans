@@ -14,11 +14,7 @@ pub struct Response {
 }
 
 fn error(status: u16, message: &str) -> Response {
-    let tag = match status {
-        404 => "NotFoundError",
-        405 => "MethodNotAllowed",
-        _ => "BadRequest",
-    };
+    let tag = crate::http_io::tag_for_status(status);
     Response {
         status,
         body: json!({"_tag": tag, "message": message}),
@@ -39,7 +35,7 @@ pub(crate) fn respond_http(
         Err((s, m)) => crate::http::json_response(
             stream,
             s,
-            &json!({"_tag": "BadRequest", "message": m}),
+            &json!({"_tag": crate::http_io::tag_for_status(s), "message": m}),
             cookie,
         ),
     }
