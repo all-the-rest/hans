@@ -1,6 +1,6 @@
 # Architektur
 
-Stand: **v0.9.0 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
+Stand: **v0.9.1 (Rust)**. Hans ist ein eigenständiger Agent. Ein Prozess bedient alle Benutzer, speichert alles in **einer** SQLite-Datenbank und startet **pro Befehl** einen Sandbox-Prozess — keinen Container und keinen Server pro Benutzer.
 
 Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisions.md), die Voranalyse in [analysis.md](analysis.md).
 
@@ -264,6 +264,7 @@ Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nic
 - **TLS:** Endet an einem Reverse Proxy; das Cookie wird bei `X-Forwarded-Proto: https` mit `Secure` gesetzt.
 - **Auto-Update:** `hans update check` liest den Release-Feed; `hans update apply --yes` prüft SHA-256 und optional eine Ed25519-Signatur und tauscht das Binary atomar aus. Updates zeigen ausschließlich auf Hans-Releases.
 - **Kompatibilität:** v0.1.0-Konfigurationen, Hashes, Cookies und DBs werden akzeptiert; `sandbox.helper` wird ignoriert.
+- **Downgrade von v0.9.x auf v0.8.x:** datensicher (Extra-Tabellen/-Spalten werden ignoriert, explizite Spaltenlisten), aber still fail-open — jedes v0.9-Gate entfällt: MCP-Per-Tool-Policy (`mcp_tools` ignoriert, blockierte Tools aufrufbar), `sessions.paused_at` ignoriert (pausierte Sessions laufen), `providers`/`models`-only-Config löst zu `NoProvider` auf, `decide`-Automationen errorn als unbekannte Action. Caveats: `docs/releases/v0.9.0.md`.
 
 ## 9. Testmatrix (v0.3.0)
 
