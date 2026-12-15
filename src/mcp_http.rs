@@ -197,15 +197,15 @@ fn events(app: &App, name: &str, method: &str, username: &str) -> Result<Respons
     // Fail closed with a uniform 404: unknown and non-allowlisted servers are
     // indistinguishable, so discovery is not an existence oracle for servers
     // no configured agent may use (matches the slash allowlist+permission gate).
-    let Some(info) = app.mcp.server_info(&name) else {
+    let Some(info) = app.mcp.server_info(name) else {
         return Ok(not_found());
     };
-    if !app.mcp.allowlisted_for_any_agent(&name) {
+    if !app.mcp.allowlisted_for_any_agent(name) {
         return Ok(not_found());
     }
     // Permission first: an allowlisted server's caller without its permission
     // learns only that the gate exists, never protocol details or event types.
-    if app.mcp.permission_allows(&name, &permissions) == Some(false) {
+    if app.mcp.permission_allows(name, &permissions) == Some(false) {
         return Ok(body(json!({
             "server": name,
             "protocolVersion": Value::Null,
@@ -223,7 +223,7 @@ fn events(app: &App, name: &str, method: &str, username: &str) -> Result<Respons
             "events": [],
         })));
     }
-    let now_info = match app.mcp.ensure_server(&name) {
+    let now_info = match app.mcp.ensure_server(name) {
         Ok(info) => info,
         Err(error) => {
             return Ok(body(json!({
@@ -245,7 +245,7 @@ fn events(app: &App, name: &str, method: &str, username: &str) -> Result<Respons
             "events": [],
         })));
     }
-    match app.mcp.list_events(&name, false) {
+    match app.mcp.list_events(name, false) {
         Ok(types) => Ok(body(json!({
             "server": name,
             "protocolVersion": now_info.protocol_version,
