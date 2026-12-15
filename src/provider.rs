@@ -12,6 +12,97 @@ pub struct ChatResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Value,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaKind {
+    Text,
+    Reasoning,
+    ToolArgs,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderDelta {
+    pub kind: DeltaKind,
+    pub text: String,
+    pub tool_call_id: Option<String>,
+    pub ordinal: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// Generic usage parse for the wire shapes providers return: OpenAI uses
+    /// `prompt_tokens`/`completion_tokens` (with detail objects), Anthropic
+    /// uses `input_tokens`/`output_tokens` plus cache counters.
+    pub fn from_provider_value(kind: &str, value: &Value) -> Usage {
+        let get = |keys: &[&str]| -> Option<u64> {
+            keys.iter()
+                .find_map(|key| value.get(*key).and_then(Value::as_u64))
+        };
+        let detail = |parent: &str, key: &str| -> Option<u64> {
+            value
+                .get(parent)
+                .and_then(|parent| parent.get(key))
+                .and_then(Value::as_u64)
+        };
+        let _ = kind;
+        Usage {
+            input_tokens: get(&[
+                "input_tokens",
+                "inputTokens",
+                "prompt_tokens",
+                "promptTokens",
+            ]),
+            output_tokens: get(&[
+                "output_tokens",
+                "outputTokens",
+                "completion_tokens",
+                "completionTokens",
+            ]),
+            reasoning_tokens: get(&["reasoning_tokens", "reasoningTokens"])
+                .or_else(|| detail("completion_tokens_details", "reasoning_tokens")),
+            cache_read_tokens: get(&[
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "cache_read_tokens",
+                "cacheReadTokens",
+            ])
+            .or_else(|| detail("prompt_tokens_details", "cached_tokens")),
+            cache_write_tokens: get(&[
+                "cache_creation_input_tokens",
+                "cacheCreationInputTokens",
+                "cache_write_tokens",
+                "cacheWriteTokens",
+            ]),
+        }
+    }
+}
+
 pub trait Provider: Send + Sync {
     fn chat(
         &self,
@@ -19,6 +110,35 @@ pub trait Provider: Send + Sync {
         tools: &[Value],
         cancel: &AtomicBool,
     ) -> Result<ChatResponse, String>;
+    fn chat_stream(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+    ) -> Result<ChatResponse, String> {
+        let response = self.chat(messages, tools, cancel)?;
+        if !response.content.is_empty() {
+            on_delta(&ProviderDelta {
+                kind: DeltaKind::Text,
+                text: response.content.clone(),
+                tool_call_id: None,
+                ordinal: 0,
+            });
+        }
+        Ok(response)
+    }
+    fn chat_for_session(
+        &self,
+        _session_key: &str,
+        _user: &str,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+    ) -> Result<ChatResponse, String> {
+        self.chat_stream(messages, tools, cancel, on_delta)
+    }
 }
 
 fn random_call_id() -> String {
@@ -320,6 +440,7 @@ mod tests {
             timeout_ms: 1000,
             script: Vec::new(),
             questions: None,
+            allowed_users: Vec::new(),
         }
     }
     #[test]
@@ -329,6 +450,27 @@ mod tests {
         assert_eq!(calls[0].name, "shell");
         assert_eq!(calls[0].arguments["command"], "pwd");
     }
+    #[test]
+    fn usage_parses_openai_and_anthropic_shapes() {
+        let openai = Usage::from_provider_value(
+            "openai",
+            &json!({"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}, "prompt_tokens_details": {"cached_tokens": 3}}),
+        );
+        assert_eq!(openai.input_tokens, Some(10));
+        assert_eq!(openai.output_tokens, Some(5));
+        assert_eq!(openai.reasoning_tokens, Some(2));
+        assert_eq!(openai.cache_read_tokens, Some(3));
+        assert!(!openai.is_empty());
+        let anthropic = Usage::from_provider_value(
+            "anthropic",
+            &json!({"input_tokens": 7, "output_tokens": 4, "cache_read_input_tokens": 1, "cache_creation_input_tokens": 2}),
+        );
+        assert_eq!(anthropic.input_tokens, Some(7));
+        assert_eq!(anthropic.cache_write_tokens, Some(2));
+        assert!(Usage::default().is_empty());
+        assert_eq!(Usage::default().to_json(), json!({}));
+    }
+
     #[test]
     fn fake_provider_understands_code_shortcut() {
         let response = FakeProvider::new(&config("fake"))

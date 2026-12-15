@@ -80,7 +80,7 @@ fn fixture(functions_enabled: bool) -> Fixture {
     let limiter = Arc::new(RateLimiter::new());
     let mcp = Arc::new(McpManager::new(&config.mcp));
     let agent = Arc::new(Agent::new(store.clone(), sandbox.clone(), provider, config.agent.clone(), Arc::new(config.clone()), config.limits.clone(), limiter.clone(), mcp.clone()));
-    let runtime = AutomationRuntime { store: store.clone(), sandbox: sandbox.clone(), agent, config: Arc::new(config), limiter, doorbell: Arc::new(hans::automations::Doorbell::new()), mcp, listeners: hans::automation_events::ListenerRegistry::new() };
+    let runtime = AutomationRuntime { store: store.clone(), sandbox: sandbox.clone(), agent, config: Arc::new(config), limiter, doorbell: Arc::new(hans::automations::Doorbell::new()), mcp, listeners: hans::automation_events::ListenerRegistry::new(), models: None, events: Arc::new(hans::events::EventBus::new()) };
     Fixture { dir, store, sandbox, runtime, calls }
 }
 

@@ -81,6 +81,7 @@ fn provider(kind: &str, url: &str) -> ProviderConfig {
         timeout_ms: 2000,
         script: Vec::new(),
         questions: None,
+        allowed_users: Vec::new(),
     }
 }
 

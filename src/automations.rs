@@ -165,6 +165,8 @@ pub struct AutomationRuntime {
     pub doorbell: Arc<Doorbell>,
     pub mcp: Arc<crate::mcp::McpManager>,
     pub listeners: crate::automation_events::ListenerRegistry,
+    pub models: Option<Arc<crate::models::ModelRegistry>>,
+    pub events: Arc<crate::events::EventBus>,
 }
 
 impl AutomationRuntime {
@@ -180,6 +182,8 @@ impl AutomationRuntime {
             doorbell: app.automation.doorbell.clone(),
             mcp: app.mcp.clone(),
             listeners: app.automation.listeners.clone(),
+            models: Some(app.models.clone()),
+            events: app.events.clone(),
         }
     }
 

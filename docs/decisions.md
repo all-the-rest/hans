@@ -232,6 +232,27 @@ Einmal-Autorisierung bei der Erzeugung nutzt vorhandene Agent-/Rollen-Gates
 und speichert keine „always“-Regel; zur Laufzeit gibt es keinen interaktiven
 Ask-Pfad, sondern fail-closed Deny.
 
+### 44. In-Process-Event-Bus und zweistufige Provider-Konfiguration
+
+Der globale Event-Stream (`GET /api/events`) nutzt einen einzigen
+in-Process-`EventBus` mit einem Mutex: Sequenzvergabe, Ring-Eintrag,
+Replay-Snapshot und Subscriber-Registrierung liegen unter demselben Lock,
+damit zwischen Replay und Live-Zustellung kein Event verloren geht. Ringe
+sind pro Owner (2048 Einträge), Subscriptions werden per `Drop` abgemeldet
+und pro Owner auf 8 begrenzt; Payloads über 8 KiB werden durch einen
+Platzhalter ersetzt, weil das Vertragsformat nur IDs/Rollen/Status trägt.
+Der Bus ist bewusst nicht persistent; nach Neustart oder Ring-Lücke liefert
+`?since=` ein `resync_required`.
+
+Provider-/Modellkonfiguration hat zwei exklusive Formen: das alte
+`provider`-Objekt (mit `HANS_*`-Env-Overrides) oder `providers`/`models`
+(inklusive `providers.decision`). Beide gleichzeitig oder ein reines
+`providers.decision` ohne Katalogmodell sind ein Fehler. Der Parser lebt in
+`provider_config.rs` als Blattmodul; `ModelRegistry` ist die einzige Quelle
+für Provider-Instanzen (inklusive Default-Provider des Agenten und
+Decision-Provider), `allowedUsers` wird in Katalog und Auflösung fail-closed
+durchgesetzt.
+
 ## Verworfene Alternativen
 
 | Alternative | Warum verworfen |

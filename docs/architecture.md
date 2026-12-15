@@ -14,7 +14,11 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/agents.rs` | Registry `general`/`build`/`plan`: Prompt, Tool-Allowlist, Spawn-Erlaubnis. |
 | `src/commands.rs` | Slash-Command-Registry (`/goal`, `/help`): Client sendet ein führendes `/` an den Command-Endpoint, nie an das Modell. |
 | `src/goals.rs` | Session-Goal (`active`/`paused`/`verified`), verschlüsselte Ablage, Sandbox-Verifikation und automatische Prüfung nach jedem Turn. |
-| `src/provider.rs` | OpenAI-kompatibler Client, deterministischer `fake`-Provider, `none` ohne Modell. |
+| `src/provider.rs` | OpenAI-kompatibler Client, deterministischer `fake`-Provider, `none` ohne Modell; inkrementelles Streaming (`chat_stream`) und Token-Usage. |
+| `src/provider_config.rs` | Blatt-Parser für Provider- und Modell-Konfiguration (strikte Typen, `allowedUsers`); hängt nicht von Registry/Factory ab. |
+| `src/models.rs`, `src/models_http.rs` | Modellkatalog (`GET /api/models`, sanitisiert und nach `allowedUsers` gefiltert), Provider-Instanzen und Decision-Provider. |
+| `src/events.rs`, `src/events_http.rs` | In-Process-`EventBus` (pro Owner Ring 2048, max. 8 SSE-Subscriptions, ids-/status-only Payloads ≤ 8 KiB) und authentifizierter `GET /api/events`-SSE-Stream; nicht persistent über Neustarts. |
+| `src/turn_stream.rs` | Extraktion der Turn-SSE/Command-Stream-Handler aus `http.rs` (Session-Lock, Cancel, Same-Auth-Verhalten). |
 | `src/sandbox.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. |
 | `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`, `app_bundle`, `document`. |
 | `ui-blocks/src/apps.rs`, `ui-blocks/src/diff.rs` | Geteilte Validierung für gepinnte Bundles/Dokumente und deterministischer `line_diff`; Wire-Schema-Version 3. |
@@ -26,6 +30,10 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/mcp_http.rs` | `GET /api/mcp/servers/{name}/events`-Discovery; bei deaktivierten Automations `403`, bei fehlender Permission `protocolVersion: null` (nie Protokolldetails). |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
+| `src/session_store.rs` | Owner-scoped Session-/Nachrichtenhelfer (Modell-Session, `finalise_message`, `delete_message`), aus `db.rs` ausgelagert. |
+| `src/jobs.rs` | In-Memory-Job-Registry (max. 200 pro User, 1 h TTL für beendete Jobs). |
+| `src/gates.rs`, `src/gate_store.rs` | `TurnGate`-Trait (`NoopGate` als Default) und Schema-Stubs für Permission-Requests/Question-Forms; Writer/Sealing folgen mit der Gate-Welle. |
+| `src/compaction_store.rs`, `src/queue_store.rs` | Schema-Stubs für Session-Kompaktierung und Prompt-Queue (FK `ON DELETE CASCADE`); Sealing/Rekey folgen mit den Writer-Wellen. |
 | `src/crypto.rs` | Per-User-Schlüssel (HKDF), ChaCha20-Poly1305, Schlüsselrotation. |
 | `src/ratelimit.rs` | Token-Buckets für Login, Nachrichten und Tool-Aufrufe. |
 | `src/sso.rs` | Konfigurierbare Trusted-Proxy-Header-Namen, Header-Validierung und CIDR-Prüfung. |
@@ -58,16 +66,30 @@ Eine SQLite-Datei (`rusqlite`, gebündeltes SQLite):
 ```sql
 sessions(id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT,
          agent TEXT NOT NULL DEFAULT 'general', parent_id TEXT,
-         shared_public INTEGER NOT NULL DEFAULT 0, created_at, updated_at)
+         shared_public INTEGER NOT NULL DEFAULT 0,
+         model TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+         archived INTEGER NOT NULL DEFAULT 0, fork_of TEXT,
+         fork_before_message_id INTEGER, created_at, updated_at)
 session_shares(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                username TEXT NOT NULL, created_at, PRIMARY KEY (session_id, username))
 messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT, content TEXT,
-         tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at)
+         tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at,
+         model TEXT, usage TEXT)
 sandbox_uids(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE, created_at)
 sandbox_bindings(username TEXT PRIMARY KEY, uid INTEGER NOT NULL UNIQUE,
                  workspace_dev, workspace_ino, created_at)
 audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
+-- Zusatzschema (W0, Writer folgen): session_compactions, session_queue,
+-- permission_requests, question_forms — alle mit FK auf sessions CASCADE.
+-- mcp_event_subscriptions/mcp_event_inbox (siehe mcp_event_store.rs).
 ```
+
+`messages.usage` und die Session-Zusatzfelder (`model`, `pinned`, `archived`,
+`fork_of`, `fork_before_message_id`) kommen per idempotentem
+`pragma_table_info`-Probe-`ALTER TABLE`; `usage` ist wie Nachrichteninhalt
+verschlüsselt und Teil der Schlüsselrotation. Der Event-Bus ist bewusst
+in-process und nicht persistent (ein Prozess, ein Event-Loop; Replay nur aus
+dem 2048er-Ring, danach `resync_required`).
 
 - `sessions.username` ist die Mandantengrenze. Indizes auf `(username, updated_at)` und `(session_id, id)` halten Listen und Verläufe auch bei vielen Benutzern schnell.
 - `sandbox_uids` vergibt einmalig eine stabile UID ab `sandbox.uidBase` (Default 20000). Die `UNIQUE`-Bedingung verhindert, dass zwei Benutzer dieselbe UID erhalten.
@@ -141,7 +163,7 @@ Ein explizit konfiguriertes, absolutes Verzeichnis erhält zusätzlich zum Works
 ## 5. Code Mode
 
 - Das Tool `code` führt ein JavaScript-Programm in einer **psychoscript**-VM aus. Die VM hat keinen direkten Dateisystem-, Netzwerk-, Prozess- oder Timer-Zugriff; sie läuft im Serverprozess, besitzt aber keine Ambient-Authority. Der einzige Ausgang sind die Host-Funktionen; `shell()` unterliegt der Sandbox-Netzwerkrichtlinie.
-- Host-Funktionen: **12** im Agentenlauf. `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob` und `grep` rufen `tools::execute_tool_value` und damit denselben Kernel-Sandbox-Pfad wie ein normaler Tool-Call auf (UID, Landlock, Seccomp, Timeout). `rename_session`, `ui`, `document`, `app_bundle` und `task` sind sessiongebunden: `agent.rs` baut sie als `CodeHooks` aus denselben owner-scoped Methoden wie die Chat-Tools, inklusive Allowlist, Rate-Limit und Cancel-Flag. Ohne Hooks (direkter Aufruf aus `tools.rs`) gibt es nur die sieben Sandbox-Globals.
+- Host-Funktionen: **sieben** Sandbox-Globals (`shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`) plus die sessiongebundenen Hooks `rename_session`, `ui`, `document`, `app_bundle`, `task` und bedingt `save_function`/`invoke_function` (nur mit `functions.enabled`; sonst als Fehler installiert). Die Sandbox-Globals rufen `tools::execute_tool_value` und damit denselben Kernel-Sandbox-Pfad wie ein normaler Tool-Call auf (UID, Landlock, Seccomp, Timeout). Die sessiongebundenen Hooks baut `agent.rs` als `CodeHooks` aus denselben owner-scoped Methoden wie die Chat-Tools, inklusive Allowlist, Rate-Limit und Cancel-Flag. Ohne Hooks (direkter Aufruf aus `tools.rs`) gibt es nur die sieben Sandbox-Globals.
 - Jeder Global nimmt genau ein Objektargument; Tool-Fehler erscheinen als `ToolError`, Abbrüche als `AbortError` und Argumentfehler als `TypeError`. Ein unbehandelter Fehler beendet den Lauf mit Diagnostic und Quellposition; `ui`, `document`, `app_bundle` und `task` streamen ihre Ereignisse nach Programmende in die SSE-Ausgabe.
 - `code` ist kein Global, weil Code Mode nicht in sich selbst rekursieren darf.
 - `webfetch`, `websearch` und `generate_image` sind ausgeschlossen: Die VM hat keinen direkten Netzwerkzugriff. Bei aktiviertem `sandbox.allowNetwork` kann `shell` zwar HTTP-Werkzeuge aufrufen, einen dedizierten Web-Fetch-Tool und Bildgenerierung gibt es weiterhin nicht.
@@ -192,6 +214,9 @@ Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nic
 - `POST /api/sessions/:id/command` ist der getrennte Slash-Command-Weg (Owner-only, gleiche Auth/Rate-Limit/Audit, gleiches SSE-Framing, kein Session-Lock und kein Modellaufruf). Ereignisse: `note`, `goal`, `done`. Clients erkennen ein getrimmtes führendes `/` selbst; `//text` ist der Escape für einen wörtlichen Schrägstrich. Unbekannte Commands antworten `400` mit der Liste. `/goal` setzt ein Session-Ziel; `verified` schreibt nur der Server nach einem erfolgreichen Sandbox-Lauf des Verifikationsbefehls, ein Fehlschlag pausiert. Nach jedem erfolgreich beendeten Turn prüft der Server ein aktives Goal automatisch (grün oder pausiert); der Agent hat kein Goal-Tool und keine HTTP-Credentials. `GET /api/sessions/:id` liefert den Goal-Zustand mit.
 - Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
 - `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
+- `GET /api/models` (authentifiziert) liefert den sanitisierten Modellkatalog `{data:[{id,label,providerId,providerName,contextLimit?,default}], default}` — ohne Schlüssel oder Base-URLs; Einträge mit nicht leerem `allowedUsers` erscheinen nur für die genannten Benutzer.
+- `GET /api/events` (authentifiziert, SSE) ist der owner-geroutete globale Event-Bus (`?since=`/`Last-Event-ID`-Replay aus dem Ring, `resync_required` bei Lücke, Heartbeat alle 15 s, 30 Verbindungen/Minute/User, max. 8 gleichzeitig pro Owner, Events nur mit IDs/Rollen/Status). Details in `docs/events.md`.
+- `queue.maxDepthPerSession` (Default 10, 1..=100) begrenzt die spätere per-Session-Prompt-Queue; `providers`/`models`/`providers.decision` erweitern die Provider-Konfiguration, `provider` bleibt exklusiv und rückwärtskompatibel (Env-Overrides nur dort).
 - `GET /api/agents` liefert die Agenten-Registry. `POST /api/sessions` akzeptiert `agent`; `GET /api/sessions/:id/children` listet die Subagenten einer Session.
 - `GET /api/sessions?search=<text>&parentID=<id>` filtert die für den authentifizierten Benutzer lesbare Menge (Owner plus erlaubte Freigaben); ein fremder oder unbekannter `parentID` liefert eine leere Liste, kein Existenz-Leak.
 - Freigabe-Endpunkte (nur Owner): `GET /api/sessions/:id/shares` → `{owner, users, public}`, `POST .../shares` mit `{"username":"bob"}`, `DELETE .../shares/:username` → 204, `PATCH .../shares/public` mit `{"public":true|false}` → dieselbe Form. Bei `enabled: false` liefern alle vier `403`, bei `allowPublic: false` der Public-Toggle `403` — auch wenn die Session nicht existiert. Auditiert werden nur `share.grant`, `share.revoke`, `share.public_on/off` mit Actor, Session-ID und Ziel, nie Inhalte. `GET /api/me` liefert `sharing: {enabled, allowPublic, targets}` (Usernamen, ohne den eigenen) für die UI.

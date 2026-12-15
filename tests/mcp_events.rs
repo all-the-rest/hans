@@ -502,6 +502,8 @@ fn fixture_enabled(capable: bool, permission: Option<&str>, enabled: bool) -> Fi
         doorbell: Arc::new(hans::automations::Doorbell::new()),
         mcp,
         listeners: hans::automation_events::ListenerRegistry::new(),
+        models: None,
+        events: Arc::new(hans::events::EventBus::new()),
     };
     Fixture {
         dir,

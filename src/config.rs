@@ -61,19 +61,7 @@ pub struct SandboxConfig {
     pub shared_folders: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
-pub struct ProviderConfig {
-    pub kind: String,
-    pub base_url: Option<String>,
-    pub api_key: Option<String>,
-    pub model: Option<String>,
-    pub temperature: f64,
-    pub max_tokens: Option<u64>,
-    pub timeout_ms: u64,
-    pub script: Vec<Value>,
-    /// Typed System One questions; only accepted for `system-one`/`jev`.
-    pub questions: Option<Value>,
-}
+pub use crate::provider_config::ProviderConfig;
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -169,6 +157,17 @@ pub struct Config {
     pub permissions: BTreeMap<String, Vec<String>>,
     pub sandbox: SandboxConfig,
     pub provider: ProviderConfig,
+    /// Named providers (`"providers"` map; legacy synthesizes `main`).
+    pub providers: BTreeMap<String, ProviderConfig>,
+    /// Catalogue entries (`"models"` list; legacy synthesizes one default).
+    pub model_entries: Vec<crate::provider_config::ModelEntrySpec>,
+    /// `providers.decision` when configured; not a catalogue model unless a
+    /// `"models"` entry references it.
+    pub decision_provider: Option<ProviderConfig>,
+    pub queue_max_depth: u32,
+    /// Actual config file path, set by `load_config`; `None` in tests that
+    /// call `validate_config` directly.
+    pub config_path: Option<PathBuf>,
     pub agent: AgentConfig,
     pub encryption: EncryptionConfig,
     pub limits: LimitsConfig,
@@ -446,10 +445,6 @@ fn parse_user(
         password_hash: password_hash.to_string(),
         role,
     })
-}
-
-fn number(value: Option<&Value>) -> Option<f64> {
-    value.and_then(Value::as_f64)
 }
 
 fn integer(value: Option<&Value>) -> Option<i64> {
@@ -741,80 +736,66 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         return fail("config.db must not be inside sandbox.dataDir — sandboxed commands must not reach the database");
     }
 
-    let provider_input = root.get("provider").and_then(Value::as_object);
-    let kind = env_string("HANS_PROVIDER")
-        .or_else(|| {
-            provider_input
-                .and_then(|p| p.get("type"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "none".to_string());
-    if !matches!(
-        kind.as_str(),
-        "none" | "openai" | "fake" | "anthropic" | "system-one" | "jev"
-    ) {
-        return fail("provider.type must be \"none\", \"openai\", \"anthropic\", \"system-one\", \"jev\" or \"fake\"");
+    // Provider/model catalogue. The legacy `"provider"` block (with env
+    // overrides) and the `"providers"`/`"models"` shapes are mutually
+    // exclusive ways to describe the same catalogue; see `models.rs`.
+    if root.contains_key("provider")
+        && (root.contains_key("models") || root.contains_key("providers"))
+    {
+        return fail("config.provider and config.providers/config.models must not both be present: use providers/models or the legacy provider block");
     }
-    let base_url = env_string("HANS_PROVIDER_BASE_URL").or_else(|| {
-        provider_input
-            .and_then(|p| p.get("baseUrl"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    let api_key = env_string("HANS_API_KEY").or_else(|| {
-        provider_input
-            .and_then(|p| p.get("apiKey"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    let model = env_string("HANS_PROVIDER_MODEL").or_else(|| {
-        provider_input
-            .and_then(|p| p.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    if matches!(kind.as_str(), "openai" | "anthropic" | "system-one" | "jev") {
-        let url = base_url.as_deref().unwrap_or("");
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return fail("provider.baseUrl must be an http(s) URL");
+    let parsed_models = if root.contains_key("models") || root.contains_key("providers") {
+        Some(crate::provider_config::parse_models_config(input)?)
+    } else {
+        None
+    };
+    let (provider, providers, model_entries, decision_provider) = match parsed_models {
+        Some(parsed) => (
+            parsed.default_provider,
+            parsed.providers,
+            parsed.entries,
+            parsed.decision_provider,
+        ),
+        None => {
+            // Legacy path: env overrides apply only here. Merge them into the
+            // provider object, then run the shared strict parser (which keeps
+            // the historical `provider.…` error messages).
+            let mut merged = root
+                .get("provider")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let env_overrides = [
+                ("HANS_PROVIDER", "type"),
+                ("HANS_PROVIDER_BASE_URL", "baseUrl"),
+                ("HANS_API_KEY", "apiKey"),
+                ("HANS_PROVIDER_MODEL", "model"),
+            ];
+            for (env_name, key) in env_overrides {
+                if let Some(value) = env_string(env_name) {
+                    merged.insert(key.to_string(), Value::String(value));
+                }
+            }
+            let provider =
+                crate::provider_config::parse_provider_config(&Value::Object(merged), None)?;
+            let default_id = provider
+                .model
+                .clone()
+                .filter(|model| !model.is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            let mut providers = BTreeMap::new();
+            providers.insert("main".to_string(), provider.clone());
+            let entries = vec![crate::provider_config::ModelEntrySpec {
+                label: default_id.clone(),
+                id: default_id,
+                provider_name: "main".to_string(),
+                model: None,
+                context_limit: None,
+                is_default: true,
+            }];
+            (provider, providers, entries, None)
         }
-        if model.as_deref().unwrap_or("").is_empty() {
-            return fail("provider.model is required");
-        }
-        if api_key.as_deref().unwrap_or("").is_empty() {
-            return fail("provider.apiKey is required (or set HANS_API_KEY)");
-        }
-    }
-    let questions = provider_input
-        .and_then(|provider| provider.get("questions"))
-        .filter(|value| !value.is_null())
-        .cloned();
-    if let Some(questions) = &questions {
-        if !questions.is_object() {
-            return fail("provider.questions must be a JSON object");
-        }
-        if !matches!(kind.as_str(), "system-one" | "jev") {
-            return fail("provider.questions is only supported for \"system-one\"/\"jev\"");
-        }
-    }
-    let temperature = number(provider_input.and_then(|p| p.get("temperature"))).unwrap_or(0.2);
-    if !temperature.is_finite() {
-        return fail("provider.temperature must be a finite number");
-    }
-    let max_tokens = integer(provider_input.and_then(|p| p.get("maxTokens")))
-        .filter(|value| *value > 0)
-        .map(|value| value as u64);
-    let provider_timeout_ms =
-        integer(provider_input.and_then(|p| p.get("timeoutMs"))).unwrap_or(120_000);
-    if provider_timeout_ms < 1000 {
-        return fail("provider.timeoutMs must be >= 1000");
-    }
-    let script = provider_input
-        .and_then(|p| p.get("script"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    };
 
     let agent_input = root.get("agent").and_then(Value::as_object);
     let max_steps = integer(agent_input.and_then(|a| a.get("maxSteps"))).unwrap_or(16);
@@ -1099,6 +1080,31 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     let automations = crate::automations::parse_config(&Value::Object(root.clone()))?;
     let functions = crate::functions::parse_config(&Value::Object(root.clone()))?;
 
+    // Queue depth: strict object/integer shape, default 10, range 1..=100.
+    // Unknown keys inside `queue` are ignored for forward compatibility.
+    let queue_max_depth = match root.get("queue") {
+        None => 10,
+        Some(queue) => {
+            let queue = queue
+                .as_object()
+                .ok_or_else(|| "queue must be an object".to_string())?;
+            match queue.get("maxDepthPerSession") {
+                None => 10,
+                Some(value) => {
+                    let depth = value.as_i64().ok_or_else(|| {
+                        "queue.maxDepthPerSession must be an integer between 1 and 100".to_string()
+                    })?;
+                    if !(1..=100).contains(&depth) {
+                        return fail(
+                            "queue.maxDepthPerSession must be an integer between 1 and 100",
+                        );
+                    }
+                    depth as u32
+                }
+            }
+        }
+    };
+
     Ok(Config {
         secret,
         host,
@@ -1121,17 +1127,12 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             allow_network,
             shared_folders,
         },
-        provider: ProviderConfig {
-            kind,
-            base_url,
-            api_key,
-            model,
-            temperature,
-            max_tokens,
-            timeout_ms: provider_timeout_ms as u64,
-            script,
-            questions,
-        },
+        provider,
+        providers,
+        model_entries,
+        decision_provider,
+        queue_max_depth,
+        config_path: None,
         agent: AgentConfig {
             max_steps: max_steps as u32,
             history_messages: history_messages as u32,
@@ -1189,7 +1190,9 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
         .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))?;
-    validate_config(&parsed, &path.display().to_string())
+    let mut config = validate_config(&parsed, &path.display().to_string())?;
+    config.config_path = Some(path.to_path_buf());
+    Ok(config)
 }
 
 #[cfg(test)]

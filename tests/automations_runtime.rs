@@ -113,6 +113,8 @@ fn fixture(enabled: bool) -> Fixture {
         doorbell: Arc::new(hans::automations::Doorbell::new()),
         mcp,
         listeners: hans::automation_events::ListenerRegistry::new(),
+        models: None,
+        events: Arc::new(hans::events::EventBus::new()),
     };
     Fixture {
         dir,
