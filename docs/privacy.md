@@ -196,6 +196,20 @@ Worktree-Bereich enthalten geprüft; der Haupt-Workspace ist nicht entfernbar,
 ein schmutziger Baum braucht explizit `force`. Fehler werden um den
 Workspace-Pfad bereinigt, damit keine Host-Pfade nach außen zeigen.
 
+API-erstellte MCP-Server (#62, `docs/mcp-admin.md`): Nur Admins dürfen
+Server erstellen, testen, reconnecten und löschen (Nicht-Admins `403`,
+unbekannte Namen `404`); ein Credential wird genau einmal akzeptiert,
+liegt nur in der `0600`-Configdatei und erscheint nie in Antworten,
+Inventar, Audit-Zeilen (`mcp.server.*`, nur der Servername), Logs oder
+Fehlern — auch ein Upstream-`401`, dessen Body das Credential echot,
+wird auf den festen Code `authentication_failed` abgebildet. Erstellbar
+ist nur der HTTP-Transport (`https` überall, `http` nur Loopback/LAN,
+nie URL-Credentials); `stdio` bleibt Operator-Datei-only, weil ein
+HTTP-Request kein lokales Binary starten darf. Operator-Server sind über
+die API read-only (`409` beim Löschen; nur `managedBy: "api"`-Einträge
+sind löschbar). Erstellungsversuche laufen durch einen 10/min-Bucket
+pro Benutzer.
+
 `POST /api/search` liest nur zwei Quellen des Callers: Dateien im eigenen
 Workspace (keine Symlinks, kein `.git`, keine Binärdateien, ≤256 KiB, ≤5000
 Dateien) und die eigenen — entschlüsselten — Sessions (≤200 Sessions, ≤500

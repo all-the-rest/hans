@@ -11,14 +11,16 @@
 //! failure. A broken server does not prevent Hans from starting; it only makes
 //! its tools unavailable until the retry succeeds.
 
-use crate::config::{McpConfig, McpServerConfig};
+use crate::config::{McpAuthConfig, McpConfig, McpServerConfig};
+use crate::mcp_errors::map_send_error;
+pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const PREFIX: &str = "mcp__";
@@ -45,7 +47,22 @@ struct StdioProcess {
 
 enum Transport {
     Stdio(StdioProcess),
-    Http { url: String, agent: ureq::Agent },
+    Http {
+        url: String,
+        agent: ureq::Agent,
+        /// Static credential header (`Authorization: Bearer …`, a raw
+        /// `Authorization` value, or a custom header) from the operator
+        /// config (#62); sent on every request, never logged or returned.
+        auth: Option<(String, String)>,
+    },
+}
+
+fn http_transport(config: &McpServerConfig, timeout: Duration) -> Transport {
+    Transport::Http {
+        url: config.url.clone().unwrap_or_default(),
+        agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+        auth: config.auth.as_ref().and_then(McpAuthConfig::header),
+    }
 }
 
 struct Connection {
@@ -110,10 +127,7 @@ impl Connection {
         events_enabled: bool,
     ) -> Result<(Self, Vec<McpTool>), String> {
         let transport = match (&config.url, &config.command) {
-            (Some(url), None) => Transport::Http {
-                url: url.clone(),
-                agent: ureq::AgentBuilder::new().timeout(timeout).build(),
-            },
+            (Some(_), None) => http_transport(config, timeout),
             (None, Some(command)) => {
                 let mut cmd = Command::new(command);
                 cmd.args(&config.args)
@@ -179,10 +193,7 @@ impl Connection {
             let fresh = match transport_opt.take() {
                 Some(existing) => existing,
                 None => match &config.url {
-                    Some(url) => Transport::Http {
-                        url: url.clone(),
-                        agent: ureq::AgentBuilder::new().timeout(timeout).build(),
-                    },
+                    Some(_) => http_transport(config, timeout),
                     None => {
                         return Err(format!(
                             "MCP {} initialize failed: no transport",
@@ -259,11 +270,14 @@ impl Connection {
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         let payload = json!({"jsonrpc": "2.0", "method": method, "params": params});
         match &self.transport {
-            Transport::Http { url, agent } => {
+            Transport::Http { url, agent, auth } => {
                 let mut request = agent
                     .post(url.as_str())
                     .set("content-type", "application/json")
                     .set("accept", "application/json, text/event-stream");
+                if let Some((name, value)) = auth {
+                    request = request.set(name.as_str(), value.as_str());
+                }
                 if let Some(session) = &self.session_id {
                     request = request.set("Mcp-Session-Id", session);
                 }
@@ -274,7 +288,7 @@ impl Connection {
                 }
                 request
                     .send_string(&payload.to_string())
-                    .map_err(|error| format!("MCP {method} failed: {error}"))?;
+                    .map_err(|error| map_send_error(method, error))?;
                 Ok(())
             }
             Transport::Stdio(_) => self.write_value(&payload),
@@ -296,15 +310,18 @@ impl Connection {
             "params": params
         });
         match &self.transport {
-            Transport::Http { url, agent } => {
+            Transport::Http { url, agent, auth } => {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     return Err("MCP call aborted".to_string());
                 }
-                let (url, agent) = (url.clone(), agent.clone());
+                let (url, agent, auth) = (url.clone(), agent.clone(), auth.clone());
                 let mut request = agent
                     .post(&url)
                     .set("content-type", "application/json")
                     .set("accept", "application/json, text/event-stream");
+                if let Some((name, value)) = &auth {
+                    request = request.set(name.as_str(), value.as_str());
+                }
                 if let Some(session) = &self.session_id {
                     request = request.set("Mcp-Session-Id", session);
                 }
@@ -320,7 +337,7 @@ impl Connection {
                 }
                 let response = request
                     .send_string(&payload.to_string())
-                    .map_err(|error| format!("MCP {method} failed: {error}"))?;
+                    .map_err(|error| map_send_error(method, error))?;
                 if method == "initialize" {
                     self.session_id = response.header("Mcp-Session-Id").map(str::to_string);
                 }
@@ -466,6 +483,9 @@ struct Server {
     /// Checked before `ensure` everywhere so a disabled server never
     /// resurrects on a tool lookup or call.
     disabled: AtomicBool,
+    /// Set when the last handshake failed with HTTP 401/403 (#62): the
+    /// inventory reports `needs_auth` until a connect/reconnect succeeds.
+    needs_auth: AtomicBool,
     connection: Mutex<Option<Connection>>,
     tools: Mutex<Vec<McpTool>>,
     /// Cached `events/list` result for the current connection; cleared
@@ -486,10 +506,14 @@ pub struct McpServerInfo {
     pub events_capable: bool,
     pub permission: Option<String>,
     pub connected: bool,
-    /// Deterministic runtime status: `disabled`, `ready`, `backing-off`,
-    /// `failed` (a previous start warned) or `starting`.
+    /// Deterministic runtime status: `disabled`, `ready`, `needs_auth`
+    /// (last handshake failed 401/403, #62), `backing-off`, `failed`
+    /// (a previous start warned) or `starting`.
     pub status: String,
     pub disabled: bool,
+    /// Configured description for the sanitized inventory (#62); never a
+    /// command, url or credential.
+    pub description: Option<String>,
 }
 
 impl Server {
@@ -498,6 +522,7 @@ impl Server {
             config,
             events_enabled,
             disabled: AtomicBool::new(false),
+            needs_auth: AtomicBool::new(false),
             connection: Mutex::new(None),
             tools: Mutex::new(Vec::new()),
             events_cache: Mutex::new(None),
@@ -550,6 +575,8 @@ impl Server {
             "disabled"
         } else if connected {
             "ready"
+        } else if self.needs_auth.load(Ordering::Relaxed) {
+            "needs_auth"
         } else if self
             .backoff
             .lock()
@@ -570,6 +597,7 @@ impl Server {
             connected,
             status: status.to_string(),
             disabled,
+            description: self.config.description.clone(),
         }
     }
 
@@ -596,6 +624,7 @@ impl Server {
     fn set_enabled(&self, enabled: bool, timeout: Duration) -> McpServerInfo {
         if enabled {
             self.disabled.store(false, Ordering::Relaxed);
+            self.needs_auth.store(false, Ordering::Relaxed);
             *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
             *self.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
             let _ = self.ensure(timeout);
@@ -791,12 +820,16 @@ impl Server {
             Ok((started, tools)) => {
                 *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = tools;
                 *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
+                self.needs_auth.store(false, Ordering::Relaxed);
                 self.clear_events_cache();
                 *connection = Some(started);
                 Ok(())
             }
             Err(error) => {
                 drop(connection);
+                if error.contains(AUTH_REQUIRED) {
+                    self.needs_auth.store(true, Ordering::Relaxed);
+                }
                 self.record_failure();
                 let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
                 if !*warned {
@@ -843,9 +876,21 @@ impl Server {
     }
 }
 
+/// Result of a bounded probe handshake (#62 `…/:name/test`): negotiated
+/// protocol version plus the discovered tool names (raw; callers sanitize).
+#[derive(Clone, Debug)]
+pub struct McpProbe {
+    pub protocol_version: String,
+    pub tools: Vec<String>,
+}
+
 pub struct McpManager {
-    servers: Vec<Server>,
-    allow: BTreeMap<String, Vec<String>>,
+    /// `Arc<Server>` entries behind a lock so the #62 admin routes can add
+    /// and remove servers at runtime. Methods clone the `Arc` and release
+    /// the lock before any network work, preserving the previous
+    /// per-server concurrency semantics.
+    servers: RwLock<Vec<Arc<Server>>>,
+    allow: RwLock<BTreeMap<String, Vec<String>>>,
     timeout: Duration,
     events_enabled: bool,
 }
@@ -861,11 +906,11 @@ impl McpManager {
     /// HTTP servers get the modern offer (with legacy retry on failure).
     pub fn with_events_enabled(config: &McpConfig, events_enabled: bool) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
-        let servers: Vec<Server> = config
+        let servers: Vec<Arc<Server>> = config
             .servers
             .iter()
             .cloned()
-            .map(|server| Server::new(server, events_enabled))
+            .map(|server| Arc::new(Server::new(server, events_enabled)))
             .collect();
         // Lifecycle per issue #9: start every configured server with the Hans
         // process. A broken server is logged once and retried later with
@@ -874,8 +919,8 @@ impl McpManager {
             let _ = server.ensure(timeout);
         }
         Self {
-            servers,
-            allow: config.agents.clone(),
+            servers: RwLock::new(servers),
+            allow: RwLock::new(config.agents.clone()),
             timeout,
             events_enabled,
         }
@@ -887,8 +932,8 @@ impl McpManager {
 
     pub fn empty() -> Self {
         Self {
-            servers: Vec::new(),
-            allow: BTreeMap::new(),
+            servers: RwLock::new(Vec::new()),
+            allow: RwLock::new(BTreeMap::new()),
             timeout: Duration::from_secs(30),
             events_enabled: false,
         }
@@ -896,14 +941,19 @@ impl McpManager {
 
     fn allowed(&self, agent: &str, server: &str) -> bool {
         self.allow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(agent)
             .is_some_and(|servers| servers.iter().any(|name| name == server))
     }
 
-    fn server(&self, name: &str) -> Option<&Server> {
+    fn server(&self, name: &str) -> Option<Arc<Server>> {
         self.servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|server| server.config.name == name)
+            .cloned()
     }
 
     /// Fail-closed role gate: a server without `permission` keeps the old
@@ -920,15 +970,21 @@ impl McpManager {
     /// Tool definitions an agent may use. A server that is starting again
     /// after a failure is skipped until its backoff expires.
     pub fn tool_definitions(&self, agent: &str, permissions: &[String]) -> Vec<Value> {
-        let Some(names) = self.allow.get(agent) else {
+        let Some(names) = self
+            .allow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent)
+            .cloned()
+        else {
             return Vec::new();
         };
         let mut definitions = Vec::new();
-        for name in names {
+        for name in &names {
             let Some(server) = self.server(name) else {
                 continue;
             };
-            if !self.may_use(server, permissions) || server.is_disabled() {
+            if !self.may_use(&server, permissions) || server.is_disabled() {
                 continue;
             }
             if server.ensure(self.timeout).is_err() {
@@ -967,7 +1023,7 @@ impl McpManager {
         let server = self
             .server(&server_name)
             .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
-        if !self.may_use(server, permissions) {
+        if !self.may_use(&server, permissions) {
             let required = server.config.permission.as_deref().unwrap_or("");
             return Err(format!(
                 "MCP server {server_name} requires permission {required}"
@@ -979,20 +1035,116 @@ impl McpManager {
         server.call(&tool, arguments, cancel, self.timeout)
     }
 
-    pub fn server_names(&self) -> Vec<&str> {
+    pub fn server_names(&self) -> Vec<String> {
         self.servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|server| server.config.name.as_str())
+            .map(|server| server.config.name.clone())
             .collect()
     }
 
     /// Negotiated state for one server without forcing a reconnect.
     pub fn server_info(&self, name: &str) -> Option<McpServerInfo> {
-        self.server(name).map(Server::info)
+        self.server(name).map(|server| server.info())
     }
 
     pub fn all_server_infos(&self) -> Vec<McpServerInfo> {
-        self.servers.iter().map(Server::info).collect()
+        self.servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|server| server.info())
+            .collect()
+    }
+
+    /// Runtime configuration snapshot for one server (admin routes only;
+    /// contains credentials — never serialize this into a response).
+    pub fn server_config(&self, name: &str) -> Option<McpServerConfig> {
+        self.server(name).map(|server| server.config.clone())
+    }
+
+    /// Register a newly created server (#62). It starts runtime-disabled
+    /// (the #58 toggle state, reset on restart) and is not connected until
+    /// an admin connects it; `agents` names receive the allowlist entry.
+    pub fn add_server(
+        &self,
+        config: McpServerConfig,
+        agents: &[&str],
+    ) -> Result<McpServerInfo, String> {
+        let name = config.name.clone();
+        let server = Arc::new(Server::new(config, self.events_enabled));
+        server.set_enabled(false, self.timeout);
+        {
+            let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
+            if servers.iter().any(|entry| entry.config.name == name) {
+                return Err("MCP server already exists".to_string());
+            }
+            servers.push(server.clone());
+        }
+        {
+            let mut allow = self.allow.write().unwrap_or_else(|e| e.into_inner());
+            for agent in agents {
+                let entry = allow.entry(agent.to_string()).or_default();
+                if !entry.iter().any(|existing| existing == &name) {
+                    entry.push(name.clone());
+                }
+            }
+        }
+        Ok(server.info())
+    }
+
+    /// Remove a server from the runtime registry and every agent allowlist
+    /// (#62 delete). Dropping the last `Arc` disconnects/kills it.
+    pub fn remove_server(&self, name: &str) -> bool {
+        let removed = {
+            let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
+            let before = servers.len();
+            servers.retain(|entry| entry.config.name != name);
+            servers.len() != before
+        };
+        if removed {
+            let mut allow = self.allow.write().unwrap_or_else(|e| e.into_inner());
+            for list in allow.values_mut() {
+                list.retain(|entry| entry != name);
+            }
+        }
+        removed
+    }
+
+    /// Bounded temporary handshake (#62 test): `initialize` +
+    /// `notifications/initialized` + `tools/list` against the configured
+    /// server on a throwaway connection. Never touches the live
+    /// connection, toggle, backoff or `needs_auth` state.
+    pub fn probe_server(&self, name: &str) -> Result<McpProbe, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| "MCP server not found".to_string())?;
+        let timeout = self.timeout.min(Duration::from_secs(30));
+        let (connection, tools) =
+            Connection::start(&server.config, timeout, server.events_enabled)?;
+        Ok(McpProbe {
+            protocol_version: connection.protocol_version.clone(),
+            tools: tools.into_iter().map(|tool| tool.name).collect(),
+        })
+    }
+
+    /// Reconnect (#62): clear runtime failure state, enable, and retry the
+    /// real handshake. On failure the fixed class (`authentication_failed`
+    /// / `timeout` / `unavailable`) is returned and `needs_auth` reflects
+    /// an auth failure in the inventory.
+    pub fn reconnect_server(&self, name: &str) -> Result<McpServerInfo, String> {
+        let server = self
+            .server(name)
+            .ok_or_else(|| "MCP server not found".to_string())?;
+        server.disabled.store(false, Ordering::Relaxed);
+        server.needs_auth.store(false, Ordering::Relaxed);
+        *server.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
+        *server.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        match server.ensure(self.timeout) {
+            Ok(()) => Ok(server.info()),
+            Err(error) => Err(classify_probe_error(&error).to_string()),
+        }
     }
 
     /// Attempt to (re)start one server and report its negotiated state.
@@ -1016,13 +1168,15 @@ impl McpManager {
     /// Sanitized (name, description) tool pairs for the inventory endpoint.
     pub fn server_tool_infos(&self, name: &str) -> Vec<(String, String)> {
         self.server(name)
-            .map(Server::tool_infos)
+            .map(|server| server.tool_infos())
             .unwrap_or_default()
     }
 
     /// Configured agent ids whose allowlist includes this server.
     pub fn agents_for_server(&self, name: &str) -> Vec<String> {
         self.allow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(_, servers)| servers.iter().any(|server| server == name))
             .map(|(agent, _)| agent.clone())
@@ -1033,7 +1187,7 @@ impl McpManager {
     /// `None` means the server does not exist.
     pub fn permission_allows(&self, name: &str, permissions: &[String]) -> Option<bool> {
         self.server(name)
-            .map(|server| self.may_use(server, permissions))
+            .map(|server| self.may_use(&server, permissions))
     }
 
     /// Pure allowlist + permission check (no network): `None` = unknown server.
@@ -1044,13 +1198,15 @@ impl McpManager {
         permissions: &[String],
     ) -> Option<bool> {
         let server = self.server(server_name)?;
-        Some(self.allowed(agent, server_name) && self.may_use(server, permissions))
+        Some(self.allowed(agent, server_name) && self.may_use(&server, permissions))
     }
 
     /// Whether any configured agent has this server in its allowlist. The
     /// agent-less HTTP discovery endpoint uses this as its fail-closed gate.
     pub fn allowlisted_for_any_agent(&self, name: &str) -> bool {
         self.allow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|servers| servers.iter().any(|server| server == name))
     }
@@ -1137,7 +1293,7 @@ impl McpManager {
                 "MCP server {server_name} is not available to the {agent} agent"
             ));
         }
-        if !self.may_use(server, permissions) {
+        if !self.may_use(&server, permissions) {
             let required = server.config.permission.as_deref().unwrap_or("");
             return Err(format!(
                 "MCP server {server_name} requires permission {required}"

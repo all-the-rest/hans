@@ -401,11 +401,31 @@ fn route(
             )
         }
         _ if path == "/api/mcp/servers" || path.starts_with("/api/mcp/servers/") => {
-            crate::automation_http::respond_http(
+            // #62 admin routes (create/test/reconnect/delete) are stream-based
+            // so creation can answer 429 with Retry-After; everything else
+            // (inventory, toggles, events discovery) stays in mcp_http.
+            if let Some(result) = crate::mcp_admin::try_handle(
+                app,
+                request,
                 stream,
+                &username,
                 cookie.as_deref(),
-                crate::mcp_http::handle(app, path, &request.method, &username, ip_text.as_deref()),
-            )
+                ip_text.as_deref(),
+            ) {
+                result
+            } else {
+                crate::automation_http::respond_http(
+                    stream,
+                    cookie.as_deref(),
+                    crate::mcp_http::handle(
+                        app,
+                        path,
+                        &request.method,
+                        &username,
+                        ip_text.as_deref(),
+                    ),
+                )
+            }
         }
         _ if path.starts_with("/api/functions") => {
             let payload = request.json()?;

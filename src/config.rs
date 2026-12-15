@@ -1,7 +1,7 @@
 use crate::automations::AutomationConfig;
 use crate::functions::FunctionsConfig;
 use crate::sso::IpNet;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
@@ -105,6 +105,34 @@ pub struct UpdateConfig {
     pub public_key: Option<String>,
 }
 
+/// HTTP auth for an MCP server (#62). `kind` is `none`, `header` (raw value,
+/// optionally under a custom header `name`, default `Authorization`) or
+/// `bearer` (`Authorization: Bearer <value>`). The value is stored only in
+/// the 0600 operator config and is never returned by any endpoint.
+#[derive(Clone, Debug)]
+pub struct McpAuthConfig {
+    pub kind: String,
+    pub name: Option<String>,
+    pub value: Option<String>,
+}
+
+impl McpAuthConfig {
+    /// The `(header name, header value)` pair to send, if any.
+    pub fn header(&self) -> Option<(String, String)> {
+        let value = self.value.as_deref()?;
+        match self.kind.as_str() {
+            "bearer" => Some(("Authorization".to_string(), format!("Bearer {value}"))),
+            "header" => Some((
+                self.name
+                    .clone()
+                    .unwrap_or_else(|| "Authorization".to_string()),
+                value.to_string(),
+            )),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct McpServerConfig {
     pub name: String,
@@ -117,6 +145,13 @@ pub struct McpServerConfig {
     /// Permission the session owner's role must hold. `None` keeps the
     /// pre-issue-#39 behavior (agent allowlist only).
     pub permission: Option<String>,
+    /// Optional human-readable note (shown in the sanitized inventory).
+    pub description: Option<String>,
+    /// `"api"` when created over `POST /api/mcp/servers` (#62); absent for
+    /// operator-file servers, which the API treats as read-only.
+    pub managed_by: Option<String>,
+    /// HTTP auth credential, HTTP transport only.
+    pub auth: Option<McpAuthConfig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -399,6 +434,107 @@ fn valid_permission(permission: &str) -> bool {
     }
     bytes.iter().all(|byte| {
         byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b':' | b'_' | b'-')
+    })
+}
+
+/// MCP server name shape shared by the config parser and the #62 create
+/// endpoint: non-empty, ASCII alphanumerics plus `-`/`_`, no `__` (reserved
+/// as the tool-name separator in `mcp__<server>__<tool>`).
+pub fn valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("__")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// RFC 7230 token check for a custom HTTP header name in `auth.name`.
+pub fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn parse_mcp_auth(name: &str, value: &Value) -> Result<McpAuthConfig, String> {
+    let fail = |what: &str| format!("mcp server {name} auth {what}");
+    let object = value.as_object().ok_or_else(|| fail("must be an object"))?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "kind" | "name" | "value"))
+    {
+        return Err(fail("has unknown keys"));
+    }
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "none" | "header" | "bearer"))
+        .ok_or_else(|| fail("kind must be none, header or bearer"))?
+        .to_string();
+    let present = |key: &str| object.get(key).filter(|v| !v.is_null());
+    let read_value = |object: &Map<String, Value>| -> Result<Option<String>, String> {
+        match object.get("value").filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(Value::String(v))
+                if !v.is_empty() && v.len() <= 4096 && !v.chars().any(char::is_control) =>
+            {
+                Ok(Some(v.clone()))
+            }
+            Some(_) => Err(fail(
+                "value must be a non-empty string of at most 4096 bytes",
+            )),
+        }
+    };
+    let (auth_name, auth_value) = match kind.as_str() {
+        "none" => {
+            if present("value").is_some() || present("name").is_some() {
+                return Err(fail("none must not carry name or value"));
+            }
+            (None, None)
+        }
+        "bearer" => {
+            if present("name").is_some() {
+                return Err(fail("bearer must not carry a header name"));
+            }
+            match read_value(object)? {
+                Some(value) => (None, Some(value)),
+                None => return Err(fail("value is required")),
+            }
+        }
+        _ => {
+            let header_name = match present("name") {
+                None => None,
+                Some(Value::String(v)) if valid_header_name(v) => Some(v.clone()),
+                Some(_) => return Err(fail("name must be a valid header name")),
+            };
+            match read_value(object)? {
+                Some(value) => (header_name, Some(value)),
+                None => return Err(fail("value is required")),
+            }
+        }
+    };
+    Ok(McpAuthConfig {
+        kind,
+        name: auth_name,
+        value: auth_value,
     })
 }
 
@@ -928,12 +1064,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         let Some(name) = entry.get("name").and_then(Value::as_str) else {
             return fail("mcp server needs a name");
         };
-        if name.is_empty()
-            || name.contains("__")
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !valid_mcp_server_name(name) {
             return fail(format!(
                 "invalid MCP server name: {name} (double underscore is reserved)"
             ));
@@ -967,6 +1098,21 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return fail(format!("mcp server {name} url must be http(s)"));
             }
+            if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return fail(format!("mcp server {name} url must not contain whitespace"));
+            }
+            let authority = url
+                .split("://")
+                .nth(1)
+                .unwrap_or("")
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("");
+            if authority.contains('@') {
+                return fail(format!(
+                    "mcp server {name} url must not contain credentials"
+                ));
+            }
         }
         let args = entry
             .get("args")
@@ -996,6 +1142,33 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
                 ))
             }
         };
+        let description = match entry.get("description") {
+            None => None,
+            Some(Value::String(value))
+                if value.chars().count() <= 512 && !value.chars().any(char::is_control) =>
+            {
+                Some(value.clone())
+            }
+            Some(_) => {
+                return fail(format!(
+                    "mcp server {name} description must be a string of at most 512 characters"
+                ))
+            }
+        };
+        let managed_by = match entry.get("managedBy") {
+            None => None,
+            Some(Value::String(value)) if value == "api" => Some(value.clone()),
+            Some(_) => return fail(format!("mcp server {name} managedBy must be \"api\"")),
+        };
+        let auth = match entry.get("auth") {
+            None => None,
+            Some(value) => {
+                if command.is_some() {
+                    return fail(format!("mcp server {name} auth requires a url transport"));
+                }
+                Some(parse_mcp_auth(name, value)?)
+            }
+        };
         servers.push(McpServerConfig {
             name: name.to_string(),
             command,
@@ -1003,6 +1176,9 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             env,
             url,
             permission,
+            description,
+            managed_by,
+            auth,
         });
     }
     let mut mcp_agents = BTreeMap::new();
