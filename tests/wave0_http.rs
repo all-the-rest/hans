@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+static SERVER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TestServer {
     port: u16,
@@ -41,9 +43,10 @@ fn config(dir: &Path) -> Config {
 
 fn start() -> TestServer {
     let dir = std::env::temp_dir().join(format!(
-        "hans-wave0-http-{}-{}",
+        "hans-wave0-http-{}-{}-{}",
         std::process::id(),
-        hans::db::now_ms()
+        hans::db::now_ms(),
+        SERVER_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let app = App::create(config(&dir), &mut |_| {}).unwrap();
     let events = app.events.clone();
