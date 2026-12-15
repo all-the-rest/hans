@@ -82,7 +82,7 @@ fn classification_is_honest_and_defaults_apply_on_approval() {
         assert_eq!(entry["status"], "pending-review", "{entry}");
     }
     // Pending tools are invisible to the model.
-    let offered = server.app.mcp.tool_definitions("general", &[]);
+    let offered = server.app.mcp.tool_definitions("general", &[], None);
     assert!(
         offered.iter().all(|def| !def["function"]["name"]
             .as_str()
@@ -211,7 +211,7 @@ fn snapshot_diff_lifecycle_persists_across_restart_and_server_delete() {
     let offered: Vec<String> = server
         .app
         .mcp
-        .tool_definitions("general", &[])
+        .tool_definitions("general", &[], None)
         .iter()
         .filter_map(|def| def["function"]["name"].as_str().map(str::to_string))
         .collect();
@@ -590,4 +590,45 @@ fn run_endpoint_honors_modes_rate_limit_and_audit_hygiene() {
         );
         assert!(!entry.contains(MARKER), "audit leaked marker: {entry}");
     }
+}
+
+#[test]
+fn session_create_validates_mcp_selection() {
+    // #78: selection is narrowing-only and validated at creation.
+    let server = start("selcreate", vec![read_tool()], json!([]));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "picked", "mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["mcpServers"], json!(["fake"]), "{parsed}");
+    // Unknown server and malformed shapes fail closed with 400.
+    for bad in [
+        json!({"title": "x", "mcpServers": ["nope"]}),
+        json!({"title": "x", "mcpServers": "fake"}),
+        json!({"title": "x", "mcpServers": [42]}),
+    ] {
+        let (status, body) = request(
+            server.port,
+            "POST",
+            "/api/sessions",
+            &alice(),
+            Some(&bad.to_string()),
+        );
+        assert_eq!(status, 400, "{bad} -> {body}");
+    }
+    // No selection keeps legacy shape (field absent).
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "plain"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert!(json_body(&body).get("mcpServers").is_none(), "{body}");
 }

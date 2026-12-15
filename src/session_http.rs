@@ -165,9 +165,72 @@ pub(crate) fn create_session(
         let default = app.models.default_id_for_user(username);
         (!default.is_empty()).then_some(default)
     });
+    // Per-session MCP selection (#78): optional, narrowing only. Every
+    // selected server must exist and be permitted for the creator —
+    // a session can never widen beyond agent allowlist + role rights.
+    let mcp_servers: Option<Vec<String>> = match body.get("mcpServers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let permissions = app.config.permissions_for_user(username);
+            let mut selected: Vec<String> = Vec::new();
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return json_response(
+                        stream,
+                        400,
+                        &json!({"_tag": "BadRequest", "message": "mcpServers must be an array of strings"}),
+                        cookie,
+                    );
+                };
+                if app.mcp.server_config(name).is_none() {
+                    return json_response(
+                        stream,
+                        400,
+                        &json!({"_tag": "BadRequest", "message": format!("unknown MCP server: {name}")}),
+                        cookie,
+                    );
+                }
+                if app.mcp.permission_allows(name, &permissions) != Some(true) {
+                    return json_response(
+                        stream,
+                        400,
+                        &json!({"_tag": "BadRequest", "message": format!("MCP server not permitted: {name}")}),
+                        cookie,
+                    );
+                }
+                if !selected.iter().any(|existing| existing == name) {
+                    selected.push(name.to_string());
+                }
+            }
+            if selected.len() > 64 {
+                return json_response(
+                    stream,
+                    400,
+                    &json!({"_tag": "BadRequest", "message": "mcpServers has too many entries"}),
+                    cookie,
+                );
+            }
+            Some(selected)
+        }
+        Some(_) => {
+            return json_response(
+                stream,
+                400,
+                &json!({"_tag": "BadRequest", "message": "mcpServers must be an array of strings"}),
+                cookie,
+            );
+        }
+    };
     let session = app
         .store
-        .create_agent_session_model(username, title, agent, None, model_id.as_deref())
+        .create_agent_session_model_mcp(
+            username,
+            title,
+            agent,
+            None,
+            model_id.as_deref(),
+            mcp_servers.as_deref(),
+        )
         .map_err(|e| HttpError::new(500, e))?;
     app.store
         .audit_best_effort(username, "session.create", &session.id, ip);

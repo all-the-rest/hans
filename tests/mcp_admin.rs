@@ -608,3 +608,80 @@ fn creation_is_rate_limited_and_missing_config_path_conflicts() {
     );
     assert!(!text.contains(MARKER), "{text}");
 }
+
+#[test]
+fn manual_stop_endpoint_stops_and_reports() {
+    // #79: admin-only manual stop of a live MCP connection.
+    let server = start("stop", true, json!([]));
+    let (status, _, body) = request(
+        server.port,
+        "POST",
+        "/api/mcp/servers/opweb/stop",
+        &alice(),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["name"], "opweb", "{parsed}");
+    assert_eq!(parsed["status"], "stopped", "{parsed}");
+    assert!(parsed["stoppedAt"].is_number(), "{parsed}");
+    // Non-admin: 403 before any lookup.
+    let (status, _, _) = request(
+        server.port,
+        "POST",
+        "/api/mcp/servers/opweb/stop",
+        &bob(),
+        None,
+    );
+    assert_eq!(status, 403);
+    // Unknown server: 404.
+    let (status, _, _) = request(
+        server.port,
+        "POST",
+        "/api/mcp/servers/nope/stop",
+        &alice(),
+        None,
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn inventory_emits_managed_by_for_api_created_servers() {
+    // #80: the inventory must carry managedBy so consumers can tell
+    // UI-created (removable) rows from operator rows after a reload.
+    // Operator rows omit the field entirely.
+    let server = start("managedby", true, json!([]));
+    let create_body = json!({
+        "name": "apiweb", "description": "API web", "transport": "url",
+        "url": server.api_url.clone(), "auth": {"kind": "bearer", "value": MARKER}
+    })
+    .to_string();
+    let (status, _, body) = request(
+        server.port,
+        "POST",
+        "/api/mcp/servers",
+        &alice(),
+        Some(&create_body),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    let entries = inventory(server.port, &alice());
+    let apiweb = entries
+        .iter()
+        .find(|entry| entry["name"] == "apiweb")
+        .expect("apiweb in inventory");
+    assert_eq!(apiweb["managedBy"], "api", "{apiweb}");
+    assert_eq!(apiweb["status"], "disabled", "{apiweb}");
+    let opweb = entries
+        .iter()
+        .find(|entry| entry["name"] == "opweb")
+        .expect("opweb in inventory");
+    assert!(
+        opweb.get("managedBy").is_none(),
+        "operator rows omit managedBy: {opweb}"
+    );
+    assert!(
+        !serde_json::to_string(&entries).unwrap().contains(MARKER),
+        "credential leaked into inventory"
+    );
+}

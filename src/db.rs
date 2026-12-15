@@ -115,6 +115,12 @@ pub struct Session {
     pub model: Option<String>,
     pub pinned: bool,
     pub archived: bool,
+    /// Per-session MCP server selection (#78): `Some` narrows this
+    /// session to exactly these servers (already intersected with
+    /// agent/role policy at creation); `None` = legacy behaviour
+    /// (agent allowlist + role permission only).
+    #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<String>>,
     pub paused: bool,
     #[serde(rename = "pausedAt")]
     pub paused_at: Option<i64>,
@@ -148,6 +154,7 @@ type SessionRow = (
     Option<String>,
     Option<i64>,
     Option<i64>,
+    Option<String>,
 );
 
 /// Owner OR public OR explicit grant. A granted/public ancestor also exposes
@@ -165,7 +172,7 @@ const READABLE_SQL: &str = "WITH RECURSIVE visible(id) AS (
 
 #[rustfmt::skip]
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?))
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -353,6 +360,10 @@ impl Store {
                 "paused_at",
                 "ALTER TABLE sessions ADD COLUMN paused_at INTEGER",
             ),
+            (
+                "mcp_servers",
+                "ALTER TABLE sessions ADD COLUMN mcp_servers TEXT",
+            ),
         ] {
             let exists: bool = conn
                 .query_row(
@@ -453,6 +464,7 @@ impl Store {
             fork_of,
             fork_before_message_id,
             paused_at,
+            mcp_servers,
         ) = row;
         Ok(Session {
             id,
@@ -466,6 +478,10 @@ impl Store {
             archived: archived != 0,
             paused: paused_at.is_some(),
             paused_at,
+            // Unparseable stored selection fails closed to "no servers".
+            mcp_servers: mcp_servers
+                .as_deref()
+                .map(|text| serde_json::from_str::<Vec<String>>(text).unwrap_or_default()),
             fork_of,
             fork_before_message_id,
             created_at,
@@ -506,7 +522,7 @@ impl Store {
         let raw: Vec<SessionRow> = {
             let conn = self.lock();
             let mut statement = conn
-                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
+                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(params![username], session_row)
@@ -534,7 +550,7 @@ impl Store {
         let raw: Option<SessionRow> = self
             .lock()
             .query_row(
-                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at FROM sessions WHERE id = ?1 AND username = ?2",
+                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE id = ?1 AND username = ?2",
                 params![id, username],
                 session_row,
             )
@@ -554,7 +570,7 @@ impl Store {
         grants_allowed: bool,
     ) -> Result<Option<Session>, String> {
         let sql = format!(
-            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
         );
         let raw: Option<SessionRow> = self
             .lock()
@@ -575,7 +591,7 @@ impl Store {
         grants_allowed: bool,
     ) -> Result<Vec<Session>, String> {
         let sql = format!(
-            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
         );
         let raw: Vec<SessionRow> = {
             let conn = self.lock();

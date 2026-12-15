@@ -392,6 +392,8 @@ fn manager_config(server: &NewServer) -> McpServerConfig {
         description: server.description.clone(),
         managed_by: Some("api".to_string()),
         auth: (server.auth.kind != "none").then(|| server.auth.clone()),
+        principal_secret: None,
+        idle_ttl_seconds: None,
     }
 }
 
@@ -672,6 +674,43 @@ fn reconnect(
     json_response(stream, 200, &body, cookie)
 }
 
+/// Manual idle-stop (#79): drops the live connection/process now;
+/// the next call restarts it transparently.
+#[allow(clippy::too_many_arguments)]
+fn stop_server(
+    app: &App,
+    stream: &mut TcpStream,
+    username: &str,
+    cookie: Option<&str>,
+    ip: Option<&str>,
+    name: &str,
+) -> Result<(), HttpError> {
+    if !is_admin(&app.config, username) {
+        return forbidden(stream, cookie);
+    }
+    if probe_rate_limited(app, stream, username, cookie)? {
+        return Ok(());
+    }
+    if !app.mcp.stop_server(name) {
+        return not_found(stream, cookie);
+    }
+    app.store
+        .audit_best_effort(username, "mcp.server.stop", name, ip);
+    let info = app.mcp.server_info(name);
+    json_response(
+        stream,
+        200,
+        &json!({
+            "name": name,
+            "status": info.as_ref().map(|i| i.status.clone()).unwrap_or_else(|| "stopped".to_string()),
+            "stoppedAt": info.as_ref().and_then(|i| i.stopped_at),
+            "lastUsedAt": info.as_ref().and_then(|i| i.last_used_at),
+            "idleTtlSeconds": info.as_ref().and_then(|i| i.idle_ttl_seconds),
+        }),
+        cookie,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delete(
     app: &App,
@@ -783,6 +822,8 @@ pub(crate) fn try_handle(
         (Some("test"), _) => Some("method"),
         (Some("reconnect"), "POST") => Some("reconnect"),
         (Some("reconnect"), _) => Some("method"),
+        (Some("stop"), "POST") => Some("stop"),
+        (Some("stop"), _) => Some("method"),
         (None, "DELETE") => Some("delete"),
         _ => None,
     }?;
@@ -805,6 +846,7 @@ pub(crate) fn try_handle(
         match action {
             "test" => test_server(app, stream, username, cookie, ip, &name),
             "reconnect" => reconnect(app, stream, username, cookie, ip, &name),
+            "stop" => stop_server(app, stream, username, cookie, ip, &name),
             _ => delete(app, stream, username, cookie, ip, &name),
         }
     })();

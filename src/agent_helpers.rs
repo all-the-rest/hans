@@ -6,7 +6,7 @@
 use super::Agent;
 use crate::automation_store::InboxMessage;
 use crate::compaction_store::CompactOutcome;
-use crate::db::Session;
+use crate::db::{Message, Session};
 use crate::queue_store::QueueEntry;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -231,4 +231,56 @@ impl Agent {
         )?;
         Ok(CompactOutcome::Created(record))
     }
+}
+
+pub(super) fn to_provider_messages(history: &[Message]) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let start = history
+        .iter()
+        .position(|message| message.role == "user")
+        .unwrap_or(0);
+    for message in &history[start..] {
+        match message.role.as_str() {
+            "user" => messages.push(json!({"role": "user", "content": message.content})),
+            "assistant" => {
+                if let Some(calls) = &message.tool_calls {
+                    if !calls.is_empty() {
+                        let calls: Vec<Value> = calls
+                            .iter()
+                            .map(|call| {
+                                json!({
+                                    "id": call.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": call.arguments.to_string(),
+                                    }
+                                })
+                            })
+                            .collect();
+                        let content = if message.content.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(message.content.clone())
+                        };
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": content,
+                            "tool_calls": calls,
+                        }));
+                        continue;
+                    }
+                }
+                messages.push(json!({"role": "assistant", "content": message.content}));
+            }
+            "tool" => messages.push(json!({
+                "role": "tool",
+                "tool_call_id": message.tool_call_id,
+                "name": message.name,
+                "content": message.content,
+            })),
+            _ => {}
+        }
+    }
+    messages
 }

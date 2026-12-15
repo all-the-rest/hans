@@ -80,15 +80,23 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
     if app.automation.mcp.permission_allows(name, permissions) == Some(false)
         || !app.automation.mcp.allowlisted_for_any_agent(name)
     {
-        return json!({
+        let mut entry = json!({
             "name": name,
             "status": "permission",
             "protocolVersion": Value::Null,
             "eventsCapable": false,
             "disabled": info.disabled,
+            "managedBy": info.managed_by,
             "tools": [],
             "agents": [],
         });
+        if info.managed_by.is_none() {
+            entry
+                .as_object_mut()
+                .expect("inventory entry is an object")
+                .remove("managedBy");
+        }
+        return entry;
     }
     if !info.disabled && !info.connected {
         if let Ok(fresh) = app.automation.mcp.ensure_server(name) {
@@ -124,16 +132,27 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
     } else {
         Vec::new()
     };
-    json!({
+    let mut entry = json!({
         "name": name,
         "status": info.status,
         "protocolVersion": info.protocol_version,
         "eventsCapable": info.events_capable,
         "disabled": info.disabled,
+        "managedBy": info.managed_by,
         "description": info.description.map(|d| crate::mcp_policy_store::scrub_text(&d, &secrets)),
+        "idleTtlSeconds": info.idle_ttl_seconds,
+        "lastUsedAt": info.last_used_at,
+        "stoppedAt": info.stopped_at,
         "tools": tools,
         "agents": app.automation.mcp.agents_for_server(name),
-    })
+    });
+    if info.managed_by.is_none() {
+        entry
+            .as_object_mut()
+            .expect("inventory entry is an object")
+            .remove("managedBy");
+    }
+    entry
 }
 
 fn inventory(app: &App, username: &str) -> Response {

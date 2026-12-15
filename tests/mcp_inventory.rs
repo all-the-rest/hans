@@ -162,6 +162,8 @@ fn manager_statuses_are_deterministic() {
             description: None,
             managed_by: None,
             auth: None,
+            principal_secret: None,
+            idle_ttl_seconds: None,
         }],
         agents: BTreeMap::from([("general".to_string(), vec!["echo".to_string()])]),
         timeout_ms: 10_000,
@@ -171,10 +173,18 @@ fn manager_statuses_are_deterministic() {
     let cancel = Arc::new(AtomicBool::new(false));
     let info = manager.set_enabled("echo", false).unwrap();
     assert_eq!((info.status.as_str(), info.disabled), ("disabled", true));
-    assert!(manager.tool_definitions("general", &[]).is_empty());
+    assert!(manager.tool_definitions("general", &[], None).is_empty());
     assert_eq!(
         manager
-            .call("general", "mcp__echo__add", &json!({}), &cancel, &[])
+            .call(
+                "general",
+                "mcp__echo__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                None
+            )
             .unwrap_err(),
         "MCP server echo is disconnected"
     );
@@ -190,7 +200,9 @@ fn manager_statuses_are_deterministic() {
                 "mcp__echo__add",
                 &json!({"a": 19, "b": 23}),
                 &cancel,
-                &[]
+                &[],
+                None,
+                None
             )
             .unwrap(),
         "42"
@@ -211,6 +223,8 @@ fn manager_statuses_are_deterministic() {
             description: None,
             managed_by: None,
             auth: None,
+            principal_secret: None,
+            idle_ttl_seconds: None,
         }],
         agents: BTreeMap::new(),
         timeout_ms: 10_000,

@@ -36,6 +36,9 @@ pub fn server_secrets(config: &McpServerConfig) -> Vec<String> {
             secrets.push(name.clone());
         }
     }
+    if let Some(secret) = &config.principal_secret {
+        secrets.push(secret.clone());
+    }
     secrets.extend(config.args.iter().cloned());
     secrets.extend(config.env.values().cloned());
     secrets
@@ -211,13 +214,14 @@ impl McpManager {
         tool: &str,
         arguments: &Value,
         cancel: &Arc<AtomicBool>,
+        principal: Option<&crate::mcp::McpPrincipal>,
     ) -> Result<String, String> {
         let config = self
             .server_config(server)
             .ok_or_else(|| "MCP server not found".to_string())?;
         let secrets = server_secrets(&config);
         let text = self
-            .call_tool_raw(server, tool, arguments, cancel)
+            .call_tool_raw(server, tool, arguments, cancel, principal)
             .map_err(|error| crate::mcp_policy_store::scrub_text(&error, &secrets))?;
         Ok(crate::mcp_policy_store::scrub_text(&text, &secrets)
             .chars()
@@ -267,6 +271,7 @@ impl McpManager {
         tool: &str,
         arguments: &Value,
         cancel: &Arc<AtomicBool>,
+        principal: Option<&crate::mcp::McpPrincipal>,
     ) -> Result<String, String> {
         let server = self
             .server(name)
@@ -274,6 +279,21 @@ impl McpManager {
         server.ensure(self.timeout)?;
         self.sync_tool_policy(name);
         self.check_tool_callable(name, tool)?;
-        server.call(tool, arguments, cancel, self.timeout)
+        let config = self
+            .server_config(name)
+            .ok_or_else(|| "MCP server not found".to_string())?;
+        let headers = crate::mcp::principal_headers(&config, tool, principal);
+        let result = server.call(tool, arguments, cancel, self.timeout, headers.as_ref());
+        match (result, &headers) {
+            (Ok(text), Some(headers)) => Ok(crate::mcp_policy_store::scrub_text(
+                &text,
+                std::slice::from_ref(&headers.assertion),
+            )),
+            (Err(error), Some(headers)) => Err(crate::mcp_policy_store::scrub_text(
+                &error,
+                std::slice::from_ref(&headers.assertion),
+            )),
+            (result, None) => result,
+        }
     }
 }

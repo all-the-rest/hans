@@ -23,6 +23,7 @@ pub mod commands;
 pub mod compact_http;
 pub mod compaction_store;
 pub mod config;
+pub mod config_mcp;
 pub mod cron;
 pub mod crypto;
 pub mod db;

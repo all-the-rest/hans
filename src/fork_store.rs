@@ -41,15 +41,15 @@ impl Store {
             let transaction = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            let source: Option<(String, String, Option<String>)> = transaction
+            let source: Option<(String, String, Option<String>, Option<String>)> = transaction
                 .query_row(
-                    "SELECT title, agent, model FROM sessions WHERE id = ?1 AND username = ?2",
+                    "SELECT title, agent, model, mcp_servers FROM sessions WHERE id = ?1 AND username = ?2",
                     params![source_id, username],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
                 .map_err(|error| error.to_string())?;
-            let Some((sealed_title, agent, model)) = source else {
+            let Some((sealed_title, agent, model, mcp_servers)) = source else {
                 return Ok(None);
             };
             let boundary_ok: bool = transaction
@@ -103,8 +103,8 @@ impl Store {
                 .execute(
                     "INSERT INTO sessions
                      (id, username, title, agent, parent_id, shared_public, model,
-                      pinned, archived, fork_of, fork_before_message_id, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, 0, 0, ?6, ?7, ?8, ?8)",
+                      pinned, archived, fork_of, fork_before_message_id, created_at, updated_at, mcp_servers)
+                     VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, 0, 0, ?6, ?7, ?8, ?8, ?9)",
                     params![
                         new_id,
                         username,
@@ -113,7 +113,8 @@ impl Store {
                         model,
                         source_id,
                         before_message_id,
-                        now
+                        now,
+                        mcp_servers
                     ],
                 )
                 .map_err(|error| error.to_string())?;
