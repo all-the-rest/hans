@@ -14,7 +14,7 @@ Every frame is one JSON envelope (also the SSE `id:` value is its `seq`):
 {"id": "evt_42", "seq": 42, "created": 1765000000000, "type": "session.created", "data": {"sessionId": "ses_1", "agent": "general"}}
 ```
 
-- `id` is `evt_<seq>`; `seq` is a per-server monotonic counter starting at 1.
+- `id` is `evt_<seq>`; `seq` is a **per-owner** monotonic counter starting at 1 for each owner (one user's seq reveals no other user's volume).
 - `created` is milliseconds since the Unix epoch.
 - Frames may be preceded/followed by `: ping` heartbeat comments (about
   every 15 s); ignore comment lines.
@@ -55,8 +55,9 @@ Forks publish the existing `session.created` for the new session; pin/archive pu
 - Events are routed strictly by session/automation owner username. Shared
   or public readers receive nothing on this bus, and foreign session ids
   never appear. Public sharing does not widen this stream.
-- The bus keeps the last 2048 envelopes in memory. Nothing persists across
-  a restart: sequence numbers reset, so clients must resync after a restart.
+- The bus keeps the last 2048 envelopes per owner in memory. Nothing
+  persists across a restart: sequence numbers reset, so clients must
+  resync after a restart. `seq` is per-owner (see Envelope).
 - Reconnect with `?since=<seq>` or a `Last-Event-ID: <seq>` header to replay
   every retained event after `seq`, then continue live. Delivery within the
   ring is at-least-once: a reconnect may re-deliver the last frames, so

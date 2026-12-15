@@ -182,7 +182,11 @@ persists it sealed, audits `rule.create` with `<ruleId>:<requestId>`,
 and returns it verbatim in the reply (`{"id", "decision", "rule": {…}}`)
 so the UI can show it and the owner can edit/delete it via `/api/rules`.
 The next matching call is then auto-allowed (audited with the rule id).
-Replying without the flag keeps the #56 behaviour unchanged.
+Replying without the flag keeps the #56 behaviour unchanged. No rule
+is created (and no `resource: None` widening occurs) when the raw
+resource is empty or longer than 256 characters, or when the approved
+tool is `code` (its resource is truncated in the gate action string,
+so an exact-resource rule cannot be derived safely).
 
 ## Storage, rotation and cleanup
 
@@ -193,7 +197,9 @@ details are re-encrypted in the same transaction as sessions and
 messages), and in owner cleanup: deleting all of a user's policy data
 removes instructions, rules and handoffs (`policy_store::wipe_user_policy`),
 and deleting a session cascades its handoffs. There is no separate
-wipe endpoint today; session deletion is the user-facing path.
+wipe endpoint today; session deletion is the user-facing path. No
+user-removal surface exists yet; any future user removal MUST call
+`wipe_user_policy` for that user.
 
 ## Residual risk
 

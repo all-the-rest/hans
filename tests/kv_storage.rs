@@ -426,12 +426,18 @@ fn http_global_cleanup_is_owner_scoped_and_value_free() {
         .iter()
         .map(|i| i["key"].as_str().unwrap())
         .collect();
-    // Oldest first (created_at), then key: b-key was stored first.
-    assert_eq!(
-        keys,
-        vec!["b-key", "a-key"],
-        "sorted by created_at then key: {body}"
-    );
+    // Oldest first (created_at), then key. Both keys may share the same
+    // millisecond timestamp, in which case the key tie-break decides.
+    let mut sorted: Vec<(&str, i64)> = data["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["key"].as_str().unwrap(), i["createdAt"].as_i64().unwrap()))
+        .collect();
+    sorted.sort_by_key(|(key, created)| (*created, *key));
+    let expected: Vec<&str> = sorted.iter().map(|(key, _)| *key).collect();
+    assert_eq!(keys, expected, "sorted by created_at then key: {body}");
+    assert!(keys.contains(&"a-key") && keys.contains(&"b-key"));
     assert!(data["data"][0].get("value").is_none());
     assert!(data["data"][0]["createdAt"].as_i64().is_some());
     assert!(data["data"][0]["namespace"] == GLOBAL_NAMESPACE);

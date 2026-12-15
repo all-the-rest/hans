@@ -77,7 +77,9 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
     let Some(mut info) = app.automation.mcp.server_info(name) else {
         return Value::Null;
     };
-    if app.automation.mcp.permission_allows(name, permissions) == Some(false) {
+    if app.automation.mcp.permission_allows(name, permissions) == Some(false)
+        || !app.automation.mcp.allowlisted_for_any_agent(name)
+    {
         return json!({
             "name": name,
             "status": "permission",
@@ -93,6 +95,12 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
             info = fresh;
         }
     }
+    let secrets: Vec<String> = app
+        .automation
+        .mcp
+        .server_config(name)
+        .map(|config| crate::mcp_policy_gate::server_secrets(&config))
+        .unwrap_or_default();
     let tools: Vec<Value> = if info.connected && !info.disabled {
         // Additive #63 fields (classification/enabled/mode/pending/status);
         // the input schema itself stays on the detail route only.
@@ -103,7 +111,7 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
             .map(|policy| {
                 json!({
                     "name": policy.tool,
-                    "description": policy.description,
+                    "description": crate::mcp_policy_store::scrub_text(&policy.description, &secrets),
                     "classification": policy.classification,
                     "enabled": policy.enabled,
                     "mode": policy.mode,
@@ -122,7 +130,7 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
         "protocolVersion": info.protocol_version,
         "eventsCapable": info.events_capable,
         "disabled": info.disabled,
-        "description": info.description,
+        "description": info.description.map(|d| crate::mcp_policy_store::scrub_text(&d, &secrets)),
         "tools": tools,
         "agents": app.automation.mcp.agents_for_server(name),
     })

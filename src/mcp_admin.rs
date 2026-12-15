@@ -13,7 +13,7 @@
 //! be a remote code-execution surface, so `transport: "stdio"` is a fixed
 //! `400`. Operator-file servers are read-only here: delete answers `409`.
 
-use crate::admin_providers::{is_admin, write_config_atomic};
+use crate::admin_providers::{config_write_guard, is_admin, write_config_atomic};
 use crate::config::{
     valid_header_name, valid_mcp_server_name, validate_config, McpAuthConfig, McpServerConfig,
 };
@@ -465,10 +465,25 @@ fn create(
     if app.mcp.server_config(&server.name).is_some() {
         return fixed(stream, 409, "Conflict", "MCP server already exists", cookie);
     }
+    let _config_guard = config_write_guard();
     let Some(mut root) = load_root(stream, app, cookie)? else {
         return Ok(());
     };
     if apply_create_to_root(&mut root, entry_value(&server)).is_err() {
+        return fixed(
+            stream,
+            500,
+            "InternalError",
+            "mcp configuration could not be updated",
+            cookie,
+        );
+    }
+    // Seed policy state before persisting/registering so the first sync
+    // is pending-review, not bootstrap; on failure abort with neither
+    // the config file nor the runtime touched. (A seeded row for a
+    // server whose config write then fails is inert and fail-closed.)
+    let owner = crate::mcp_policy_store::operator_owner(&app.config);
+    if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner).is_err() {
         return fixed(
             stream,
             500,
@@ -543,7 +558,7 @@ fn test_server(
         }
     };
     app.store
-        .audit_best_effort(username, "mcp.server.test", name, ip);
+        .audit_best_effort(username, "mcp.server.test", &format!("{name}:{status}"), ip);
     let count = tools.len();
     json_response(
         stream,
@@ -603,19 +618,29 @@ fn reconnect(
             } else {
                 "unavailable"
             };
+            let disabled = app
+                .mcp
+                .server_info(name)
+                .map(|i| i.disabled)
+                .unwrap_or(false);
             json!({
                 "name": name,
                 "status": status,
                 "error": code,
                 "protocolVersion": Value::Null,
-                "disabled": false,
+                "disabled": disabled,
                 "tools": [],
                 "toolCount": 0,
             })
         }
     };
-    app.store
-        .audit_best_effort(username, "mcp.server.reconnect", name, ip);
+    let audit_status = body.get("status").and_then(Value::as_str).unwrap_or("");
+    app.store.audit_best_effort(
+        username,
+        "mcp.server.reconnect",
+        &format!("{name}:{audit_status}"),
+        ip,
+    );
     json_response(stream, 200, &body, cookie)
 }
 
@@ -634,6 +659,7 @@ fn delete(
     if app.mcp.server_config(name).is_none() {
         return not_found(stream, cookie);
     }
+    let _config_guard = config_write_guard();
     let Some(mut root) = load_root(stream, app, cookie)? else {
         return Ok(());
     };
@@ -660,12 +686,42 @@ fn delete(
             cookie,
         ),
         Ok(DeleteOutcome::Removed) => {
-            if !write_root(stream, app, &root, cookie)? {
-                return Ok(());
+            // Policy state first: on failure abort with config intact.
+            if crate::mcp_policy_store::delete_server(&app.store, name).is_err() {
+                return fixed(
+                    stream,
+                    500,
+                    "InternalError",
+                    "mcp configuration could not be updated",
+                    cookie,
+                );
+            }
+            // Config write failed after the policy delete succeeded:
+            // re-seed a bare server row (best-effort) so the still
+            // configured server's next sync is pending-review instead of
+            // bootstrap-approving its tools.
+            let reseed_bare_row = |app: &App| {
+                let owner = crate::mcp_policy_store::operator_owner(&app.config);
+                for _ in 0..10 {
+                    let _ = crate::mcp_policy_store::ensure_server_row(&app.store, name, &owner);
+                    if crate::mcp_policy_store::server_row_exists(&app.store, name) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            };
+            match write_root(stream, app, &root, cookie) {
+                Ok(true) => {}
+                Ok(false) => {
+                    reseed_bare_row(app);
+                    return Ok(());
+                }
+                Err(error) => {
+                    reseed_bare_row(app);
+                    return Err(error);
+                }
             }
             app.mcp.remove_server(name);
-            // #63: deleting a server removes its snapshot/tool state too.
-            let _ = crate::mcp_policy_store::delete_server(&app.store, name);
             app.store
                 .audit_best_effort(username, "mcp.server.delete", name, ip);
             json_response(stream, 200, &json!({"name": name, "deleted": true}), cookie)

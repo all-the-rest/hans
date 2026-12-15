@@ -1182,6 +1182,7 @@ impl Store {
         crate::queue_store::rekey(&transaction, old, new)?;
         crate::gate_store::rekey(&transaction, old, new)?;
         crate::policy_store::rekey(&transaction, old, new)?;
+        crate::goals::rekey(&transaction, old, new)?;
         crate::kv_store::rekey(&transaction, old, new)?;
         crate::mcp_policy_store::rekey(&transaction, old, new)?;
         transaction.commit().map_err(|e| e.to_string())?;

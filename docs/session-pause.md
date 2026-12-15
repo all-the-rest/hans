@@ -31,17 +31,18 @@ rotation (`rekey`) does not touch it.
   bus emits `session.updated` with `{"sessionId", "fields": ["paused"]}`
   (owner-routed, ids/field names only — see `docs/events.md`).
 
-## Ordering: interrupt-then-pause
+## Ordering: persist-then-cancel
 
 `pause` first persists the paused state, then signals the active main
 turn through the existing cancel flag (`Agent::interrupt`, the same
 flag a client disconnect and `POST .../interrupt` use). Persisting
 first means no inbox/queue drain can run after the pause lands. The
-running turn unwinds with the existing **interrupted** outcome
-(per-turn `run.interrupted`, never `run.failed`/provider), its stream
-terminates, and only then is the pause response's state fully in
-effect for later requests. `resume` only clears the state; it never
-starts a turn by itself.
+pause response is sent after signalling cancellation; it does **not**
+wait for the running turn's stream termination. The running turn
+unwinds asynchronously afterward with the existing **interrupted**
+outcome (per-turn `run.interrupted`, never `run.failed`/provider),
+but it is already doomed by the cancel signal. `resume` only clears
+the state; it never starts a turn by itself.
 
 Only this session's own turn flag is signalled: the route never
 interrupts other sessions, never writes a child session's paused

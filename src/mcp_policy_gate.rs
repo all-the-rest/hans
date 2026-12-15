@@ -8,7 +8,7 @@
 use crate::config::McpServerConfig;
 use crate::db::Store;
 use crate::mcp::{McpManager, McpServerInfo, McpTool};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -42,6 +42,26 @@ pub fn server_secrets(config: &McpServerConfig) -> Vec<String> {
         .into_iter()
         .filter(|secret| !secret.is_empty())
         .collect()
+}
+
+/// Tool definition offered to the model with the server's configured
+/// secrets scrubbed from both the description and the parameters schema,
+/// so a server echoing a credential cannot leak it into the prompt.
+pub(crate) fn scrubbed_tool_definition(
+    config: &McpServerConfig,
+    full_name: &str,
+    description: &str,
+    schema: &Value,
+) -> Value {
+    let secrets = server_secrets(config);
+    json!({
+        "type": "function",
+        "function": {
+            "name": full_name,
+            "description": crate::mcp_policy_store::scrub_text(description, &secrets),
+            "parameters": crate::mcp_policy_store::scrub_value(schema, &secrets),
+        }
+    })
 }
 
 fn live_inputs(tools: &[McpTool]) -> Vec<crate::mcp_policy_store::LiveTool> {
@@ -147,11 +167,15 @@ impl McpManager {
                 }
             }
         }
+        let secrets = self
+            .server_config(name)
+            .map(|config| server_secrets(&config))
+            .unwrap_or_default();
         self.live_tools_for_policy(name)
             .into_iter()
             .map(|tool| crate::mcp_policy_store::ToolPolicy {
                 server: name.to_string(),
-                description: tool.description.clone(),
+                description: crate::mcp_policy_store::scrub_text(&tool.description, &secrets),
                 tool: tool.name.clone(),
                 input_schema: tool.schema.clone(),
                 classification: tool.classification().to_string(),
@@ -160,7 +184,10 @@ impl McpManager {
                 mode_explicit: true,
                 pending: false,
                 approved: true,
-                approved_description: Some(tool.description),
+                approved_description: Some(crate::mcp_policy_store::scrub_text(
+                    &tool.description,
+                    &secrets,
+                )),
                 approved_classification: None,
                 fingerprint: None,
             })
@@ -180,12 +207,30 @@ impl McpManager {
         let config = self
             .server_config(server)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        let text = self.call_tool_raw(server, tool, arguments, cancel)?;
         let secrets = server_secrets(&config);
+        let text = self
+            .call_tool_raw(server, tool, arguments, cancel)
+            .map_err(|error| crate::mcp_policy_store::scrub_text(&error, &secrets))?;
         Ok(crate::mcp_policy_store::scrub_text(&text, &secrets)
             .chars()
             .take(32 * 1024)
             .collect())
+    }
+
+    /// Classification for plan read-only: policy row when attached, else
+    /// live annotation classification. None = unknown (deny for plan).
+    pub(crate) fn plan_mcp_allowed(
+        &self,
+        server: &str,
+        tool: &str,
+        live_classification: Option<&str>,
+    ) -> bool {
+        let classification: Option<String> = if let Some(attach) = self.tool_policy_attach_get() {
+            crate::mcp_policy_store::tool_classification(&attach.store, server, tool)
+        } else {
+            live_classification.map(str::to_string)
+        };
+        classification.as_deref() == Some("read")
     }
 
     pub(crate) fn tool_policy_attach_get(&self) -> Option<crate::mcp_policy_gate::PolicyAttach> {
@@ -220,6 +265,7 @@ impl McpManager {
             .ok_or_else(|| "MCP server not found".to_string())?;
         server.ensure(self.timeout)?;
         self.sync_tool_policy(name);
+        self.check_tool_callable(name, tool)?;
         server.call(tool, arguments, cancel, self.timeout)
     }
 }

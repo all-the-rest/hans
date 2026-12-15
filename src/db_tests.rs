@@ -228,6 +228,26 @@ fn rekey_migrates_every_row_in_one_transaction() {
 }
 
 #[test]
+fn rekey_migrates_session_goals() {
+    let (store, path, _) = encrypted_store();
+    let session = store.create_session("alice", "title").unwrap();
+    crate::goals::save(
+        &store,
+        &session.id,
+        "alice",
+        &crate::goals::Goal::new("ship it".to_string()),
+    )
+    .unwrap();
+    let old = Crypto::new([7u8; 32]);
+    let new = Crypto::new([9u8; 32]);
+    store.rekey(&old, &new).unwrap();
+    let with_new = Store::open_with_crypto(&path, new).unwrap();
+    let goal = crate::goals::load(&with_new, &session.id).unwrap().unwrap();
+    assert_eq!(goal.text, "ship it");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn audit_entries_are_ordered_and_admin_readable() {
     let path = std::env::temp_dir().join(format!("hans-db-audit-{}.sqlite", random_id("t")));
     let store = Store::open(&path).unwrap();

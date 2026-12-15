@@ -21,9 +21,23 @@ const MAX_LABEL_CHARS: usize = 64;
 const MAX_LABELS: usize = 20;
 const PROVIDER_ERR: &str = "decision provider failed";
 
-fn model_known(id: &str, config: &Config, models: Option<&ModelRegistry>) -> bool {
-    config.model_entries.iter().any(|entry| entry.id == id)
-        || models.is_some_and(|registry| registry.resolve(Some(id)).is_some())
+fn model_known(id: &str, config: &Config, models: Option<&ModelRegistry>, username: &str) -> bool {
+    if let Some(registry) = models {
+        return registry.resolve_for_user(Some(id), username).is_some();
+    }
+    config.model_entries.iter().any(|entry| {
+        entry.id == id
+            && config
+                .providers
+                .get(&entry.provider_name)
+                .is_some_and(|provider| {
+                    provider.allowed_users.is_empty()
+                        || provider
+                            .allowed_users
+                            .iter()
+                            .any(|allowed| allowed == username)
+                })
+    })
 }
 
 /// Validate a `decide` action against the label/branch shape, the decision
@@ -102,7 +116,7 @@ pub(crate) fn validate_decide(
             }
         }
         Some(Value::String(id)) if !id.trim().is_empty() && id.trim() == id.as_str() => {
-            if !model_known(id, config, models) {
+            if !model_known(id, config, models, username) {
                 return Err(format!("unknown model: {id}"));
             }
         }
@@ -171,10 +185,21 @@ fn resolve_provider(
         if let Some((_, provider)) = models.and_then(|r| r.resolve_for_user(Some(id), username)) {
             return Ok(provider);
         }
-        // Registry absent (or built without this entry): build the catalogue
-        // provider straight from operator config, which `prepare` validated.
+        if models.is_some() {
+            return Err(format!("unknown model: {id}"));
+        }
+        // Registry absent: build the catalogue provider straight from
+        // operator config, respecting the provider's allowedUsers.
         if let Some(spec) = config.model_entries.iter().find(|entry| entry.id == id) {
             if let Some(mut provider_config) = config.providers.get(&spec.provider_name).cloned() {
+                if !provider_config.allowed_users.is_empty()
+                    && !provider_config
+                        .allowed_users
+                        .iter()
+                        .any(|allowed| allowed == username)
+                {
+                    return Err(format!("unknown model: {id}"));
+                }
                 if let Some(entry_model) = &spec.model {
                     provider_config.model = Some(entry_model.clone());
                 }

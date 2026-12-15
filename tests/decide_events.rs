@@ -106,6 +106,10 @@ impl Drop for Fixture {
 }
 
 fn fixture(with_decision: bool) -> Fixture {
+    fixture_opts(with_decision, false)
+}
+
+fn fixture_opts(with_decision: bool, restricted: bool) -> Fixture {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).expect("random source");
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -113,7 +117,7 @@ fn fixture(with_decision: bool) -> Fixture {
         "hans-decide-events-{}-{with_decision}-{suffix}",
         std::process::id()
     ));
-    let input = json!({
+    let mut input = json!({
         "secret": "0123456789abcdef0123456789abcdef",
         "db": dir.join("hans.db"),
         "users": [
@@ -152,6 +156,9 @@ fn fixture(with_decision: bool) -> Fixture {
             "codeTimeoutMs": 4000
         }
     });
+    if restricted {
+        input["providers"]["dec"]["allowedUsers"] = json!(["alice"]);
+    }
     let config = validate_config(&input, "decide-events-test").unwrap();
     let crypto = Crypto::from_config(None, &config.secret, false).unwrap();
     let store = Arc::new(Store::open_with_crypto(&config.db, crypto).unwrap());
@@ -172,12 +179,16 @@ fn fixture(with_decision: bool) -> Fixture {
         mcp.clone(),
     );
     agent.set_events(events.clone());
-    let models = with_decision.then(|| {
-        Arc::new(ModelRegistry::from_parts(
-            vec![("dec-model".to_string(), decide.arc())],
-            Some(decide.arc()),
-        ))
-    });
+    let models = if restricted {
+        Some(Arc::new(ModelRegistry::from_config(&config).unwrap()))
+    } else {
+        with_decision.then(|| {
+            Arc::new(ModelRegistry::from_parts(
+                vec![("dec-model".to_string(), decide.arc())],
+                Some(decide.arc()),
+            ))
+        })
+    };
     let runtime = AutomationRuntime {
         store: store.clone(),
         sandbox,
@@ -861,4 +872,37 @@ fn http_session_events_are_owner_scoped_and_content_free() {
         collect(&bob_sub).is_empty(),
         "bob receives zero of alice's events (no ids leak)"
     );
+}
+
+#[test]
+fn decide_restricted_model_denied_for_non_admin_allowed_for_admin() {
+    let fixture = fixture_opts(true, true);
+    let bob_session = fixture.store.create_session("bob", "bob-router").unwrap();
+    let err = fixture
+        .runtime
+        .create(
+            "bob",
+            &bob_session,
+            &body(&bob_session.id, decide_action()),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("unknown model"),
+        "bob denied restricted model: {err}"
+    );
+    let alice_session = fixture
+        .store
+        .create_session("alice", "alice-router")
+        .unwrap();
+    let created = fixture
+        .runtime
+        .create(
+            "alice",
+            &alice_session,
+            &body(&alice_session.id, decide_action()),
+            None,
+        )
+        .unwrap();
+    assert!(!created.id.is_empty());
 }

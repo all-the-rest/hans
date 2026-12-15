@@ -918,16 +918,18 @@ fn route(
                                 app,
                                 cookie.as_deref(),
                                 message,
+                                &username,
                             );
                         }
                     };
                     if let Some(id) = &model_override {
-                        if !app.models.contains(id) {
+                        if !app.models.contains_for_user(id, &username) {
                             return crate::models_http::unknown_model(
                                 stream,
                                 app,
                                 cookie.as_deref(),
                                 format!("unknown model: {id}"),
+                                &username,
                             );
                         }
                     }

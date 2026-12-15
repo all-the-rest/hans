@@ -695,3 +695,109 @@ fn model_selection_api_and_persistence() {
     assert_eq!(detail["model"], "alt-model");
     let _ = std::fs::remove_dir_all(&server.dir);
 }
+
+fn basic_as(user: &str, password: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
+}
+
+fn request_as(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    auth: &str,
+) -> (u16, Value) {
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n", payload.len());
+    if body.is_some() {
+        text.push_str("Content-Type: application/json\r\n");
+    }
+    text.push_str("\r\n");
+    text.push_str(&payload);
+    let response = raw_request(port, &text);
+    let status = response
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body_text = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("");
+    (
+        status,
+        serde_json::from_str(body_text).unwrap_or(Value::Null),
+    )
+}
+
+#[test]
+fn restricted_model_hidden_from_foreign_user_and_default_binds_allowed() {
+    let dir = fresh_dir("restricted-models");
+    let value = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "host": "127.0.0.1", "port": 8787, "db": dir.join("hans.db"),
+        "users": [
+            {"username": "alice", "passwordHash": hash_password("alice-password").unwrap(), "role": "admin"},
+            {"username": "bob", "passwordHash": hash_password("bob-password").unwrap(), "role": "user"}
+        ],
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes")},
+        "providers": {
+            "main": {"type": "fake", "model": "shared-model"},
+            "private": {"type": "fake", "model": "priv-model", "allowedUsers": ["alice"]}
+        },
+        "models": [
+            {"id": "shared-model", "provider": "main"},
+            {"id": "private-model", "provider": "private", "default": true}
+        ]
+    });
+    let config = validate_config(&value, "test").unwrap();
+    let app = App::create(config, &mut |_| {}).unwrap();
+    let store = app.store.clone();
+    let (listener, port) = bind("127.0.0.1", 0).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = shutdown.clone();
+    std::thread::spawn(move || serve_listener(app, listener, flag));
+    let _server = TestServer {
+        port,
+        shutdown,
+        store,
+        dir: dir.clone(),
+    };
+    let bob = basic_as("bob", "bob-password");
+    let (status, body) = request_as(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({"title": "t", "model": "private-model"})),
+        &bob,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["models"],
+        json!(["shared-model"]),
+        "restricted id must not leak: {body}"
+    );
+    let (status, body) = request_as(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({"title": "t"})),
+        &bob,
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["model"], "shared-model", "{body}");
+    let (status, body) = request(
+        port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({"title": "t", "model": "private-model"})),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["model"], "private-model");
+    let _ = std::fs::remove_dir_all(&dir);
+}

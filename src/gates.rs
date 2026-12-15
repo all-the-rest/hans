@@ -778,6 +778,18 @@ impl TurnGate for ConfigGate {
                 ctx.tool
             ));
         }
+        if ctx.agent == "plan" {
+            if let Some((server, bare)) = crate::mcp::parse_full_name(ctx.tool) {
+                let classification =
+                    crate::mcp_policy_store::tool_classification(&self.store, &server, &bare);
+                if classification.as_deref() != Some("read") {
+                    return GateDecision::Deny(format!(
+                        "tool '{}' is not available to the plan agent",
+                        ctx.tool
+                    ));
+                }
+            }
+        }
         if ctx.tool == "question" {
             return GateDecision::Allow;
         }
@@ -1116,6 +1128,45 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_mcp_tools_require_read_classification() {
+        let (store, dir) = temp_store("plan-mcp");
+        let live = |name: &str, classification: &str| crate::mcp_policy_store::LiveTool {
+            name: name.to_string(),
+            description: "d".to_string(),
+            schema: json!({"type": "object"}),
+            classification: classification.to_string(),
+        };
+        crate::mcp_policy_store::sync_tools(
+            &store,
+            "srv",
+            "alice",
+            &[],
+            &[live("readtool", "read"), live("writetool", "write")],
+        )
+        .unwrap();
+        let gate = ConfigGate::new(store.clone(), ToolGatesConfig::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let args = json!({});
+        let mut emit = |_: &Value| true;
+        assert!(matches!(
+            gate.before_tool(
+                &ctx("plan", "mcp__srv__readtool", &args, &cancel),
+                &mut emit
+            ),
+            GateDecision::Allow
+        ));
+        for tool in ["mcp__srv__writetool", "mcp__srv__unknowntool"] {
+            match gate.before_tool(&ctx("plan", tool, &args, &cancel), &mut emit) {
+                GateDecision::Deny(message) => {
+                    assert!(message.contains("plan agent"), "{tool}: {message}")
+                }
+                GateDecision::Allow => panic!("plan MCP {tool} must be denied"),
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

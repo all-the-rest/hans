@@ -89,6 +89,9 @@ impl Agent {
         }
         items.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         for (_, _, _, item) in items {
+            if self.store.session_is_paused(&session.id)? {
+                return Ok(());
+            }
             match item {
                 DrainItem::Automation(peeked) => {
                     let Some(claimed) =

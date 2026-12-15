@@ -79,6 +79,7 @@ struct HttpObservations {
     session_header_seen: bool,
     offered_versions: Vec<String>,
     reject_modern: bool,
+    read_only_tool: bool,
 }
 
 fn spawn_http_server(
@@ -181,11 +182,21 @@ fn spawn_http_server(
             }
             let result = match method.as_str() {
                 "initialize" => json!({"protocolVersion": "2024-11-05", "capabilities": {}}),
-                "tools/list" => json!({"tools": [{
-                    "name": "add",
-                    "description": "Add two numbers",
-                    "inputSchema": {"type": "object"}
-                }]}),
+                "tools/list" => {
+                    let read_only = observed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .read_only_tool;
+                    let mut tool = json!({
+                        "name": "add",
+                        "description": "Add two numbers",
+                        "inputSchema": {"type": "object"}
+                    });
+                    if read_only {
+                        tool["annotations"] = json!({"readOnlyHint": true});
+                    }
+                    json!({"tools": [tool]})
+                }
                 "tools/call" => json!({"content": [{"type": "text", "text": "42"}]}),
                 _ => json!({}),
             };
@@ -384,4 +395,48 @@ fn modern_init_failure_retries_legacy_once_and_tools_work() {
         vec!["2026-07-28".to_string(), "2024-11-05".to_string()],
         "modern failure must retry exactly once with legacy"
     );
+}
+
+#[test]
+fn plan_only_offers_and_calls_read_classified_mcp_tools() {
+    // Read-classified tool: offered to plan and callable.
+    let observed = Arc::new(Mutex::new(HttpObservations {
+        read_only_tool: true,
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_http_server(Arc::new(AtomicBool::new(false)), observed);
+    let mut cfg = http_config(&url);
+    cfg.agents
+        .insert("plan".to_string(), vec!["web".to_string()]);
+    let manager = McpManager::new(&cfg);
+    assert_eq!(manager.tool_definitions("plan", &[]).len(), 1);
+    assert!(manager
+        .call(
+            "plan",
+            "mcp__web__add",
+            &json!({}),
+            &Arc::new(AtomicBool::new(false)),
+            &[]
+        )
+        .is_ok());
+    // Unknown-classified tool: not offered, call denied for plan.
+    let (url2, _srv2) = spawn_http_server(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(HttpObservations::default())),
+    );
+    let mut cfg2 = http_config(&url2);
+    cfg2.agents
+        .insert("plan".to_string(), vec!["web".to_string()]);
+    let manager2 = McpManager::new(&cfg2);
+    assert!(manager2.tool_definitions("plan", &[]).is_empty());
+    let err = manager2
+        .call(
+            "plan",
+            "mcp__web__add",
+            &json!({}),
+            &Arc::new(AtomicBool::new(false)),
+            &[],
+        )
+        .unwrap_err();
+    assert!(err.contains("plan"), "{err}");
 }
