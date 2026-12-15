@@ -897,6 +897,13 @@ mod tests {
             crate::db::now_ms()
         ));
         let store = Arc::new(Store::open(&dir.join("hans.db")).unwrap());
+        store
+            .lock()
+            .execute(
+                "INSERT INTO sessions(id, username, title, agent, created_at, updated_at) VALUES ('ses_1', 'alice', 'gate', 'general', 0, 0)",
+                [],
+            )
+            .unwrap();
         (store, dir)
     }
 

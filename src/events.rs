@@ -132,22 +132,15 @@ impl EventBus {
         let mut pending: Vec<Arc<Value>> = Vec::new();
         let mut gap = false;
         if let Some(since) = since {
-            match inner.rings.get(owner) {
-                Some(ring) if !ring.is_empty() => {
-                    if since.saturating_add(1) < ring.front().map(|(seq, _)| *seq).unwrap_or(0) {
-                        gap = true;
-                    }
-                    if !gap {
-                        for (seq, event) in ring {
-                            if *seq > since {
-                                pending.push(event.clone());
-                            }
-                        }
-                    }
+            if let Some(ring) = inner.rings.get(owner).filter(|ring| !ring.is_empty()) {
+                if since.saturating_add(1) < ring.front().map(|(seq, _)| *seq).unwrap_or(0) {
+                    gap = true;
                 }
-                _ => {
-                    if inner.next_seq > since.saturating_add(1) {
-                        gap = true;
+                if !gap {
+                    for (seq, event) in ring {
+                        if *seq > since {
+                            pending.push(event.clone());
+                        }
                     }
                 }
             }

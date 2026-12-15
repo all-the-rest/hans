@@ -139,6 +139,11 @@ fn fixture(with_decision: bool) -> Fixture {
         ],
         "agent": {"maxSteps": 2, "historyMessages": 10, "maxSubagentDepth": 2},
         "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
+        "mcp": {
+            "timeoutMs": 1000,
+            "servers": [{"name": "web", "url": "http://127.0.0.1:1/mcp"}],
+            "agents": {"general": ["web"]}
+        },
         "automations": {
             "enabled": true,
             "minIntervalSecs": 60,
