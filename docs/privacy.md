@@ -195,6 +195,21 @@ Cross-User-Sharing, keine anonyme KV-API; das Feature ist per
 
 Restrisiko: Der entschlüsselte Text liegt während eines Laufs im
 Serverprozess; Backups außerhalb von Hans sind wie bisher Sache des Betreibers.
+
+Retention (#76): Hans löscht heute nichts automatisch außer den
+oben genannten Automation-/MCP-Event-Historien. Ein
+Retention-Vertrag mit drei Ebenen (wegwerfbare Folgerows,
+archivierte Sessions per Operator-Opt-in, `audit_log` per CLI) ist
+als Entscheidungsvorlage in `docs/retention.md` entworfen —
+**noch keine Umsetzung**; die dortigen Defaults sind Vorschläge
+(Ebene 1 an, Ebenen 2/3 aus), keine Fakten. Ehrlichkeitsgrenze,
+die mit jeder künftigen Retention gilt und dort dokumentiert
+wird: Retention ist Disk-Hygiene, keine garantierte Löschung —
+Operator-Backups (Sache des Betreibers), die WAL vor einem
+Checkpoint, Client-Caches, Kopien bei Sharing-Empfängern und
+provider-seitige Prompts bleiben bestehen; ein Backup-Restore
+belebt Gelöschtes wieder. `hans doctor` meldet dafür bereits
+read-only Größen- und Orphan-Zahlen, ohne etwas zu löschen.
 Bei aktiviertem `sandbox.allowNetwork` kann eine Code-/Shell-Action über
 `shell` wie jeder andere Tool-Call auf das Netz zugreifen — es gibt keine
 Zieladress-Allowlist (siehe `docs/architecture.md`).
