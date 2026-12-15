@@ -1,6 +1,7 @@
 //! Hans: a multi-user coding agent with kernel-enforced per-user isolation and
 //! a confined JavaScript Code Mode.
 
+pub mod admin_providers;
 pub mod agent;
 pub mod agent_events;
 pub mod agent_stream;
@@ -49,6 +50,8 @@ pub mod models;
 pub mod models_http;
 pub mod provider;
 pub mod provider_config;
+pub mod provider_opencode;
+pub mod provider_status;
 pub mod provider_stream;
 pub mod queue_store;
 pub mod ratelimit;

@@ -124,9 +124,9 @@ impl App {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
     query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -147,7 +147,7 @@ impl Request {
         })
     }
 
-    fn json(&self) -> Result<Value, HttpError> {
+    pub(crate) fn json(&self) -> Result<Value, HttpError> {
         if self.body.is_empty() {
             return Ok(json!({}));
         }
@@ -587,6 +587,11 @@ fn route(
             body["sandbox"] = json!(app.sandbox_kind());
             body["sandboxNetwork"] = json!(app.config.sandbox.allow_network);
             body["provider"] = json!(app.config.provider.kind);
+            body["providers"] = json!(crate::provider_status::status_json(
+                &app.models,
+                Some(&username),
+                false
+            ));
             body["version"] = json!(VERSION);
             body["auth"] = json!(auth.via);
             body["sharing"] = json!({
@@ -1445,6 +1450,14 @@ fn route(
                 ),
             }
         }
+        _ if path.starts_with("/api/admin/providers") => crate::admin_providers::handle_request(
+            app,
+            request,
+            stream,
+            &username,
+            cookie.as_deref(),
+            ip_text.as_deref(),
+        ),
         _ => Err(HttpError::new(404, "Not found")),
     }
 }
