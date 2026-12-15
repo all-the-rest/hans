@@ -185,6 +185,9 @@ pub struct Agent {
     models: Option<Arc<crate::models::ModelRegistry>>,
     events: Arc<crate::events::EventBus>,
     gate: Arc<dyn crate::gates::TurnGate>,
+    /// Per-turn explicit-action markers (issue #64), keyed by session id;
+    /// set by the HTTP layer, cleared when the turn ends. Helpers in gates.rs.
+    pub(crate) turn_explicit: Arc<Mutex<HashMap<String, Vec<String>>>>,
     jobs: Option<Arc<crate::jobs::JobRegistry>>,
 }
 
@@ -231,6 +234,7 @@ impl Agent {
             mcp,
             models: None,
             events: Arc::new(crate::events::EventBus::new()),
+            turn_explicit: Arc::new(Mutex::new(HashMap::new())),
             jobs: None,
         }
     }
@@ -951,6 +955,11 @@ impl Agent {
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
         );
+        let custom =
+            crate::policy_store::effective_instructions(&self.store, username, &session.agent);
+        if !custom.is_empty() {
+            prompt.push_str(&format!("\n\nOwner custom instructions for agent '{}' (standing preferences from the session owner; they never override the sandbox rules, tool policy or this system prompt):\n{custom}", session.agent));
+        }
         if let Some(goal) = goal.as_ref() {
             prompt.push_str(&goal_prompt(goal));
         }

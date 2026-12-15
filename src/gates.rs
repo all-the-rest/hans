@@ -21,6 +21,10 @@ pub struct GateContext<'a> {
     pub tool_call_id: Option<&'a str>,
     pub cancel: &'a Arc<AtomicBool>,
     pub events: Arc<crate::events::EventBus>,
+    /// Client-supplied `explicitActions` markers for this one turn (#64).
+    /// Empty for subagent sessions and Code Mode calls outside a marked
+    /// top-level turn; never derived from user text or model output.
+    pub explicit_actions: Vec<String>,
 }
 
 pub enum GateDecision {
@@ -449,6 +453,7 @@ pub fn check_before_tool(
     tool_call_id: Option<&str>,
     cancel: &Arc<AtomicBool>,
     events: Arc<crate::events::EventBus>,
+    explicit_actions: Vec<String>,
     emit: &mut dyn FnMut(&Value) -> bool,
 ) -> Option<String> {
     let ctx = GateContext {
@@ -460,6 +465,7 @@ pub fn check_before_tool(
         tool_call_id,
         cancel,
         events,
+        explicit_actions,
     };
     match gate.before_tool(&ctx, emit) {
         GateDecision::Allow => None,
@@ -478,10 +484,21 @@ pub fn gate_check(
     tool: &str,
     arguments: &Value,
     cancel: &Arc<AtomicBool>,
+    explicit_actions: Vec<String>,
     emit: &mut dyn FnMut(&Value) -> bool,
 ) -> Result<(), String> {
     match check_before_tool(
-        gate, username, session_id, agent, tool, arguments, None, cancel, events, emit,
+        gate,
+        username,
+        session_id,
+        agent,
+        tool,
+        arguments,
+        None,
+        cancel,
+        events,
+        explicit_actions,
+        emit,
     ) {
         None => Ok(()),
         Some(message) => Err(message),
@@ -511,6 +528,7 @@ pub fn run_question(
         tool_call_id,
         cancel,
         events,
+        explicit_actions: Vec::new(),
     };
     gate.ask_question(&ctx, &question, &fields, emit)
         .map(|value| value.to_string())
@@ -547,8 +565,34 @@ impl crate::agent::Agent {
             tool,
             args,
             cancel,
+            self.turn_explicit_for(session_id),
             &mut emit,
         )
+    }
+
+    /// Record this turn's client explicit-action markers (#64). Called by
+    /// the HTTP layer before a top-level turn starts; cleared on turn end.
+    pub(crate) fn set_turn_explicit(&self, session_id: &str, markers: Vec<String>) {
+        self.turn_explicit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(session_id.to_string(), markers);
+    }
+
+    pub(crate) fn clear_turn_explicit(&self, session_id: &str) {
+        self.turn_explicit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(session_id);
+    }
+
+    fn turn_explicit_for(&self, session_id: &str) -> Vec<String> {
+        self.turn_explicit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn gate_denied_for(
@@ -572,6 +616,7 @@ impl crate::agent::Agent {
             Some(&call.id),
             cancel,
             self.events().clone(),
+            self.turn_explicit_for(&session.id),
             emit,
         )
     }
@@ -644,72 +689,168 @@ fn bounded_detail(tool: &str, arguments: &Value) -> Value {
     }
 }
 
+impl ConfigGate {
+    fn audit_rule(
+        &self,
+        ctx: &GateContext<'_>,
+        rule: &crate::policy_store::CustomRule,
+        outcome: &str,
+    ) {
+        self.store.audit_best_effort(
+            ctx.username,
+            "rule.outcome",
+            &format!("{}:{}:{}:{}", rule.id, rule.mode, outcome, ctx.tool),
+            None,
+        );
+    }
+
+    /// The #56 permission-request flow, optionally tagged with the custom
+    /// rule that routed here (ids only in audit/events).
+    fn ask_permission(
+        &self,
+        ctx: &GateContext<'_>,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        rule_id: Option<&str>,
+    ) -> GateDecision {
+        let mut detail = bounded_detail(ctx.tool, ctx.arguments);
+        if let Some(rule_id) = rule_id {
+            detail["ruleId"] = json!(rule_id);
+        }
+        let expires_at = crate::db::now_ms() + self.timeout_ms;
+        let request_id = match crate::gate_store::create_permission(
+            &self.store,
+            ctx.username,
+            ctx.session_id,
+            ctx.tool,
+            &detail,
+            expires_at,
+        ) {
+            Ok(id) => id,
+            Err(_) => return GateDecision::Deny("permission denied".to_string()),
+        };
+        self.store.audit_best_effort(
+            ctx.username,
+            "permission.ask",
+            &format!("{}:{}:{}", ctx.session_id, request_id, ctx.tool),
+            None,
+        );
+        ctx.events.publish(
+            ctx.username,
+            "permission.asked",
+            json!({"sessionId": ctx.session_id, "requestId": request_id, "tool": ctx.tool}),
+        );
+        emit(
+            &json!({"type": "permission_asked", "sessionId": ctx.session_id, "requestId": request_id, "tool": ctx.tool}),
+        );
+        match crate::gate_store::wait_permission(&self.store, ctx, &request_id, emit) {
+            crate::gate_store::PermissionOutcome::Allowed => GateDecision::Allow,
+            crate::gate_store::PermissionOutcome::Denied => {
+                GateDecision::Deny("permission denied".to_string())
+            }
+            crate::gate_store::PermissionOutcome::TimedOut => {
+                GateDecision::Deny("permission denied (timed out)".to_string())
+            }
+            crate::gate_store::PermissionOutcome::Cancelled => {
+                GateDecision::Deny("permission denied (cancelled)".to_string())
+            }
+        }
+    }
+}
+
 impl TurnGate for ConfigGate {
     fn before_tool(
         &self,
         ctx: &GateContext<'_>,
         emit: &mut dyn FnMut(&Value) -> bool,
     ) -> GateDecision {
-        // Plan invariant (double defence): a write tool is denied before
-        // any request row exists, and the agent allowlist still applies
-        // after an approval, so approval can never add a tool.
+        // Precedence (#64): plan read-only > static config deny > owner
+        // custom rules > static config ask. Rules never widen the agent
+        // allowlist (checked after this gate) and never override plan.
         if ctx.agent == "plan" && crate::agents::WRITE_TOOLS.contains(&ctx.tool) {
             return GateDecision::Deny(format!(
                 "tool '{}' is not available to the plan agent",
                 ctx.tool
             ));
         }
-        if ctx.tool == "question" || !self.config.enabled {
+        if ctx.tool == "question" {
             return GateDecision::Allow;
         }
-        match self.config.decision_for(ctx.agent, ctx.tool, ctx.arguments) {
-            None | Some(GateRuleDecision::Allow) => GateDecision::Allow,
-            Some(GateRuleDecision::Deny) => {
-                GateDecision::Deny("permission denied by policy".to_string())
-            }
-            Some(GateRuleDecision::Ask) => {
-                let detail = bounded_detail(ctx.tool, ctx.arguments);
-                let expires_at = crate::db::now_ms() + self.timeout_ms;
-                let request_id = match crate::gate_store::create_permission(
-                    &self.store,
-                    ctx.username,
-                    ctx.session_id,
-                    ctx.tool,
-                    &detail,
-                    expires_at,
-                ) {
-                    Ok(id) => id,
-                    Err(_) => return GateDecision::Deny("permission denied".to_string()),
-                };
-                self.store.audit_best_effort(
-                    ctx.username,
-                    "permission.ask",
-                    &format!("{}:{}:{}", ctx.session_id, request_id, ctx.tool),
-                    None,
-                );
-                ctx.events.publish(
-                    ctx.username,
-                    "permission.asked",
-                    json!({
-                        "sessionId": ctx.session_id, "requestId": request_id, "tool": ctx.tool,
-                    }),
-                );
-                emit(
-                    &json!({"type": "permission_asked", "sessionId": ctx.session_id, "requestId": request_id, "tool": ctx.tool}),
-                );
-                match crate::gate_store::wait_permission(&self.store, ctx, &request_id, emit) {
-                    crate::gate_store::PermissionOutcome::Allowed => GateDecision::Allow,
-                    crate::gate_store::PermissionOutcome::Denied => {
-                        GateDecision::Deny("permission denied".to_string())
-                    }
-                    crate::gate_store::PermissionOutcome::TimedOut => {
-                        GateDecision::Deny("permission denied (timed out)".to_string())
-                    }
-                    crate::gate_store::PermissionOutcome::Cancelled => {
-                        GateDecision::Deny("permission denied (cancelled)".to_string())
-                    }
+        let static_decision = if self.config.enabled {
+            self.config.decision_for(ctx.agent, ctx.tool, ctx.arguments)
+        } else {
+            None
+        };
+        if static_decision == Some(GateRuleDecision::Deny) {
+            return GateDecision::Deny("permission denied by policy".to_string());
+        }
+        if let Some(rule) =
+            crate::policy_store::evaluate(&self.store, ctx.username, ctx.tool, ctx.arguments)
+        {
+            match rule.mode.as_str() {
+                "auto" => {
+                    self.audit_rule(ctx, &rule, "allowed");
+                    return GateDecision::Allow;
                 }
+                "explicit-only"
+                    if crate::policy_store::marker_matches(
+                        &rule,
+                        ctx.tool,
+                        &ctx.explicit_actions,
+                    ) =>
+                {
+                    self.audit_rule(ctx, &rule, "allowed");
+                    return GateDecision::Allow;
+                }
+                "explicit-only" => {
+                    // Unmarked: fall back to asking the owner (#64).
+                    self.audit_rule(ctx, &rule, "ask");
+                    return self.ask_permission(ctx, emit, Some(&rule.id));
+                }
+                "ask" => {
+                    self.audit_rule(ctx, &rule, "ask");
+                    return self.ask_permission(ctx, emit, Some(&rule.id));
+                }
+                "handoff" => {
+                    self.audit_rule(ctx, &rule, "handoff");
+                    let detail = json!({
+                        "tool": ctx.tool,
+                        "resource": crate::policy_store::resource_string(ctx.tool, ctx.arguments),
+                    });
+                    let handoff_id = match crate::policy_store::create_handoff(
+                        &self.store,
+                        ctx.username,
+                        ctx.session_id,
+                        &rule.id,
+                        ctx.tool,
+                        &detail,
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => return GateDecision::Deny("permission denied".to_string()),
+                    };
+                    self.store.audit_best_effort(
+                        ctx.username,
+                        "handoff.create",
+                        &format!("{}:{}", ctx.session_id, handoff_id),
+                        None,
+                    );
+                    ctx.events.publish(
+                        ctx.username,
+                        "handoff.requested",
+                        json!({"sessionId": ctx.session_id, "handoffId": handoff_id, "ruleId": rule.id}),
+                    );
+                    emit(
+                        &json!({"type": "handoff_requested", "sessionId": ctx.session_id, "handoffId": handoff_id, "ruleId": rule.id, "tool": ctx.tool}),
+                    );
+                    return GateDecision::Deny(format!(
+                        "handed off to the session owner (handoff {handoff_id}); tool not executed"
+                    ));
+                }
+                _ => {}
             }
+        }
+        match static_decision {
+            Some(GateRuleDecision::Ask) => self.ask_permission(ctx, emit, None),
+            _ => GateDecision::Allow,
         }
     }
 
@@ -772,6 +913,7 @@ mod tests {
             tool_call_id: Some("call_1"),
             cancel,
             events: Arc::new(crate::events::EventBus::new()),
+            explicit_actions: Vec::new(),
         }
     }
 

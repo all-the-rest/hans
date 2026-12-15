@@ -36,7 +36,8 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
 | `src/session_store.rs` | Owner-scoped Session-/Nachrichtenhelfer (Modell-Session, `finalise_message`, `delete_message`), aus `db.rs` ausgelagert. |
 | `src/jobs.rs` | In-Memory-Job-Registry (max. 200 pro User, 1 h TTL für beendete Jobs). |
-| `src/gates.rs`, `src/gate_store.rs` | `TurnGate`-Trait (`NoopGate` als Default) und Schema-Stubs für Permission-Requests/Question-Forms; Writer/Sealing folgen mit der Gate-Welle. |
+| `src/gates.rs`, `src/gate_store.rs` | `TurnGate`-Trait (`NoopGate` als Default), `ConfigGate` (statische `toolGates`-Regeln plus Owner-Regeln aus #64 vor dem Fragen) und versiegelte Permission-Requests/Question-Forms. |
+| `src/policy_store.rs`, `src/policy_http.rs` | Owner-Policy (#64): Custom Instructions pro Agent, Custom Rules (`auto`/`explicit-only`/`ask`/`handoff`, Spezifität/Tie-Break, Glob-Matching), Handoff-Items; versiegelte Ablage, Re-Key und Owner-Wipe registriert. Vertrag: `docs/policy.md`. |
 | `src/compaction_store.rs`, `src/queue_store.rs` | Session-Kompaktierung (#54) und Prompt-Queue (#57): versiegelte Summaries/Einträge mit Owner-Key, Idempotenz/Depth-Grenzen, echtes Rekey in der Schlüsselrotation. |
 | `src/compact_http.rs`, `src/queue_http.rs`, `src/session_http.rs`, `src/fork_store.rs`, `src/agent_helpers.rs` | Context//Compact-Routen, Inbox-Routen, Session-List/Create/PATCH/Fork (aus `http.rs` extrahiert, Ratchet), transaktionaler Fork-Copy (`fork_store.rs`) sowie gemergter Inbox-Drain und Kompaktierungs-Kern (`agent_helpers.rs`, Kindmodul von `agent`). |
 | `src/crypto.rs` | Per-User-Schlüssel (HKDF), ChaCha20-Poly1305, Schlüsselrotation. |

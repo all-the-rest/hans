@@ -218,6 +218,24 @@ ab der nächsten Turn; ein laufender RPC wartet auf das Verbindungs-Mutex und
 endet regulär (dokumentierte Semantik). Der Schlüssel `skills` ist ein
 dokumentierter Platzhalter und bis auf Weiteres immer `[]`.
 
+## Custom Instructions &amp; Regeln (#64)
+
+Pro Benutzer und Agent gespeicherte Instructions (≤8000 Zeichen), Custom
+Rules (Pattern/Modus/Notiz) und Handoff-Items werden mit dem Owner-Key
+verschlüsselt (AEAD-AAD = Benutzername) und in derselben Transaktion wie
+Sessions/Nachrichten rotiert (`hans keys rotate`). Jede Abfrage filtert
+nach `username`; fremde IDs liefern `404`, nie `403`. Audit-Einträge
+(`instructions.update`, `rule.create|update|delete|outcome`,
+`handoff.create|handled`) enthalten nur IDs und Outcomes — nie
+Instruction-Texte, Rule-Patterns, Notizen oder Handoff-Details; der
+`handoff.requested`-Event ist ebenfalls ids-only. Owner-Cleanup entfernt
+Instructions, Regeln und Handoffs (`wipe_user_policy`); Session-Löschung
+kaskadiert Handoffs. Die `explicitActions`-Marker eines Turns werden
+nicht persistiert und sind keine Nachrichteninhalte. Vertragsdetails:
+`docs/policy.md`.
+
+| `tests/custom_policy.rs::*` | Instructions erscheinen nur im Prompt des richtigen Agenten/Benutzers; Regeln steuern Gate-Ergebnisse inkl. Spezifität/Tie-Break; Standing-Rule aus einer Freigabe; `plan`/statisches `deny` nicht überschreibbar; versiegelte Ablage, Rotation und Wipe entfernen Marker nicht im Klartext. |
+
 ## Offene Punkte
 
 - `#12`: Browser-/WebGPU-Smoke des Rune-Web-Bundles ist grün

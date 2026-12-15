@@ -305,6 +305,7 @@ impl Store {
         crate::compaction_store::ensure_schema(&conn)?;
         crate::queue_store::ensure_schema(&conn)?;
         crate::gate_store::ensure_schema(&conn)?;
+        crate::policy_store::ensure_schema(&conn)?;
         // v0.3.0 databases have no agent/parent columns. Add them in place so
         // existing sessions stay readable as `general`.
         for (column, ddl) in [
@@ -1167,6 +1168,7 @@ impl Store {
         crate::compaction_store::rekey(&transaction, old, new)?;
         crate::queue_store::rekey(&transaction, old, new)?;
         crate::gate_store::rekey(&transaction, old, new)?;
+        crate::policy_store::rekey(&transaction, old, new)?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok((sessions.len() as u64, messages.len() as u64))
     }

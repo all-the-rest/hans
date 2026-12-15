@@ -550,6 +550,14 @@ The same API is used by three optional clients:
 User data is scoped to its owner in the store, the API and the sandbox;
 `docs/privacy.md` maps the negative tests to each property.
 
+Owners can also keep standing policy: per-agent custom instructions
+(`GET/PUT /api/agents/:agentId/instructions`) and custom gate rules
+(`/api/rules`: `auto` / `explicit-only` / `ask` / `handoff`, with
+standing rules creatable from a permission approval via `allowAsRule`).
+They sit below safety, the agent allowlists and static gate denies in
+the precedence stack and can never widen tools, network or sandbox
+access. See `docs/policy.md`.
+
 ### Typed UI blocks in every client
 
 Transcripts are structured, not just text. `GET /api/sessions/:id` returns a

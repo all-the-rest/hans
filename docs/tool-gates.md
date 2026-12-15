@@ -79,6 +79,19 @@ and returned to the agent as the tool result. Timeout/interrupt fail
 closed (`question timed out` / `question cancelled`). Audit records
 `form.ask` / `form.reply` with ids only — never answer text.
 
+## Owner custom rules and instructions (#64)
+
+On top of this static config, owners manage structured **custom rules**
+(`/api/rules`, modes `auto`/`explicit-only`/`ask`/`handoff`) and
+per-agent **custom instructions** (`/api/agents/:agentId/instructions`)
+that the gate evaluates before asking. Full contract (precedence,
+`actionPattern` schema, specificity/tie order, the `explicitActions`
+client marker, handoffs, standing rules from approvals): see
+[policy.md](policy.md). Precedence in short: `plan` read-only and a
+static `deny` always win; then custom rules (most specific first,
+restrictive mode wins ties); then a static `ask`. Rules never widen an
+agent's tool allowlist, network or sandbox access.
+
 ## Residual risk
 
 Approval is a user decision, not a security boundary: an approved
