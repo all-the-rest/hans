@@ -5,7 +5,7 @@
 
 use crate::crypto::Crypto;
 use crate::db::{now_ms, Store};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::sync::MutexGuard;
 
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -176,6 +176,26 @@ fn meta_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetaRow> {
 const META_COLUMNS: &str =
     "id, username, project, name, created_at, updated_at, call_count, last_called_at";
 
+fn upsert_row(
+    conn: &Connection,
+    username: &str,
+    project: &str,
+    name: &str,
+    sealed: &str,
+    now: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO user_functions
+         (id, username, project, name, source, created_at, updated_at, call_count, last_called_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, NULL)
+         ON CONFLICT(username, project, name) DO UPDATE SET
+           source = excluded.source, updated_at = excluded.updated_at",
+        params![new_id(), username, project, name, sealed, now],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl Store {
     /// Insert or replace the source for `(username, project, name)`; an
     /// existing id, `created_at` and call counters survive an update.
@@ -193,15 +213,60 @@ impl Store {
         let now = now_ms();
         {
             let conn = self.lock();
-            conn.execute(
-                "INSERT INTO user_functions
-                 (id, username, project, name, source, created_at, updated_at, call_count, last_called_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, NULL)
-                 ON CONFLICT(username, project, name) DO UPDATE SET
-                   source = excluded.source, updated_at = excluded.updated_at",
-                params![new_id(), username, project, name, sealed, now],
-            )
-            .map_err(|error| error.to_string())?;
+            upsert_row(&conn, username, project, name, &sealed, now)?;
+        }
+        self.get_function_by_name(username, project, name)?
+            .ok_or_else(|| "function was not stored".to_string())
+    }
+
+    /// Like [`Self::upsert_function`], but a *new* `(project, name)` is only
+    /// inserted when the user's count is still below `max_per_user`. The
+    /// existence check, count and insert run in one `BEGIN IMMEDIATE`
+    /// transaction under the store lock, so racing saves by the same user
+    /// cannot both pass a stale count and overshoot the cap (quota
+    /// hardening, not a security boundary; updates never count).
+    pub fn upsert_function_limited(
+        &self,
+        username: &str,
+        project: &str,
+        name: &str,
+        source: &str,
+        max_per_user: u32,
+    ) -> Result<StoredFunction, String> {
+        validate_name(name)?;
+        validate_project(project)?;
+        validate_source(source)?;
+        let sealed = seal(self.crypto(), username, source)?;
+        let now = now_ms();
+        {
+            let mut conn = self.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM user_functions \
+                     WHERE username=?1 AND project=?2 AND name=?3)",
+                    params![username, project, name],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !exists {
+                let count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM user_functions WHERE username=?1",
+                        params![username],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if count >= max_per_user as i64 {
+                    return Err(format!(
+                        "function limit reached (maxPerUser = {max_per_user})"
+                    ));
+                }
+            }
+            upsert_row(&tx, username, project, name, &sealed, now)?;
+            tx.commit().map_err(|error| error.to_string())?;
         }
         self.get_function_by_name(username, project, name)?
             .ok_or_else(|| "function was not stored".to_string())
