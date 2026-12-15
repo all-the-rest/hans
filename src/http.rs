@@ -60,6 +60,12 @@ impl App {
             &config.mcp,
             config.automations.enabled,
         ));
+        // Per-tool MCP policy (#63): server-global state sealed to the
+        // operator (first admin) owner; bootstrap-syncs connected servers.
+        mcp.set_tool_policy(
+            store.clone(),
+            crate::mcp_policy_store::operator_owner(&config),
+        );
         let events = Arc::new(crate::events::EventBus::new());
         let models = Arc::new(crate::models::ModelRegistry::from_config(&config)?);
         // One shared default provider instance: the registry owns it, so
@@ -405,6 +411,15 @@ fn route(
             // so creation can answer 429 with Retry-After; everything else
             // (inventory, toggles, events discovery) stays in mcp_http.
             if let Some(result) = crate::mcp_admin::try_handle(
+                app,
+                request,
+                stream,
+                &username,
+                cookie.as_deref(),
+                ip_text.as_deref(),
+            ) {
+                result
+            } else if let Some(result) = crate::mcp_policy_http::try_handle(
                 app,
                 request,
                 stream,

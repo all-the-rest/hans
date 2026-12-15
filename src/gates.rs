@@ -716,6 +716,12 @@ impl ConfigGate {
         if let Some(rule_id) = rule_id {
             detail["ruleId"] = json!(rule_id);
         }
+        // #63: carry the MCP server + bare tool names in the ask context
+        // (ids only — never arguments beyond the bounded detail above).
+        if let Some((server, bare)) = crate::mcp::parse_full_name(ctx.tool) {
+            detail["server"] = json!(server);
+            detail["mcpTool"] = json!(bare);
+        }
         let expires_at = crate::db::now_ms() + self.timeout_ms;
         let request_id = match crate::gate_store::create_permission(
             &self.store,
@@ -782,6 +788,42 @@ impl TurnGate for ConfigGate {
         };
         if static_decision == Some(GateRuleDecision::Deny) {
             return GateDecision::Deny("permission denied by policy".to_string());
+        }
+        // Per-tool MCP policy (#63), before custom rules: pending/disabled
+        // and `block` hard-deny; `ask` creates one #56 request (even when
+        // `toolGates.enabled` is false, and even over a custom `auto`
+        // rule) unless a custom `handoff` rule routes the call away.
+        // When a custom rule would also ask, its id tags the same single
+        // request instead of creating a duplicate.
+        if let Some((server, bare)) = crate::mcp::parse_full_name(ctx.tool) {
+            if crate::mcp_policy_store::server_initialized(&self.store, &server) {
+                match crate::mcp_policy_store::get_tool(&self.store, &server, &bare) {
+                    Ok(Some(policy)) if policy.pending || !policy.enabled => {
+                        return GateDecision::Deny("MCP tool is not available".to_string());
+                    }
+                    Ok(Some(policy)) if policy.mode == "block" => {
+                        return GateDecision::Deny("MCP tool is blocked by policy".to_string());
+                    }
+                    Ok(Some(policy)) if policy.mode == "ask" => {
+                        let rule = crate::policy_store::evaluate(
+                            &self.store,
+                            ctx.username,
+                            ctx.tool,
+                            ctx.arguments,
+                        );
+                        match rule {
+                            Some(rule) if rule.mode == "handoff" => {}
+                            Some(rule) if matches!(rule.mode.as_str(), "ask" | "explicit-only") => {
+                                self.audit_rule(ctx, &rule, "ask");
+                                return self.ask_permission(ctx, emit, Some(&rule.id));
+                            }
+                            _ => return self.ask_permission(ctx, emit, None),
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => return GateDecision::Deny("MCP tool is not available".to_string()),
+                }
+            }
         }
         if let Some(rule) =
             crate::policy_store::evaluate(&self.store, ctx.username, ctx.tool, ctx.arguments)

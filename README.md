@@ -258,6 +258,17 @@ so treat them as fully trusted — do not install an untrusted MCP server or poi
 one at another user's workspace. Every call is written to the audit log with
 server, tool, duration and success, never with payloads.
 
+Admins can also review tools per server (`GET /api/mcp/servers/:name`:
+bounded description/schema, a `read`/`write`/`unknown` classification
+derived only from explicit server annotations — Hans never guesses —
+plus enabled state and permission mode), approve the
+last-approved tool snapshot after refreshes (new or changed tools start
+`disabled + pending-review`), set per-tool modes (`allow`/`ask`/`block`;
+write/unknown tools default to `ask` on approval, read to `allow`), and
+run a single tool from the UI (`POST …/tools/:tool/run`, admin-only,
+rate-limited, audited without arguments/results). See
+`docs/mcp-tools.md`.
+
 `hans mcp-echo` is a tiny built-in MCP server used by the test suite. MCP
 `url`, `args` and `env` are operator-only configuration: no HTTP endpoint
 returns them (including `/api/me`, `/api/agents` and `/api/sessions`).

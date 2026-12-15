@@ -237,6 +237,21 @@ nicht, wenn Datei-Tools sie lesen dürften. Treffer sind relative Pfade bzw.
 Session-/Message-IDs mit einem auf 200 Zeichen gekürzten Snippet; die
 Antwort enthält nie fremde Inhalte.
 
+Per-Tool-MCP-Steuerung (#63, `docs/mcp-tools.md`): Detail-Route, Refresh-Diff,
+Approve/Reset, Enable/Mode-Patch und Run-Endpoint sind Mutationen des
+Operator-Zustands und admin-only (Nicht-Admins `403` vor jedem Lookup; Detail
+für Nicht-Admins nur mit Allowlist+Permission, sonst uniform `404`).
+Beschreibungen und Input-Schemata (live und genehmigt) liegen versiegelt mit
+dem Operator-Key (erster Admin der Config) in der DB und sind Teil der
+Schlüsselrotation; konfigurierte Secrets (URL/Command/Args/Env/Auth) werden
+vor dem Sealing und in jeder Antwort aus Beschreibungen/Schemata/Run-Ergebnissen
+ersetzt (`[redacted]`), auch wenn ein Server sie zurückechot. Der Run-Endpoint
+ist rate-limitiert (20/min) und auditiert nur Server/Tool/Outcome
+(`mcp.tool.run`) — nie Argumente oder Resultate; ein `ask`-Tool ohne explizite
+Freigabe antwortet `409` und führt nichts aus. Server-Löschung per API entfernt
+Snapshot und Tool-Zustand mit; pending/disabled/blockierte Tools erreichen das
+Modell nie und Aufrufe scheitern fail-closed mit festem Fehler.
+
 `GET /api/mcp/servers` ist ein sanitisiertes Runtime-Inventar: Name, Status,
 Protokollversion, Events-Fähigkeit, Tool-Namen/-Beschreibungen und die
 konfigurierten Agenten — nie Command, Args, Env, URL oder Credentials. Wer

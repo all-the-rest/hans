@@ -664,6 +664,8 @@ fn delete(
                 return Ok(());
             }
             app.mcp.remove_server(name);
+            // #63: deleting a server removes its snapshot/tool state too.
+            let _ = crate::mcp_policy_store::delete_server(&app.store, name);
             app.store
                 .audit_best_effort(username, "mcp.server.delete", name, ip);
             json_response(stream, 200, &json!({"name": name, "deleted": true}), cookie)

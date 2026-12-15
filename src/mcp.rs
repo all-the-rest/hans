@@ -31,11 +31,18 @@ pub struct McpTool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    /// Server-supplied `annotations` object (or `null`); the only input
+    /// to classification (#63 honesty rule, see `mcp_policy_store`).
+    pub annotations: Value,
 }
 
 impl McpTool {
     pub fn full_name(&self) -> String {
         format!("{PREFIX}{}__{}", self.server, self.name)
+    }
+
+    pub fn classification(&self) -> &'static str {
+        crate::mcp_policy_store::classify(&self.annotations)
     }
 }
 
@@ -395,22 +402,35 @@ fn parse_tools(server: &str, value: &Value) -> Vec<McpTool> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .take(crate::mcp_policy_store::MAX_TOOLS_PER_SERVER)
         .filter_map(|tool| {
             let name = tool.get("name").and_then(Value::as_str)?.to_string();
-            let description = tool
+            if name.is_empty() || name.chars().count() > 256 {
+                return None;
+            }
+            let description: String = tool
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("MCP tool")
-                .to_string();
-            let schema = tool
+                .chars()
+                .take(crate::mcp_policy_store::MAX_DESCRIPTION_CHARS)
+                .collect();
+            let raw_schema = tool
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            let schema = if raw_schema.to_string().len() > crate::mcp_policy_store::MAX_SCHEMA_BYTES
+            {
+                json!({"type": "object", "properties": {}, "_truncated": true})
+            } else {
+                raw_schema
+            };
             Some(McpTool {
                 server: server.to_string(),
                 name,
                 description,
                 schema,
+                annotations: tool.get("annotations").cloned().unwrap_or(Value::Null),
             })
         })
         .collect()
@@ -476,7 +496,7 @@ impl Backoff {
     }
 }
 
-struct Server {
+pub(crate) struct Server {
     config: McpServerConfig,
     events_enabled: bool,
     /// Runtime-only disconnect (#58): reset on restart, never persisted.
@@ -613,6 +633,31 @@ impl Server {
             .iter()
             .map(|tool| (tool.name.clone(), tool.description.clone()))
             .collect()
+    }
+
+    /// Live tools of the current connection (empty unless connected).
+    pub(crate) fn live_tools(&self) -> Vec<McpTool> {
+        if self.is_disabled() || !self.info().connected {
+            return Vec::new();
+        }
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Force a fresh handshake + `tools/list` (#63 refresh/reconnect):
+    /// drops the connection (waiting out any in-flight RPC) and re-ensures.
+    fn force_reconnect(&self, timeout: Duration) -> Result<(), String> {
+        self.disabled.store(false, Ordering::Relaxed);
+        self.needs_auth.store(false, Ordering::Relaxed);
+        *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
+        *self.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let old = {
+            let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(old);
+        *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        self.clear_events_cache();
+        self.ensure(timeout)
     }
 
     /// Runtime connect/disconnect (#58). Disabling sets the flag first, then
@@ -797,7 +842,7 @@ impl Server {
             .record_failure();
     }
 
-    fn ensure(&self, timeout: Duration) -> Result<(), String> {
+    pub(crate) fn ensure(&self, timeout: Duration) -> Result<(), String> {
         if self.is_disabled() {
             return Err(format!("MCP server {} is disconnected", self.config.name));
         }
@@ -841,7 +886,7 @@ impl Server {
         }
     }
 
-    fn call(
+    pub(crate) fn call(
         &self,
         tool: &str,
         arguments: &Value,
@@ -891,8 +936,11 @@ pub struct McpManager {
     /// per-server concurrency semantics.
     servers: RwLock<Vec<Arc<Server>>>,
     allow: RwLock<BTreeMap<String, Vec<String>>>,
-    timeout: Duration,
+    pub(crate) timeout: Duration,
     events_enabled: bool,
+    /// Per-tool policy store (#63), attached by `App::create`; `None`
+    /// keeps the legacy standalone-manager behaviour (no snapshot gate).
+    pub(crate) tool_policy: RwLock<Option<crate::mcp_policy_gate::PolicyAttach>>,
 }
 
 impl McpManager {
@@ -923,6 +971,7 @@ impl McpManager {
             allow: RwLock::new(config.agents.clone()),
             timeout,
             events_enabled,
+            tool_policy: RwLock::new(None),
         }
     }
 
@@ -936,6 +985,7 @@ impl McpManager {
             allow: RwLock::new(BTreeMap::new()),
             timeout: Duration::from_secs(30),
             events_enabled: false,
+            tool_policy: RwLock::new(None),
         }
     }
 
@@ -947,7 +997,7 @@ impl McpManager {
             .is_some_and(|servers| servers.iter().any(|name| name == server))
     }
 
-    fn server(&self, name: &str) -> Option<Arc<Server>> {
+    pub(crate) fn server(&self, name: &str) -> Option<Arc<Server>> {
         self.servers
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -990,8 +1040,12 @@ impl McpManager {
             if server.ensure(self.timeout).is_err() {
                 continue;
             }
+            self.sync_tool_policy(name);
             let tools = server.tools.lock().unwrap_or_else(|e| e.into_inner());
             for tool in tools.iter() {
+                if !self.tool_offered(name, &tool.name) {
+                    continue;
+                }
                 definitions.push(json!({
                     "type": "function",
                     "function": {
@@ -1032,6 +1086,8 @@ impl McpManager {
         if server.is_disabled() {
             return Err(format!("MCP server {server_name} is disconnected"));
         }
+        self.sync_tool_policy(&server_name);
+        self.check_tool_callable(&server_name, &tool)?;
         server.call(&tool, arguments, cancel, self.timeout)
     }
 
@@ -1137,12 +1193,11 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        server.disabled.store(false, Ordering::Relaxed);
-        server.needs_auth.store(false, Ordering::Relaxed);
-        *server.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
-        *server.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        match server.ensure(self.timeout) {
-            Ok(()) => Ok(server.info()),
+        match server.force_reconnect(self.timeout) {
+            Ok(()) => {
+                self.sync_tool_policy(name);
+                Ok(server.info())
+            }
             Err(error) => Err(classify_probe_error(&error).to_string()),
         }
     }
@@ -1153,6 +1208,7 @@ impl McpManager {
             .server(name)
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
         server.ensure(self.timeout)?;
+        self.sync_tool_policy(name);
         Ok(server.info())
     }
 
@@ -1162,7 +1218,11 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        Ok(server.set_enabled(enabled, self.timeout))
+        let info = server.set_enabled(enabled, self.timeout);
+        if enabled {
+            self.sync_tool_policy(name);
+        }
+        Ok(info)
     }
 
     /// Sanitized (name, description) tool pairs for the inventory endpoint.
@@ -1332,79 +1392,7 @@ impl McpManager {
     }
 }
 
-/// Internal test helper: a tiny MCP server over stdio (`hans mcp-echo`).
-pub fn echo_server() -> i32 {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let id = request.get("id").cloned();
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-        let response = match method {
-            "initialize" => Some(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hans-echo", "version": env!("CARGO_PKG_VERSION")}
-            })),
-            "notifications/initialized" => None,
-            "tools/list" => Some(json!({
-                "tools": [{
-                    "name": "add",
-                    "description": "Add two numbers (test MCP server)",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
-                        "required": ["a", "b"]
-                    }
-                }]
-            })),
-            "tools/call" => {
-                let arguments = request.get("params").and_then(|p| p.get("arguments"));
-                let a = arguments
-                    .and_then(|a| a.get("a"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let b = arguments
-                    .and_then(|a| a.get("b"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let text = if a.fract() == 0.0 && b.fract() == 0.0 {
-                    format!("{}", (a + b) as i64)
-                } else {
-                    format!("{}", a + b)
-                };
-                Some(json!({"content": [{"type": "text", "text": text}]}))
-            }
-            _ => {
-                if let Some(id) = id {
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        json!({"jsonrpc": "2.0", "id": id,
-                               "error": {"code": -32601, "message": "method not found"}})
-                    );
-                    let _ = stdout.flush();
-                }
-                continue;
-            }
-        };
-        if let (Some(id), Some(result)) = (id, response) {
-            let _ = writeln!(
-                stdout,
-                "{}",
-                json!({"jsonrpc": "2.0", "id": id, "result": result})
-            );
-            let _ = stdout.flush();
-        }
-    }
-    0
-}
+pub use crate::mcp_echo::echo_server;
 
 #[cfg(test)]
 #[path = "mcp_tests.rs"]

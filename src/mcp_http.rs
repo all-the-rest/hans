@@ -94,11 +94,24 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
         }
     }
     let tools: Vec<Value> = if info.connected && !info.disabled {
+        // Additive #63 fields (classification/enabled/mode/pending/status);
+        // the input schema itself stays on the detail route only.
         app.automation
             .mcp
-            .server_tool_infos(name)
+            .server_tool_details(name)
             .into_iter()
-            .map(|(tool_name, description)| json!({"name": tool_name, "description": description}))
+            .map(|policy| {
+                json!({
+                    "name": policy.tool,
+                    "description": policy.description,
+                    "classification": policy.classification,
+                    "enabled": policy.enabled,
+                    "mode": policy.mode,
+                    "pending": policy.pending,
+                    "approved": policy.approved,
+                    "status": if policy.pending { "pending-review" } else { "approved" },
+                })
+            })
             .collect()
     } else {
         Vec::new()
