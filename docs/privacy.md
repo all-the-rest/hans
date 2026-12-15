@@ -146,7 +146,16 @@ erzeugt genau ein Kind pro Lauf unter demselben Benutzernamen.
 
 Audit-Einträge (`automation.create`, `.run`, `.pause`, `.resume`, `.delete`)
 enthalten nur ID, Action-Typ, Status und IP — nie Prompt-Text, Code-Quelltext
-oder Inbox-Inhalte.
+oder Inbox-Inhalte. Dasselbe gilt für die Session-Pause (#65): `paused_at`
+ist ein Klartext-Zeitstempel ohne Inhalt (kein Rekey nötig), und
+`session.pause`/`session.resume`-Audits sowie die `session.updated`-Events
+(`fields:["paused"]`) führen nur die Session-ID. Zustellungen werden als `role:"user"` mit
+`metadata.automation` im Transkript des Owners gespeichert und damit nicht als
+System- oder Assistant-Injektion getarnt. Die Skip-/Retry-Zustände
+(`error`, `skipped`) werden ebenfalls verschlüsselt bzw. als Status gespeichert;
+nur eine vom System pausierte Job-Zeile (`last_outcome='skipped'`) wird nach
+einer Stunde erneut geprüft; eine vom Benutzer pausierte Zeile
+(`last_outcome='paused'`) bleibt dauerhaft pausiert.
 
 Run-Historie (#61): Die `automation_runs`-Zeilen speichern je Lauf
 Output-/Error-Previews (vor dem Sealing auf 32 KiB gekappt, dieselben
@@ -160,13 +169,7 @@ Bus trägt nur IDs/Metadaten, nie Preview-Text. Historie ist Owner-Daten,
 kein Audit: Die Audit-Zeilen der Läufe bleiben unverändert payload-frei.
 Das Löschen einer Automation entfernt ihre Historienzeilen in derselben
 Transaktion; die Retention (`automations.historyMaxPerAutomation`,
-Default 100) löscht nur die ältesten Historienzeilen, nie Zähler. Zustellungen werden als `role:"user"` mit
-`metadata.automation` im Transkript des Owners gespeichert und damit nicht als
-System- oder Assistant-Injektion getarnt. Die Skip-/Retry-Zustände
-(`error`, `skipped`) werden ebenfalls verschlüsselt bzw. als Status gespeichert;
-nur eine vom System pausierte Job-Zeile (`last_outcome='skipped'`) wird nach
-einer Stunde erneut geprüft; eine vom Benutzer pausierte Zeile
-(`last_outcome='paused'`) bleibt dauerhaft pausiert.
+Default 100) löscht nur die ältesten Historienzeilen, nie Zähler.
 
 Persistierte Funktionen (#44) speichern ihren Quelltext in derselben
 Verschlüsselung (Owner-Key, AEAD-AAD = Benutzername); Name, Projekt-Scope,

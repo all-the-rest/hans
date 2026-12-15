@@ -60,6 +60,14 @@ impl Agent {
         if text.trim().len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
+        // Defense in depth (#65): the HTTP gate answers 409 before a turn
+        // starts; a direct/internal caller (or a pause racing the fetch)
+        // is refused here, before any message row or `run.started`. The
+        // check reads this session's own row, so a paused parent never
+        // blocks a child session (which has its own unpaused row).
+        if self.session_paused(&session.id)? {
+            return Err("session is paused".to_string());
+        }
         self.publish_event(username, "run.started", json!({"sessionId": session.id}));
         let result =
             self.run_turn_inner(session, username, text, emit, cancel, depth, model_override);

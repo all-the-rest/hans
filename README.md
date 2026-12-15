@@ -517,11 +517,13 @@ GET    /api/audit                        admin only, ?limit=1..1000
 GET    /api/agents                       agent registry, default id
 GET    /api/sessions                     ?archived=true|false, ?search=, ?parentID=
 POST   /api/sessions                     { "title": "optional", "agent": "general" }
-GET    /api/sessions/:id                 session + messages (agent, parentId, pinned, archived, forkOf)
+GET    /api/sessions/:id                 session + messages (agent, parentId, pinned, archived, paused, pausedAt, forkOf)
 GET    /api/sessions/:id/children        subagent sessions of this session
 PATCH  /api/sessions/:id                 { "title"?, "model"?, "pinned"?, "archived"? }
 DELETE /api/sessions/:id                 also deletes subagent sessions
 POST   /api/sessions/:id/fork            { "beforeMessageId": 123 } -> new session
+POST   /api/sessions/:id/pause           owner only, no arguments -> session (paused gate, see below)
+POST   /api/sessions/:id/resume          owner only, no arguments -> session
 GET    /api/sessions/:id/context         { usage|null, streaming, active, model, contextLimit?, compaction|null }
 POST   /api/sessions/:id/compact         { "reason"?, "idempotencyKey"? } -> compaction outcome
 POST   /api/sessions/:id/messages        { "content": "...", "model"?, "queue"? }  -> SSE stream, or 202 when queued
@@ -536,6 +538,8 @@ Compaction (#54): `POST .../compact` (owner-only) summarizes every provider-visi
 Fork/pin/archive (#55): `POST .../fork {"beforeMessageId":N}` (integer or string id) creates a new owned session (`branchOf`/`branchBefore` markers, also exposed as `forkOf`/`forkBeforeMessageId`, title suffixed ` (fork)`, no parent) containing copies of every source message older than the boundary, re-encrypted for the owner; the source is never modified and subagent children keep pointing at the source (they are not copied or re-parented). Unknown boundary answers `400`. `pinned`/`archived` are booleans PATCHable next to `title`/`model` (strict types, unknown keys rejected; an empty body keeps the `title is required` contract). `GET /api/sessions?archived=true|false` filters (absent = all readable, invalid = `400`); archived sessions stay addressable by id.
 
 Queued prompts (#57): while a run is active, `POST .../messages {"queue":true}` (or `"delivery":"queue"`) answers `202 {"id","status":"queued","position"}` instead of `409` (without the flag the busy error is unchanged; the flag is ignored when idle and the turn runs normally). Depth is bounded by `queue.maxDepthPerSession` (default 10) — overflow answers `409 queue is full`. Entries are sealed at rest, listed owner-only via `GET .../inbox` oldest-first and cancellable via `DELETE .../inbox/:entryId` (404 for unknown/cancelled/already-delivered). Delivery merges with the automation inbox in one order — `created_at` ascending, automation before user queue on ties, then entry id — each entry exactly once: at run/step boundaries and on the success path before `done`. Interrupt **retains** queued entries (documented choice); they drain at the next run.
+
+Session pause (#65): `POST .../pause` / `POST .../resume` (owner-only; foreign/unknown `404`, readable non-owner `403`; empty body only, unknown fields `400`; idempotent) persist `paused`/`pausedAt` in every session payload across restarts. Pausing interrupts the active main turn (interrupted outcome, never a provider failure) and then gates the session: `POST .../messages` (even `queue:true`) and `POST .../command` answer `409 {"_tag":"Conflict","message":"session is paused"}` without persisting anything, while automation inbox deliveries and already-queued prompts are **held** and delivered exactly once by the next run after resume. Child sessions and automation schedules are unaffected. Audit `session.pause`/`session.resume` and the `session.updated` bus event (`fields:["paused"]`) carry ids only. Full semantics (pause ≠ interrupt ≠ cancel-schedule): `docs/session-pause.md`.
 
 The same API is used by three optional clients:
 
