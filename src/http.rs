@@ -28,6 +28,7 @@ pub struct App {
     pub sandbox: Arc<Sandbox>,
     pub agent: Arc<Agent>,
     pub limiter: Arc<RateLimiter>,
+    pub mcp: Arc<crate::mcp::McpManager>,
     pub automation: Arc<crate::automations::AutomationRuntime>,
 }
 
@@ -56,7 +57,10 @@ impl App {
         let sandbox = Arc::new(sandbox);
         let provider = create_provider(&config.provider);
         let limiter = Arc::new(RateLimiter::new());
-        let mcp = Arc::new(crate::mcp::McpManager::new(&config.mcp));
+        let mcp = Arc::new(crate::mcp::McpManager::with_events_enabled(
+            &config.mcp,
+            config.automations.enabled,
+        ));
         let agent = Arc::new(Agent::new(
             store.clone(),
             sandbox.clone(),
@@ -65,7 +69,7 @@ impl App {
             config.clone(),
             config.limits.clone(),
             limiter.clone(),
-            mcp,
+            mcp.clone(),
         ));
         let automation = Arc::new(crate::automations::AutomationRuntime {
             store: store.clone(),
@@ -74,6 +78,8 @@ impl App {
             config: config.clone(),
             limiter: limiter.clone(),
             doorbell: Arc::new(crate::automations::Doorbell::new()),
+            mcp: mcp.clone(),
+            listeners: crate::automation_events::ListenerRegistry::new(),
         });
         Ok(Self {
             config,
@@ -81,6 +87,7 @@ impl App {
             sandbox,
             agent,
             limiter,
+            mcp,
             automation,
         })
     }
@@ -664,6 +671,11 @@ fn route(
                 cookie.as_deref(),
             )
         }
+        _ if path.starts_with("/api/mcp/servers/") => crate::automation_http::respond_http(
+            stream,
+            cookie.as_deref(),
+            crate::mcp_http::handle(app, path, &request.method, &username),
+        ),
         _ if path.starts_with("/api/functions") => {
             let payload = request.json()?;
             crate::function_http::respond_http(

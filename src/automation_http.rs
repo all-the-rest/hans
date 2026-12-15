@@ -1,8 +1,32 @@
 //! HTTP surface for automations. `http.rs` only dispatches here; all auth,
 //! rate-limit and audit behavior follows the session handlers.
 
+use crate::automation_store::Automation;
 use crate::http::App;
 use serde_json::{json, Value};
+
+/// Serialize an automation, adding `eventStatus`/`eventError` for event
+/// automations so subscription state (connecting/active/gap/error) is
+/// visible without breaking existing clients.
+fn with_event_status(app: &App, item: &Automation) -> Value {
+    let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
+    if crate::mcp_event_store::event_trigger_parts(&item.trigger).is_some() {
+        // The i64::MAX internal sentinel is never time-due; don't leak it.
+        value["nextDueAt"] = Value::Null;
+        match app.store.event_subscription(&item.id) {
+            Ok(Some(subscription)) => {
+                value["eventStatus"] = json!(subscription.status);
+                value["eventError"] = json!(subscription.error);
+            }
+            Ok(None) => {
+                value["eventStatus"] = json!("connecting");
+                value["eventError"] = Value::Null;
+            }
+            Err(_) => {}
+        }
+    }
+    value
+}
 
 pub struct Response {
     pub status: u16,
@@ -81,7 +105,7 @@ pub fn handle(
                 match runtime.create(username, &session, body, ip) {
                     Ok(item) => Ok(Response {
                         status: 201,
-                        body: serde_json::to_value(item).unwrap_or(Value::Null),
+                        body: with_event_status(app, &item),
                     }),
                     Err(message) => Ok(error(400, &message)),
                 }
@@ -89,7 +113,7 @@ pub fn handle(
             "GET" => match app.store.list_automations(username) {
                 Ok(items) => Ok(Response {
                     status: 200,
-                    body: json!({"data": items}),
+                    body: json!({"data": items.iter().map(|item| with_event_status(app, item)).collect::<Vec<_>>()}),
                 }),
                 Err(message) => Err((500, message)),
             },
@@ -107,7 +131,7 @@ pub fn handle(
         (None, "GET") => match app.store.get_automation(id, username) {
             Ok(Some(item)) => Ok(Response {
                 status: 200,
-                body: serde_json::to_value(item).unwrap_or(Value::Null),
+                body: with_event_status(app, &item),
             }),
             Ok(None) => Ok(not_found()),
             Err(message) => Err((500, message)),
@@ -146,7 +170,7 @@ pub fn handle(
                     match app.store.get_automation(id, username) {
                         Ok(Some(item)) => Ok(Response {
                             status: 200,
-                            body: serde_json::to_value(item).unwrap_or(Value::Null),
+                            body: with_event_status(app, &item),
                         }),
                         Ok(None) => Ok(not_found()),
                         Err(message) => Err((500, message)),
@@ -159,7 +183,7 @@ pub fn handle(
         (Some("run"), "POST") => match runtime.run_now(id, username, ip) {
             Ok(item) => Ok(Response {
                 status: 200,
-                body: serde_json::to_value(item).unwrap_or(Value::Null),
+                body: with_event_status(app, &item),
             }),
             Err(message) if message == "automation not found" => Ok(not_found()),
             Err(message) => Ok(error(400, &message)),
