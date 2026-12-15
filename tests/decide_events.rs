@@ -184,6 +184,7 @@ fn fixture(with_decision: bool) -> Fixture {
         listeners: hans::automation_events::ListenerRegistry::new(),
         models,
         events: events.clone(),
+        jobs: None,
     };
     Fixture {
         dir,
@@ -223,7 +224,7 @@ fn body(session_id: &str, action: Value) -> Value {
 fn collect(sub: &hans::events::Subscription) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(event) = sub.rx.recv_timeout(Duration::from_millis(250)) {
-        out.push(event);
+        out.push(event.as_ref().clone());
     }
     out
 }
@@ -564,6 +565,7 @@ fn decide_event_input_uses_untrusted_event_payload() {
             "2026-12-15T00:00:00Z",
             &json!({"message": "EVENT_MARKER"}),
             None,
+            &json!({}),
         )
         .unwrap();
     fixture.decide.push_reply("b");

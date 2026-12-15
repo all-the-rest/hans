@@ -176,7 +176,7 @@ pub struct ParsedModels {
     pub default_provider: ProviderConfig,
 }
 
-fn none_provider() -> ProviderConfig {
+pub(crate) fn none_provider() -> ProviderConfig {
     ProviderConfig {
         kind: "none".to_string(),
         base_url: None,
