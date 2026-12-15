@@ -7,6 +7,7 @@ fn tool_names_round_trip_and_reject_junk() {
         name: "add".to_string(),
         description: String::new(),
         schema: json!({}),
+        annotations: Value::Null,
     };
     assert_eq!(tool.full_name(), "mcp__echo__add");
     assert_eq!(

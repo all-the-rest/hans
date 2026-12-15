@@ -32,6 +32,7 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/automation_events.rs` | Listener-Supervisor (max. 64 Listener, JOIN-Reconcile ohne N+1, Backoff mit deterministischem Jitter, Reset nur nach echtem Event) und Inbox-Dispatch mit Dispatch-zeitiger Re-Checks (Allowlist/Permission/Ablauf). |
 | `src/automation_history.rs` | Per-Run-Historie (#61): eine versiegelte Zeile je beanspruchtem Lauf in `automation_runs` (Owner-Key, Preview-Cap 32 KiB vor dem Sealing), Outcome-Mapping, Lease-Expiry-Settlement (`failed`, exakt einmal), Retention-Prune und `automation.run.finished`-Events ohne Payload-Text. |
 | `src/mcp_http.rs` | `GET /api/mcp/servers/{name}/events`-Discovery; bei deaktivierten Automations `403`, bei fehlender Permission `protocolVersion: null` (nie Protokolldetails). |
+| `src/mcp_policy_store.rs`, `src/mcp_policy_gate.rs`, `src/mcp_policy_http.rs` | Per-Tool-MCP-Policy (#63): versiegelter genehmigter Snapshot + Enabled/Mode-Zustand je Tool (Operator-Owner = erster Admin), Diff bei Refresh/Reconnect (neu/geändert → disabled+pending-review, entfernt → Zeile weg), Klassifikation nur aus expliziten `annotations` (`unknown` bleibt `unknown`), Defaults read→allow / write+unknown→ask bei Approval, Bootstrap-Snapshot beim ersten `tools/list`. Detail-/Approve-/Patch-/Reset-/Run-Routen; Agent-Angebot und Turn-Gate respektieren den Zustand (pending/disabled/block hart deny, ask → ein #56-Request mit Server+Tool). Vertrag: `docs/mcp-tools.md`. |
 | `src/mcp_admin.rs`, `src/mcp_config_write.rs` | Admin-only API-erstellte MCP-Server (#62): `POST /api/mcp/servers` (strikt, nur `url`-Transport, Credential einmalig in die `0600`-Config mit `managedBy: "api"` + `general`-Allowlist, Runtime zunächst disabled), `…/{name}/test` (wegwerfbarer Handshake ohne Zustandsänderung), `…/{name}/reconnect` (klärt `needs_auth`), `DELETE …/{name}` (nur API-erstellte, sonst `409`); Rate-Limit 10/min nur fürs Erstellen, Audit nur mit Servername. Siehe `docs/mcp-admin.md`. |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
@@ -95,6 +96,9 @@ audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
 --   model, status pending|delivered|cancelled, created_at)
 -- permission_requests, question_forms — alle mit FK auf sessions CASCADE.
 -- mcp_event_subscriptions/mcp_event_inbox (siehe mcp_event_store.rs).
+-- mcp_tool_servers(server PK, owner, updated_at) / mcp_tools(server, tool PK,
+--   owner, enabled, mode, mode_explicit, pending, classification,
+--   sealed_live/sealed_approved versiegelt; siehe mcp_policy_store.rs).
 -- automation_runs (siehe §11): UNIQUE(username, automation_id, run_index),
 -- output_preview/error_preview mit dem Owner-Key versiegelt.
 -- kv_store (siehe §5, docs/storage.md): UNIQUE(username, namespace, key),

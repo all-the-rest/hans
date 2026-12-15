@@ -84,7 +84,13 @@ closed (`question timed out` / `question cancelled`). Audit records
 On top of this static config, owners manage structured **custom rules**
 (`/api/rules`, modes `auto`/`explicit-only`/`ask`/`handoff`) and
 per-agent **custom instructions** (`/api/agents/:agentId/instructions`)
-that the gate evaluates before asking. Full contract (precedence,
+that the gate evaluates before asking. Per-tool MCP policy (#63) sits
+just before custom rules: pending-review/disabled and `block` tools
+hard-deny, and an `ask` tool creates one permission request carrying
+the server and tool names even when `toolGates.enabled` is false (a
+custom `handoff` still routes away; a custom rule that would also ask
+tags the same single request). See [mcp-tools.md](mcp-tools.md).
+Full contract (precedence,
 `actionPattern` schema, specificity/tie order, the `explicitActions`
 client marker, handoffs, standing rules from approvals): see
 [policy.md](policy.md). Precedence in short: `plan` read-only and a
