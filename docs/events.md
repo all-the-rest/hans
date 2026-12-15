@@ -1,0 +1,85 @@
+# Global events (`GET /api/events`)
+
+`GET /api/events` is an authenticated, owner-scoped Server-Sent Events
+stream over the in-memory event bus (`src/events.rs`, `src/events_http.rs`).
+It complements the per-turn SSE stream of `POST /api/sessions/:id/messages`:
+a second client, an automation delivery, or a subagent finishing in another
+session produces events here even when no turn stream is attached.
+
+## Envelope
+
+Every frame is one JSON envelope (also the SSE `id:` value is its `seq`):
+
+```json
+{"id": "evt_42", "seq": 42, "created": 1765000000000, "type": "session.created", "data": {"sessionId": "ses_1", "agent": "general"}}
+```
+
+- `id` is `evt_<seq>`; `seq` is a per-server monotonic counter starting at 1.
+- `created` is milliseconds since the Unix epoch.
+- Frames may be preceded/followed by `: ping` heartbeat comments (about
+  every 15 s); ignore comment lines.
+
+## Event types and payloads
+
+Payloads carry ids, roles, field names and sanitized categories only —
+never message content, session titles, MCP server configuration, provider
+error bodies, automation payloads or keys.
+
+| type | data | emitted when |
+| --- | --- | --- |
+| `session.created` | `{"sessionId", "agent"}` | `POST /api/sessions` succeeds (user HTTP create only) |
+| `session.updated` | `{"sessionId", "fields": ["title"]}` | `PATCH /api/sessions/:id` succeeds; field names only, never values |
+| `session.deleted` | `{"sessionId"}` | `DELETE /api/sessions/:id` succeeds |
+| `message.added` | `{"sessionId", "messageId", "role"}` | a durable `user`, `assistant` or `tool` message is persisted (including automation inbox deliveries drained into a transcript) |
+| `run.started` | `{"sessionId"}` | a turn actually starts (session lock acquired); subagent child sessions publish for their own session id under the same owner |
+| `run.finished` | `{"sessionId", "messageId"}` | the turn completed; `messageId` is the final assistant message |
+| `run.failed` | `{"sessionId", "category"}` | the turn failed for another reason; `category` is exactly one of `provider`, `internal` (never error text) |
+| `run.interrupted` | `{"sessionId"}` | the turn was cancelled, aborted or its client disconnected — emitted instead of `run.failed` |
+| `automation.delivered` | `{"sessionId", "automationId"}` | an automation prompt (including a `decide` prompt branch and code `send.prompt`) was enqueued into a session inbox |
+| `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
+
+Reserved for later waves (not emitted yet): `permission.asked|replied`,
+`form.asked|replied`, `queue.enqueued|delivered|cancelled`, session
+fork/pin/archive events.
+
+## Owner routing, replay and reconnect
+
+- Events are routed strictly by session/automation owner username. Shared
+  or public readers receive nothing on this bus, and foreign session ids
+  never appear. Public sharing does not widen this stream.
+- The bus keeps the last 2048 envelopes in memory. Nothing persists across
+  a restart: sequence numbers reset, so clients must resync after a restart.
+- Reconnect with `?since=<seq>` or a `Last-Event-ID: <seq>` header to replay
+  every retained event after `seq`, then continue live. Delivery within the
+  ring is at-least-once: a reconnect may re-deliver the last frames, so
+  clients must deduplicate by envelope `id`/`seq`.
+- If `since` is older than the ring (or the server restarted), the first
+  frame is `resync_required`; the client should refetch its state
+  (sessions/messages) before trusting the live stream again.
+- Subscribers that fall behind a full channel are dropped rather than
+  blocking publishers; reconnect with replay/`resync_required` handling.
+
+## Limits and auth
+
+Same authentication and secure-cookie handling as the session routes.
+`GET /api/events` is rate-limited to 30 connections per user per minute
+(`429` with `Retry-After` beyond that). A disconnect/reconnect within the
+ring does not lose the terminal event of a run: `run.finished`,
+`run.failed` and `run.interrupted` are ordinary ring events and replay like
+any other; past the ring, `resync_required` is the recovery path.
+
+## Decision automations (`decide`)
+
+The `decide` automation action (`src/decide.rs`) makes exactly one provider
+call per run with only the automation's `decisionPrompt` as system prompt —
+no Hans agent system prompt, no tools and no session history — then
+deterministically runs the branch action named by a strictly validated
+label (or the configured fallback). A `prompt` branch only enqueues into
+the session inbox (publishing `automation.delivered` like any prompt
+action); it never starts a turn by itself. This differs from generator
+automations (`prompt` actions read by the next real turn are similar in
+delivery, but `code` actions run no model at all): `decide` costs one
+small classification call per run, is probabilistic (only its label is
+trusted), and can never invent free-text actions beyond the configured
+branches. Fail-closed: without a configured decision provider or a
+catalogue `model` on the action, `decide` cannot be created or run.

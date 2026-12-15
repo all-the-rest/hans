@@ -179,7 +179,10 @@ answers `403`, `/automation` is inactive and no scheduler thread starts.
   events from HTTP servers (beta, protocol `2026-07-28`; see
   `docs/mcp-events.md`). `tz` is `UTC` (default) or a fixed offset
   such as `+02:00`; there are no IANA timezones or DST rules in v1.
-- Actions: `prompt` queues text for a session (same owner only), `code` runs a
+- Actions: `prompt` queues text for a session (same owner only), `decide` makes
+  exactly one classification call (own `decisionPrompt`, no tools/history) and
+  deterministically runs the branch action for the returned label (see
+  `docs/events.md`), `code` runs a
   confined psychoscript program with `{state, now, runs, args}` and may return
   `{state?, done?, send?}`, and `shell` runs one operator-authorized fixed
   command. A `code` run creates **no session and no model call**; it only
@@ -587,7 +590,7 @@ clients/desktop-rune native Rune desktop client + shared `hans_rune_ui` library
 clients/web-rune     wasm32/WebGPU web port of the shared Rune UI
 vendor/psychoscript  vendored confined JavaScript VM (MIT)
 assets/ui.html       bundled web UI
-docs/                architecture, decisions, release notes
+docs/                architecture, decisions, events, release notes
 ```
 
 ## License

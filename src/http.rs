@@ -717,6 +717,11 @@ fn route(
                 &session.id,
                 ip_text.as_deref(),
             );
+            app.events.publish(
+                &username,
+                "session.created",
+                json!({"sessionId": session.id, "agent": session.agent}),
+            );
             json_response(
                 stream,
                 201,
@@ -1104,6 +1109,11 @@ fn route(
                         &session_id,
                         ip_text.as_deref(),
                     );
+                    app.events.publish(
+                        &username,
+                        "session.updated",
+                        json!({"sessionId": session_id, "fields": ["title"]}),
+                    );
                     let session = app
                         .store
                         .get_session(&session_id, &username)
@@ -1142,6 +1152,11 @@ fn route(
                         "session.delete",
                         &session_id,
                         ip_text.as_deref(),
+                    );
+                    app.events.publish(
+                        &username,
+                        "session.deleted",
+                        json!({"sessionId": session_id}),
                     );
                     stream
                         .write_all(

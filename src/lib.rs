@@ -2,6 +2,7 @@
 //! a confined JavaScript Code Mode.
 
 pub mod agent;
+pub mod agent_events;
 pub mod agent_stream;
 pub mod agents;
 pub mod auth;
@@ -21,6 +22,7 @@ pub mod config;
 pub mod cron;
 pub mod crypto;
 pub mod db;
+pub mod decide;
 pub mod events;
 pub mod events_http;
 pub mod function_http;
