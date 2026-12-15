@@ -54,6 +54,43 @@ fn forbidden() -> Response {
     }
 }
 
+/// One history row as returned by `GET /api/automations/:id/runs`:
+/// `{"id","automationId","run","trigger","action","startedAt","finishedAt",
+/// "durationMs","outcome","output","error","messageId"}` with `null` for an
+/// absent preview. Output/error are the owner's decrypted capped previews.
+fn run_value(run: &crate::automation_history::AutomationRun) -> Value {
+    json!({
+        "id": run.id,
+        "automationId": run.automation_id,
+        "run": run.run_index,
+        "trigger": run.trigger_kind,
+        "action": run.action_type,
+        "startedAt": run.started_at,
+        "finishedAt": run.finished_at,
+        "durationMs": run.duration_ms(),
+        "outcome": run.outcome,
+        "output": run.output,
+        "error": run.error,
+        "messageId": run.message_id,
+    })
+}
+
+/// Parse `?limit=` from the raw query string: default 20, cap 100. A
+/// present-but-invalid value (non-integer or `<= 0`) is a fixed error.
+fn query_limit(query: &str) -> Result<i64, String> {
+    let raw = query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "limit").then_some(value)
+    });
+    match raw {
+        None => Ok(20),
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Ok(value.min(100)),
+            _ => Err("limit must be a positive integer".to_string()),
+        },
+    }
+}
+
 /// Write a handler result as the JSON response `http.rs` expects. Kept here
 /// so the dispatcher arm in `http.rs` stays a one-line delegation.
 pub(crate) fn respond_http(
@@ -81,6 +118,7 @@ pub fn handle(
     body: &Value,
     username: &str,
     ip: Option<&str>,
+    query: &str,
 ) -> Result<Response, (u16, String)> {
     if !app.config.automations.enabled {
         return Ok(forbidden());
@@ -177,6 +215,28 @@ pub fn handle(
                     }
                 }
                 Ok(false) => Ok(not_found()),
+                Err(message) => Err((500, message)),
+            }
+        }
+        (Some("runs"), "GET") => {
+            // Owner scope first: a foreign/unknown id is a fixed 404 and
+            // never reveals whether a limit was valid. Validation of the
+            // owner's own route then answers a fixed 400; values above
+            // the cap are clamped, not rejected.
+            match app.store.get_automation(id, username) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(not_found()),
+                Err(message) => return Err((500, message)),
+            }
+            let limit = match query_limit(query) {
+                Ok(limit) => limit,
+                Err(message) => return Ok(error(400, &message)),
+            };
+            match app.store.list_automation_runs(id, username, limit) {
+                Ok(runs) => Ok(Response {
+                    status: 200,
+                    body: json!({"data": runs.iter().map(run_value).collect::<Vec<_>>() }),
+                }),
                 Err(message) => Err((500, message)),
             }
         }

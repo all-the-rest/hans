@@ -15,7 +15,7 @@
 //! Reserved event types for later waves: `session.created|updated|deleted`,
 //! `message.added{sessionId,messageId,role}`,
 //! `run.started|finished|failed|interrupted{sessionId,...}`,
-//! `automation.delivered{sessionId,automationId}`, `permission.asked|replied`,
+//! `automation.delivered{sessionId,automationId}`, `automation.run.finished{automationId,run,outcome,trigger,action,durationMs}`, `permission.asked|replied`,
 //! `form.asked|replied`, `queue.enqueued|delivered|cancelled`,
 //! `resync_required`.
 

@@ -30,6 +30,7 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/mcp_schema.rs` | Strikte Teilmenge JSON-Schema-Validator (fail-closed); Fehlermeldungen nur mit JSON-Pointer + Constraint, nie mit Payload-Werten. |
 | `src/mcp_event_store.rs` | Persistenz der Event-Subscriptions/Inbox (verschlüsselte Payloads), einziger Cursor-Store mit 4096-Byte-Cap, atomares Record (Cursor+Inbox in einer Transaktion), Orphan-Sweep beim Öffnen, Retention-Prune (7 Tage, Batch 1000). |
 | `src/automation_events.rs` | Listener-Supervisor (max. 64 Listener, JOIN-Reconcile ohne N+1, Backoff mit deterministischem Jitter, Reset nur nach echtem Event) und Inbox-Dispatch mit Dispatch-zeitiger Re-Checks (Allowlist/Permission/Ablauf). |
+| `src/automation_history.rs` | Per-Run-Historie (#61): eine versiegelte Zeile je beanspruchtem Lauf in `automation_runs` (Owner-Key, Preview-Cap 32 KiB vor dem Sealing), Outcome-Mapping, Lease-Expiry-Settlement (`failed`, exakt einmal), Retention-Prune und `automation.run.finished`-Events ohne Payload-Text. |
 | `src/mcp_http.rs` | `GET /api/mcp/servers/{name}/events`-Discovery; bei deaktivierten Automations `403`, bei fehlender Permission `protocolVersion: null` (nie Protokolldetails). |
 | `src/codemode.rs` | psychoscript-VM, Host-Funktionen, Limits, Fehlerformatierung. |
 | `src/db.rs` | Schema, ausschließlich benutzergebundene Abfragen, persistente UID-Vergabe, Audit-Log, Workspace-Bindungen, Re-Encryption. |
@@ -90,6 +91,8 @@ audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
 --   model, status pending|delivered|cancelled, created_at)
 -- permission_requests, question_forms — alle mit FK auf sessions CASCADE.
 -- mcp_event_subscriptions/mcp_event_inbox (siehe mcp_event_store.rs).
+-- automation_runs (siehe §11): UNIQUE(username, automation_id, run_index),
+-- output_preview/error_preview mit dem Owner-Key versiegelt.
 ```
 
 `messages.usage` und die Session-Zusatzfelder (`model`, `pinned`, `archived`,
@@ -353,6 +356,39 @@ verschlüsselt in `last_output`.
 `GET /api/sessions/:id` meldet `pendingAutomations` nur für den Owner. Für eine
 gerade nicht verbundene Session gibt es in v1 keinen Push-Kanal — die Nachricht
 erscheint beim nächsten Turn oder beim nächsten Detail-Refresh.
+
+**Run-Historie (#61).** Jeder beanspruchte Lauf schreibt genau eine Zeile in
+`automation_runs` (`UNIQUE(username, automation_id, run_index)`; der
+`run_index` ist die beim Reservieren inkrementierte `run_count`):
+Trigger-Art (`event` bei Event-Dispatch bzw. Event-Trigger, sonst bei
+`runNow` `manual`, sonst der gespeicherte `at`/`every`/`cron`-Typ), Action-Typ
+(`prompt`/`code`/`shell`/`decide`), Start/Ende (Dauer ableitbar), Outcome
+(`done` erfolgreich ausgeführt, `skipped` abgelaufen oder Owner/Session
+verschwunden, `retry` fehlerhaft mit `retry_at`-Backoff inklusive
+Tool-Rate-Limits, `failed` nur für die Lease-Expiry-Settlement) sowie
+gekappte Output-/Error-Previews (Cap 32 KiB, vor dem Sealing mit dem
+Owner-Key gekürzt; abwesende Preview bleibt `NULL`). `prompt`- und
+`send.prompt`-Zustellungen speichern zusätzlich die deterministische
+Message-ID `msg_aut_<id>_<run>`. Ein vor dem Claim abgewiesener Lauf
+(deaktiviert, `runNow`-Rate-Limit, bereits laufend) beansprucht keinen
+`run_index` und hinterlässt keine Zeile. Stürzt ein Runner mid-execute ab,
+schreibt der Scheduler bei der Lease-Übernahme am Tick-Anfang exakt einmal
+eine `failed`-Zeile mit Lease-Expiry-Fehler für den beanspruchten
+`run_index` (Trigger-Art dort aus dem gespeicherten Trigger abgeleitet, da
+die Herkunft beim Reservieren nicht persistiert wird) und gibt den Slot
+anschließend wie bisher zum einmaligen Nachholen frei; doppelte
+Übernahmen sind per Unique-Constraint No-ops. `GET
+/api/automations/:id/runs?limit=N` (Owner, neueste zuerst, Default 20, Cap
+100, ungültiges/`<=0`-Limit `400`, fremde ID `404`) liefert
+`{id, automationId, run, trigger, action, startedAt, finishedAt,
+durationMs, outcome, output, error, messageId}` entschlüsselt;
+`GET /api/automations/:id` behält seine Last-Run-Felder unverändert.
+Retention: `automations.historyMaxPerAutomation` (Default 100, 1..1000)
+behaltet je Automation die neuesten N Zeilen; das Pruning nach dem Insert
+löscht nur Historienzeilen und nie die Zähler der Automation. Löschen einer
+Automation entfernt ihre Historie in derselben Transaktion. Jeder neue
+Lauf publiziert `automation.run.finished` auf dem globalen Event-Bus —
+nur IDs und Metadaten, nie Output-/Error-Text.
 
 **Grenzen.** MCP-Push-Events sind auf aktivierte Automations, HTTP-Server,
 64 gleichzeitige Listener und 256 pending Events je Automation begrenzt

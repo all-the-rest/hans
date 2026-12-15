@@ -201,6 +201,9 @@ pub(crate) struct ActionResult {
     pub(crate) state: Option<String>,
     pub(crate) done: bool,
     pub(crate) paused: bool,
+    /// Deterministic inbox message id when this run delivered a prompt
+    /// into a session (`msg_aut_<id>_<run>`), for the run-history row.
+    pub(crate) message_id: Option<String>,
 }
 
 impl ActionResult {
@@ -211,6 +214,7 @@ impl ActionResult {
             state: None,
             done: false,
             paused: false,
+            message_id: None,
         }
     }
 
@@ -221,6 +225,7 @@ impl ActionResult {
             state: None,
             done: false,
             paused: true,
+            message_id: None,
         }
     }
 }

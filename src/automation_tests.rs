@@ -63,6 +63,7 @@ fn config_is_fail_closed_and_validates_shapes() {
     assert_eq!(config.automations.code_min_interval_secs, 15);
     assert_eq!(config.automations.tick_secs, 5);
     assert_eq!(config.automations.code_timeout_ms, 30_000);
+    assert_eq!(config.automations.history_max_per_automation, 100);
 
     let mut bad = minimal_config();
     bad["automations"] = json!({"enabled": "yes"});
@@ -73,6 +74,20 @@ fn config_is_fail_closed_and_validates_shapes() {
     assert!(validate_config(&bad, "unit").is_err());
     bad["automations"] = json!({"minIntervalSecs": 60, "codeMinIntervalSecs": 61});
     assert!(validate_config(&bad, "unit").is_err());
+    bad["automations"] = json!({"historyMaxPerAutomation": 0});
+    assert!(validate_config(&bad, "unit").is_err());
+    bad["automations"] = json!({"historyMaxPerAutomation": 1001});
+    assert!(validate_config(&bad, "unit").is_err());
+    bad["automations"] = json!({"historyMaxPerAutomation": "100"});
+    assert!(validate_config(&bad, "unit").is_err());
+    bad["automations"] = json!({"historyMaxPerAutomation": 7});
+    assert_eq!(
+        validate_config(&bad, "unit")
+            .unwrap()
+            .automations
+            .history_max_per_automation,
+        7
+    );
     let root = json!({"automations": {"enabled": true, "maxPerUser": 3, "tickSecs": 10}});
     let parsed = parse_config(&root).unwrap();
     assert!(parsed.enabled);

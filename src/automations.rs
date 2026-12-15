@@ -48,6 +48,8 @@ pub struct AutomationConfig {
     pub code_min_interval_secs: i64,
     pub tick_secs: u64,
     pub code_timeout_ms: u64,
+    /// Newest runs kept per automation in the history table (#61).
+    pub history_max_per_automation: u32,
 }
 
 impl Default for AutomationConfig {
@@ -59,6 +61,7 @@ impl Default for AutomationConfig {
             code_min_interval_secs: 15,
             tick_secs: 5,
             code_timeout_ms: 30_000,
+            history_max_per_automation: 100,
         }
     }
 }
@@ -126,6 +129,13 @@ pub fn parse_config(root: &Value) -> Result<AutomationConfig, String> {
         1_000,
         600_000,
     )? as u64;
+    let history_max_per_automation = bounded_int(
+        input.and_then(|v| v.get("historyMaxPerAutomation")),
+        "historyMaxPerAutomation",
+        100,
+        1,
+        1000,
+    )? as u32;
     Ok(AutomationConfig {
         enabled,
         max_per_user,
@@ -133,6 +143,7 @@ pub fn parse_config(root: &Value) -> Result<AutomationConfig, String> {
         code_min_interval_secs,
         tick_secs,
         code_timeout_ms,
+        history_max_per_automation,
     })
 }
 
@@ -617,7 +628,17 @@ impl AutomationRuntime {
     pub fn tick(&self) -> Result<(), String> {
         let now = now_ms();
         self.store.revive_paused(now)?;
+        // Crashed runs settle to `failed` history rows (exactly once per
+        // claimed run) before their expired claims are released; the slot
+        // itself is then picked up once below, as before.
+        let expired = self.store.record_expired_lease_runs(
+            now,
+            self.automation_config().history_max_per_automation as i64,
+        )?;
         self.store.release_stale_claims(now)?;
+        for run in &expired {
+            self.publish_automation_run_finished(run);
+        }
         self.reconcile_event_listeners()?;
         let _ = self.store.prune_terminal_event_rows(
             now.saturating_sub(crate::mcp_event_store::TERMINAL_RETENTION_MS),
@@ -732,7 +753,11 @@ impl AutomationRuntime {
                 &automation.name.chars().take(80).collect::<String>(),
             )
         });
+        let trigger_kind =
+            crate::automation_history::trigger_kind(&automation.trigger, manual, event.is_some());
+        let started_at = now;
         let result = self.execute(&automation, run_count, now, event);
+        let finished_at = now_ms();
         if let (Some(jobs), Some(job_id)) = (&self.jobs, &job_id) {
             jobs.finish(job_id, if result.is_ok() { "finished" } else { "failed" });
         }
@@ -745,6 +770,8 @@ impl AutomationRuntime {
                 } else {
                     (next_due(&automation, now), None)
                 };
+                let history_outcome = if action.paused { "skipped" } else { "done" };
+                let (output, message_id) = (action.output.clone(), action.message_id.clone());
                 self.store.settle_automation(
                     id,
                     username,
@@ -757,6 +784,17 @@ impl AutomationRuntime {
                     action.state.as_deref(),
                     None,
                 )?;
+                self.record_run_history(
+                    &automation,
+                    run_count,
+                    &trigger_kind,
+                    started_at,
+                    finished_at,
+                    history_outcome,
+                    output,
+                    None,
+                    message_id,
+                );
                 self.store
                     .audit_best_effort(username, "automation.run", &format!("{id}:ok"), None);
                 Ok(RunOutcome::Completed)
@@ -766,6 +804,7 @@ impl AutomationRuntime {
                     error.starts_with("session not found") || error.starts_with("user not found");
                 let status = if missing { Some("paused") } else { None };
                 let outcome = if missing { "skipped" } else { "error" };
+                let history_outcome = if missing { "skipped" } else { "retry" };
                 // Keep the old due slot: retrying only through `retry_at`
                 // avoids drifting `every`/`cron` schedules on transient errors.
                 self.store.settle_automation(
@@ -784,6 +823,17 @@ impl AutomationRuntime {
                         Some(now.saturating_add(RETRY_MS))
                     },
                 )?;
+                self.record_run_history(
+                    &automation,
+                    run_count,
+                    &trigger_kind,
+                    started_at,
+                    finished_at,
+                    history_outcome,
+                    None,
+                    Some(error.clone()),
+                    None,
+                );
                 self.store.audit_best_effort(
                     username,
                     "automation.run",
@@ -917,7 +967,9 @@ impl AutomationRuntime {
             self.publish_automation_delivered(&automation.username, target, &automation.id);
         }
         // A prompt action is a pure delivery: no model call happens here.
-        Ok(ActionResult::ok(Some(format!("queued to {target}"))))
+        let mut result = ActionResult::ok(Some(format!("queued to {target}")));
+        result.message_id = Some(id);
+        Ok(result)
     }
 
     pub(crate) fn execute_shell(&self, automation: &Automation) -> Result<ActionResult, String> {
@@ -1142,6 +1194,7 @@ impl AutomationRuntime {
             )? {
                 self.publish_automation_delivered(&automation.username, &target, &automation.id);
             }
+            result.message_id = Some(id);
             result.output = Some(truncate(&format!("steered session {target}")));
         }
         Ok(())

@@ -84,7 +84,25 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            status TEXT NOT NULL DEFAULT 'pending',
            created_at INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS session_inbox_user_idx ON session_inbox(username, session_id, status);",
+         CREATE INDEX IF NOT EXISTS session_inbox_user_idx ON session_inbox(username, session_id, status);
+         CREATE TABLE IF NOT EXISTS automation_runs (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           username TEXT NOT NULL,
+           automation_id TEXT NOT NULL,
+           run_index INTEGER NOT NULL,
+           trigger_kind TEXT NOT NULL,
+           action_type TEXT NOT NULL,
+           started_at INTEGER NOT NULL,
+           finished_at INTEGER NOT NULL,
+           outcome TEXT NOT NULL,
+           output_preview TEXT,
+           error_preview TEXT,
+           delivered_message_id TEXT,
+           created_at INTEGER NOT NULL,
+           UNIQUE(username, automation_id, run_index)
+         );
+         CREATE INDEX IF NOT EXISTS automation_runs_user_idx
+           ON automation_runs(username, automation_id, run_index DESC);",
     )
     .map_err(|error| format!("cannot initialise automation schema: {error}"))?;
     // v0.7.0 databases predate the claim lease. Add both columns in place;
@@ -190,6 +208,36 @@ pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), S
         conn.execute(
             "UPDATE session_inbox SET text=?1, metadata=?2 WHERE id=?3",
             params![text, metadata, id],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    // Run-history previews (#61) are sealed with the owner key as well; an
+    // absent preview stays absent (NULL re-encrypts to NULL).
+    let runs: Vec<(i64, String, Option<String>, Option<String>)> = {
+        let mut statement = conn
+            .prepare("SELECT id, username, output_preview, error_preview FROM automation_runs")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        rows
+    };
+    for (id, owner, output, error) in &runs {
+        let output = match output {
+            Some(text) => Some(new.encrypt(owner, &old.decrypt(owner, text)?)?),
+            None => None,
+        };
+        let error = match error {
+            Some(text) => Some(new.encrypt(owner, &old.decrypt(owner, text)?)?),
+            None => None,
+        };
+        conn.execute(
+            "UPDATE automation_runs SET output_preview=?1, error_preview=?2 WHERE id=?3",
+            params![output, error, id],
         )
         .map_err(|error| error.to_string())?;
     }
@@ -672,6 +720,15 @@ impl Store {
             transaction
                 .execute(
                     "DELETE FROM session_inbox WHERE automation_id=?1 AND username=?2",
+                    params![id, username],
+                )
+                .map_err(|error| error.to_string())?;
+            // Run history belongs to the automation row (#61): deleting the
+            // automation removes its history in the same transaction. A
+            // foreign id (changes == 0 above) leaves every row intact.
+            transaction
+                .execute(
+                    "DELETE FROM automation_runs WHERE automation_id=?1 AND username=?2",
                     params![id, username],
                 )
                 .map_err(|error| error.to_string())?;

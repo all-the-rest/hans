@@ -146,7 +146,21 @@ erzeugt genau ein Kind pro Lauf unter demselben Benutzernamen.
 
 Audit-Einträge (`automation.create`, `.run`, `.pause`, `.resume`, `.delete`)
 enthalten nur ID, Action-Typ, Status und IP — nie Prompt-Text, Code-Quelltext
-oder Inbox-Inhalte. Zustellungen werden als `role:"user"` mit
+oder Inbox-Inhalte.
+
+Run-Historie (#61): Die `automation_runs`-Zeilen speichern je Lauf
+Output-/Error-Previews (vor dem Sealing auf 32 KiB gekappt, dieselben
+Regeln wie `last_output`/`last_error`); `output_preview` und
+`error_preview` werden wie alle Automation-Texte mit dem Owner-Key
+verschlüsselt (AEAD-AAD = Benutzername) und von `hans keys rotate` in
+derselben Transaktion neu verschlüsselt. Abwesende Previews bleiben
+`NULL`. Die API (`GET /api/automations/:id/runs`) ist owner-scoped
+(fremde ID → `404`); das `automation.run.finished`-Event auf dem globalen
+Bus trägt nur IDs/Metadaten, nie Preview-Text. Historie ist Owner-Daten,
+kein Audit: Die Audit-Zeilen der Läufe bleiben unverändert payload-frei.
+Das Löschen einer Automation entfernt ihre Historienzeilen in derselben
+Transaktion; die Retention (`automations.historyMaxPerAutomation`,
+Default 100) löscht nur die ältesten Historienzeilen, nie Zähler. Zustellungen werden als `role:"user"` mit
 `metadata.automation` im Transkript des Owners gespeichert und damit nicht als
 System- oder Assistant-Injektion getarnt. Die Skip-/Retry-Zustände
 (`error`, `skipped`) werden ebenfalls verschlüsselt bzw. als Status gespeichert;

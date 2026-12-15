@@ -325,3 +325,78 @@ fn slash_command_manages_automations_without_client_changes() {
                 .unwrap_or("")
                 .contains("unknown /automation action")));
 }
+
+#[test]
+fn runs_route_over_http_validates_limit_and_owner_scope() {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).expect("random source");
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!(
+        "hans-automation-runs-http-{}-{suffix}",
+        std::process::id()
+    ));
+    let server = start(config(&dir, true));
+    let admin = basic("admin", "admin-password");
+    let bob = basic("bob", "bob-password");
+    let (_, body) = request(server.port, "POST", "/api/sessions", &admin, Some("{}"));
+    let session_id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/automations",
+        &admin,
+        Some(&create_body(&session_id)),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        let (status, _) = request(
+            server.port,
+            "POST",
+            &format!("/api/automations/{id}/run"),
+            &admin,
+            None,
+        );
+        assert_eq!(status, 200);
+    }
+
+    // The query string reaches the handler through real HTTP dispatch.
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/runs?limit=1"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let data = json_body(&body)["data"].as_array().unwrap().clone();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0]["run"], 2);
+    assert_eq!(data[0]["outcome"], "done");
+    assert_eq!(data[0]["messageId"], format!("msg_aut_{id}_2"));
+
+    let (status, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/runs?limit=abc"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 400);
+    let (status, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/runs"),
+        &bob,
+        None,
+    );
+    assert_eq!(status, 404);
+    let (status, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/runs?limit=999"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200);
+}
