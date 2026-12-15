@@ -188,6 +188,7 @@ Ein explizit konfiguriertes, absolutes Verzeichnis erhält zusätzlich zum Works
 - Attachments und References sind ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 - Limits: 64 KiB Programm, `codeTimeoutMs` (Default 30 s) CPU-Budget, 5 s zwischen Host-Übergaben (`slice_ms`), 128 MiB Heap, `codeMaxOutputBytes` (Default 256 KiB) Ergebnis/Logs.
 - `console.log` wird als `logs` zurückgegeben. Das Ergebnis wird als JSON gerendert; die Chat-Tool-Ausgabe enthält `result`/`code failed` und die Logs.
+- Persistierte Funktionen (#44, bestätigt #68): `user_functions` (AEAD-versiegelt, owner-/projekt-scoped; `functions.enabled=false` Default) laufen in einer frischen VM mit nur `args` plus den sieben Sandbox-Globals — Tiefe 0, keine `invoke_function`/`save_function`/`code`/Session-Hooks, Automation-State nur explizit via `args`. Aufruf über `invoke_function` aus Chat-`code` (nur Agenten mit `code`-Tool; `plan` nie) und aus Automations-`code`, Speichern über `save_function`, `POST /api/functions` oder `/function`; Audit ohne Source-Text, Rate-Limit/Sandbox des Aufrufers. OpenCode-Check 2026-12-15 (#68): `releases/latest` weiterhin `v2.5.1` (2026-12-09) — kein neueres stabiles Release, keine Migration von Plugin-SDK/`ctx.storage`/Code-Mode-Lifecycle; Belege und Grenzen in [decisions.md §45](decisions.md) und [Guide](guide/code-mode.md).
 
 ## 6. Agent und Tools
 
