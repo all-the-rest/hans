@@ -255,6 +255,157 @@ fn provider_status_report(config: &Config) -> Value {
     }
 }
 
+/// Read-only storage report (#76 decision 1: measure before choosing
+/// retention periods). Opens the DB read-only — never `Store::open`,
+/// whose schema/migration side effects must not run against a live
+/// server — and reports sizes, per-table row counts, orphan counts
+/// and Ebene-1 disposable candidates at a fixed 14-day prototype
+/// threshold. Purely diagnostic: it deletes nothing and never fails
+/// the doctor exit code.
+fn storage_report(config: &Config) -> Value {
+    use rusqlite::{Connection, OpenFlags};
+    let path = &config.db;
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let wal_bytes = std::fs::metadata(format!("{}-wal", path.display()))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut report = json!({
+        "path": path,
+        "exists": path.exists(),
+        "bytes": file_bytes,
+        "walBytes": wal_bytes,
+        "prototypeThresholdDays": 14,
+    });
+    if !path.exists() {
+        return report;
+    }
+    let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => conn,
+        Err(error) => {
+            report["error"] = json!(error.to_string());
+            return report;
+        }
+    };
+    let scalar =
+        |sql: &str| -> Option<i64> { conn.query_row(sql, [], |row| row.get::<_, i64>(0)).ok() };
+    let page_count = scalar("PRAGMA page_count");
+    let page_size = scalar("PRAGMA page_size");
+    let freelist = scalar("PRAGMA freelist_count");
+    report["pageCount"] = json!(page_count);
+    report["pageSize"] = json!(page_size);
+    report["freelistCount"] = json!(freelist);
+    let tables = [
+        "sessions",
+        "messages",
+        "session_queue",
+        "session_inbox",
+        "permission_requests",
+        "question_forms",
+        "handoff_items",
+        "session_compactions",
+        "automations",
+        "automation_runs",
+        "mcp_event_inbox",
+        "mcp_tools",
+        "custom_rules",
+        "agent_instructions",
+        "kv_store",
+        "sandbox_uids",
+        "audit_log",
+    ];
+    let mut counts = serde_json::Map::new();
+    for table in tables {
+        if let Some(count) = scalar(&format!("SELECT COUNT(*) FROM {table}")) {
+            counts.insert(table.to_string(), json!(count));
+        }
+    }
+    report["tables"] = Value::Object(counts);
+    let cutoff = hans::db::now_ms() - 14 * 24 * 60 * 60 * 1000;
+    let stale_draft_cutoff = hans::db::now_ms() - 24 * 60 * 60 * 1000;
+    let candidates = json!({
+        "sessionQueueTerminalOlderThan14d": scalar(&format!(
+            "SELECT COUNT(*) FROM session_queue WHERE status IN ('delivered','cancelled') AND created_at < {cutoff}"
+        )),
+        "sessionInboxDeliveredOlderThan14d": scalar(&format!(
+            "SELECT COUNT(*) FROM session_inbox WHERE status = 'delivered' AND created_at < {cutoff}"
+        )),
+        "sessionInboxOrphanedNoSession": scalar(
+            "SELECT COUNT(*) FROM session_inbox WHERE session_id NOT IN (SELECT id FROM sessions)"
+        ),
+        "permissionRequestsFinished14d": scalar(&format!(
+            "SELECT COUNT(*) FROM permission_requests WHERE status != 'pending' AND COALESCE(answered_at, expires_at, created_at) < {cutoff}"
+        )),
+        "questionFormsFinished14d": scalar(&format!(
+            "SELECT COUNT(*) FROM question_forms WHERE status != 'pending' AND COALESCE(answered_at, expires_at, created_at) < {cutoff}"
+        )),
+        "handoffsHandled14d": scalar(&format!(
+            "SELECT COUNT(*) FROM handoff_items WHERE status = 'handled' AND handled_at IS NOT NULL AND handled_at < {cutoff}"
+        )),
+        "compactionsNotLatest": scalar(
+            "SELECT COUNT(*) FROM session_compactions c WHERE EXISTS (SELECT 1 FROM session_compactions n WHERE n.session_id = c.session_id AND (n.created_at, n.id) > (c.created_at, c.id))"
+        ),
+        "assistantDraftsStale24h": scalar(&format!(
+            "SELECT COUNT(*) FROM messages WHERE role = 'assistant_draft' AND created_at < {stale_draft_cutoff}"
+        )),
+        "automationsOrphanedNoSession": scalar(
+            "SELECT COUNT(*) FROM automations WHERE session_id NOT IN (SELECT id FROM sessions)"
+        ),
+        "archivedSessions": scalar("SELECT COUNT(*) FROM sessions WHERE archived != 0"),
+        "oldestArchivedUpdatedAt": scalar(
+            "SELECT MIN(updated_at) FROM sessions WHERE archived != 0"
+        ),
+    });
+    report["candidates14d"] = candidates;
+    let user_names: Vec<String> = config.users.iter().map(|u| u.username.clone()).collect();
+    if !user_names.is_empty() {
+        let placeholders = user_names
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT COUNT(*) FROM sessions WHERE username NOT IN ({placeholders})");
+        let params: Vec<&dyn rusqlite::ToSql> = user_names
+            .iter()
+            .map(|name| name as &dyn rusqlite::ToSql)
+            .collect();
+        report["sessionsOfRemovedUsers"] = json!(conn
+            .query_row(&sql, rusqlite::params_from_iter(params), |row| row
+                .get::<_, i64>(0))
+            .ok());
+    }
+    if let Some(source_path) = Path::new(&config.source).parent() {
+        let backups = std::fs::read_dir(source_path)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("hans.json.bak-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        report["configBackups"] = json!(backups);
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if let (Some(pages), Some(free)) = (page_count, freelist) {
+        if pages > 0 && free * 4 > pages {
+            warnings.push(format!(
+                "freelist is {free} of {pages} pages (>25%): consider offline VACUUM after retention deletes"
+            ));
+        }
+    }
+    if wal_bytes > 64 * 1024 * 1024 {
+        warnings.push(format!(
+            "WAL is {wal_bytes} bytes (>64 MiB): checkpoint policy/backup hygiene, see docs/retention.md"
+        ));
+    }
+    report["warnings"] = json!(warnings);
+    report
+}
+
 fn doctor(config: &Config) -> Value {
     let mut warn = |message: &str| eprintln!("{message}");
     let sandbox = Sandbox::create(config.sandbox.clone(), None, &mut warn);
@@ -312,6 +463,7 @@ fn doctor(config: &Config) -> Value {
         "implementation": "rust",
         "config": config.source,
         "db": db,
+        "storage": storage_report(config),
         "users": config.users.iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
         "sandbox": sandbox_report,
         "provider": {"type": config.provider.kind, "model": config.provider.model,
