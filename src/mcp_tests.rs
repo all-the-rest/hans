@@ -1,3 +1,4 @@
+use super::connection::{parse_tools, result_from};
 use super::*;
 
 #[test]
@@ -57,7 +58,7 @@ fn tools_are_parsed_with_schema() {
 #[test]
 fn an_agent_without_allowlist_gets_no_tools() {
     let manager = McpManager::empty();
-    assert!(manager.tool_definitions("general", &[]).is_empty());
+    assert!(manager.tool_definitions("general", &[], None).is_empty());
     assert!(manager.server_names().is_empty());
 }
 #[test]
@@ -80,6 +81,8 @@ struct HttpObservations {
     offered_versions: Vec<String>,
     reject_modern: bool,
     read_only_tool: bool,
+    /// `x-hans-*` headers per `tools/call` request, in arrival order.
+    principal_calls: Vec<Vec<(String, String)>>,
 }
 
 fn spawn_http_server(
@@ -133,6 +136,21 @@ fn spawn_http_server(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if method == "tools/call" {
+                let hans_headers: Vec<(String, String)> = header
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.trim().to_ascii_lowercase().starts_with("x-hans-"))
+                    .map(|(name, value)| {
+                        (name.trim().to_ascii_lowercase(), value.trim().to_string())
+                    })
+                    .collect();
+                observed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .principal_calls
+                    .push(hans_headers);
+            }
             if method == "tools/call" && fail_call.swap(false, Ordering::Relaxed) {
                 drop(stream);
                 continue;
@@ -236,6 +254,8 @@ fn http_config(url: &str) -> McpConfig {
             description: None,
             managed_by: None,
             auth: None,
+            principal_secret: None,
+            idle_ttl_seconds: None,
         }],
         agents,
         timeout_ms: 2000,
@@ -256,7 +276,7 @@ fn http_transport_lists_and_calls_tools() {
         Arc::new(Mutex::new(HttpObservations::default())),
     );
     let manager = McpManager::new(&http_config(&url));
-    let definitions = manager.tool_definitions("general", &[]);
+    let definitions = manager.tool_definitions("general", &[], None);
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
     let result = manager.call(
@@ -265,8 +285,202 @@ fn http_transport_lists_and_calls_tools() {
         &json!({"a": 19, "b": 23}),
         &Arc::new(AtomicBool::new(false)),
         &[],
+        None,
+        None,
     );
     assert_eq!(result.unwrap(), "42");
+}
+
+#[test]
+fn http_principal_assertion_propagates_and_verifies() {
+    // #75: with principalSecret configured, tools/call carries signed
+    // x-hans-* headers; without a principal (or secret) it carries none.
+    let fail = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Mutex::new(HttpObservations::default()));
+    let (url, _server) = spawn_http_server(fail, observed.clone());
+    let mut config = http_config(&url);
+    config.servers[0].principal_secret = Some("test-principal-secret".to_string());
+    let manager = McpManager::new(&config);
+    let principal = McpPrincipal {
+        username: "alice".to_string(),
+        session_id: Some("ses_1".to_string()),
+    };
+    let result = manager.call(
+        "general",
+        "mcp__web__add",
+        &json!({"a": 1, "b": 2}),
+        &Arc::new(AtomicBool::new(false)),
+        &[],
+        Some(&principal),
+        None,
+    );
+    assert_eq!(result.unwrap(), "42");
+    // No principal: no assertion headers on the wire.
+    let no_principal = manager.call(
+        "general",
+        "mcp__web__add",
+        &json!({"a": 1, "b": 2}),
+        &Arc::new(AtomicBool::new(false)),
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(no_principal.unwrap(), "42");
+    let calls = observed.lock().unwrap().principal_calls.clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let get = |headers: &[(String, String)], name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(get(&calls[0], "x-hans-user").as_deref(), Some("alice"));
+    assert_eq!(get(&calls[0], "x-hans-session").as_deref(), Some("ses_1"));
+    let ts: u64 = get(&calls[0], "x-hans-assertion-ts")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let assertion = get(&calls[0], "x-hans-assertion").unwrap();
+    assert!(verify_principal_assertion(
+        "test-principal-secret",
+        ts,
+        "web",
+        "add",
+        "alice",
+        "ses_1",
+        &assertion
+    ));
+    // Forged/absent assertions are detectable.
+    assert!(!verify_principal_assertion(
+        "wrong-secret",
+        ts,
+        "web",
+        "add",
+        "alice",
+        "ses_1",
+        &assertion
+    ));
+    assert!(!verify_principal_assertion(
+        "test-principal-secret",
+        ts,
+        "web",
+        "add",
+        "mallory",
+        "ses_1",
+        &assertion
+    ));
+    assert!(!verify_principal_assertion(
+        "test-principal-secret",
+        ts,
+        "web",
+        "add",
+        "alice",
+        "ses_1",
+        ""
+    ));
+    assert!(
+        calls[1].is_empty(),
+        "no principal, no headers: {:?}",
+        calls[1]
+    );
+}
+
+#[test]
+fn session_selection_narrows_offer_and_call() {
+    // #78: a per-session selection intersects the agent/role view —
+    // excluded servers are neither offered nor callable.
+    let fail = Arc::new(AtomicBool::new(false));
+    let (url, _server) = spawn_http_server(
+        fail.clone(),
+        Arc::new(Mutex::new(HttpObservations::default())),
+    );
+    let manager = McpManager::new(&http_config(&url));
+    assert_eq!(manager.tool_definitions("general", &[], None).len(), 1);
+    assert!(manager
+        .tool_definitions("general", &[], Some(&[]))
+        .is_empty());
+    assert_eq!(
+        manager
+            .tool_definitions("general", &[], Some(&["web".to_string()]))
+            .len(),
+        1
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = manager
+        .call(
+            "general",
+            "mcp__web__add",
+            &json!({}),
+            &cancel,
+            &[],
+            None,
+            Some(&[]),
+        )
+        .unwrap_err();
+    assert!(err.contains("not selected for this session"), "{err}");
+    assert_eq!(
+        manager
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                Some(&["web".to_string()]),
+            )
+            .unwrap(),
+        "42"
+    );
+}
+
+#[test]
+fn idle_ttl_reaps_and_next_call_restarts_and_manual_stop() {
+    // #79 (singleton level): after the configured idle TTL the status
+    // read reaps the connection (stopped, not failed); the next call
+    // restarts transparently. Manual stop behaves the same.
+    let fail = Arc::new(AtomicBool::new(false));
+    let (url, _server) = spawn_http_server(
+        fail.clone(),
+        Arc::new(Mutex::new(HttpObservations::default())),
+    );
+    let mut config = http_config(&url);
+    config.servers[0].idle_ttl_seconds = Some(1);
+    let manager = McpManager::new(&config);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let call = |manager: &McpManager| {
+        manager
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(call(&manager), "42");
+    let info = manager.server_info("web").unwrap();
+    assert!(info.last_used_at.is_some(), "{info:?}");
+    assert!(info.stopped_at.is_none(), "{info:?}");
+    assert_eq!(info.status, "ready", "{info:?}");
+    std::thread::sleep(Duration::from_millis(1300));
+    let info = manager.server_info("web").unwrap();
+    assert_eq!(info.status, "stopped", "{info:?}");
+    assert!(info.stopped_at.is_some(), "{info:?}");
+    assert!(!info.connected, "{info:?}");
+    // Transparent restart on next call.
+    assert_eq!(call(&manager), "42");
+    let info = manager.server_info("web").unwrap();
+    assert_eq!(info.status, "ready", "{info:?}");
+    assert!(info.stopped_at.is_none(), "{info:?}");
+    // Manual stop + unknown server.
+    assert!(manager.stop_server("web"));
+    let info = manager.server_info("web").unwrap();
+    assert_eq!(info.status, "stopped", "{info:?}");
+    assert!(!manager.stop_server("nope"));
 }
 
 #[test]
@@ -276,28 +490,52 @@ fn gated_server_hides_tools_and_rejects_calls_without_permission() {
     let manager = McpManager::new(&gated_http_config(&url));
     let cancel = Arc::new(AtomicBool::new(false));
 
-    assert!(manager.tool_definitions("general", &[]).is_empty());
+    assert!(manager.tool_definitions("general", &[], None).is_empty());
     assert_eq!(
         manager
-            .call("general", "mcp__web__add", &json!({}), &cancel, &[])
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                None
+            )
             .unwrap_err(),
         "MCP server web requires permission mcp:web"
     );
 
     let granted = vec!["mcp:web".to_string()];
-    let definitions = manager.tool_definitions("general", &granted);
+    let definitions = manager.tool_definitions("general", &granted, None);
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
     assert_eq!(
         manager
-            .call("general", "mcp__web__add", &json!({}), &cancel, &granted)
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &granted,
+                None,
+                None
+            )
             .unwrap(),
         "42"
     );
     let admin = vec!["*".to_string()];
     assert_eq!(
         manager
-            .call("general", "mcp__web__add", &json!({}), &cancel, &admin)
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &admin,
+                None,
+                None
+            )
             .unwrap(),
         "42"
     );
@@ -315,14 +553,30 @@ fn a_crashed_server_reconnects_after_backoff() {
 
     assert_eq!(
         manager
-            .call("general", "mcp__web__add", &json!({}), &cancel, &[])
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                None
+            )
             .unwrap(),
         "42"
     );
     fail.store(true, Ordering::Relaxed);
     assert!(
         manager
-            .call("general", "mcp__web__add", &json!({}), &cancel, &[])
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                None
+            )
             .is_err(),
         "dropped connection must fail"
     );
@@ -331,7 +585,15 @@ fn a_crashed_server_reconnects_after_backoff() {
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(
         manager
-            .call("general", "mcp__web__add", &json!({}), &cancel, &[])
+            .call(
+                "general",
+                "mcp__web__add",
+                &json!({}),
+                &cancel,
+                &[],
+                None,
+                None
+            )
             .unwrap(),
         "42"
     );
@@ -342,7 +604,7 @@ fn http_handshake_sends_notification_and_session_id() {
     let observed = Arc::new(Mutex::new(HttpObservations::default()));
     let (url, _server) = spawn_http_server(fail, observed.clone());
     let manager = McpManager::new(&http_config(&url));
-    assert_eq!(manager.tool_definitions("general", &[]).len(), 1);
+    assert_eq!(manager.tool_definitions("general", &[], None).len(), 1);
     assert_eq!(
         manager
             .call(
@@ -351,6 +613,8 @@ fn http_handshake_sends_notification_and_session_id() {
                 &json!({}),
                 &Arc::new(AtomicBool::new(false)),
                 &[],
+                None,
+                None,
             )
             .unwrap(),
         "42"
@@ -374,7 +638,7 @@ fn modern_init_failure_retries_legacy_once_and_tools_work() {
     }));
     let (url, _server) = spawn_http_server(fail, observed.clone());
     let manager = McpManager::with_events_enabled(&http_config(&url), true);
-    assert_eq!(manager.tool_definitions("general", &[]).len(), 1);
+    assert_eq!(manager.tool_definitions("general", &[], None).len(), 1);
     let info = manager.server_info("web").unwrap();
     assert!(!info.events_capable);
     assert_eq!(
@@ -385,6 +649,8 @@ fn modern_init_failure_retries_legacy_once_and_tools_work() {
                 &json!({}),
                 &Arc::new(AtomicBool::new(false)),
                 &[],
+                None,
+                None,
             )
             .unwrap(),
         "42"
@@ -409,14 +675,16 @@ fn plan_only_offers_and_calls_read_classified_mcp_tools() {
     cfg.agents
         .insert("plan".to_string(), vec!["web".to_string()]);
     let manager = McpManager::new(&cfg);
-    assert_eq!(manager.tool_definitions("plan", &[]).len(), 1);
+    assert_eq!(manager.tool_definitions("plan", &[], None).len(), 1);
     assert!(manager
         .call(
             "plan",
             "mcp__web__add",
             &json!({}),
             &Arc::new(AtomicBool::new(false)),
-            &[]
+            &[],
+            None,
+            None,
         )
         .is_ok());
     // Unknown-classified tool: not offered, call denied for plan.
@@ -428,7 +696,7 @@ fn plan_only_offers_and_calls_read_classified_mcp_tools() {
     cfg2.agents
         .insert("plan".to_string(), vec!["web".to_string()]);
     let manager2 = McpManager::new(&cfg2);
-    assert!(manager2.tool_definitions("plan", &[]).is_empty());
+    assert!(manager2.tool_definitions("plan", &[], None).is_empty());
     let err = manager2
         .call(
             "plan",
@@ -436,6 +704,8 @@ fn plan_only_offers_and_calls_read_classified_mcp_tools() {
             &json!({}),
             &Arc::new(AtomicBool::new(false)),
             &[],
+            None,
+            None,
         )
         .unwrap_err();
     assert!(err.contains("plan"), "{err}");

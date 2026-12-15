@@ -20,6 +20,22 @@ impl Store {
         parent_id: Option<&str>,
         model: Option<&str>,
     ) -> Result<crate::db::Session, String> {
+        self.create_agent_session_model_mcp(username, title, agent, parent_id, model, None)
+    }
+
+    /// Like [`Self::create_agent_session_model`] with an optional
+    /// per-session MCP server selection (#78; `None` = legacy).
+    /// Callers must already have intersected the selection with the
+    /// creator's role permissions — this store only persists it.
+    pub fn create_agent_session_model_mcp(
+        &self,
+        username: &str,
+        title: &str,
+        agent: &str,
+        parent_id: Option<&str>,
+        model: Option<&str>,
+        mcp_servers: Option<&[String]>,
+    ) -> Result<crate::db::Session, String> {
         let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
         if let Some(parent) = parent_id {
             let belongs: bool = self
@@ -39,11 +55,13 @@ impl Store {
         let title: String = title.chars().take(200).collect();
         let sealed = self.crypto().encrypt(username, &title)?;
         let model = model.filter(|value| !value.is_empty());
+        let mcp_servers_text = mcp_servers
+            .map(|servers| serde_json::to_string(servers).unwrap_or_else(|_| "[]".to_string()));
         self.lock()
             .execute(
-                "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                params![id, username, sealed, spec.id, parent_id, model, now],
+                "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at, mcp_servers)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                params![id, username, sealed, spec.id, parent_id, model, now, mcp_servers_text],
             )
             .map_err(|e| e.to_string())?;
         self.get_session(&id, username)?

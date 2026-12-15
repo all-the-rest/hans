@@ -75,7 +75,11 @@ like:
 ```
 
 `managedBy: "api"` is the marker that makes a server deletable over the
-API; the config parser validates it (only `"api"`), along with
+API; every inventory entry (`GET /api/mcp/servers`, including the
+permission branch) emits it for API-created servers and omits it for
+operator-file servers (#80), so consumers can keep remove/connect
+affordances truthful across reloads. The config parser validates it
+(only `"api"`), along with
 `description` and `auth`, so a restart round-trips the entry.
 Creation also adds the name to `mcp.agents.general` in the config (and
 the runtime allowlist): `plan` stays MCP-free, `build` is unchanged.

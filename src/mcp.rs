@@ -11,19 +11,141 @@
 //! failure. A broken server does not prevent Hans from starting; it only makes
 //! its tools unavailable until the retry succeeds.
 
-use crate::config::{McpAuthConfig, McpConfig, McpServerConfig};
-use crate::mcp_errors::map_send_error;
+use crate::config::{McpConfig, McpServerConfig};
 pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
+
+mod connection;
+
+use connection::{flatten_result, Connection, Transport};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const PREFIX: &str = "mcp__";
+
+/// Authenticated principal for one MCP call (#75): the Hans user (and
+/// Hans session, when the call belongs to one) the call runs for.
+/// Propagated to HTTP MCP servers as a signed assertion; stdio
+/// servers never receive it (trusted operator processes by design).
+#[derive(Clone, Debug)]
+pub struct McpPrincipal {
+    pub username: String,
+    pub session_id: Option<String>,
+}
+
+/// Signed per-call assertion headers for one HTTP `tools/call` (#75).
+#[derive(Clone, Debug)]
+pub struct PrincipalHeaders {
+    pub username: String,
+    pub session_id: Option<String>,
+    pub timestamp: u64,
+    pub assertion: String,
+}
+
+fn hmac_sha256_hex(key: &str, message: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key_block = [0u8; 64];
+    let key_bytes = key.as_bytes();
+    if key_bytes.len() > 64 {
+        let digest = Sha256::digest(key_bytes);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key_bytes.len()].copy_from_slice(key_bytes);
+    }
+    let inner: Vec<u8> = key_block
+        .iter()
+        .map(|byte| byte ^ 0x36)
+        .chain(message.bytes())
+        .collect();
+    let inner_hash = Sha256::digest(&inner);
+    let outer: Vec<u8> = key_block
+        .iter()
+        .map(|byte| byte ^ 0x5c)
+        .chain(inner_hash.iter().copied())
+        .collect();
+    Sha256::digest(&outer)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn principal_payload(
+    timestamp: u64,
+    server: &str,
+    tool: &str,
+    username: &str,
+    session_id: &str,
+) -> String {
+    format!("hans-mcp-principal-v1\n{timestamp}\n{server}\n{tool}\n{username}\n{session_id}")
+}
+
+/// Recompute the assertion Hans sends for a call (server-side verify
+/// helper for HTTP MCP servers; also used by tests).
+pub fn principal_assertion(
+    secret: &str,
+    timestamp: u64,
+    server: &str,
+    tool: &str,
+    username: &str,
+    session_id: &str,
+) -> String {
+    hmac_sha256_hex(
+        secret,
+        &principal_payload(timestamp, server, tool, username, session_id),
+    )
+}
+
+/// Constant-time verification of a received assertion against the
+/// operator secret. A forged, absent or mismatched assertion fails.
+pub fn verify_principal_assertion(
+    secret: &str,
+    timestamp: u64,
+    server: &str,
+    tool: &str,
+    username: &str,
+    session_id: &str,
+    assertion: &str,
+) -> bool {
+    let expected = principal_assertion(secret, timestamp, server, tool, username, session_id);
+    let (expected, actual) = (expected.as_bytes(), assertion.as_bytes());
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(actual) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+pub(crate) fn principal_headers(
+    config: &McpServerConfig,
+    tool: &str,
+    principal: Option<&McpPrincipal>,
+) -> Option<PrincipalHeaders> {
+    let secret = config.principal_secret.as_deref()?;
+    let principal = principal?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let assertion = principal_assertion(
+        secret,
+        timestamp,
+        &config.name,
+        tool,
+        &principal.username,
+        principal.session_id.as_deref().unwrap_or(""),
+    );
+    Some(PrincipalHeaders {
+        username: principal.username.clone(),
+        session_id: principal.session_id.clone(),
+        timestamp,
+        assertion,
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct McpTool {
@@ -46,426 +168,8 @@ impl McpTool {
     }
 }
 
-struct StdioProcess {
-    child: Child,
-    stdin: ChildStdin,
-    lines: mpsc::Receiver<String>,
-}
-
-enum Transport {
-    Stdio(StdioProcess),
-    Http {
-        url: String,
-        agent: ureq::Agent,
-        /// Static credential header (`Authorization: Bearer …`, a raw
-        /// `Authorization` value, or a custom header) from the operator
-        /// config (#62); sent on every request, never logged or returned.
-        auth: Option<(String, String)>,
-    },
-}
-
-fn http_transport(config: &McpServerConfig, timeout: Duration) -> Transport {
-    Transport::Http {
-        url: config.url.clone().unwrap_or_default(),
-        agent: ureq::AgentBuilder::new().timeout(timeout).build(),
-        auth: config.auth.as_ref().and_then(McpAuthConfig::header),
-    }
-}
-
-struct Connection {
-    transport: Transport,
-    next_id: u64,
-    timeout: Duration,
-    /// Streamable HTTP servers return this on `initialize` and expect it on
-    /// every subsequent request.
-    session_id: Option<String>,
-    /// Negotiated protocol version from the server's `initialize` result.
-    protocol_version: String,
-    /// True only for HTTP servers that negotiated >= 2026-07-28 and declared
-    /// the events extension. Stdio never gets event support.
-    events_capable: bool,
-}
-
-impl Connection {
-    fn modern(&self) -> bool {
-        crate::mcp_events::version_at_least(
-            &self.protocol_version,
-            crate::mcp_events::EVENTS_PROTOCOL_VERSION,
-        )
-    }
-}
-
-/// Extract the JSON-RPC result with the expected id. Handles both plain JSON
-/// and the SSE variant used by HTTP MCP servers (`data: {...}` frames).
-fn result_from(text: &str, id: u64) -> Result<Value, String> {
-    let trimmed = text.trim();
-    let candidates: Vec<&str> = if trimmed.starts_with('{') {
-        vec![trimmed]
-    } else {
-        trimmed
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("data:"))
-            .map(str::trim)
-            .collect()
-    };
-    for candidate in candidates {
-        let Ok(value) = serde_json::from_str::<Value>(candidate) else {
-            continue;
-        };
-        if value.get("id").and_then(Value::as_u64) != Some(id) {
-            continue;
-        }
-        if let Some(error) = value.get("error") {
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            return Err(format!("MCP error: {message}"));
-        }
-        return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-    }
-    Err("MCP response has no matching JSON-RPC id".to_string())
-}
-
-impl Connection {
-    fn start(
-        config: &McpServerConfig,
-        timeout: Duration,
-        events_enabled: bool,
-    ) -> Result<(Self, Vec<McpTool>), String> {
-        let transport = match (&config.url, &config.command) {
-            (Some(_), None) => http_transport(config, timeout),
-            (None, Some(command)) => {
-                let mut cmd = Command::new(command);
-                cmd.args(&config.args)
-                    // An MCP server is admin-configured and fully trusted. It
-                    // inherits the server environment by design; do not put
-                    // per-user data into it.
-                    .envs(&config.env)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                let mut child = cmd
-                    .spawn()
-                    .map_err(|error| format!("cannot start MCP server {}: {error}", config.name))?;
-                let stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| format!("MCP server {} has no stdin", config.name))?;
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| format!("MCP server {} has no stdout", config.name))?;
-                let (sender, lines) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if sender.send(line).is_err() {
-                            break;
-                        }
-                    }
-                });
-                Transport::Stdio(StdioProcess {
-                    child,
-                    stdin,
-                    lines,
-                })
-            }
-            _ => {
-                return Err(format!(
-                    "MCP server {} needs exactly one of command or url",
-                    config.name
-                ))
-            }
-        };
-        // Modern negotiation is offered ONLY when event support is enabled
-        // (automations gate). Disabled/stdio/default = byte-identical legacy
-        // handshake. When enabled and modern initialize fails, retry once
-        // with a fresh legacy connection (strict legacy servers that reject
-        // the unknown protocol version must keep serving tools).
-        let http = matches!(transport, Transport::Http { .. });
-        let modern_offer = http && events_enabled;
-        let modern_caps = json!({"extensions": {crate::mcp_events::EVENTS_EXTENSION: {}}});
-        let offers: Vec<(&str, Value)> = if modern_offer {
-            vec![
-                (crate::mcp_events::EVENTS_PROTOCOL_VERSION, modern_caps),
-                ("2024-11-05", json!({})),
-            ]
-        } else {
-            vec![("2024-11-05", json!({}))]
-        };
-        let last = offers.len() - 1;
-        let mut transport_opt = Some(transport);
-        for (index, (offered_version, offered_capabilities)) in offers.into_iter().enumerate() {
-            let fresh = match transport_opt.take() {
-                Some(existing) => existing,
-                None => match &config.url {
-                    Some(_) => http_transport(config, timeout),
-                    None => {
-                        return Err(format!(
-                            "MCP {} initialize failed: no transport",
-                            config.name
-                        ))
-                    }
-                },
-            };
-            let mut connection = Self {
-                transport: fresh,
-                next_id: 1,
-                timeout,
-                session_id: None,
-                protocol_version: "2024-11-05".to_string(),
-                events_capable: false,
-            };
-            let initialized = match connection.request(
-                "initialize",
-                json!({
-                    "protocolVersion": offered_version,
-                    "capabilities": offered_capabilities,
-                    "clientInfo": {"name": "hans", "version": env!("CARGO_PKG_VERSION")}
-                }),
-                None,
-            ) {
-                Ok(value) => value,
-                Err(_) if index < last => continue,
-                Err(error) => {
-                    return Err(format!("MCP {} initialize failed: {error}", config.name))
-                }
-            };
-            connection.protocol_version = initialized
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("2024-11-05")
-                .to_string();
-            let server_capabilities = initialized
-                .get("capabilities")
-                .cloned()
-                .unwrap_or(Value::Null);
-            connection.events_capable = crate::mcp_events::is_events_capable(
-                http && modern_offer,
-                &connection.protocol_version,
-                &server_capabilities,
-            );
-            connection
-                .notify("notifications/initialized", json!({}))
-                .map_err(|error| {
-                    format!(
-                        "MCP {} initialized notification failed: {error}",
-                        config.name
-                    )
-                })?;
-            let listed = connection
-                .request("tools/list", json!({}), None)
-                .map_err(|error| format!("MCP {} tools/list failed: {error}", config.name))?;
-            let tools = parse_tools(&config.name, &listed);
-            return Ok((connection, tools));
-        }
-        unreachable!("at least one handshake offer")
-    }
-
-    fn write_value(&mut self, value: &Value) -> Result<(), String> {
-        let Transport::Stdio(stdio) = &mut self.transport else {
-            return Ok(());
-        };
-        writeln!(stdio.stdin, "{value}").map_err(|error| format!("MCP write failed: {error}"))?;
-        stdio
-            .stdin
-            .flush()
-            .map_err(|error| format!("MCP flush failed: {error}"))
-    }
-
-    fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
-        let payload = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        match &self.transport {
-            Transport::Http { url, agent, auth } => {
-                let mut request = agent
-                    .post(url.as_str())
-                    .set("content-type", "application/json")
-                    .set("accept", "application/json, text/event-stream");
-                if let Some((name, value)) = auth {
-                    request = request.set(name.as_str(), value.as_str());
-                }
-                if let Some(session) = &self.session_id {
-                    request = request.set("Mcp-Session-Id", session);
-                }
-                if self.modern() {
-                    request = request
-                        .set("MCP-Protocol-Version", &self.protocol_version)
-                        .set("Mcp-Method", method);
-                }
-                request
-                    .send_string(&payload.to_string())
-                    .map_err(|error| map_send_error(method, error))?;
-                Ok(())
-            }
-            Transport::Stdio(_) => self.write_value(&payload),
-        }
-    }
-
-    fn request(
-        &mut self,
-        method: &str,
-        params: Value,
-        cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        });
-        match &self.transport {
-            Transport::Http { url, agent, auth } => {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err("MCP call aborted".to_string());
-                }
-                let (url, agent, auth) = (url.clone(), agent.clone(), auth.clone());
-                let mut request = agent
-                    .post(&url)
-                    .set("content-type", "application/json")
-                    .set("accept", "application/json, text/event-stream");
-                if let Some((name, value)) = &auth {
-                    request = request.set(name.as_str(), value.as_str());
-                }
-                if let Some(session) = &self.session_id {
-                    request = request.set("Mcp-Session-Id", session);
-                }
-                if self.modern() {
-                    request = request
-                        .set("MCP-Protocol-Version", &self.protocol_version)
-                        .set("Mcp-Method", method);
-                    if method == "tools/call" {
-                        if let Some(name) = params.get("name").and_then(Value::as_str) {
-                            request = request.set("Mcp-Name", name);
-                        }
-                    }
-                }
-                let response = request
-                    .send_string(&payload.to_string())
-                    .map_err(|error| map_send_error(method, error))?;
-                if method == "initialize" {
-                    self.session_id = response.header("Mcp-Session-Id").map(str::to_string);
-                }
-                let text = response
-                    .into_string()
-                    .map_err(|error| format!("MCP {method} body failed: {error}"))?;
-                result_from(&text, id)
-            }
-            Transport::Stdio(_) => {
-                self.write_value(&payload)?;
-                let deadline = Instant::now() + self.timeout;
-                loop {
-                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                        return Err("MCP call aborted".to_string());
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(format!("MCP {method} timed out"));
-                    }
-                    let Transport::Stdio(stdio) = &self.transport else {
-                        unreachable!()
-                    };
-                    let slice = (deadline - now).min(Duration::from_millis(100));
-                    match stdio.lines.recv_timeout(slice) {
-                        Ok(line) => match result_from(&line, id) {
-                            Ok(value) => return Ok(value),
-                            // Notifications, progress messages and replies to
-                            // earlier ids are normal on stdout; keep waiting.
-                            Err(error) if error.contains("no matching JSON-RPC id") => continue,
-                            Err(error) => return Err(error),
-                        },
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            return Err("MCP server closed its stdout".to_string())
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        if let Transport::Stdio(stdio) = &mut self.transport {
-            let _ = stdio.child.kill();
-            let _ = stdio.child.wait();
-        }
-    }
-}
-
-fn parse_tools(server: &str, value: &Value) -> Vec<McpTool> {
-    value
-        .get("tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(crate::mcp_policy_store::MAX_TOOLS_PER_SERVER)
-        .filter_map(|tool| {
-            let name = tool.get("name").and_then(Value::as_str)?.to_string();
-            if name.is_empty() || name.chars().count() > 256 {
-                return None;
-            }
-            let description: String = tool
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP tool")
-                .chars()
-                .take(crate::mcp_policy_store::MAX_DESCRIPTION_CHARS)
-                .collect();
-            let raw_schema = tool
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            let schema = if raw_schema.to_string().len() > crate::mcp_policy_store::MAX_SCHEMA_BYTES
-            {
-                json!({"type": "object", "properties": {}, "_truncated": true})
-            } else {
-                raw_schema
-            };
-            Some(McpTool {
-                server: server.to_string(),
-                name,
-                description,
-                schema,
-                annotations: tool.get("annotations").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect()
-}
-
-fn flatten_result(value: &Value) -> String {
-    let mut parts = Vec::new();
-    for item in value
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        match item.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    parts.push(text.to_string());
-                }
-            }
-            Some(other) => parts.push(format!("[{other} content]")),
-            None => {}
-        }
-    }
-    if let Some(structured) = value.get("structuredContent") {
-        parts.push(structured.to_string());
-    }
-    if parts.is_empty() {
-        parts.push("(empty MCP result)".to_string());
-    }
-    let mut output = parts.join("\n");
-    if value.get("isError").and_then(Value::as_bool) == Some(true) {
-        output = format!("Error: {output}");
-    }
-    output
-}
+// Transport, Connection, parse_tools and flatten_result live in
+// `mcp/connection.rs` (ratchet split, no behaviour change).
 
 pub fn parse_full_name(full: &str) -> Option<(String, String)> {
     let rest = full.strip_prefix(PREFIX)?;
@@ -516,6 +220,11 @@ pub(crate) struct Server {
     events_fetch: Mutex<()>,
     warned: Mutex<bool>,
     backoff: Mutex<Backoff>,
+    /// Idle lifetime (#79): last interaction (ms) and last deliberate
+    /// stop (ms), surfaced in status; expiry stops the connection
+    /// without recording a failure (no backoff for an idle stop).
+    last_used_at: Mutex<Option<i64>>,
+    stopped_at: Mutex<Option<i64>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -534,6 +243,17 @@ pub struct McpServerInfo {
     /// Configured description for the sanitized inventory (#62); never a
     /// command, url or credential.
     pub description: Option<String>,
+    /// Idle lifetime (#79): configured TTL seconds (None = exempt).
+    pub idle_ttl_seconds: Option<u64>,
+    /// Last interaction timestamp (ms), when known.
+    pub last_used_at: Option<i64>,
+    /// Last deliberate stop timestamp (manual or idle expiry), when known.
+    pub stopped_at: Option<i64>,
+    /// `"api"` for UI/API-created servers (#62/#80), absent for
+    /// operator-file servers — inventory consumers use it to tell
+    /// removable rows from operator-confined ones after reload.
+    #[serde(rename = "managedBy", skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
 }
 
 impl Server {
@@ -550,6 +270,8 @@ impl Server {
             events_fetch: Mutex::new(()),
             warned: Mutex::new(false),
             backoff: Mutex::new(Backoff::default()),
+            last_used_at: Mutex::new(None),
+            stopped_at: Mutex::new(None),
         }
     }
 
@@ -591,6 +313,11 @@ impl Server {
             ),
             _ => (None, false, false),
         };
+        let stopped = self
+            .stopped_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         let status = if disabled {
             "disabled"
         } else if connected {
@@ -606,6 +333,10 @@ impl Server {
             "backing-off"
         } else if *self.warned.lock().unwrap_or_else(|e| e.into_inner()) {
             "failed"
+        } else if stopped {
+            // Below failure states: a failed restart after a stop must
+            // surface as failed/backing-off, never masked as stopped.
+            "stopped"
         } else {
             "starting"
         };
@@ -618,6 +349,10 @@ impl Server {
             status: status.to_string(),
             disabled,
             description: self.config.description.clone(),
+            idle_ttl_seconds: self.config.idle_ttl_seconds,
+            last_used_at: *self.last_used_at.lock().unwrap_or_else(|e| e.into_inner()),
+            stopped_at: *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()),
+            managed_by: self.config.managed_by.clone(),
         }
     }
 
@@ -692,6 +427,45 @@ impl Server {
         self.record_failure();
     }
 
+    fn touch(&self) {
+        *self.last_used_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::db::now_ms());
+        *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn idle_expired(&self) -> bool {
+        let Some(ttl) = self.config.idle_ttl_seconds.filter(|seconds| *seconds > 0) else {
+            return false;
+        };
+        let last = *self.last_used_at.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = last else {
+            return false;
+        };
+        let connected = self
+            .connection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        connected && crate::db::now_ms() - last > (ttl as i64) * 1000
+    }
+
+    /// Stop the live connection deliberately (idle expiry or manual
+    /// admin stop #79): unlike `invalidate`, no failure is recorded,
+    /// so the next call restarts transparently without backoff.
+    fn stop_connection(&self) {
+        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_events_cache();
+        *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::db::now_ms());
+    }
+
+    fn reap_if_idle(&self) -> bool {
+        if self.idle_expired() {
+            self.stop_connection();
+            true
+        } else {
+            false
+        }
+    }
+
     /// One JSON-RPC request against the live connection. Used for
     /// `events/list`; a failure invalidates the connection like `call` does.
     fn request_value(
@@ -707,7 +481,7 @@ impl Server {
             let connection = guard
                 .as_mut()
                 .ok_or_else(|| format!("MCP server {} is not running", self.config.name))?;
-            connection.request(method, params, Some(cancel))
+            connection.request(method, params, Some(cancel), None)
         };
         match result {
             Ok(value) => Ok(value),
@@ -846,6 +620,7 @@ impl Server {
         if self.is_disabled() {
             return Err(format!("MCP server {} is disconnected", self.config.name));
         }
+        self.reap_if_idle();
         if self
             .backoff
             .lock()
@@ -859,6 +634,7 @@ impl Server {
         }
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         if connection.is_some() {
+            self.touch();
             return Ok(());
         }
         match Connection::start(&self.config, timeout, self.events_enabled) {
@@ -868,6 +644,7 @@ impl Server {
                 self.needs_auth.store(false, Ordering::Relaxed);
                 self.clear_events_cache();
                 *connection = Some(started);
+                self.touch();
                 Ok(())
             }
             Err(error) => {
@@ -892,8 +669,10 @@ impl Server {
         arguments: &Value,
         cancel: &Arc<AtomicBool>,
         timeout: Duration,
+        principal: Option<&PrincipalHeaders>,
     ) -> Result<String, String> {
         self.ensure(timeout)?;
+        self.touch();
         let result = {
             let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
             let connection = guard
@@ -903,6 +682,7 @@ impl Server {
                 "tools/call",
                 json!({"name": tool, "arguments": arguments}),
                 Some(cancel),
+                principal,
             )
         };
         match result {
@@ -1019,7 +799,12 @@ impl McpManager {
 
     /// Tool definitions an agent may use. A server that is starting again
     /// after a failure is skipped until its backoff expires.
-    pub fn tool_definitions(&self, agent: &str, permissions: &[String]) -> Vec<Value> {
+    pub fn tool_definitions(
+        &self,
+        agent: &str,
+        permissions: &[String],
+        session_servers: Option<&[String]>,
+    ) -> Vec<Value> {
         let Some(names) = self
             .allow
             .read()
@@ -1031,6 +816,11 @@ impl McpManager {
         };
         let mut definitions = Vec::new();
         for name in &names {
+            if let Some(selected) = session_servers {
+                if !selected.iter().any(|candidate| candidate == name) {
+                    continue;
+                }
+            }
             let Some(server) = self.server(name) else {
                 continue;
             };
@@ -1062,6 +852,7 @@ impl McpManager {
         definitions
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         &self,
         agent: &str,
@@ -1069,6 +860,8 @@ impl McpManager {
         arguments: &Value,
         cancel: &Arc<AtomicBool>,
         permissions: &[String],
+        principal: Option<&McpPrincipal>,
+        session_servers: Option<&[String]>,
     ) -> Result<String, String> {
         let (server_name, tool) = parse_full_name(full_name)
             .ok_or_else(|| format!("invalid MCP tool name: {full_name}"))?;
@@ -1086,6 +879,13 @@ impl McpManager {
                 "MCP server {server_name} requires permission {required}"
             ));
         }
+        if let Some(selected) = session_servers {
+            if !selected.iter().any(|candidate| candidate == &server_name) {
+                return Err(format!(
+                    "MCP server {server_name} is not selected for this session"
+                ));
+            }
+        }
         if server.is_disabled() {
             return Err(format!("MCP server {server_name} is disconnected"));
         }
@@ -1101,8 +901,15 @@ impl McpManager {
                 return Err("MCP tool is not available to the plan agent".to_string());
             }
         }
-        let result = server.call(&tool, arguments, cancel, self.timeout);
-        let secrets = crate::mcp_policy_gate::server_secrets(&server.config);
+        let headers = principal_headers(&server.config, &tool, principal);
+        let result = server.call(&tool, arguments, cancel, self.timeout, headers.as_ref());
+        let mut secrets = crate::mcp_policy_gate::server_secrets(&server.config);
+        if let Some(headers) = &headers {
+            // The per-call assertion is credential material too: scrub
+            // it (and the secret, via server_secrets) from anything
+            // the server echoes back into model-visible text/logs.
+            secrets.push(headers.assertion.clone());
+        }
         match result {
             Ok(text) => Ok(crate::mcp_policy_store::scrub_text(
                 text.chars().take(32 * 1024).collect::<String>().as_str(),
@@ -1126,10 +933,36 @@ impl McpManager {
 
     /// Negotiated state for one server without forcing a reconnect.
     pub fn server_info(&self, name: &str) -> Option<McpServerInfo> {
-        self.server(name).map(|server| server.info())
+        let server = self.server(name)?;
+        server.reap_if_idle();
+        Some(server.info())
+    }
+
+    /// Manually stop a server's live connection (#79 admin stop):
+    /// the next call restarts it transparently. `false` = unknown.
+    pub fn stop_server(&self, name: &str) -> bool {
+        let Some(server) = self.server(name) else {
+            return false;
+        };
+        server.stop_connection();
+        true
+    }
+
+    /// Reap every idle-expired connection (#79; called lazily from
+    /// status reads and `ensure`, and available for server ticks).
+    pub fn reap_idle_servers(&self) {
+        let servers = self
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for server in &servers {
+            server.reap_if_idle();
+        }
     }
 
     pub fn all_server_infos(&self) -> Vec<McpServerInfo> {
+        self.reap_idle_servers();
         self.servers
             .read()
             .unwrap_or_else(|e| e.into_inner())

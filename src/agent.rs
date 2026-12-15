@@ -17,6 +17,8 @@ use std::time::Instant;
 #[path = "agent_helpers.rs"]
 mod helpers_impl;
 
+use helpers_impl::to_provider_messages;
+
 type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 const SYSTEM_PROMPT: &str = "You are Hans, a coding agent.
@@ -31,58 +33,6 @@ Rules:
 - Use the `code` tool (Code Mode) to batch several tool calls into one confined JavaScript program when that is clearer or cheaper than one call per step.
 - Answer in the language the user writes in.
 - If a task needs network access, check the sandbox policy stated below; if it is disabled, explain that instead of claiming success. Credentials are never injected into the sandbox.";
-
-fn to_provider_messages(history: &[Message]) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let start = history
-        .iter()
-        .position(|message| message.role == "user")
-        .unwrap_or(0);
-    for message in &history[start..] {
-        match message.role.as_str() {
-            "user" => messages.push(json!({"role": "user", "content": message.content})),
-            "assistant" => {
-                if let Some(calls) = &message.tool_calls {
-                    if !calls.is_empty() {
-                        let calls: Vec<Value> = calls
-                            .iter()
-                            .map(|call| {
-                                json!({
-                                    "id": call.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": call.arguments.to_string(),
-                                    }
-                                })
-                            })
-                            .collect();
-                        let content = if message.content.is_empty() {
-                            Value::Null
-                        } else {
-                            Value::String(message.content.clone())
-                        };
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": content,
-                            "tool_calls": calls,
-                        }));
-                        continue;
-                    }
-                }
-                messages.push(json!({"role": "assistant", "content": message.content}));
-            }
-            "tool" => messages.push(json!({
-                "role": "tool",
-                "tool_call_id": message.tool_call_id,
-                "name": message.name,
-                "content": message.content,
-            })),
-            _ => {}
-        }
-    }
-    messages
-}
 
 fn title_from(text: &str) -> String {
     text.lines()
@@ -809,11 +759,13 @@ impl Agent {
         if self.config.max_subagent_depth < 1 {
             return Err("subagent depth limit reached (agent.maxSubagentDepth = 0)".to_string());
         }
-        let child = self.store.create_agent_session(
+        let child = self.store.create_agent_session_model_mcp(
             username,
             &title_from(prompt),
             spec.id,
             Some(&parent.id),
+            None,
+            parent.mcp_servers.as_deref(),
         )?;
         let Some(lock) = self.reserve(&child.id) else {
             return Err("subagent session is already running".to_string());
@@ -983,7 +935,11 @@ impl Agent {
         // the session owner's role permissions without a new parameter.
         let permissions = self.app_config.permissions_for_user(username);
         let mut tools = tool_definitions_for_agent(spec, can_spawn);
-        tools.extend(self.mcp.tool_definitions(spec.id, &permissions));
+        tools.extend(self.mcp.tool_definitions(
+            spec.id,
+            &permissions,
+            session.mcp_servers.as_deref(),
+        ));
         let (provider, effective_model) =
             self.resolve_model(session, username, model_override.as_deref())?;
 
@@ -1212,8 +1168,18 @@ impl Agent {
                     // MCP tools are admin-configured helpers outside the sandbox.
                     // The manager enforces the per-agent allowlist and the
                     // session owner's role permission derived above.
-                    self.mcp
-                        .call(spec.id, &call.name, &call.arguments, cancel, &permissions)
+                    self.mcp.call(
+                        spec.id,
+                        &call.name,
+                        &call.arguments,
+                        cancel,
+                        &permissions,
+                        Some(&crate::mcp::McpPrincipal {
+                            username: username.to_string(),
+                            session_id: Some(session.id.clone()),
+                        }),
+                        session.mcp_servers.as_deref(),
+                    )
                 } else if !spec.tools.contains(&call.name.as_str()) {
                     // The model can hallucinate a tool that was not offered.
                     // Enforce the agent policy here as well, otherwise `plan`
@@ -1326,9 +1292,14 @@ impl Agent {
         } else {
             description.chars().take(80).collect()
         };
-        let child = self
-            .store
-            .create_agent_session(username, &title, spec.id, Some(&parent.id))?;
+        let child = self.store.create_agent_session_model_mcp(
+            username,
+            &title,
+            spec.id,
+            Some(&parent.id),
+            None,
+            parent.mcp_servers.as_deref(),
+        )?;
         if !emit(&json!({
             "type": "subagent",
             "action": "start",

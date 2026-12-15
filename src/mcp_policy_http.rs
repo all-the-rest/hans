@@ -537,7 +537,16 @@ fn run(
         );
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    match app.mcp.call_tool_direct(name, tool, &arguments, &cancel) {
+    match app.mcp.call_tool_direct(
+        name,
+        tool,
+        &arguments,
+        &cancel,
+        Some(&crate::mcp::McpPrincipal {
+            username: username.to_string(),
+            session_id: None,
+        }),
+    ) {
         Ok(result) => {
             audit("ok");
             respond(

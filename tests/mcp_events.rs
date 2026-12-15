@@ -567,7 +567,7 @@ fn automation(fixture: &Fixture, id: &str) -> hans::automation_store::Automation
 fn legacy_server_tools_work_events_never_called_and_create_fails() {
     let fixture = fixture(false, None);
     let manager = &fixture.runtime.mcp;
-    let definitions = manager.tool_definitions("general", &[]);
+    let definitions = manager.tool_definitions("general", &[], None);
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0]["function"]["name"], "mcp__web__add");
     let result = manager.call(
@@ -576,6 +576,8 @@ fn legacy_server_tools_work_events_never_called_and_create_fails() {
         &json!({"a": 1, "b": 2}),
         &Arc::new(AtomicBool::new(false)),
         &[],
+        None,
+        None,
     );
     assert_eq!(result.unwrap(), "42");
 
@@ -707,6 +709,8 @@ fn push_event_runs_code_automation_with_payload() {
         &json!({}),
         &Arc::new(AtomicBool::new(false)),
         &[],
+        None,
+        None,
     );
     assert_eq!(result.unwrap(), "42");
     let headers = fake_get(&fixture.fake, |inner| inner.tool_call_headers.clone());

@@ -211,13 +211,13 @@ fn custom_role_can_see_and_call_gated_stdio_server_others_cannot() {
     let carol = cfg.permissions_for_user("carol");
     let admin = cfg.permissions_for_user("admin");
     assert_eq!(bob, Vec::<String>::new());
-    assert!(manager.tool_definitions("general", &bob).is_empty());
+    assert!(manager.tool_definitions("general", &bob, None).is_empty());
     assert!(manager
-        .tool_definitions("general", &carol)
+        .tool_definitions("general", &carol, None)
         .iter()
         .any(|tool| tool["function"]["name"] == "mcp__echo__add"));
     assert!(manager
-        .tool_definitions("general", &admin)
+        .tool_definitions("general", &admin, None)
         .iter()
         .any(|tool| tool["function"]["name"] == "mcp__echo__add"));
 
@@ -369,10 +369,10 @@ fn url_server_is_gated_by_the_same_role_permission() {
     let cfg = config(&dir, mcp, call_script("mcp__remote__add"));
     let manager = McpManager::new(&cfg.mcp);
     assert!(manager
-        .tool_definitions("general", &cfg.permissions_for_user("bob"))
+        .tool_definitions("general", &cfg.permissions_for_user("bob"), None)
         .is_empty());
     assert!(manager
-        .tool_definitions("general", &cfg.permissions_for_user("carol"))
+        .tool_definitions("general", &cfg.permissions_for_user("carol"), None)
         .iter()
         .any(|tool| tool["function"]["name"] == "mcp__remote__add"));
 
@@ -490,4 +490,25 @@ fn config_rejects_unknown_roles_redefined_builtins_and_bad_permissions() {
         config.mcp.servers[0].permission.as_deref(),
         Some(SECRET_PERMISSION)
     );
+}
+
+#[test]
+fn session_create_rejects_selection_the_creator_may_not_use() {
+    // #78: creation-time intersection with the creator's role rights.
+    let dir = temp_dir("selforbid");
+    let mcp = json!({
+        "servers": [{"name": "secret", "url": "http://127.0.0.1:9", "permission": SECRET_PERMISSION}],
+        "agents": {"general": ["secret"]}
+    });
+    let server = start(config(&dir, mcp, json!([])));
+    let bob = basic("bob", "bob-password");
+    let carol = basic("carol", "carol-password");
+    let body = json!({"title": "x", "mcpServers": ["secret"]}).to_string();
+    let (status, text) = request(server.port, "POST", "/api/sessions", &bob, Some(&body));
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("not permitted"), "{text}");
+    let (status, text) = request(server.port, "POST", "/api/sessions", &carol, Some(&body));
+    assert_eq!(status, 201, "{text}");
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["mcpServers"], json!(["secret"]), "{parsed}");
 }

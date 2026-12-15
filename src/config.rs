@@ -2,7 +2,7 @@ use crate::automations::AutomationConfig;
 use crate::functions::FunctionsConfig;
 use crate::kv_store::StorageConfig;
 use crate::sso::IpNet;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
@@ -153,6 +153,16 @@ pub struct McpServerConfig {
     pub managed_by: Option<String>,
     /// HTTP auth credential, HTTP transport only.
     pub auth: Option<McpAuthConfig>,
+    /// Optional per-call principal assertion secret (#75), HTTP
+    /// transport only: when set, `tools/call` requests carry an
+    /// HMAC-signed `x-hans-*` header set naming the authenticated
+    /// user/session. Absent = feature inert (legacy behaviour).
+    pub principal_secret: Option<String>,
+    /// Idle lifetime (#79): seconds without use after which the live
+    /// connection/process is stopped; `None`/0 = exempt (trusted
+    /// singleton semantics unchanged). Per-user sandboxed pools
+    /// (#77) will reuse this field per process.
+    pub idle_ttl_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -475,70 +485,6 @@ pub fn valid_header_name(name: &str) -> bool {
                         | b'~'
                 )
         })
-}
-
-fn parse_mcp_auth(name: &str, value: &Value) -> Result<McpAuthConfig, String> {
-    let fail = |what: &str| format!("mcp server {name} auth {what}");
-    let object = value.as_object().ok_or_else(|| fail("must be an object"))?;
-    if object
-        .keys()
-        .any(|key| !matches!(key.as_str(), "kind" | "name" | "value"))
-    {
-        return Err(fail("has unknown keys"));
-    }
-    let kind = object
-        .get("kind")
-        .and_then(Value::as_str)
-        .filter(|kind| matches!(*kind, "none" | "header" | "bearer"))
-        .ok_or_else(|| fail("kind must be none, header or bearer"))?
-        .to_string();
-    let present = |key: &str| object.get(key).filter(|v| !v.is_null());
-    let read_value = |object: &Map<String, Value>| -> Result<Option<String>, String> {
-        match object.get("value").filter(|v| !v.is_null()) {
-            None => Ok(None),
-            Some(Value::String(v))
-                if !v.is_empty() && v.len() <= 4096 && !v.chars().any(char::is_control) =>
-            {
-                Ok(Some(v.clone()))
-            }
-            Some(_) => Err(fail(
-                "value must be a non-empty string of at most 4096 bytes",
-            )),
-        }
-    };
-    let (auth_name, auth_value) = match kind.as_str() {
-        "none" => {
-            if present("value").is_some() || present("name").is_some() {
-                return Err(fail("none must not carry name or value"));
-            }
-            (None, None)
-        }
-        "bearer" => {
-            if present("name").is_some() {
-                return Err(fail("bearer must not carry a header name"));
-            }
-            match read_value(object)? {
-                Some(value) => (None, Some(value)),
-                None => return Err(fail("value is required")),
-            }
-        }
-        _ => {
-            let header_name = match present("name") {
-                None => None,
-                Some(Value::String(v)) if valid_header_name(v) => Some(v.clone()),
-                Some(_) => return Err(fail("name must be a valid header name")),
-            };
-            match read_value(object)? {
-                Some(value) => (header_name, Some(value)),
-                None => return Err(fail("value is required")),
-            }
-        }
-    };
-    Ok(McpAuthConfig {
-        kind,
-        name: auth_name,
-        value: auth_value,
-    })
 }
 
 fn parse_user(
@@ -1163,13 +1109,49 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             Some(Value::String(value)) if value == "api" => Some(value.clone()),
             Some(_) => return fail(format!("mcp server {name} managedBy must be \"api\"")),
         };
+        let principal_secret = match entry.get("principalSecret") {
+            None => None,
+            Some(Value::String(value))
+                if !value.is_empty()
+                    && value.len() <= 512
+                    && !value.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+            {
+                if command.is_some() {
+                    return fail(format!(
+                        "mcp server {name} principalSecret requires a url transport"
+                    ));
+                }
+                Some(value.clone())
+            }
+            Some(_) => {
+                return fail(format!(
+                    "mcp server {name} principalSecret must be a non-empty string of at most 512 bytes without whitespace"
+                ))
+            }
+        };
+        let idle_ttl_seconds = match entry.get("idleTtlSeconds") {
+            None => None,
+            Some(Value::Number(number)) => match number.as_u64() {
+                Some(value) if value <= 86_400 => Some(value),
+                _ => {
+                    return fail(format!(
+                        "mcp server {name} idleTtlSeconds must be an integer between 0 and 86400"
+                    ))
+                }
+            },
+            Some(_) => {
+                return fail(format!(
+                    "mcp server {name} idleTtlSeconds must be an integer between 0 and 86400"
+                ))
+            }
+        };
         let auth = match entry.get("auth") {
             None => None,
             Some(value) => {
                 if command.is_some() {
                     return fail(format!("mcp server {name} auth requires a url transport"));
                 }
-                Some(parse_mcp_auth(name, value)?)
+                Some(crate::config_mcp::parse_mcp_auth(name, value)?)
             }
         };
         servers.push(McpServerConfig {
@@ -1182,6 +1164,8 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             description,
             managed_by,
             auth,
+            principal_secret,
+            idle_ttl_seconds,
         });
     }
     let mut mcp_agents = BTreeMap::new();

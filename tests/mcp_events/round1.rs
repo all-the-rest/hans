@@ -226,6 +226,8 @@ fn events_list_app_error_does_not_invalidate_tools() {
         &json!({}),
         &Arc::new(AtomicBool::new(false)),
         &[],
+        None,
+        None,
     );
     assert_eq!(result.unwrap(), "42");
     fixture.fake.lock().unwrap().events_list_error = false;
