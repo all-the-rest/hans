@@ -1,0 +1,121 @@
+# MCP servers over the API (#62)
+
+Admins can create HTTP MCP servers from the UI instead of only toggling
+operator-preconfigured ones (#58 inventory). Stdio servers stay
+operator-file-only.
+
+## Who may do what
+
+Only users with the `admin` role (the same rule as the provider-key and
+MCP-toggle routes). Non-admins get `403` (`admin role required`) on every
+route below, before any name lookup. Unknown names get `404`. There are
+no per-user MCP servers: a created server is operator configuration,
+shared by the whole instance like a file-configured one.
+
+| Route | Effect |
+|---|---|
+| `POST /api/mcp/servers` | Validate, persist to the operator config (0600, atomic), register runtime-disabled. `201` sanitized summary. |
+| `POST /api/mcp/servers/:name/test` | Throwaway `initialize` + `tools/list` handshake; sanitized status + tool names. Never changes connection/toggle state. |
+| `POST /api/mcp/servers/:name/reconnect` | Clear failure state, enable, retry the real handshake; clears `needs_auth` on success. |
+| `DELETE /api/mcp/servers/:name` | Only for API-created servers: removes the config entry and the runtime registration. Operator-file servers answer `409` (`server is operator-managed`). |
+
+Test and reconnect answer `200` with a sanitized body even when the
+handshake fails (`status` + fixed `error` code), because the server
+record itself is healthy from Hans' point of view — the same style as
+the #58 toggles. Error codes are fixed: `authentication_failed`,
+`timeout`, `unavailable`. Upstream text, URLs and credentials never
+appear in any response.
+
+## Create body (strict)
+
+```json
+POST /api/mcp/servers
+{
+  "name": "search",
+  "description": "optional, max 512 chars",
+  "transport": "url",
+  "url": "https://mcp.example.com/mcp",
+  "auth": {"kind": "bearer", "value": "<accepted once>"}
+}
+```
+
+- Unknown keys are rejected (`400`). Wrong types are `400` with a fixed
+  message; no request value is echoed.
+- `name`: same shape as the config parser (`valid_mcp_server_name`:
+  ASCII alphanumerics, `-`, `_`, no `__`), plus at most 64 chars.
+  Duplicates answer `409`.
+- `transport` must be `"url"`. `"stdio"` answers a fixed `400`
+  (`stdio MCP servers cannot be created over HTTP`): an HTTP request
+  must never select a local executable to spawn — that would be remote
+  code execution for any admin-session holder, with none of the
+  operator's file-level review. Stdio remains file-only.
+- `url`: at most 2048 chars, no whitespace/controls/fragment, never URL
+  credentials (`user@host`). This is stricter than the operator file
+  (which accepts any http(s) URL): `https` anywhere, plain `http` only
+  to loopback/LAN targets (loopback, private, link-local, CGNAT,
+  `localhost`, `*.local`, or a single-label intranet hostname) so a
+  credential is never sent over plaintext to the public internet.
+- `auth`: optional. `{"kind": "none"}` (or omitted) sends nothing.
+  `{"kind": "bearer", "value": …}` sends `Authorization: Bearer <value>`.
+  `{"kind": "header", "name": "X-Api-Key", "value": …}` sends that header
+  (`name` optional, default `Authorization`, value then sent verbatim).
+  Values are 1..4096 bytes without control characters.
+
+## Storage
+
+The credential is accepted once and written server-side into the
+operator config file (`hans.json`, mode `0600`, atomic temp+rename like
+the #60 provider keys; unknown fields preserved). A created entry looks
+like:
+
+```json
+{"name": "search", "url": "https://mcp.example.com/mcp",
+ "managedBy": "api", "description": "…",
+ "auth": {"kind": "bearer", "value": "<value>"}}
+```
+
+`managedBy: "api"` is the marker that makes a server deletable over the
+API; the config parser validates it (only `"api"`), along with
+`description` and `auth`, so a restart round-trips the entry.
+Creation also adds the name to `mcp.agents.general` in the config (and
+the runtime allowlist): `plan` stays MCP-free, `build` is unchanged.
+Without a config file path (`config_path` unset) creation and deletion
+answer `409` (`runtime configuration is unavailable`). There is no
+environment override for MCP servers, hence no env-managed conflict.
+
+The server starts runtime-disabled (the #58 toggle state): it appears
+in `GET /api/mcp/servers` as `disabled`, connects via the existing
+`POST …/connect`, and its tools then reach agents per `mcp.agents` +
+the optional per-server `permission` role gate (API-created servers
+carry no `permission`, so the allowlist alone decides).
+
+Deletion removes the entry and prunes the name from every
+`mcp.agents` list — the config parser rejects allowlist references to
+unknown servers, so a dangling reference would break the next load.
+
+## Test / reconnect / `needs_auth`
+
+`…/test` runs the handshake on a throwaway connection (timeout
+`min(mcp.timeoutMs, 30s)` per HTTP request) and reports the discovered
+tool names (bounded, sanitized; descriptions are not returned). It does
+not enable the server for any agent and does not mutate connected,
+toggled, backoff or auth state.
+
+When a real connect handshake fails with HTTP 401/403, the server's
+inventory status becomes `needs_auth` (#58 statuses otherwise unchanged:
+`disabled`, `ready`, `backing-off`, `failed`, `starting`).
+`…/reconnect` re-runs the handshake for real: success clears
+`needs_auth` and leaves the server ready; failure keeps the record with
+a fixed error code. Completing an OAuth flow is out of scope — if the
+upstream rotated its token, an operator updates the credential in the
+config file (or deletes and re-creates the server).
+
+## Limits and audit
+
+Creation attempts are rate-limited per user (10/min, login-limiter
+pattern): excess attempts answer `429` with `Retry-After` before any
+validation. Test/reconnect/delete are not separately limited.
+
+Audit actions (detail is the server name only — never URL, description
+or credential): `mcp.server.create`, `mcp.server.test`,
+`mcp.server.reconnect`, `mcp.server.delete`.

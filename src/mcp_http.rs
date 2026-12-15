@@ -26,13 +26,31 @@ fn not_found() -> Response {
 /// error string so toggles/events responses can never echo a secret marker.
 fn scrub(app: &App, text: &str) -> String {
     let mut out = text.to_string();
-    for server in &app.config.mcp.servers {
+    // Runtime-registered servers (#62) are not in the startup config
+    // snapshot, so scrub against the manager's live configurations too.
+    let mut configs: Vec<crate::config::McpServerConfig> = app.config.mcp.servers.clone();
+    for name in app.mcp.server_names() {
+        if let Some(config) = app.mcp.server_config(&name) {
+            if !configs.iter().any(|existing| existing.name == config.name) {
+                configs.push(config);
+            }
+        }
+    }
+    for server in &configs {
         let mut secrets: Vec<&str> = Vec::new();
         if let Some(url) = &server.url {
             secrets.push(url);
         }
         if let Some(command) = &server.command {
             secrets.push(command);
+        }
+        if let Some(auth) = &server.auth {
+            if let Some(value) = &auth.value {
+                secrets.push(value);
+            }
+            if let Some(name) = &auth.name {
+                secrets.push(name);
+            }
         }
         secrets.extend(server.args.iter().map(String::as_str));
         secrets.extend(server.env.values().map(String::as_str));
@@ -91,6 +109,7 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
         "protocolVersion": info.protocol_version,
         "eventsCapable": info.events_capable,
         "disabled": info.disabled,
+        "description": info.description,
         "tools": tools,
         "agents": app.automation.mcp.agents_for_server(name),
     })

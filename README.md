@@ -262,6 +262,19 @@ server, tool, duration and success, never with payloads.
 `url`, `args` and `env` are operator-only configuration: no HTTP endpoint
 returns them (including `/api/me`, `/api/agents` and `/api/sessions`).
 
+Admins can also create HTTP MCP servers at runtime —
+`POST /api/mcp/servers` with `{name, description?, transport: "url", url,
+auth?}` — test them (`POST …/:name/test`), reconnect them
+(`POST …/:name/reconnect`; an expired credential shows as `needs_auth`
+in the inventory) and delete API-created ones (`DELETE …/:name`).
+Creation is validated fail-closed (https anywhere, http only to
+loopback/LAN, no URL credentials), rate-limited (10/min), and writes the
+entry — credential included, accepted once and never returned — into the
+`0600` config file marked `"managedBy": "api"`. Stdio servers remain
+file-only on purpose: an HTTP request must never choose a local binary
+to spawn. Operator-file servers answer `409` on delete. See
+`docs/mcp-admin.md`.
+
 ## Roles and permissions
 
 Roles map to permission lists in `config.roles`; the built-ins always exist and
