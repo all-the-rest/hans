@@ -179,6 +179,10 @@ pub struct Agent {
     limits: LimitsConfig,
     limiter: Arc<RateLimiter>,
     mcp: Arc<crate::mcp::McpManager>,
+    models: Option<Arc<crate::models::ModelRegistry>>,
+    events: Arc<crate::events::EventBus>,
+    gate: Arc<dyn crate::gates::TurnGate>,
+    jobs: Option<Arc<crate::jobs::JobRegistry>>,
 }
 
 /// Collect stream events until the synchronously executing VM returns. Host
@@ -218,7 +222,43 @@ impl Agent {
             limits,
             limiter,
             mcp,
+            models: None,
+            events: Arc::new(crate::events::EventBus::new()),
+            gate: Arc::new(crate::gates::NoopGate),
+            jobs: None,
         }
+    }
+
+    pub fn set_models(&mut self, models: Option<Arc<crate::models::ModelRegistry>>) {
+        self.models = models;
+    }
+
+    pub fn set_events(&mut self, events: Arc<crate::events::EventBus>) {
+        self.events = events;
+    }
+
+    pub fn set_gate(&mut self, gate: Arc<dyn crate::gates::TurnGate>) {
+        self.gate = gate;
+    }
+
+    pub fn set_jobs(&mut self, jobs: Option<Arc<crate::jobs::JobRegistry>>) {
+        self.jobs = jobs;
+    }
+
+    pub fn models(&self) -> Option<Arc<crate::models::ModelRegistry>> {
+        self.models.clone()
+    }
+
+    pub fn events(&self) -> Arc<crate::events::EventBus> {
+        self.events.clone()
+    }
+
+    pub fn gate(&self) -> Arc<dyn crate::gates::TurnGate> {
+        self.gate.clone()
+    }
+
+    pub fn jobs(&self) -> Option<Arc<crate::jobs::JobRegistry>> {
+        self.jobs.clone()
     }
 
     pub fn is_busy(&self, session_id: &str) -> bool {
@@ -748,7 +788,7 @@ impl Agent {
             return Err("subagent session is already running".to_string());
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = self.run_unlocked(&child, username, prompt, &mut |_| true, &cancel, 1);
+        let result = self.run_unlocked(&child, username, prompt, &mut |_| true, &cancel, 1, None);
         self.release(&child.id, lock);
         result
             .map(|message| message.content)
@@ -764,6 +804,20 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
         lock: Option<u64>,
     ) -> Result<Message, String> {
+        self.run_with_model(session, username, text, emit, cancel, lock, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_model(
+        &self,
+        session: &Session,
+        username: &str,
+        text: &str,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        cancel: &Arc<AtomicBool>,
+        lock: Option<u64>,
+        model_override: Option<String>,
+    ) -> Result<Message, String> {
         let (token, owned) = match lock {
             Some(token) => (token, false),
             None => match self.reserve(&session.id) {
@@ -771,11 +825,20 @@ impl Agent {
                 None => return Err("session is already running".to_string()),
             },
         };
-        let result = self.run_unlocked(session, username, text, emit, cancel, 0);
+        let result = self.run_unlocked(session, username, text, emit, cancel, 0, model_override);
         if owned {
             self.release(&session.id, token);
         }
         result
+    }
+
+    /// Provider history for a session: recent transcript rows converted to
+    /// provider messages (system prompt is prepended by the caller).
+    fn build_history(&self, session: &Session, username: &str) -> Result<Vec<Value>, String> {
+        let history =
+            self.store
+                .recent_messages(&session.id, username, self.config.history_messages)?;
+        Ok(to_provider_messages(&history))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,7 +850,11 @@ impl Agent {
         emit: &mut dyn FnMut(&Value) -> bool,
         cancel: &Arc<AtomicBool>,
         depth: u32,
+        model_override: Option<String>,
     ) -> Result<Message, String> {
+        // Model selection lands with the streaming waves; the override is
+        // threaded through now so call sites stay stable.
+        let _ = &model_override;
         let content = text.trim();
         if content.is_empty() {
             return Err("message must not be empty".to_string());
@@ -848,11 +915,8 @@ impl Agent {
                 return Err("client disconnected".to_string());
             }
             self.drain_automation_inbox(session, username, emit)?;
-            let history =
-                self.store
-                    .recent_messages(&session.id, username, self.config.history_messages)?;
             let mut messages = vec![system_message.clone()];
-            messages.extend(to_provider_messages(&history));
+            messages.extend(self.build_history(session, username)?);
 
             let response = self.provider.chat(&messages, &tools, cancel)?;
             if cancel.load(Ordering::Relaxed) {
@@ -1219,7 +1283,15 @@ impl Agent {
         // The child runs inside the parent's turn but stays interruptible on
         // its own session id from a second connected client.
         self.register_turn(&child.id, cancel);
-        let result = self.run_unlocked(&child, username, prompt, &mut forward, cancel, depth + 1);
+        let result = self.run_unlocked(
+            &child,
+            username,
+            prompt,
+            &mut forward,
+            cancel,
+            depth + 1,
+            None,
+        );
         self.end_turn(&child.id, cancel);
         self.release(&child.id, lock);
 
@@ -1252,120 +1324,5 @@ impl Agent {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::ToolCall;
-
-    #[test]
-    fn provider_messages_keep_tool_pairs() {
-        let history = vec![
-            Message {
-                id: 1,
-                role: "user".to_string(),
-                content: "hi".to_string(),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                metadata: None,
-                blocks: None,
-                created_at: 0,
-            },
-            Message {
-                id: 2,
-                role: "assistant".to_string(),
-                content: String::new(),
-                tool_calls: Some(vec![ToolCall {
-                    id: "call_1".to_string(),
-                    name: "shell".to_string(),
-                    arguments: json!({"command": "pwd"}),
-                }]),
-                tool_call_id: None,
-                name: None,
-                metadata: None,
-                blocks: None,
-                created_at: 0,
-            },
-            Message {
-                id: 3,
-                role: "tool".to_string(),
-                content: "/workspace".to_string(),
-                tool_calls: None,
-                tool_call_id: Some("call_1".to_string()),
-                name: Some("shell".to_string()),
-                metadata: None,
-                blocks: None,
-                created_at: 0,
-            },
-        ];
-        let messages = to_provider_messages(&history);
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[1]["tool_calls"][0]["function"]["name"], "shell");
-        assert_eq!(messages[2]["tool_call_id"], "call_1");
-    }
-
-    #[test]
-    fn plan_hooks_deny_save_and_invoke_function() {
-        // Direct hook-level test (issue #45): the chat loop stops `plan`
-        // at the `code` tool itself, so exercise the CodeHooks callbacks
-        // the VM would dispatch to and prove they refuse on their own.
-        #[rustfmt::skip]
-        let dir = std::env::temp_dir().join(format!("hans-agent-plan-hooks-{}-{}", std::process::id(), crate::db::now_ms()));
-        #[rustfmt::skip]
-        let input = json!({
-            "secret": "0123456789abcdef0123456789abcdef", "db": dir.join("hans.db"),
-            "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
-            "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 33000, "commandTimeoutMs": 5000, "codeTimeoutMs": 5000, "codeMaxOutputBytes": 65536, "codeMaxHeapBytes": 33554432},
-            "provider": {"type": "fake", "script": []},
-            "agent": {"maxSteps": 2, "historyMessages": 10, "maxSubagentDepth": 2},
-            "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
-            "functions": {"enabled": true, "maxPerUser": 20},
-        });
-        let config = crate::config::validate_config(&input, "agent-plan-test").unwrap();
-        let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
-        let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
-        let sandbox = Arc::new(
-            crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
-        );
-        #[rustfmt::skip]
-        let agent = Agent::new(store.clone(), sandbox.clone(), Arc::new(crate::provider::FakeProvider::new(&config.provider)), config.agent.clone(), Arc::new(config.clone()), config.limits.clone(), Arc::new(crate::ratelimit::RateLimiter::new()), Arc::new(crate::mcp::McpManager::new(&config.mcp)));
-        let session = store.create_session("alice", "plan hooks").unwrap();
-        crate::functions::save_named(&store, "alice", "", "seed", "return 1", 20).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let hooks = agent.code_hooks(
-            &session,
-            "alice",
-            crate::agents::find("plan").unwrap(),
-            0,
-            &cancel,
-            &Arc::new(Mutex::new(Vec::new())),
-        );
-        let save_err =
-            (hooks.save_function)(&json!({"name": "x", "source": "return 1"})).unwrap_err();
-        assert!(
-            save_err.contains("tool 'code' is not available to the plan agent"),
-            "{save_err}"
-        );
-        let invoke = hooks
-            .invoke_function
-            .as_ref()
-            .expect("invoke hook installed");
-        let call_err = invoke(&json!({"name": "seed"})).unwrap_err();
-        assert!(
-            call_err.contains("tool 'code' is not available to the plan agent"),
-            "{call_err}"
-        );
-        assert_eq!(
-            store.count_functions("alice").unwrap(),
-            1,
-            "plan saved nothing"
-        );
-        let seeded = store
-            .get_function_by_name("alice", "", "seed")
-            .unwrap()
-            .unwrap();
-        assert_eq!(seeded.call_count, 0, "plan invoked nothing");
-        drop(agent);
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "agent_tests.rs"]
+mod tests;

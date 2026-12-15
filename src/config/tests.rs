@@ -377,8 +377,32 @@ fn load_config_requires_private_file_mode() {
     assert!(error.contains("chmod 600"), "{error}");
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(load_config(&path).is_ok());
+    let loaded = load_config(&path).unwrap();
+    assert_eq!(loaded.config_path.as_deref(), Some(path.as_path()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn queue_max_depth_defaults_and_validates() {
+    let config = validate_config(&base_config(), "test").unwrap();
+    assert_eq!(config.queue_max_depth, 10);
+    assert_eq!(config.config_path, None);
+    assert!(config.decision_provider.is_none());
+    assert_eq!(config.model_entries.len(), 1);
+    assert_eq!(config.model_entries[0].provider_name, "main");
+    let mut value = base_config();
+    value["queue"] = serde_json::json!({"maxDepthPerSession": 25, "futureKey": true});
+    assert_eq!(validate_config(&value, "test").unwrap().queue_max_depth, 25);
+    for bad in [
+        serde_json::json!({"maxDepthPerSession": 0}),
+        serde_json::json!({"maxDepthPerSession": 101}),
+        serde_json::json!({"maxDepthPerSession": "10"}),
+        serde_json::json!({"maxDepthPerSession": 1.5}),
+        serde_json::json!([]),
+    ] {
+        value["queue"] = bad.clone();
+        assert!(validate_config(&value, "test").is_err(), "{bad}");
+    }
 }
 
 fn shared_tmp(name: &str) -> std::path::PathBuf {

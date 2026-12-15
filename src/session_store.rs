@@ -1,0 +1,129 @@
+//! Owner-scoped session/message helpers kept out of `db.rs` (ratchet):
+//! model-aware session creation, placeholder-message finalisation and
+//! single-message deletion.
+
+use crate::db::{now_ms, random_id, Message, Store};
+use rusqlite::{params, OptionalExtension};
+use serde_json::Value;
+
+/// `(session_id, stored tool_calls, stored usage, stored model)` for an owned message.
+type ExistingMessage = (String, Option<String>, Option<String>, Option<String>);
+
+impl Store {
+    /// Create a session bound to an agent, an optional parent and an optional
+    /// model id. `create_agent_session` delegates here with `None`.
+    pub fn create_agent_session_model(
+        &self,
+        username: &str,
+        title: &str,
+        agent: &str,
+        parent_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<crate::db::Session, String> {
+        let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
+        if let Some(parent) = parent_id {
+            let belongs: bool = self
+                .lock()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
+                    params![parent, username],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !belongs {
+                return Err("parent session not found".to_string());
+            }
+        }
+        let id = random_id("ses_");
+        let now = now_ms();
+        let title: String = title.chars().take(200).collect();
+        let sealed = self.crypto().encrypt(username, &title)?;
+        let model = model.filter(|value| !value.is_empty());
+        self.lock()
+            .execute(
+                "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![id, username, sealed, spec.id, parent_id, model, now],
+            )
+            .map_err(|e| e.to_string())?;
+        self.get_session(&id, username)?
+            .ok_or_else(|| "session not found after insert".to_string())
+    }
+
+    /// Replace a placeholder message's content (and optionally its tool
+    /// calls, usage and model) in place. `None` for tool calls/usage/model
+    /// keeps the stored value. Returns the reloaded message, or `Ok(None)`
+    /// when no message with this id belongs to `username`.
+    pub fn finalise_message(
+        &self,
+        id: &str,
+        username: &str,
+        content: &str,
+        tool_calls: Option<&Value>,
+        usage: Option<&Value>,
+        model: Option<&str>,
+    ) -> Result<Option<Message>, String> {
+        let id: i64 = match id.parse() {
+            Ok(id) => id,
+            Err(_) => return Ok(None),
+        };
+        let conn = self.lock();
+        let existing: Option<ExistingMessage> = conn
+            .query_row(
+                "SELECT m.session_id, m.tool_calls, m.usage, m.model FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ?1 AND s.username = ?2",
+                params![id, username],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((session_id, stored_calls, stored_usage, stored_model)) = existing else {
+            return Ok(None);
+        };
+        let sealed_content = self.crypto().encrypt(username, content)?;
+        let calls_text = match tool_calls {
+            Some(value) => Some(self.crypto().encrypt(
+                username,
+                &serde_json::to_string(value).map_err(|e| e.to_string())?,
+            )?),
+            None => stored_calls,
+        };
+        let usage_text = match usage {
+            Some(value) => Some(self.crypto().encrypt(
+                username,
+                &serde_json::to_string(value).map_err(|e| e.to_string())?,
+            )?),
+            None => stored_usage,
+        };
+        let model_text = model.or(stored_model.as_deref());
+        let now = now_ms();
+        conn.execute(
+            "UPDATE messages SET content = ?1, tool_calls = ?2, usage = ?3, model = ?4 WHERE id = ?5",
+            params![sealed_content, calls_text, usage_text, model_text, id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2 AND username = ?3",
+            params![now, session_id, username],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.owned_message(id, username)
+    }
+
+    /// Delete one message owned by `username`. Foreign or unknown ids are
+    /// simply `false` (existence must not leak).
+    pub fn delete_message(&self, id: &str, username: &str) -> Result<bool, String> {
+        let id: i64 = match id.parse() {
+            Ok(id) => id,
+            Err(_) => return Ok(false),
+        };
+        let changes = self
+            .lock()
+            .execute(
+                "DELETE FROM messages WHERE id = ?1 AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id AND s.username = ?2)",
+                params![id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
+    }
+}

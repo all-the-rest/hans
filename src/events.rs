@@ -1,0 +1,277 @@
+//! In-memory per-owner event bus backing `GET /api/events`.
+//!
+//! Payloads carry ids, roles and statuses only — never message content,
+//! titles of foreign sessions, MCP config or secrets. Public/shared readers
+//! receive nothing on this bus (their turn SSE remains their channel); only
+//! the session owner is routed events. Nothing persists across a restart:
+//! sequence numbers reset and clients resync via `?since=`/`Last-Event-ID`.
+//!
+//! The bus is a single-process, single-lock structure: sequence allocation,
+//! ring insert, replay snapshot and subscriber registration all happen under
+//! one lock hold, so no event is lost between replay and live delivery.
+//! Payloads larger than [`MAX_EVENT_DATA_BYTES`] are replaced by a bounded
+//! placeholder so a stray content payload can never bloat the ring.
+//!
+//! Reserved event types for later waves: `session.created|updated|deleted`,
+//! `message.added{sessionId,messageId,role}`,
+//! `run.started|finished|failed|interrupted{sessionId,...}`,
+//! `automation.delivered{sessionId,automationId}`, `permission.asked|replied`,
+//! `form.asked|replied`, `queue.enqueued|delivered|cancelled`,
+//! `resync_required`.
+
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+const RING_CAP: usize = 2048;
+const CHANNEL_CAP: usize = 256;
+/// Maximum live SSE subscriptions one owner may hold at once.
+pub const MAX_SUBS_PER_OWNER: usize = 8;
+/// Maximum serialized size of an event payload; larger payloads are replaced
+/// by a placeholder (the event contract is ids/status metadata only).
+const MAX_EVENT_DATA_BYTES: usize = 8192;
+
+type Subscriber = (u64, String, mpsc::SyncSender<Arc<Value>>);
+type RingEntry = (u64, Arc<Value>);
+
+struct BusInner {
+    subs: Vec<Subscriber>,
+    /// Per-owner replay ring: one noisy owner cannot evict another's history.
+    rings: BTreeMap<String, VecDeque<RingEntry>>,
+    next_sub: u64,
+    next_seq: u64,
+}
+
+pub struct Subscription {
+    pub rx: mpsc::Receiver<Arc<Value>>,
+    id: u64,
+    inner: Arc<Mutex<BusInner>>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.inner);
+        inner.subs.retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+pub struct EventBus {
+    inner: Arc<Mutex<BusInner>>,
+}
+
+fn lock(inner: &Mutex<BusInner>) -> std::sync::MutexGuard<'_, BusInner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn envelope(seq: u64, ty: &str, data: Value) -> Value {
+    json!({
+        "id": format!("evt_{seq}"),
+        "seq": seq,
+        "created": crate::db::now_ms(),
+        "type": ty,
+        "data": data,
+    })
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BusInner {
+                subs: Vec::new(),
+                rings: BTreeMap::new(),
+                next_sub: 1,
+                next_seq: 0,
+            })),
+        }
+    }
+
+    pub fn publish(&self, owner: &str, ty: &str, data: Value) -> u64 {
+        let data = if serde_json::to_vec(&data)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX)
+            > MAX_EVENT_DATA_BYTES
+        {
+            json!({"truncated": true, "reason": "event payload too large"})
+        } else {
+            data
+        };
+        let mut inner = lock(&self.inner);
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let event = Arc::new(envelope(seq, ty, data));
+        {
+            let ring = inner.rings.entry(owner.to_string()).or_default();
+            ring.push_back((seq, event.clone()));
+            while ring.len() > RING_CAP {
+                ring.pop_front();
+            }
+        }
+        inner.subs.retain(|(_, sub_owner, tx)| {
+            if sub_owner != owner {
+                return true;
+            }
+            // Full or disconnected subscribers are dropped, never blocked on.
+            tx.try_send(event.clone()).is_ok()
+        });
+        seq
+    }
+
+    /// Subscribe with the per-owner concurrency cap enforced. `500`-style
+    /// failure returns `Err`; the HTTP layer maps it to a rate-limited reply.
+    pub fn try_subscribe(&self, owner: &str, since: Option<u64>) -> Result<Subscription, String> {
+        let mut inner = lock(&self.inner);
+        let live = inner
+            .subs
+            .iter()
+            .filter(|(_, sub_owner, _)| sub_owner == owner)
+            .count();
+        if live >= MAX_SUBS_PER_OWNER {
+            return Err("too many event subscriptions".to_string());
+        }
+        let mut pending: Vec<Arc<Value>> = Vec::new();
+        let mut gap = false;
+        if let Some(since) = since {
+            match inner.rings.get(owner) {
+                Some(ring) if !ring.is_empty() => {
+                    if since.saturating_add(1) < ring.front().map(|(seq, _)| *seq).unwrap_or(0) {
+                        gap = true;
+                    }
+                    if !gap {
+                        for (seq, event) in ring {
+                            if *seq > since {
+                                pending.push(event.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if inner.next_seq > since.saturating_add(1) {
+                        gap = true;
+                    }
+                }
+            }
+        }
+        if gap {
+            inner.next_seq += 1;
+            let seq = inner.next_seq;
+            pending.push(Arc::new(envelope(seq, "resync_required", json!({}))));
+        }
+        let cap = CHANNEL_CAP.max(pending.len());
+        let (tx, rx) = mpsc::sync_channel::<Arc<Value>>(cap);
+        for event in pending {
+            let _ = tx.try_send(event);
+        }
+        let id = inner.next_sub;
+        inner.next_sub += 1;
+        inner.subs.push((id, owner.to_string(), tx));
+        Ok(Subscription {
+            rx,
+            id,
+            inner: self.inner.clone(),
+        })
+    }
+
+    pub fn subscribe(&self, owner: &str, since: Option<u64>) -> Subscription {
+        self.try_subscribe(owner, since)
+            .expect("event subscription limit reached")
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Housekeeping helper so HTTP handlers can wait without busy polling.
+pub fn recv_timeout(
+    sub: &Subscription,
+    timeout: Duration,
+) -> Result<Arc<Value>, mpsc::RecvTimeoutError> {
+    sub.rx.recv_timeout(timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_isolation_and_replay() {
+        let bus = EventBus::new();
+        let seq1 = bus.publish("alice", "session.created", json!({"sessionId": "ses_1"}));
+        bus.publish("bob", "session.created", json!({"sessionId": "ses_2"}));
+        let sub = bus.subscribe("alice", Some(0));
+        let first = sub.rx.recv().unwrap();
+        assert_eq!(first["seq"], seq1);
+        assert_eq!(first["id"], format!("evt_{seq1}"));
+        assert_eq!(first["type"], "session.created");
+        // Bob's event is not replayed to Alice.
+        assert!(sub.rx.recv_timeout(Duration::from_millis(50)).is_err());
+        bus.publish("alice", "message.added", json!({"sessionId": "ses_1"}));
+        let live = sub.rx.recv().unwrap();
+        assert_eq!(live["type"], "message.added");
+    }
+
+    #[test]
+    fn resync_required_when_since_older_than_ring() {
+        let bus = EventBus::new();
+        for _ in 0..(RING_CAP + 5) {
+            bus.publish("alice", "session.updated", json!({}));
+        }
+        let sub = bus.subscribe("alice", Some(0));
+        let first = sub.rx.recv().unwrap();
+        assert_eq!(first["type"], "resync_required");
+    }
+
+    #[test]
+    fn live_only_without_since() {
+        let bus = EventBus::new();
+        bus.publish("alice", "session.created", json!({}));
+        let sub = bus.subscribe("alice", None);
+        assert!(sub.rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn per_owner_rings_do_not_evict_each_other() {
+        let bus = EventBus::new();
+        bus.publish("bob", "session.created", json!({"sessionId": "b1"}));
+        for _ in 0..(RING_CAP + 5) {
+            bus.publish("alice", "message.added", json!({}));
+        }
+        let bob = bus.subscribe("bob", Some(0));
+        let replayed = bob.rx.recv().unwrap();
+        assert_eq!(replayed["type"], "session.created");
+        assert_eq!(replayed["data"]["sessionId"], "b1");
+    }
+
+    #[test]
+    fn dropped_subscriptions_are_removed_and_capped() {
+        let bus = EventBus::new();
+        {
+            let _sub = bus.subscribe("alice", None);
+            assert_eq!(lock(&bus.inner).subs.len(), 1);
+        }
+        assert!(lock(&bus.inner).subs.is_empty(), "drop must unregister");
+        let mut subs = Vec::new();
+        for _ in 0..MAX_SUBS_PER_OWNER {
+            subs.push(bus.try_subscribe("alice", None).unwrap());
+        }
+        assert!(bus.try_subscribe("alice", None).is_err());
+        // Another owner still has room.
+        assert!(bus.try_subscribe("bob", None).is_ok());
+        drop(subs);
+        assert!(bus.try_subscribe("alice", None).is_ok());
+    }
+
+    #[test]
+    fn oversized_payload_is_replaced() {
+        let bus = EventBus::new();
+        let big = "x".repeat(MAX_EVENT_DATA_BYTES + 1);
+        bus.publish("alice", "message.added", json!({"text": big}));
+        let sub = bus.subscribe("alice", Some(0));
+        let event = sub.rx.recv().unwrap();
+        assert_eq!(event["data"]["truncated"], true);
+        assert!(!event.to_string().contains("xxxx"));
+    }
+}

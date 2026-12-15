@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use ui_blocks::{Block, ToolCallRef};
 
-/// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, metadata, created_at)`.
+/// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage)`.
 type MessageRow = (
     i64,
     String,
@@ -16,10 +16,19 @@ type MessageRow = (
     Option<String>,
     Option<String>,
     i64,
+    Option<String>,
+    Option<String>,
 );
 
-/// Row shape used by key rotation: id, owner, content, tool calls, metadata.
-type RekeyMessageRow = (i64, String, String, Option<String>, Option<String>);
+/// Row shape used by key rotation: id, owner, content, tool calls, metadata, usage.
+type RekeyMessageRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -48,6 +57,11 @@ pub struct Message {
     /// Serialized into `GET /api/sessions/:id`; no new database column needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<Block>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Sealed JSON token usage for assistant rows; decrypted for the owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
     pub created_at: i64,
 }
 
@@ -91,6 +105,17 @@ pub struct Session {
     /// enabled `sharing.allowPublic`.
     #[serde(rename = "sharedPublic")]
     pub shared_public: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub pinned: bool,
+    pub archived: bool,
+    #[serde(rename = "forkOf", skip_serializing_if = "Option::is_none")]
+    pub fork_of: Option<String>,
+    #[serde(
+        rename = "forkBeforeMessageId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fork_before_message_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -108,6 +133,11 @@ type SessionRow = (
     i64,
     i64,
     i64,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    Option<i64>,
 );
 
 /// Owner OR public OR explicit grant. A granted/public ancestor also exposes
@@ -125,7 +155,7 @@ const READABLE_SQL: &str = "WITH RECURSIVE visible(id) AS (
 
 #[rustfmt::skip]
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,6 +176,8 @@ pub struct NewMessage<'a> {
     pub tool_call_id: Option<&'a str>,
     pub name: Option<&'a str>,
     pub metadata: Option<&'a Value>,
+    pub model: Option<&'a str>,
+    pub usage: Option<&'a Value>,
 }
 
 pub fn now_ms() -> i64 {
@@ -155,7 +187,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn random_id(prefix: &str) -> String {
+pub(crate) fn random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 12];
     getrandom::fill(&mut bytes).expect("operating system random source");
     let mut out = String::with_capacity(prefix.len() + 24);
@@ -270,6 +302,9 @@ impl Store {
         crate::automation_store::ensure_schema(&conn)?;
         crate::mcp_event_store::ensure_schema(&conn)?;
         crate::function_store::ensure_schema(&conn)?;
+        crate::compaction_store::ensure_schema(&conn)?;
+        crate::queue_store::ensure_schema(&conn)?;
+        crate::gate_store::ensure_schema(&conn)?;
         // v0.3.0 databases have no agent/parent columns. Add them in place so
         // existing sessions stay readable as `general`.
         for (column, ddl) in [
@@ -284,6 +319,20 @@ impl Store {
             (
                 "shared_public",
                 "ALTER TABLE sessions ADD COLUMN shared_public INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("model", "ALTER TABLE sessions ADD COLUMN model TEXT"),
+            (
+                "pinned",
+                "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "archived",
+                "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("fork_of", "ALTER TABLE sessions ADD COLUMN fork_of TEXT"),
+            (
+                "fork_before_message_id",
+                "ALTER TABLE sessions ADD COLUMN fork_before_message_id INTEGER",
             ),
         ] {
             let exists: bool = conn
@@ -310,6 +359,22 @@ impl Store {
         if !metadata_exists {
             conn.execute("ALTER TABLE messages ADD COLUMN metadata TEXT", [])
                 .map_err(|e| format!("cannot migrate messages.metadata: {e}"))?;
+        }
+        for column in ["model", "usage"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("cannot inspect messages schema: {e}"))?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE messages ADD COLUMN {column} TEXT"),
+                    [],
+                )
+                .map_err(|e| format!("cannot migrate messages.{column}: {e}"))?;
+            }
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sessions_parent_idx ON sessions(username, parent_id);
@@ -338,7 +403,21 @@ impl Store {
     }
 
     fn session_from_row(&self, row: SessionRow) -> Result<Session, String> {
-        let (id, owner, title, agent, parent_id, shared_public, created_at, updated_at) = row;
+        let (
+            id,
+            owner,
+            title,
+            agent,
+            parent_id,
+            shared_public,
+            created_at,
+            updated_at,
+            model,
+            pinned,
+            archived,
+            fork_of,
+            fork_before_message_id,
+        ) = row;
         Ok(Session {
             id,
             username: owner.clone(),
@@ -346,6 +425,11 @@ impl Store {
             agent,
             parent_id,
             shared_public: shared_public != 0,
+            model,
+            pinned: pinned != 0,
+            archived: archived != 0,
+            fork_of,
+            fork_before_message_id,
             created_at,
             updated_at,
         })
@@ -375,33 +459,7 @@ impl Store {
         agent: &str,
         parent_id: Option<&str>,
     ) -> Result<Session, String> {
-        let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
-        if let Some(parent) = parent_id {
-            let belongs: bool = self
-                .lock()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
-                    params![parent, username],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if !belongs {
-                return Err("parent session not found".to_string());
-            }
-        }
-        let id = random_id("ses_");
-        let now = now_ms();
-        let title: String = title.chars().take(200).collect();
-        let sealed = self.crypto.encrypt(username, &title)?;
-        self.lock()
-            .execute(
-                "INSERT INTO sessions (id, username, title, agent, parent_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![id, username, sealed, spec.id, parent_id, now],
-            )
-            .map_err(|e| e.to_string())?;
-        self.get_session(&id, username)?
-            .ok_or_else(|| "session not found after insert".to_string())
+        self.create_agent_session_model(username, title, agent, parent_id, None)
     }
 
     /// Owner-only list. Every legacy caller keeps this exact scope; the
@@ -410,7 +468,7 @@ impl Store {
         let raw: Vec<SessionRow> = {
             let conn = self.lock();
             let mut statement = conn
-                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
+                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(params![username], session_row)
@@ -438,7 +496,7 @@ impl Store {
         let raw: Option<SessionRow> = self
             .lock()
             .query_row(
-                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE id = ?1 AND username = ?2",
+                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id FROM sessions WHERE id = ?1 AND username = ?2",
                 params![id, username],
                 session_row,
             )
@@ -458,7 +516,7 @@ impl Store {
         grants_allowed: bool,
     ) -> Result<Option<Session>, String> {
         let sql = format!(
-            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
         );
         let raw: Option<SessionRow> = self
             .lock()
@@ -479,7 +537,7 @@ impl Store {
         grants_allowed: bool,
     ) -> Result<Vec<Session>, String> {
         let sql = format!(
-            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
         );
         let raw: Vec<SessionRow> = {
             let conn = self.lock();
@@ -627,6 +685,8 @@ impl Store {
             tool_call_id,
             name,
             metadata,
+            model,
+            usage,
         } = message;
         let blocks = derive_blocks(role, content, tool_calls, tool_call_id, name);
         let content = self.crypto.encrypt(username, content)?;
@@ -644,11 +704,18 @@ impl Store {
             )?),
             None => None,
         };
+        let usage_text = match usage {
+            Some(value) => Some(self.crypto.encrypt(
+                username,
+                &serde_json::to_string(value).map_err(|e| e.to_string())?,
+            )?),
+            None => None,
+        };
         let conn = self.lock();
         let changes = conn
             .execute(
-                "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?11
                  WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND username = ?9)",
                 params![
                     session_id,
@@ -659,7 +726,9 @@ impl Store {
                     name,
                     metadata,
                     now,
-                    username
+                    username,
+                    model,
+                    usage_text
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -687,6 +756,8 @@ impl Store {
                 None => None,
             },
             blocks,
+            model: model.map(str::to_string),
+            usage: usage.cloned(),
             created_at: now,
         })
     }
@@ -703,7 +774,7 @@ impl Store {
         let mut statement = conn
             .prepare(&format!(
                 "SELECT * FROM (
-                   SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at
+                   SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage
                    FROM messages m JOIN sessions s ON s.id = m.session_id
                    WHERE m.session_id = ?1 AND s.username = ?2{}
                    ORDER BY m.id DESC LIMIT ?3
@@ -722,6 +793,8 @@ impl Store {
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -730,42 +803,88 @@ impl Store {
         drop(statement);
         drop(conn);
         let mut messages = Vec::with_capacity(raw.len());
-        for (id, role, content, calls, tool_call_id, name, metadata, created_at) in raw {
-            // Ciphertext is bound to the session owner, not to the viewer.
-            let content = self.crypto.decrypt(owner, &content)?;
-            let calls = match calls {
-                Some(text) => {
-                    let text = self.crypto.decrypt(owner, &text)?;
-                    serde_json::from_str::<Vec<ToolCall>>(&text).ok()
-                }
-                None => None,
-            };
-            let blocks = derive_blocks(
-                &role,
-                &content,
-                calls.as_deref(),
-                tool_call_id.as_deref(),
-                name.as_deref(),
-            );
-            messages.push(Message {
-                id,
-                role,
-                content,
-                tool_calls: calls,
-                tool_call_id,
-                name,
-                metadata: match metadata {
-                    Some(value) => Some(
-                        serde_json::from_str(&self.crypto.decrypt(owner, &value)?)
-                            .map_err(|e| e.to_string())?,
-                    ),
-                    None => None,
-                },
-                blocks,
-                created_at,
-            });
+        for row in raw {
+            messages.push(self.decode_message_row(owner, row)?);
         }
         Ok(messages)
+    }
+
+    fn decode_message_row(&self, owner: &str, raw: MessageRow) -> Result<Message, String> {
+        let (id, role, content, calls, tool_call_id, name, metadata, created_at, model, usage) =
+            raw;
+        // Ciphertext is bound to the session owner, not to the viewer.
+        let content = self.crypto.decrypt(owner, &content)?;
+        let calls = match calls {
+            Some(text) => {
+                let text = self.crypto.decrypt(owner, &text)?;
+                serde_json::from_str::<Vec<ToolCall>>(&text).ok()
+            }
+            None => None,
+        };
+        let blocks = derive_blocks(
+            &role,
+            &content,
+            calls.as_deref(),
+            tool_call_id.as_deref(),
+            name.as_deref(),
+        );
+        Ok(Message {
+            id,
+            role,
+            content,
+            tool_calls: calls,
+            tool_call_id,
+            name,
+            metadata: match metadata {
+                Some(value) => Some(
+                    serde_json::from_str(&self.crypto.decrypt(owner, &value)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            },
+            blocks,
+            model,
+            usage: match usage {
+                Some(value) => Some(
+                    serde_json::from_str(&self.crypto.decrypt(owner, &value)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            },
+            created_at,
+        })
+    }
+
+    /// Single owner-scoped message reload without decrypting the transcript.
+    pub fn owned_message(&self, id: i64, owner: &str) -> Result<Option<Message>, String> {
+        let raw: Option<MessageRow> = self
+            .lock()
+            .query_row(
+                "SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage
+                 FROM messages m JOIN sessions s ON s.id = m.session_id
+                 WHERE m.id = ?1 AND s.username = ?2",
+                params![id, owner],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match raw {
+            Some(row) => Ok(Some(self.decode_message_row(owner, row)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn list_messages(
@@ -997,7 +1116,7 @@ impl Store {
         let messages: Vec<RekeyMessageRow> = {
             let mut statement = transaction
                 .prepare(
-                    "SELECT m.id, s.username, m.content, m.tool_calls, m.metadata
+                    "SELECT m.id, s.username, m.content, m.tool_calls, m.metadata, m.usage
                      FROM messages m JOIN sessions s ON s.id = m.session_id",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1009,6 +1128,7 @@ impl Store {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?
@@ -1016,7 +1136,7 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             rows
         };
-        for (id, username, content, calls, metadata) in &messages {
+        for (id, username, content, calls, metadata, usage) in &messages {
             let content = new.encrypt(username, &old.decrypt(username, content)?)?;
             let calls = match calls {
                 Some(text) => Some(new.encrypt(username, &old.decrypt(username, text)?)?),
@@ -1026,16 +1146,23 @@ impl Store {
                 Some(text) => Some(new.encrypt(username, &old.decrypt(username, text)?)?),
                 None => None,
             };
+            let usage = match usage {
+                Some(text) => Some(new.encrypt(username, &old.decrypt(username, text)?)?),
+                None => None,
+            };
             transaction
                 .execute(
-                    "UPDATE messages SET content = ?1, tool_calls = ?2, metadata = ?3 WHERE id = ?4",
-                    params![content, calls, metadata, id],
+                    "UPDATE messages SET content = ?1, tool_calls = ?2, metadata = ?3, usage = ?5 WHERE id = ?4",
+                    params![content, calls, metadata, id, usage],
                 )
                 .map_err(|e| e.to_string())?;
         }
         crate::automation_store::rekey(&transaction, old, new)?;
         crate::mcp_event_store::rekey(&transaction, old, new)?;
         crate::function_store::rekey(&transaction, old, new)?;
+        crate::compaction_store::rekey(&transaction, old, new)?;
+        crate::queue_store::rekey(&transaction, old, new)?;
+        crate::gate_store::rekey(&transaction, old, new)?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok((sessions.len() as u64, messages.len() as u64))
     }

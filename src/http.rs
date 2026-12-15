@@ -3,16 +3,15 @@ use crate::agents;
 use crate::auth::{authenticate, parse_basic, Auth, AuthError, COOKIE_NAME, COOKIE_TTL_SECONDS};
 use crate::config::Config;
 use crate::crypto::Crypto;
-use crate::db::{now_ms, NewMessage, Session, Store};
+use crate::db::{now_ms, Store};
 use crate::http_path::decode_segment;
-use crate::provider::create_provider;
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::{Sandbox, UidResolver};
 use crate::VERSION;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +29,9 @@ pub struct App {
     pub limiter: Arc<RateLimiter>,
     pub mcp: Arc<crate::mcp::McpManager>,
     pub automation: Arc<crate::automations::AutomationRuntime>,
+    pub events: Arc<crate::events::EventBus>,
+    pub models: Arc<crate::models::ModelRegistry>,
+    pub jobs: Arc<crate::jobs::JobRegistry>,
 }
 
 impl App {
@@ -55,13 +57,21 @@ impl App {
         let mut sandbox = Sandbox::create(config.sandbox.clone(), Some(uid_for), warn)?;
         sandbox.set_binding_resolver(binding);
         let sandbox = Arc::new(sandbox);
-        let provider = create_provider(&config.provider);
         let limiter = Arc::new(RateLimiter::new());
         let mcp = Arc::new(crate::mcp::McpManager::with_events_enabled(
             &config.mcp,
             config.automations.enabled,
         ));
-        let agent = Arc::new(Agent::new(
+        let events = Arc::new(crate::events::EventBus::new());
+        let models = Arc::new(crate::models::ModelRegistry::from_config(&config)?);
+        // One shared default provider instance: the registry owns it, so
+        // key rotation and model resolution act on the same provider.
+        let provider = models
+            .resolve(None)
+            .map(|(_, provider)| provider)
+            .unwrap_or_else(|| Arc::new(crate::provider::NoProvider));
+        let jobs = Arc::new(crate::jobs::JobRegistry::new());
+        let mut agent = Agent::new(
             store.clone(),
             sandbox.clone(),
             provider,
@@ -70,7 +80,11 @@ impl App {
             config.limits.clone(),
             limiter.clone(),
             mcp.clone(),
-        ));
+        );
+        agent.set_models(Some(models.clone()));
+        agent.set_events(events.clone());
+        agent.set_jobs(Some(jobs.clone()));
+        let agent = Arc::new(agent);
         let automation = Arc::new(crate::automations::AutomationRuntime {
             store: store.clone(),
             sandbox: sandbox.clone(),
@@ -80,6 +94,8 @@ impl App {
             doorbell: Arc::new(crate::automations::Doorbell::new()),
             mcp: mcp.clone(),
             listeners: crate::automation_events::ListenerRegistry::new(),
+            models: Some(models.clone()),
+            events: events.clone(),
         });
         Ok(Self {
             config,
@@ -89,6 +105,9 @@ impl App {
             limiter,
             mcp,
             automation,
+            events,
+            models,
+            jobs,
         })
     }
 
@@ -134,7 +153,7 @@ pub(crate) struct HttpError {
 }
 
 impl HttpError {
-    fn new(status: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -267,6 +286,10 @@ thread_local! {
     static CORS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+pub(crate) fn cors_headers() -> String {
+    CORS.with(|cell| cell.borrow().clone())
+}
+
 fn origin_allowed(config: &crate::config::Config, origin: Option<&str>) -> bool {
     origin.is_some_and(|origin| {
         config
@@ -336,7 +359,7 @@ pub(crate) fn json_response(
         .map_err(|e| HttpError::new(500, e.to_string()))
 }
 
-fn send_rate_limited(
+pub(crate) fn send_rate_limited(
     stream: &mut TcpStream,
     retry_after_ms: u64,
     cookie: Option<&str>,
@@ -671,11 +694,38 @@ fn route(
                 cookie.as_deref(),
             )
         }
-        _ if path.starts_with("/api/mcp/servers/") => crate::automation_http::respond_http(
+        "/api/events" => {
+            if request.method != "GET" {
+                json_response(
+                    stream,
+                    405,
+                    &json!({"_tag": "MethodNotAllowed"}),
+                    cookie.as_deref(),
+                )
+            } else {
+                let since = request
+                    .query_param("since")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .or_else(|| {
+                        request
+                            .header("last-event-id")
+                            .and_then(|value| value.parse::<u64>().ok())
+                    });
+                crate::events_http::handle(app, stream, &username, since, cookie.as_deref())
+            }
+        }
+        "/api/models" => crate::automation_http::respond_http(
             stream,
             cookie.as_deref(),
-            crate::mcp_http::handle(app, path, &request.method, &username),
+            crate::models_http::handle(app, &request.method, &username),
         ),
+        _ if path == "/api/mcp/servers" || path.starts_with("/api/mcp/servers/") => {
+            crate::automation_http::respond_http(
+                stream,
+                cookie.as_deref(),
+                crate::mcp_http::handle(app, path, &request.method, &username),
+            )
+        }
         _ if path.starts_with("/api/functions") => {
             let payload = request.json()?;
             crate::function_http::respond_http(
@@ -1086,7 +1136,7 @@ fn route(
                         &session_id,
                         ip_text.as_deref(),
                     );
-                    stream_messages(
+                    crate::turn_stream::stream_messages(
                         app,
                         stream,
                         &session,
@@ -1179,7 +1229,7 @@ fn route(
                         &session.id,
                         ip_text.as_deref(),
                     );
-                    stream_command(
+                    crate::turn_stream::stream_command(
                         app,
                         stream,
                         &session,
@@ -1199,167 +1249,6 @@ fn route(
         }
         _ => Err(HttpError::new(404, "Not found")),
     }
-}
-
-/// Commands use the exact SSE framing of a message turn, but no session lock:
-/// they never run the model and only touch the goal row and note transcript.
-fn stream_command(
-    app: &App,
-    stream: &mut TcpStream,
-    session: &Session,
-    username: &str,
-    name: &str,
-    arguments: &str,
-    cookie: Option<&str>,
-) -> Result<(), HttpError> {
-    // The invocation itself is part of the transcript, rendered as the
-    // user's command input (and never sent to the model).
-    let invocation = if arguments.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("/{name} {arguments}")
-    };
-    app.store
-        .add_message(
-            &session.id,
-            username,
-            NewMessage {
-                role: "command",
-                content: &invocation,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| HttpError::new(500, e))?;
-
-    let mut out = stream
-        .try_clone()
-        .map_err(|e| HttpError::new(500, e.to_string()))?;
-    let mut headers = String::from(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-store, no-transform\r\nconnection: keep-alive\r\nx-accel-buffering: no\r\nx-content-type-options: nosniff\r\n",
-    );
-    if let Some(cookie) = cookie {
-        headers.push_str(&format!("set-cookie: {cookie}\r\n"));
-    }
-    headers.push_str(&CORS.with(|cell| cell.borrow().clone()));
-    headers.push_str("\r\n: hans stream\n\n");
-    out.write_all(headers.as_bytes())
-        .map_err(|e| HttpError::new(500, e.to_string()))?;
-
-    let mut emit = |event: &Value| -> bool {
-        let line = format!("data: {event}\n\n");
-        out.write_all(line.as_bytes()).is_ok()
-    };
-    let result = {
-        let mut ctx = crate::commands::CommandContext {
-            store: &app.store,
-            sandbox: &app.sandbox,
-            session,
-            username,
-            automation: Some(app.automation.clone()),
-            emit: &mut emit,
-        };
-        crate::commands::run(&mut ctx, name, arguments)
-    };
-    if let Err(error) = result {
-        let message = error.replace('"', "'");
-        let _ = emit(&json!({"type": "error", "message": message}));
-    }
-    let _ = emit(&json!({"type": "done"}));
-    let _ = out.shutdown(Shutdown::Read);
-    let _ = out.flush();
-    Ok(())
-}
-
-struct SessionLock<'a> {
-    agent: &'a Agent,
-    session_id: &'a str,
-    token: u64,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for SessionLock<'_> {
-    fn drop(&mut self) {
-        self.agent.release(self.session_id, self.token);
-        self.agent.end_turn(self.session_id, &self.cancel);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_messages(
-    app: &App,
-    stream: &mut TcpStream,
-    session: &Session,
-    username: &str,
-    content: &str,
-    lock: u64,
-    cancel: Arc<AtomicBool>,
-    cookie: Option<&str>,
-) -> Result<(), HttpError> {
-    let _lock = SessionLock {
-        agent: &app.agent,
-        session_id: &session.id,
-        token: lock,
-        cancel: cancel.clone(),
-    };
-    let mut out = stream
-        .try_clone()
-        .map_err(|e| HttpError::new(500, e.to_string()))?;
-    let done = Arc::new(AtomicBool::new(false));
-
-    let mut watch = stream
-        .try_clone()
-        .map_err(|e| HttpError::new(500, e.to_string()))?;
-    let watch_cancel = cancel.clone();
-    let watch_done = done.clone();
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 256];
-        loop {
-            match watch.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-        if !watch_done.load(Ordering::Relaxed) {
-            watch_cancel.store(true, Ordering::Relaxed);
-        }
-    });
-
-    let mut headers = String::from(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-store, no-transform\r\nconnection: keep-alive\r\nx-accel-buffering: no\r\nx-content-type-options: nosniff\r\n",
-    );
-    if let Some(cookie) = cookie {
-        headers.push_str(&format!("set-cookie: {cookie}\r\n"));
-    }
-    headers.push_str(&CORS.with(|cell| cell.borrow().clone()));
-    headers.push_str("\r\n: hans stream\n\n");
-    out.write_all(headers.as_bytes())
-        .map_err(|e| HttpError::new(500, e.to_string()))?;
-
-    let mut emit = |event: &Value| -> bool {
-        let line = format!("data: {event}\n\n");
-        out.write_all(line.as_bytes()).is_ok()
-    };
-
-    match app
-        .agent
-        .run(session, username, content, &mut emit, &cancel, Some(lock))
-    {
-        Ok(_) => {
-            let _ =
-                crate::goals::auto_verify(&app.store, &app.sandbox, session, username, &mut emit);
-        }
-        Err(error) => {
-            if !cancel.load(Ordering::Relaxed) {
-                let message = error.replace('"', "'");
-                let _ = emit(&json!({"type": "error", "message": message}));
-            }
-        }
-    }
-    done.store(true, Ordering::Relaxed);
-    let _ = out.shutdown(Shutdown::Read);
-    let _ = out.flush();
-    Ok(())
 }
 
 pub fn bind(host: &str, port: u16) -> Result<(TcpListener, u16), String> {

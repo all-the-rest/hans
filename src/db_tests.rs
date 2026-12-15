@@ -409,6 +409,82 @@ fn deleting_a_parent_removes_its_subagents() {
     }
 
 #[test]
+fn wave0_columns_migrate_idempotently_and_finalise_is_owner_scoped() {
+    let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("t")));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY,
+                   username TEXT NOT NULL,
+                   title TEXT NOT NULL DEFAULT '',
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO sessions VALUES ('ses_legacy', 'alice', 'old', 1, 1);",
+        )
+        .unwrap();
+    }
+    // Opening adds the Wave 0 columns without losing the row; reopening is a no-op.
+    let store = Store::open(&path).unwrap();
+    let session = store.get_session("ses_legacy", "alice").unwrap().unwrap();
+    assert_eq!(session.model, None);
+    assert!(!session.pinned);
+    assert!(!session.archived);
+    let with_model = store
+        .create_agent_session_model("alice", "m", "general", None, Some("gpt-x"))
+        .unwrap();
+    assert_eq!(with_model.model.as_deref(), Some("gpt-x"));
+    let message = store
+        .add_message(
+            &with_model.id,
+            "alice",
+            NewMessage {
+                role: "assistant",
+                content: "placeholder",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let usage = serde_json::json!({"inputTokens": 3});
+    let done = store
+        .finalise_message(
+            &message.id.to_string(),
+            "alice",
+            "final",
+            None,
+            Some(&usage),
+            Some("gpt-x"),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.content, "final");
+    assert_eq!(done.model.as_deref(), Some("gpt-x"));
+    assert_eq!(done.usage, Some(usage));
+    // Foreign finalise/delete see nothing.
+    assert!(store
+        .finalise_message(&message.id.to_string(), "bob", "x", None, None, None)
+        .unwrap()
+        .is_none());
+    assert!(!store
+        .delete_message(&message.id.to_string(), "bob")
+        .unwrap());
+    assert!(store
+        .delete_message(&message.id.to_string(), "alice")
+        .unwrap());
+    assert!(store
+        .list_messages(&with_model.id, "alice", 10)
+        .unwrap()
+        .is_empty());
+    let reopened = Store::open(&path).unwrap();
+    assert!(reopened
+        .get_session("ses_legacy", "alice")
+        .unwrap()
+        .is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn v03_sessions_are_migrated_to_general() {
     let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("t")));
     {
