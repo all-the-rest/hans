@@ -342,6 +342,9 @@ fn pin_archive_patch_list_filter_and_scoping() {
     assert!(field_sets.contains(&json!(["archived"])), "{field_sets:?}");
     // #71: the null-title PATCH above must not have published a rename.
     assert!(!field_sets.contains(&json!(["title"])), "{field_sets:?}");
+    // #73: changed values ride along on the owner-only bus (title is
+    // the owner's own session data), but message contents never do.
     let joined = events.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-    assert!(!joined.contains("Renamed") && !joined.contains("alpha message"), "no values on the bus");
+    assert!(joined.contains("Renamed"), "changed title value on the bus: {joined}");
+    assert!(!joined.contains("alpha message"), "message contents never on the bus");
 }

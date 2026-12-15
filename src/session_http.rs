@@ -318,11 +318,23 @@ pub(crate) fn patch_session(
     }
     app.store
         .audit_best_effort(username, "session.update", session_id, ip);
-    app.events.publish(
-        username,
-        "session.updated",
-        json!({"sessionId": session_id, "fields": fields}),
-    );
+    // #73: carry the changed values next to `fields` (owner-only bus;
+    // title capped so the 8 KiB bus payload bound always holds).
+    let mut updated_data = json!({"sessionId": session_id, "fields": fields});
+    if let Some(title) = &title {
+        updated_data["title"] = json!(title.trim().chars().take(1024).collect::<String>());
+    }
+    if let Some(model) = &requested {
+        updated_data["model"] = json!(model);
+    }
+    if let Some(value) = pinned {
+        updated_data["pinned"] = json!(value);
+    }
+    if let Some(value) = archived {
+        updated_data["archived"] = json!(value);
+    }
+    app.events
+        .publish(username, "session.updated", updated_data);
     match app
         .store
         .get_session(session_id, username)

@@ -17,6 +17,7 @@ type RawMessage = (
     i64,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 
 impl Store {
@@ -65,7 +66,7 @@ impl Store {
                 let mut statement = transaction
                     .prepare(
                         "SELECT role, content, tool_calls, tool_call_id, name, metadata,
-                                created_at, model, usage
+                                created_at, model, usage, tool_ok
                            FROM messages WHERE session_id = ?1 AND id < ?2 ORDER BY id ASC",
                     )
                     .map_err(|error| error.to_string())?;
@@ -81,6 +82,7 @@ impl Store {
                             row.get(6)?,
                             row.get(7)?,
                             row.get(8)?,
+                            row.get(9)?,
                         ))
                     })
                     .map_err(|error| error.to_string())?
@@ -115,7 +117,18 @@ impl Store {
                     ],
                 )
                 .map_err(|error| error.to_string())?;
-            for (role, content, calls, call_id, name, metadata, created_at, msg_model, usage) in raw
+            for (
+                role,
+                content,
+                calls,
+                call_id,
+                name,
+                metadata,
+                created_at,
+                msg_model,
+                usage,
+                tool_ok,
+            ) in raw
             {
                 let content = crypto.encrypt(username, &crypto.decrypt(username, &content)?)?;
                 let calls = match calls {
@@ -139,8 +152,8 @@ impl Store {
                 transaction
                     .execute(
                         "INSERT INTO messages
-                         (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                         (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage, tool_ok)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             new_id,
                             role,
@@ -151,7 +164,8 @@ impl Store {
                             metadata,
                             created_at,
                             msg_model,
-                            usage
+                            usage,
+                            tool_ok
                         ],
                     )
                     .map_err(|error| error.to_string())?;

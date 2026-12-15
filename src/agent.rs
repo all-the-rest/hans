@@ -1060,6 +1060,7 @@ impl Agent {
                             content: &output,
                             tool_call_id: Some(&call.id),
                             name: Some(&call.name),
+                            tool_ok: Some(false),
                             ..Default::default()
                         },
                     )?;
@@ -1247,6 +1248,7 @@ impl Agent {
                         content: &output,
                         tool_call_id: Some(&call.id),
                         name: Some(&call.name),
+                        tool_ok: Some(ok),
                         ..Default::default()
                     },
                 )?;
