@@ -20,7 +20,7 @@
 
 use crate::config::Config;
 use crate::provider::{create_provider, NoProvider, Provider};
-use crate::provider_config::ProviderConfig;
+use crate::provider_config::{none_provider, ProviderConfig};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 
@@ -261,6 +261,7 @@ impl ModelRegistry {
                 provider,
                 config: none_provider(),
                 key_present: false,
+                allowed_users: Vec::new(),
             })
             .collect();
         Self {
