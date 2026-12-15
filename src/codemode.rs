@@ -9,7 +9,7 @@ use crate::config::SandboxConfig;
 use crate::sandbox::Sandbox;
 use crate::tools;
 use psychoscript::{Clock, Failure, HostFunction, HostResult, HostValue, Limits, Outcome, Runtime};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -23,6 +23,11 @@ pub type SessionHook = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Syn
 /// Structured-result hook for `invoke_function`: unlike session hooks it
 /// returns a JSON value, not a confirmation string.
 pub type FunctionHook = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
+/// Storage hook for the eight `storage_*` globals: receives the global
+/// name and the JSON-converted argument list (storage calls are
+/// positional, not single-object). Returns a structured JSON value.
+pub type StorageHook = Arc<dyn Fn(&str, Vec<Value>) -> Result<Value, String> + Send + Sync>;
 
 /// Turn-gate check run before every host call (global name + arguments).
 /// `Err` becomes a `ToolError`, so a denied/asked-out call fails closed
@@ -41,6 +46,10 @@ pub struct CodeHooks {
     /// never exercise persisted functions).
     pub invoke_function: Option<FunctionHook>,
     pub save_function: SessionHook,
+    /// `None` still installs the storage globals, but every call fails
+    /// closed (automation-scoped names report the missing automation
+    /// context; global names report unavailability).
+    pub storage: Option<StorageHook>,
     /// Turn gate applied to every host call in this context.
     pub gate: Option<GateHook>,
 }
@@ -137,6 +146,32 @@ fn invoke_hook(context: &Context, name: &str, args: Vec<HostValue>) -> HostResul
         Ok(text) => Ok(HostValue::from_json(&Value::String(text))),
         Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
     }
+}
+
+fn invoke_storage(context: &Context, name: &'static str, args: Vec<HostValue>) -> HostResult {
+    check_cancel(&context.cancel)?;
+    let values: Vec<Value> = args
+        .iter()
+        .map(|value| value.to_json().unwrap_or(Value::Null))
+        .collect();
+    if let Some(hooks) = context.hooks.as_ref() {
+        gate_check(context, name, &json!({"args": values}))?;
+        if let Some(hook) = hooks.storage.as_ref() {
+            return match hook(name, values) {
+                Ok(value) => Ok(HostValue::from_json(&value)),
+                Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
+            };
+        }
+    }
+    // No storage hook in this context (chat without an agent turn, or a
+    // hook-less test): fail closed. Automation-scoped names must never
+    // silently fall back to the global namespace.
+    let message = if crate::storage_host::is_automation_storage_name(name) {
+        format!("{name} requires an automation context")
+    } else {
+        format!("{name} is not available in this context")
+    };
+    Err(HostValue::from(Failure::new("ToolError", message)))
 }
 
 /// `session` selects the session-bound dispatcher; every other global is a
@@ -257,6 +292,19 @@ pub fn run(
                 {
                     globals.push(global(&context, "invoke_function", true));
                 }
+            }
+            // Storage globals are always installed; without a storage
+            // hook (or an automation context) every call fails closed.
+            for name in crate::storage_host::AUTOMATION_STORAGE_GLOBALS
+                .iter()
+                .copied()
+                .chain(crate::storage_host::GLOBAL_STORAGE_GLOBALS.iter().copied())
+            {
+                let context = context.clone();
+                globals.push((
+                    name,
+                    HostFunction::new(move |args, _call| invoke_storage(&context, name, args)),
+                ));
             }
             globals
         })

@@ -131,7 +131,40 @@ impl Crypto {
         format!("hans1:{username}").into_bytes()
     }
 
+    fn aad_ns(username: &str, namespace: &str) -> Vec<u8> {
+        format!("hans1:{username}:{namespace}").into_bytes()
+    }
+
     pub fn encrypt(&self, username: &str, plaintext: &str) -> Result<String, String> {
+        self.encrypt_aad(username, plaintext, &Self::aad(username))
+    }
+
+    pub fn decrypt(&self, username: &str, stored: &str) -> Result<String, String> {
+        self.decrypt_aad(username, stored, &Self::aad(username))
+    }
+
+    /// Namespaced variant for KV values: AAD `hans1:<username>:<namespace>`
+    /// binds a sealed value to its owner *and* namespace, so a row copied to
+    /// another user or renamed to another namespace fails AEAD verification.
+    pub fn encrypt_ns(
+        &self,
+        username: &str,
+        namespace: &str,
+        plaintext: &str,
+    ) -> Result<String, String> {
+        self.encrypt_aad(username, plaintext, &Self::aad_ns(username, namespace))
+    }
+
+    pub fn decrypt_ns(
+        &self,
+        username: &str,
+        namespace: &str,
+        stored: &str,
+    ) -> Result<String, String> {
+        self.decrypt_aad(username, stored, &Self::aad_ns(username, namespace))
+    }
+
+    fn encrypt_aad(&self, username: &str, plaintext: &str, aad: &[u8]) -> Result<String, String> {
         if !self.enabled {
             return Ok(plaintext.to_string());
         }
@@ -147,7 +180,7 @@ impl Crypto {
                 nonce,
                 Payload {
                     msg: plaintext.as_bytes(),
-                    aad: &Self::aad(username),
+                    aad,
                 },
             )
             .map_err(|_| "encryption failed".to_string())?;
@@ -158,7 +191,7 @@ impl Crypto {
         ))
     }
 
-    pub fn decrypt(&self, username: &str, stored: &str) -> Result<String, String> {
+    fn decrypt_aad(&self, username: &str, stored: &str, aad: &[u8]) -> Result<String, String> {
         if !stored.starts_with(PREFIX) {
             return Ok(stored.to_string());
         }
@@ -187,7 +220,7 @@ impl Crypto {
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
                     msg: &ciphertext,
-                    aad: &Self::aad(username),
+                    aad,
                 },
             )
             .map_err(|_| {

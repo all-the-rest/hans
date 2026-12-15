@@ -19,6 +19,7 @@ use crate::cron::{self, Trigger, Tz};
 use crate::db::{now_ms, Session, Store};
 use crate::ratelimit::RateLimiter;
 use crate::sandbox::Sandbox;
+use crate::storage_host::{automation_storage_call, AutomationStorageContext};
 use psychoscript::{Clock, HostFunction, HostValue, Limits, Runtime};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -1047,6 +1048,15 @@ impl AutomationRuntime {
             timeout_ms,
             cancel: Arc::new(AtomicBool::new(false)),
         });
+        let storage_context = Arc::new(AutomationStorageContext {
+            store: self.store.clone(),
+            username: automation.username.clone(),
+            automation_id: automation.id.clone(),
+            config: self.config.storage.clone(),
+            limiter: self.limiter.clone(),
+            tool_calls_per_minute: self.config.limits.tool_calls_per_minute,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
         let state = automation.state.clone();
         let mut args = automation.args.clone();
         if let Some(payload) = event {
@@ -1079,6 +1089,19 @@ impl AutomationRuntime {
                         code_invoke_function(&fn_context, values)
                     })),
                 ));
+                for name in crate::storage_host::AUTOMATION_STORAGE_GLOBALS
+                    .iter()
+                    .copied()
+                    .chain(crate::storage_host::GLOBAL_STORAGE_GLOBALS.iter().copied())
+                {
+                    let storage_context = storage_context.clone();
+                    globals.push((
+                        name,
+                        HostValue::Function(HostFunction::new(move |values, _call| {
+                            automation_storage_call(&storage_context, name, values)
+                        })),
+                    ));
+                }
                 globals
             })
             .limits(Limits {

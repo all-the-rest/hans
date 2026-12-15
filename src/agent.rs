@@ -769,6 +769,15 @@ impl Agent {
             })
         };
 
+        let storage: Option<crate::codemode::StorageHook> = Some(crate::storage_host::chat_hook(
+            handle.store.clone(),
+            handle.app_config.storage.clone(),
+            username.clone(),
+            spec.tools.contains(&"code"),
+            spec.id,
+            rate_limit.clone(),
+        ));
+
         crate::codemode::CodeHooks {
             rename_session,
             ui,
@@ -777,6 +786,7 @@ impl Agent {
             task,
             invoke_function,
             save_function,
+            storage,
             gate: Some(gate_hook),
         }
     }
