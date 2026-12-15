@@ -181,7 +181,10 @@ fn render(outcome: &Outcome) -> String {
 }
 
 /// Run a program with the seven sandbox globals and, when the caller is an
-/// agent turn, the five session-bound globals. `tools::execute_tool_value`
+/// agent turn, the six session-bound globals (`rename_session`, `ui`,
+/// `app_bundle`, `document`, `task`, `save_function`) plus the conditional
+/// `invoke_function` global when the caller supplies that hook.
+/// `tools::execute_tool_value`
 /// calls this without hooks; the agent loop passes them so session tools keep
 /// their owner scope and policy checks.
 pub fn run(

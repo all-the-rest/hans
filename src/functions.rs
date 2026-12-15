@@ -17,8 +17,10 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Fail-closed operator switch, mirroring `AutomationConfig`: no API, no
-/// hooks, no automation global until `functions.enabled` is set explicitly.
+/// Fail-closed operator switch, mirroring `AutomationConfig`: the API
+/// answers `403` until `functions.enabled` is set explicitly. The chat and
+/// automation `save_function`/`invoke_function` globals stay installed,
+/// but their calls fail with `functions are disabled` while it is off.
 #[derive(Clone, Debug)]
 pub struct FunctionsConfig {
     pub enabled: bool,
@@ -87,16 +89,9 @@ pub fn save_named(
     validate_name(name)?;
     validate_project(project)?;
     validate_source(source)?;
-    if store
-        .get_function_by_name(username, project, name)?
-        .is_none()
-        && store.count_functions(username)? >= max_per_user as usize
-    {
-        return Err(format!(
-            "function limit reached (maxPerUser = {max_per_user})"
-        ));
-    }
-    store.upsert_function(username, project, name, source)
+    // Count-and-upsert happen in one IMMEDIATE transaction inside the
+    // store, so concurrent saves for new names cannot race past the cap.
+    store.upsert_function_limited(username, project, name, source, max_per_user)
 }
 
 /// Caller-supplied sandbox dispatch: `(tool name, arguments, cancel)`.

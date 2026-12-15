@@ -47,8 +47,8 @@ and the turn's cancellation flag):
 | `rename_session({ title })` | renames the current session |
 | `ui({ blocks })`, `app_bundle(…)`, `document(…)` | typed widgets / vetted apps / documents — see [Clients](clients.md#typed-ui-blocks) |
 | `task({ description, prompt, agent? })` | delegates to a subagent, subject to the depth cap |
-| `save_function({ name, project?, source })` | persists a function (below; only when enabled) |
-| `invoke_function({ name, project?, args? })` | calls a persisted function (below; only when enabled) |
+| `save_function({ name, project?, source })` | persists a function (below; fails when disabled) |
+| `invoke_function({ name, project?, args? })` | calls a persisted function (below; fails when disabled) |
 
 There is deliberately no `code` global inside Code Mode: programs cannot
 recurse into the VM.
@@ -74,9 +74,10 @@ the server. It is **off by default** — fail-closed, like automations:
 
 `maxPerUser` (default 20, range 1–200) caps how many functions one user
 may store; updating an existing function does not count against the cap.
-With the gate off, the API answers `403`, no `save_function`/
-`invoke_function` hooks are offered, and automation code calling
-`invoke_function` fails.
+With the gate off, the API answers `403`; the `save_function`/
+`invoke_function` globals are still installed, but calls to them fail
+with a clear `functions are disabled` error (and store nothing), and
+automation code calling `invoke_function` fails the same way.
 
 ### Save a function
 

@@ -62,8 +62,9 @@ Environment:
 Code Mode:
   The `code` tool runs confined psychoscript programs inside the user's
   sandbox. Programs reach only the host functions shell, read_file,
-  write_file, edit_file and list_files; never the host filesystem, process
-  table or timers directly. `shell` obeys the sandbox network policy.
+  write_file, edit_file, list_files, glob and grep; never the host
+  filesystem, process table or timers directly. `shell` obeys the
+  sandbox network policy.
 "
     );
 }
@@ -288,7 +289,7 @@ fn doctor(config: &Config) -> Value {
         "users": config.users.iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
         "sandbox": sandbox_report,
         "provider": {"type": config.provider.kind, "model": config.provider.model},
-        "codeMode": {"engine": "psychoscript", "hostFunctions": ["shell", "read_file", "write_file", "edit_file", "list_files"]},
+        "codeMode": {"engine": "psychoscript", "hostFunctions": ["shell", "read_file", "write_file", "edit_file", "list_files", "glob", "grep"]},
         "encryption": encryption,
         "sso": {
             "mode": config.sso.mode,
