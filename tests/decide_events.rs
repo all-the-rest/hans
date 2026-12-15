@@ -862,10 +862,10 @@ fn http_session_events_are_owner_scoped_and_content_free() {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        !joined.contains("SECRET_TITLE"),
-        "titles never reach the bus"
-    );
+    // #73: the owner's own bus carries the new title value; bob below
+    // still receives nothing at all.
+    assert_eq!(alice_events[1]["data"]["title"], "SECRET_TITLE_2");
+    assert!(joined.contains("SECRET_TITLE_2"), "{joined}");
 
     let bob_sub = server.events.subscribe("bob", Some(0));
     assert!(

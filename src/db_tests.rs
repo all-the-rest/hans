@@ -77,6 +77,7 @@ fn messages_carry_typed_blocks() {
                 content: "file body",
                 tool_call_id: Some("c1"),
                 name: Some("read_file"),
+                tool_ok: Some(true),
                 ..Default::default()
             },
         )
@@ -94,6 +95,12 @@ fn messages_carry_typed_blocks() {
         )
         .unwrap();
     let messages = store.list_messages(&session.id, "alice", 100).unwrap();
+    // #74: the persisted ok flag round-trips and serializes as `ok`.
+    assert_eq!(messages[1].tool_ok, Some(true));
+    let tool_json = serde_json::to_value(&messages[1]).unwrap();
+    assert_eq!(tool_json["ok"], true);
+    let user_json = serde_json::to_value(&messages[0]).unwrap();
+    assert!(user_json.get("ok").is_none(), "{user_json}");
     assert!(matches!(
         messages[1].blocks.as_ref().unwrap()[0],
         Block::Tool {

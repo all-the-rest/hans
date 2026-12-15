@@ -96,7 +96,7 @@ pub(crate) fn handle_pause(
         app.events.publish(
             username,
             "session.updated",
-            json!({"sessionId": session_id, "fields": ["paused"]}),
+            json!({"sessionId": session_id, "fields": ["paused"], "paused": paused}),
         );
     }
     json_response(

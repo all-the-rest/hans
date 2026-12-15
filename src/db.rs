@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use ui_blocks::{Block, ToolCallRef};
 
-/// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage)`.
+/// Raw message row as stored: `(id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage, tool_ok)`.
 type MessageRow = (
     i64,
     String,
@@ -18,6 +18,7 @@ type MessageRow = (
     i64,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 
 /// Row shape used by key rotation: id, owner, content, tool calls, metadata, usage.
@@ -49,6 +50,11 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Persisted tool-call success flag (#74), serialized as `ok` like
+    /// the transient SSE `tool_result` event. `None` for non-tool rows
+    /// and rows written before the column existed.
+    #[serde(rename = "ok", skip_serializing_if = "Option::is_none")]
+    pub tool_ok: Option<bool>,
     /// Encrypted-at-rest JSON Attributes attached by automations. Kept as a
     /// nullable column so ordinary chat rows stay unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +185,7 @@ pub struct NewMessage<'a> {
     pub tool_calls: Option<&'a [ToolCall]>,
     pub tool_call_id: Option<&'a str>,
     pub name: Option<&'a str>,
+    pub tool_ok: Option<bool>,
     pub metadata: Option<&'a Value>,
     pub model: Option<&'a str>,
     pub usage: Option<&'a Value>,
@@ -269,6 +276,7 @@ impl Store {
                tool_call_id TEXT,
                name TEXT,
                metadata TEXT,
+               tool_ok INTEGER,
                created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS messages_session_idx ON messages(session_id, id);
@@ -385,6 +393,19 @@ impl Store {
                     [],
                 )
                 .map_err(|e| format!("cannot migrate messages.{column}: {e}"))?;
+            }
+        }
+        {
+            let tool_ok_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'tool_ok')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("cannot inspect messages schema: {e}"))?;
+            if !tool_ok_exists {
+                conn.execute("ALTER TABLE messages ADD COLUMN tool_ok INTEGER", [])
+                    .map_err(|e| format!("cannot migrate messages.tool_ok: {e}"))?;
             }
         }
         conn.execute_batch(
@@ -701,6 +722,7 @@ impl Store {
             tool_calls,
             tool_call_id,
             name,
+            tool_ok,
             metadata,
             model,
             usage,
@@ -731,8 +753,8 @@ impl Store {
         let conn = self.lock();
         let changes = conn
             .execute(
-                "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?11
+                "INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, name, metadata, created_at, model, usage, tool_ok)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?11, ?12
                  WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND username = ?9)",
                 params![
                     session_id,
@@ -745,7 +767,8 @@ impl Store {
                     now,
                     username,
                     model,
-                    usage_text
+                    usage_text,
+                    tool_ok.map(i64::from)
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -765,6 +788,7 @@ impl Store {
             tool_calls: tool_calls.map(<[ToolCall]>::to_vec),
             tool_call_id: tool_call_id.map(str::to_string),
             name: name.map(str::to_string),
+            tool_ok,
             metadata: match metadata {
                 Some(value) => Some(
                     serde_json::from_str(&self.crypto.decrypt(username, &value)?)
@@ -791,7 +815,7 @@ impl Store {
         let mut statement = conn
             .prepare(&format!(
                 "SELECT * FROM (
-                   SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage
+                   SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage, m.tool_ok
                    FROM messages m JOIN sessions s ON s.id = m.session_id
                    WHERE m.session_id = ?1 AND s.username = ?2{}
                    ORDER BY m.id DESC LIMIT ?3
@@ -813,6 +837,7 @@ impl Store {
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -828,8 +853,19 @@ impl Store {
     }
 
     fn decode_message_row(&self, owner: &str, raw: MessageRow) -> Result<Message, String> {
-        let (id, role, content, calls, tool_call_id, name, metadata, created_at, model, usage) =
-            raw;
+        let (
+            id,
+            role,
+            content,
+            calls,
+            tool_call_id,
+            name,
+            metadata,
+            created_at,
+            model,
+            usage,
+            tool_ok,
+        ) = raw;
         // Ciphertext is bound to the session owner, not to the viewer.
         let content = self.crypto.decrypt(owner, &content)?;
         let calls = match calls {
@@ -853,6 +889,7 @@ impl Store {
             tool_calls: calls,
             tool_call_id,
             name,
+            tool_ok: tool_ok.map(|value| value != 0),
             metadata: match metadata {
                 Some(value) => Some(
                     serde_json::from_str(&self.crypto.decrypt(owner, &value)?)
@@ -878,7 +915,7 @@ impl Store {
         let raw: Option<MessageRow> = self
             .lock()
             .query_row(
-                "SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage
+                "SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage, m.tool_ok
                  FROM messages m JOIN sessions s ON s.id = m.session_id
                  WHERE m.id = ?1 AND s.username = ?2",
                 params![id, owner],
@@ -894,6 +931,7 @@ impl Store {
                         row.get(7)?,
                         row.get(8)?,
                         row.get(9)?,
+                        row.get(10)?,
                     ))
                 },
             )

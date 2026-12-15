@@ -28,7 +28,7 @@ error bodies, automation payloads or keys.
 | type | data | emitted when |
 | --- | --- | --- |
 | `session.created` | `{"sessionId", "agent"}` | `POST /api/sessions` succeeds (user HTTP create only) |
-| `session.updated` | `{"sessionId", "fields": ["title"]}` | `PATCH /api/sessions/:id` succeeds; changed field names only (deterministic order `title`, `model`, `pinned`, `archived`), never values. Pause/resume (`POST .../pause|resume`, #65) publish the same type with `fields: ["paused"]` — only on an actual state change (idempotent repeats publish nothing) |
+| `session.updated` | `{"sessionId", "fields": ["title"]}` | `PATCH /api/sessions/:id` succeeds; changed field names (deterministic order `title`, `model`, `pinned`, `archived`) plus the new values of the changed fields (`title` string capped at 1024 chars, `model` string, `pinned`/`archived` bools; #73, owner-only bus). Pause/resume (`POST .../pause|resume`, #65) publish the same type with `fields: ["paused"]` and `paused` bool — only on an actual state change (idempotent repeats publish nothing) |
 | `session.compacted` | `{"sessionId", "compactionId"}` | a new compaction summary was stored (`POST /api/sessions/:id/compact`); idempotent replays publish nothing |
 | `queue.enqueued` | `{"sessionId", "entryId"}` | a prompt was queued for a busy session; never the text |
 | `queue.delivered` | `{"sessionId", "entryId", "messageId"}` | a queued prompt was delivered as a user message (also publishes `message.added`) |
@@ -48,7 +48,7 @@ error bodies, automation payloads or keys.
 | `handoff.requested` | `{"sessionId", "handoffId", "ruleId"}` | a custom `handoff` rule (#64) stopped a tool call and persisted a handoff item for the owner; ids only, never tool arguments |
 | `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
 
-Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names; pause/resume publish it with `paused` (see `docs/session-pause.md`). Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`).
+Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names and bool values; pause/resume publish it with `paused` name and value (see `docs/session-pause.md`). Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`).
 
 ## Owner routing, replay and reconnect
 
