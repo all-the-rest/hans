@@ -343,6 +343,13 @@ Hans automations match the persisted code-action contract verified against OpenC
 - **Known limits (documented decisions, not silent assumptions):** nesting depth **0** (a stored function has no `invoke_function`/`save_function`/`code` globals and cannot call or re-save other functions); only the seven sandbox globals (`shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`) — no code tool, session hooks (`task`, `ui`, …) or automation-state globals unless passed via `args`; source ≤ 64 KiB; `plan` has no `code` tool and therefore cannot `save_function`/`invoke_function` from chat; invocation is possible only where `code`/automation execution is allowed **and** `functions.enabled` is `true`; the caller's username, per-user tool-call rate limit, cancellation and kernel sandbox apply, and audit rows carry ids only (never source text).
 - **OpenCode update check (2026-12-15, #68):** GitHub `releases/latest` for `anomalyco/opencode` (the former `sst/opencode` slug redirects there) still returns **`v2.5.1`** (published 2026-12-09) — the same baseline as the #44 audit, so there is no newer stable OpenCode release and **no migration is needed**. Two newer-dated tags exist but are separate components, not Hans-relevant stable releases: `process-daemon-v0.6.1` (2026-12-11, `@opencode/pty`) and the `cli-rs-v0.1.0-preview.6` pre-release (2026-12-11, the `opencode-native` Rust TUI preview). Neither changes the Plugin-SDK/`ctx.storage` semantics, Code Mode lifecycle or sandbox-global surface that Hans mirrors, and Hans vendors psychoscript pinned (`vendor/psychoscript`, commit `86d813d…`) rather than tracking an OpenCode branch. Full evidence and commands: [`docs/decisions.md`](docs/decisions.md) §45.
 
+### Persistent KV storage
+
+Psychoscript programs can persist structured values per user (the `localStorage` analogue), in two namespaces: each automation's own (bound to its id) and a reserved `global` namespace shared by all of the owner's automations and chat `code` programs. The feature is fail-closed like functions: with `storage.enabled` absent or `false` every global fails with `storage is disabled` and the cleanup API answers `403`. Full contract: `docs/storage.md`.
+
+- Globals: `storage_get(key)`, `storage_set(key, value)`, `storage_delete(key)`, `storage_keys()` act on the running automation's namespace (automation `code` actions only; in chat they fail with `requires an automation context`, never a silent global fallback). The explicit `storage_global_get/set/delete/keys` act on the owner's `global` namespace from both automations and chat (`general`/`build` code tool); `plan` has no `code` tool and stored functions (depth 0) get no storage globals. Values are any JSON value stored as compact JSON; `get` returns the value or `null`, `delete` whether the key existed, `keys` the sorted names. Keys match `^[A-Za-z0-9._-]{1,128}$`; no username is ever accepted as an argument.
+- Deleting an automation deletes its namespace rows in the same transaction; `global` survives and is cleaned up via `GET /api/storage/global` (metadata only, no values), `DELETE /api/storage/global/:key` (`404` for unknown/foreign), `POST /api/storage/global/purge` (count only). Limits are hard errors, never truncation: value ≤ `storage.maxValueBytes` (64 KiB), keys per namespace ≤ `storage.maxKeysPerNamespace` (200), total per user ≤ `storage.maxTotalBytesPerUser` (1 MiB), all checked transactionally. Values are AEAD-sealed to owner+namespace (`hans1:<username>:<namespace>`) and re-encrypted by `hans keys rotate`; they never appear in logs, errors or audit (`storage.global.*` carries namespace/key only). No TTL, no cross-user sharing, no anonymous HTTP KV API.
+
 ## Security operations
 
 ### Encryption at rest
@@ -488,6 +495,12 @@ A username is bound to the inode of its workspace the first time it is used. If 
   "functions": {
     "enabled": false,
     "maxPerUser": 20
+  },
+  "storage": {
+    "enabled": false,
+    "maxValueBytes": 65536,
+    "maxKeysPerNamespace": 200,
+    "maxTotalBytesPerUser": 1048576
   }
 }
 ```

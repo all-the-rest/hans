@@ -442,6 +442,16 @@ fn route(
                 ),
             )
         }
+        _ if path.starts_with("/api/storage") => {
+            let (status, body) = crate::storage_http::handle(
+                app,
+                path,
+                &request.method,
+                &username,
+                ip_text.as_deref(),
+            );
+            json_response(stream, status, &body, cookie.as_deref())
+        }
         _ if path.starts_with("/api/automations") => {
             let payload = request.json()?;
             crate::automation_http::respond_http(

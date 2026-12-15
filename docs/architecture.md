@@ -97,6 +97,9 @@ audit_log(id INTEGER PRIMARY KEY, username, action, detail, ip, created_at)
 -- mcp_event_subscriptions/mcp_event_inbox (siehe mcp_event_store.rs).
 -- automation_runs (siehe §11): UNIQUE(username, automation_id, run_index),
 -- output_preview/error_preview mit dem Owner-Key versiegelt.
+-- kv_store (siehe §5, docs/storage.md): UNIQUE(username, namespace, key),
+-- value als kompaktes JSON mit AAD hans1:<username>:<namespace> versiegelt,
+-- value_bytes (Klartext-JSON-Länge) für die Limits.
 ```
 
 `messages.usage` und die Session-Zusatzfelder (`model`, `pinned`, `archived`,
@@ -186,6 +189,7 @@ Ein explizit konfiguriertes, absolutes Verzeichnis erhält zusätzlich zum Works
 - Worktrees und `session.move` sind ausgeschlossen, weil die Workspace-Bindung an UID und Inode gilt.
 - Ein Browser-Namespace ist ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt. Die Evaluierung zu Browser-Oberfläche, Takeover und Sign-in-Handoff (Issue #66) steht in [docs/browser-surface.md](browser-surface.md): Entscheidung ist ein dokumentierter Aufschub für v0.9.0, bis die Workspace-Modell-Entscheidung auf der OpenChat-Seite (#66) und die übrigen dort gelisteten Voraussetzungen vorliegen; gebaut ist davon nichts.
 - Attachments und References sind ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
+- Persistenter KV-Speicher (#67, Vertrag `docs/storage.md`): acht positionale Globals (`storage_get/set/delete/keys` + explizit `storage_global_*`) aus `storage_host.rs`, Rate-Limit im `tools:<username>`-Bucket. Der Automation-Namespace kommt aus dem Lauf-Kontext (Automation-ID), nie als Parameter; im Chat schlagen die vier Automation-Globals fail-closed fehl, die globalen wirken auf den Session-Owner. `plan` (kein `code`-Tool) und gespeicherte Funktionen (Tiefe 0) erhalten keinen Zugriff. Tabelle `kv_store` (`kv_store.rs`, `Store::open`-Schema + `Store::rekey`), Limits (`storage.*`, Default aus) transaktional im Store erzwungen. HTTP-Aufräumen nur für `global`: `GET/DELETE /api/storage/global[/:key]`, `POST /api/storage/global/purge` (`storage_http.rs`, owner-scoped, keine Werte in Antwort/Audit).
 - Limits: 64 KiB Programm, `codeTimeoutMs` (Default 30 s) CPU-Budget, 5 s zwischen Host-Übergaben (`slice_ms`), 128 MiB Heap, `codeMaxOutputBytes` (Default 256 KiB) Ergebnis/Logs.
 - `console.log` wird als `logs` zurückgegeben. Das Ergebnis wird als JSON gerendert; die Chat-Tool-Ausgabe enthält `result`/`code failed` und die Logs.
 - Persistierte Funktionen (#44, bestätigt #68): `user_functions` (AEAD-versiegelt, owner-/projekt-scoped; `functions.enabled=false` Default) laufen in einer frischen VM mit nur `args` plus den sieben Sandbox-Globals — Tiefe 0, keine `invoke_function`/`save_function`/`code`/Session-Hooks, Automation-State nur explizit via `args`. Aufruf über `invoke_function` aus Chat-`code` (nur Agenten mit `code`-Tool; `plan` nie) und aus Automations-`code`, Speichern über `save_function`, `POST /api/functions` oder `/function`; Audit ohne Source-Text, Rate-Limit/Sandbox des Aufrufers. OpenCode-Check 2026-12-15 (#68): `releases/latest` weiterhin `v2.5.1` (2026-12-09) — kein neueres stabiles Release, keine Migration von Plugin-SDK/`ctx.storage`/Code-Mode-Lifecycle; Belege und Grenzen in [decisions.md §45](decisions.md) und [Guide](guide/code-mode.md).

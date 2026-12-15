@@ -77,6 +77,7 @@ bleiben exklusiv dem Owner.
 | `src/function_tests.rs::function_secrets_are_bound_to_the_owner_key`, `owner_scope_hides_foreign_rows`, `list_returns_metadata_without_source` | Funktions-Quelltext ist mit dem Owner-Key verschlüsselt und AEAD-an den Benutzernamen gebunden; fremde IDs/Namen sind unsichtbar, Listen enthalten keinen Quelltext. |
 | `tests/functions_http.rs::disabled_feature_has_no_api`, `functions_are_owner_scoped_and_list_hides_the_source`, `chat_code_tool_fails_closed_when_functions_are_disabled` | `functions.enabled=false` sperrt API und Chat-Globals fail-closed (403 bzw. ToolError); fremde Funktions-IDs liefern 404. |
 | `tests/functions_runtime.rs::stored_functions_run_at_depth_zero_without_function_globals`, `automation_invoke_fails_closed_when_functions_are_disabled` | Gespeicherte Funktionen erhalten keine `invoke_function`/`save_function`-Globals (Tiefe 0) und laufen nur mit den sieben Sandbox-Globals; Automations erben das Deaktiviert-Gate. |
+| `src/kv_tests.rs::values_are_sealed_and_bound_to_owner_and_namespace`, `rekey_rotates_kv_values`, `limits_and_validation_are_hard_errors`, `tests/kv_storage.rs::http_global_cleanup_is_owner_scoped_and_value_free`, `chat_code_tool_global_works_automation_scope_fails_closed`, `automation_delete_cascades_only_its_namespace` | KV-Werte sind AEAD an Owner+Namespace gebunden (kopierte/umbenannte Zeilen entschlüsseln nicht), Rotensatz/ Rohdaten ohne Marker; fremde Keys sind unsichtbar (404), HTTP-Listen/Audit ohne Werte; Chat-`storage_get` ohne Automation-Kontext fail-closed; Automations-Löschen kaskadiert nur in den eigenen Namespace. |
 | `tests/mcp_inventory.rs::inventory_is_sanitized_and_permission_shaped_per_caller`, `toggles_are_admin_only_audited_and_hide_tools_from_new_turns` | MCP-Inventar ohne Command/Args/Env/URL (Marker-Test), Permission-Minimalansicht, Admin-only-Toggles, Audit nur `name:action`, Tools nach Disconnect in der nächsten Turn nicht aufrufbar. |
 | `tests/workspaces.rs::jobs_are_owner_scoped_and_update_live`, `automation_run_registers_a_job` | Jobs sind owner-scoped, live (running → finished), Labels ohne Prompt-Inhalte; Automation-Läufe registrieren genau einen Job. |
 | `tests/workspaces.rs::worktree_create_list_remove_round_trip` | Worktree-Roundtrip im Temp-Repo: Branch-Validierung, Dirty-Refusal (409) und Force-Pfad, Haupt-Workspace/Traversal/Unbekannt als 400/400/404, Nicht-Repo als 400. |
@@ -177,6 +178,20 @@ Zeitstempel und Zähler bleiben Klartext-Kennung ohne Inhalt. Audit-Einträge
 (`function.save`, `.delete`) enthalten nur die Funktions-ID, nie den Quelltext,
 und Listen liefern Metadaten ohne Source. `hans keys rotate` erfasst die
 Funktions-Spalte in derselben Transaktion.
+
+Persistenter KV-Speicher (#67) speichert je Owner strukturierte Werte in
+zwei Namespaces (Automation-ID bzw. reserviert `global`; Vertrag
+`docs/storage.md`). Werte sind kompaktes JSON und mit dem Owner-Key
+versiegelt, AAD `hans1:<username>:<namespace>` — eine Zeile, die zu
+einem anderen User oder in einen anderen Namespace kopiert wird,
+entschlüsselt nicht. Schlüssel, Namespace, Zeitstempel und die
+Klartext-Größe (`value_bytes`, nur Budgetzählung) sind Kennungen; der
+Wert selbst steht in keiner Antwort (HTTP-Liste liefert nur Metadaten),
+keinem Fehler und keinem Audit-Eintrag (`storage.global.list/delete/
+purge` tragen nur Namespace/Key bzw. Zähler). `hans keys rotate`
+erfasst die KV-Spalte in derselben Transaktion. Kein TTL, kein
+Cross-User-Sharing, keine anonyme KV-API; das Feature ist per
+`storage.enabled` fail-closed aus (Default).
 
 Restrisiko: Der entschlüsselte Text liegt während eines Laufs im
 Serverprozess; Backups außerhalb von Hans sind wie bisher Sache des Betreibers.

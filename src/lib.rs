@@ -45,6 +45,10 @@ pub(crate) mod http_io;
 pub mod http_path;
 pub mod jobs;
 pub mod jobs_http;
+pub mod kv_store;
+#[cfg(test)]
+#[path = "kv_tests.rs"]
+pub mod kv_tests;
 pub mod mcp;
 pub mod mcp_admin;
 pub mod mcp_config_write;
@@ -71,6 +75,8 @@ pub mod search_http;
 pub mod session_http;
 pub mod session_store;
 pub mod sso;
+pub mod storage_host;
+pub mod storage_http;
 pub mod tools;
 pub mod turn_stream;
 pub mod update;

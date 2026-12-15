@@ -32,6 +32,7 @@ Stand: v0.8.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 33 | Mehrere SSO-Header-Namen (#33) | **Liste `sso.headers` erlaubt; das alte `sso.header` bleibt als ein Element gültig, beides zusammen ist ein Konfigurationsfehler.** | Genau ein konfigurierter Name darf genau einmal im Request vorkommen; Doppel oder zwei Aliase führen zu `401` vor jedem Basic-/Cookie-Fallback, auch mit `allowBasicAuth`. Kein anonymer Zugriff, kein IdP im Server. |
 | 34 | Rollenberechtigungen für MCP (#39) | **Rollen mit Berechtigungslisten; `mcp.servers[].permission` gilt zusätzlich zur Agent-Allowlist für stdio und HTTP-URL.** | Fail-closed ohne Konfigurationswert: keine Berechtigung → kein Schema und kein `tools/call`. Subagenten erben die Rechte des Session-Owners; die Konfigurationsdatei bleibt `0600` und ist weder in geteilten Ordnern noch in User-Workspaces noch in einer API-Antwort sichtbar. |
 | 45 | OpenCode-Update-Check + Utility-Funktionen (#68, 2026-12-15) | **Kein Update seit `v2.5.1` (2026-12-09); keine Migration. Persistierte Funktionen (#44) decken globale und automation-gebundene Utilities ab.** | `releases/latest` liefert weiterhin `v2.5.1`; neuere Tags sind fremde Komponenten/Previews (`process-daemon-v0.6.1`, `cli-rs-v0.1.0-preview.6`). Grenzen (Tiefe 0, 7 Sandbox-Globals, ≤64 KiB, `plan` ohne `code`, nur mit `functions.enabled`) sind dokumentierte Entscheidungen — Begründung unten. |
+| 46 | Persistenter KV-Speicher (#67) | **`storage.enabled` eigenes Flag (Default aus); Automation-/Global-Namespaces, AEAD-AAD Owner+Namespace.** | Keine TTL/public KV-API; HTTP nur global cleanup; `hans keys rotate` erfasst `kv_store`. |
 
 ## Begründungen
 
@@ -317,6 +318,33 @@ Username, Tool-Rate-Limit und Sandbox des Aufrufers gelten, Audit
 ohne Source-Text. Beispiele und vollständige Liste:
 [`docs/guide/code-mode.md`](guide/code-mode.md) und README-Abschnitt
 „Persisted functions“.
+
+### 46. Persistenter KV-Speicher als eigenes, standardmäßig aus Feature (Issue #67)
+
+Psychoscript erhält eine `localStorage`-artige KV-API (`storage_*` /
+`storage_global_*`) auf einer eigenen, versiegelten Tabelle
+(`kv_store`), statt den Automation-`state` (Run-Vertrag `{state, now,
+runs, args}`) zu erweitern — `state` bleibt der Vertrag zwischen Läufen,
+KV ist additiver persistent Status daneben. Zwei Namespaces: die
+Automation-ID (aus dem Lauf-Kontext, nie als Parameter) und reserviert
+`global` (explizite Globals, Owner aus Session/Automation). Im Chat ohne
+Automation-Kontext schlagen die Automation-Globals fail-closed fehl;
+kein stiller Fallback auf `global`. `plan` (kein `code`-Tool) und
+gespeicherte Funktionen (Tiefe 0) bekommen nichts.
+
+Das Feature-Flag ist eigenständig (`storage.enabled`, Default aus)
+statt am Automations-Flag zu hängen: KV-Speicher ist eigenständig
+sensitive Persistenz (Werte überleben Läufe, sind aber nie teilbar) und
+soll auch ohne Automations oder unabhängig von ihnen ein-/ausschaltbar
+sein — wie `functions.enabled` neben `automations.enabled`. Defaults
+wie bei Functions (64-KiB-Wertgrenze als kompaktes JSON), dazu 200 Keys
+pro Namespace und 1 MiB Gesamtbytes pro User, alle transaktional im
+Store erzwungen (harte Fehler, kein Truncate), Key-Charset fix
+`[A-Za-z0-9._-]{1,128}`. Kein TTL/Expiry in diesem Slice (Folge-Issue
+bei Bedarf), keine öffentliche KV-API; HTTP dient nur dem Aufräumen des
+globalen Namespaces. AEAD-AAD `hans1:<username>:<namespace>` bindet
+Werte an Owner *und* Namespace; `hans keys rotate` erfasst die Spalte.
+
 
 ## Verworfene Alternativen
 

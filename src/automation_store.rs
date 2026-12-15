@@ -733,6 +733,10 @@ impl Store {
                 )
                 .map_err(|error| error.to_string())?;
             crate::mcp_event_store::delete_automation_event_rows_tx(&transaction, id)?;
+            // KV rows of this automation's namespace die with it, in the
+            // same transaction (#67); the owner's `global` namespace and
+            // foreign rows are untouched.
+            crate::kv_store::delete_namespace_tx(&transaction, username, id)?;
         }
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(changes == 1)
