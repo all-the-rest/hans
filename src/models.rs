@@ -272,6 +272,15 @@ impl ModelRegistry {
         self.resolve_as(id, Some(user))
     }
 
+    /// Configured `contextLimit` for a catalogue entry, when it has one.
+    pub fn context_limit(&self, id: &str) -> Option<u64> {
+        self.read()
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.context_limit)
+    }
+
     pub fn decision_provider(&self) -> Option<Arc<dyn Provider>> {
         self.read().decision.clone()
     }

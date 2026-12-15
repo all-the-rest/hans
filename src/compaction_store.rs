@@ -1,8 +1,12 @@
-//! Session compaction records. Schema only in Wave 0; the owning wave seals
-//! `summary` by owner and fills in store methods.
+//! Session compaction records (#54): durable, sealed summaries. A compaction
+//! never rewrites original message rows; `upto_message_id` marks the last
+//! message the summary covers and later turns see only newer rows plus the
+//! summary. The summary text is sealed with the session owner's key.
 
 use crate::crypto::Crypto;
-use rusqlite::{Connection, Transaction};
+use crate::db::{now_ms, random_id, Store};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::Value;
 
 pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -20,8 +24,205 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|error| format!("cannot initialise compaction schema: {error}"))
 }
 
-/// No rows exist in Wave 0; the owning wave MUST re-encrypt `summary` here
-/// before its first writer lands (`hans keys rotate` runs this).
-pub fn rekey(_conn: &Transaction<'_>, _old: &Crypto, _new: &Crypto) -> Result<(), String> {
+/// Re-encrypt every stored summary with the new key, inside the caller's
+/// transaction so a failure never leaves half-migrated ciphertext.
+pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), String> {
+    let rows: Vec<(String, String, String)> = {
+        let mut statement = conn
+            .prepare("SELECT id, username, summary FROM session_compactions")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        rows
+    };
+    for (id, owner, summary) in &rows {
+        let sealed = new.encrypt(owner, &old.decrypt(owner, summary)?)?;
+        conn.execute(
+            "UPDATE session_compactions SET summary = ?1 WHERE id = ?2",
+            params![sealed, id],
+        )
+        .map_err(|error| error.to_string())?;
+    }
     Ok(())
+}
+
+/// One compaction record with its summary opened for `username` (the owner).
+#[derive(Clone, Debug)]
+pub struct Compaction {
+    pub id: String,
+    pub session_id: String,
+    pub summary: String,
+    pub upto_message_id: i64,
+    pub idempotency_key: Option<String>,
+    pub created_at: i64,
+}
+
+/// Outcome of [`Agent::compact_session`](crate::agent::Agent::compact_session)
+/// mapped onto HTTP statuses by the compact handler.
+#[derive(Clone, Debug)]
+pub enum CompactOutcome {
+    Created(Compaction),
+    Existing(Compaction),
+    NothingToCompact,
+    Conflict,
+}
+
+type CompactionRow = (String, String, String, i64, Option<String>, i64);
+
+fn row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<CompactionRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+const COLUMNS: &str = "id, session_id, summary, upto_message_id, idempotency_key, created_at";
+
+impl Store {
+    fn decode(&self, row: CompactionRow, owner: &str) -> Result<Compaction, String> {
+        let (id, session_id, sealed, upto, key, created_at) = row;
+        Ok(Compaction {
+            id,
+            session_id,
+            summary: self.crypto().decrypt(owner, &sealed)?,
+            upto_message_id: upto,
+            idempotency_key: key,
+            created_at,
+        })
+    }
+
+    /// Insert a sealed summary. When `idempotency_key` collides with an
+    /// existing record for this session/owner, that record is returned
+    /// unchanged instead of inserting a duplicate.
+    pub fn insert_compaction(
+        &self,
+        username: &str,
+        session_id: &str,
+        summary: &str,
+        upto_message_id: i64,
+        idempotency_key: Option<&str>,
+    ) -> Result<Compaction, String> {
+        let sealed = self.crypto().encrypt(username, summary)?;
+        let id = random_id("cmp_");
+        let now = now_ms();
+        let mut conn = self.lock();
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let inserted = transaction
+            .execute(
+                "INSERT OR IGNORE INTO session_compactions
+                 (id, session_id, username, summary, upto_message_id, idempotency_key, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    session_id,
+                    username,
+                    sealed,
+                    upto_message_id,
+                    idempotency_key,
+                    now
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        drop(conn);
+        if inserted == 1 {
+            return Ok(Compaction {
+                id,
+                session_id: session_id.to_string(),
+                summary: summary.to_string(),
+                upto_message_id,
+                idempotency_key: idempotency_key.map(str::to_string),
+                created_at: now,
+            });
+        }
+        match idempotency_key {
+            Some(key) => self
+                .compaction_by_key(session_id, username, key)?
+                .ok_or_else(|| "compaction insert conflicted without a record".to_string()),
+            None => Err("compaction insert conflicted".to_string()),
+        }
+    }
+
+    /// The record stored under an idempotency key, if any.
+    pub fn compaction_by_key(
+        &self,
+        session_id: &str,
+        username: &str,
+        key: &str,
+    ) -> Result<Option<Compaction>, String> {
+        let row: Option<CompactionRow> = self
+            .lock()
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM session_compactions
+                      WHERE session_id = ?1 AND username = ?2 AND idempotency_key = ?3"
+                ),
+                params![session_id, username, key],
+                row_from,
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        row.map(|row| self.decode(row, username)).transpose()
+    }
+
+    /// Newest compaction for a session, summary opened with the owner's key.
+    pub fn latest_compaction(
+        &self,
+        session_id: &str,
+        username: &str,
+    ) -> Result<Option<Compaction>, String> {
+        let row: Option<CompactionRow> = self
+            .lock()
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM session_compactions
+                      WHERE session_id = ?1 AND username = ?2
+                      ORDER BY created_at DESC, upto_message_id DESC LIMIT 1"
+                ),
+                params![session_id, username],
+                row_from,
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        row.map(|row| self.decode(row, username)).transpose()
+    }
+
+    /// Latest persisted usage of the newest assistant row that reported any,
+    /// decrypted for the session owner. `None` stays `None`: usage is never
+    /// synthesised as zeroes. This is the single read behind
+    /// `GET /api/sessions/:id/context`.
+    pub fn latest_assistant_usage(
+        &self,
+        session_id: &str,
+        owner: &str,
+    ) -> Result<Option<Value>, String> {
+        let raw: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT m.usage FROM messages m JOIN sessions s ON s.id = m.session_id
+                  WHERE m.session_id = ?1 AND s.username = ?2 AND m.role = 'assistant'
+                    AND m.usage IS NOT NULL
+                  ORDER BY m.id DESC LIMIT 1",
+                params![session_id, owner],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        match raw {
+            Some(text) => Ok(Some(
+                serde_json::from_str(&self.crypto().decrypt(owner, &text)?)
+                    .map_err(|error| error.to_string())?,
+            )),
+            None => Ok(None),
+        }
+    }
 }

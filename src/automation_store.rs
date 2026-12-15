@@ -362,6 +362,7 @@ pub struct InboxMessage {
     pub id: String,
     pub text: String,
     pub metadata: Option<Value>,
+    pub created_at: i64,
 }
 
 impl Store {
@@ -731,27 +732,27 @@ impl Store {
         session_id: &str,
         username: &str,
     ) -> Result<Vec<InboxMessage>, String> {
-        let rows: Vec<(String, String, Option<String>)> = {
+        let rows: Vec<(String, String, Option<String>, i64)> = {
             let mut conn: MutexGuard<'_, Connection> = self.lock();
             let transaction = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             let mut statement = transaction
                 .prepare(
-                    "SELECT id, text, metadata FROM session_inbox
+                    "SELECT id, text, metadata, created_at FROM session_inbox
                       WHERE session_id=?1 AND username=?2 AND status='pending'
                       ORDER BY created_at, id",
                 )
                 .map_err(|error| error.to_string())?;
-            let rows: Vec<(String, String, Option<String>)> = statement
+            let rows: Vec<(String, String, Option<String>, i64)> = statement
                 .query_map(params![session_id, username], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .map_err(|error| error.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
             drop(statement);
-            for (id, _, _) in &rows {
+            for (id, _, _, _) in &rows {
                 transaction
                     .execute(
                         "UPDATE session_inbox SET status='delivered' WHERE id=?1 AND status='pending'",
@@ -764,7 +765,7 @@ impl Store {
         };
         let crypto = self.crypto();
         let mut out = Vec::with_capacity(rows.len());
-        for (id, text, metadata) in rows {
+        for (id, text, metadata, created_at) in rows {
             let text = open(crypto, username, &text)?;
             let metadata = match metadata {
                 Some(value) => Some(parse_json(
@@ -773,8 +774,113 @@ impl Store {
                 )?),
                 None => None,
             };
-            out.push(InboxMessage { id, text, metadata });
+            out.push(InboxMessage {
+                id,
+                text,
+                metadata,
+                created_at,
+            });
         }
         Ok(out)
+    }
+
+    /// Pending deliveries without claiming them, oldest first. Used by the
+    /// merged drain (#57) so automation and user-queue entries can be
+    /// interleaved by `created_at` before any of them is claimed.
+    pub fn pending_inbox(
+        &self,
+        session_id: &str,
+        username: &str,
+    ) -> Result<Vec<InboxMessage>, String> {
+        let rows: Vec<(String, String, Option<String>, i64)> = {
+            let conn = self.lock();
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, text, metadata, created_at FROM session_inbox
+                      WHERE session_id=?1 AND username=?2 AND status='pending'
+                      ORDER BY created_at, id",
+                )
+                .map_err(|error| error.to_string())?;
+            let collected = statement
+                .query_map(params![session_id, username], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            collected
+        };
+        let crypto = self.crypto();
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, text, metadata, created_at) in rows {
+            let text = open(crypto, username, &text)?;
+            let metadata = match metadata {
+                Some(value) => Some(parse_json(
+                    Some(open(crypto, username, &value)?),
+                    Value::Null,
+                )?),
+                None => None,
+            };
+            out.push(InboxMessage {
+                id,
+                text,
+                metadata,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Claim exactly one pending delivery (CAS on `status`). Returns the
+    /// opened entry, or `None` when another drain already claimed it.
+    pub fn claim_inbox(
+        &self,
+        id: &str,
+        session_id: &str,
+        username: &str,
+    ) -> Result<Option<InboxMessage>, String> {
+        let raw: Option<(String, Option<String>, i64)> = {
+            let mut conn: MutexGuard<'_, Connection> = self.lock();
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let raw: Option<(String, Option<String>, i64)> = transaction
+                .query_row(
+                    "SELECT text, metadata, created_at FROM session_inbox
+                      WHERE id=?1 AND session_id=?2 AND username=?3 AND status='pending'",
+                    params![id, session_id, username],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if raw.is_none() {
+                return Ok(None);
+            }
+            let changes = transaction
+                .execute(
+                    "UPDATE session_inbox SET status='delivered' WHERE id=?1 AND status='pending'",
+                    params![id],
+                )
+                .map_err(|error| error.to_string())?;
+            if changes != 1 {
+                return Ok(None);
+            }
+            transaction.commit().map_err(|error| error.to_string())?;
+            raw
+        };
+        let (text, metadata, created_at) = raw.unwrap();
+        let crypto = self.crypto();
+        Ok(Some(InboxMessage {
+            id: id.to_string(),
+            text: open(crypto, username, &text)?,
+            metadata: match metadata {
+                Some(value) => Some(parse_json(
+                    Some(open(crypto, username, &value)?),
+                    Value::Null,
+                )?),
+                None => None,
+            },
+            created_at,
+        }))
     }
 }

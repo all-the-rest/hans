@@ -325,109 +325,26 @@ fn route(
             }),
             cookie.as_deref(),
         ),
-        "/api/sessions" if request.method == "GET" => {
-            // The readable set starts with the owner's own sessions and only
-            // widens when the operator's switches allow it; filters narrow it.
-            let mut sessions = app
-                .store
-                .list_readable_sessions(&username, public_allowed, grants_allowed)
-                .map_err(|e| HttpError::new(500, e))?;
-            if let Some(search) = request.query_param("search").and_then(decode_segment) {
-                let needle = search.trim().to_lowercase();
-                sessions.retain(|session| {
-                    session.title.to_lowercase().contains(&needle)
-                        || session.agent.to_lowercase().contains(&needle)
-                        || session.id.contains(&needle)
-                });
-            }
-            if let Some(parent) = request.query_param("parentID").and_then(decode_segment) {
-                if parent.is_empty() {
-                    sessions.retain(|session| session.parent_id.is_none());
-                } else if app
-                    .store
-                    .get_readable_session(&parent, &username, public_allowed, grants_allowed)
-                    .map_err(|e| HttpError::new(500, e))?
-                    .is_some()
-                {
-                    sessions
-                        .retain(|session| session.parent_id.as_deref() == Some(parent.as_str()));
-                } else {
-                    // A foreign or unknown parent reveals nothing, not even its existence.
-                    sessions.clear();
-                }
-            }
-            let data: Vec<Value> = sessions
-                .iter()
-                .map(|s| crate::models_http::session_value(app, s))
-                .collect();
-            json_response(stream, 200, &json!({"data": data}), cookie.as_deref())
-        }
+        "/api/sessions" if request.method == "GET" => crate::session_http::list_sessions(
+            app,
+            stream,
+            cookie.as_deref(),
+            &username,
+            public_allowed,
+            grants_allowed,
+            request.query_param("search").and_then(decode_segment),
+            request.query_param("parentID").and_then(decode_segment),
+            request.query_param("archived").map(str::to_string),
+        ),
         "/api/sessions" if request.method == "POST" => {
             let body = request.json()?;
-            let title = body.get("title").and_then(Value::as_str).unwrap_or("");
-            let agent = body
-                .get("agent")
-                .and_then(Value::as_str)
-                .unwrap_or(agents::default_agent().id);
-            if !agents::is_valid(agent) {
-                let valid: Vec<&str> = agents::AGENTS.iter().map(|spec| spec.id).collect();
-                return json_response(
-                    stream,
-                    400,
-                    &json!({
-                        "_tag": "BadRequest",
-                        "message": format!("unknown agent: {agent}"),
-                        "agents": valid,
-                    }),
-                    cookie.as_deref(),
-                );
-            }
-            let requested = match crate::models_http::requested_model(&body) {
-                Ok(value) => value,
-                Err(message) => {
-                    return crate::models_http::unknown_model(
-                        stream,
-                        app,
-                        cookie.as_deref(),
-                        message,
-                    );
-                }
-            };
-            if let Some(id) = &requested {
-                if !app.models.contains(id) {
-                    return crate::models_http::unknown_model(
-                        stream,
-                        app,
-                        cookie.as_deref(),
-                        format!("unknown model: {id}"),
-                    );
-                }
-            }
-            // Absent model: the registry default is stored explicitly.
-            let model_id = requested.or_else(|| {
-                let default = app.models.default_id();
-                (!default.is_empty()).then_some(default)
-            });
-            let session = app
-                .store
-                .create_agent_session_model(&username, title, agent, None, model_id.as_deref())
-                .map_err(|e| HttpError::new(500, e))?;
-            app.store.audit_best_effort(
-                &username,
-                "session.create",
-                &session.id,
-                ip_text.as_deref(),
-            );
-            app.events.publish(
-                &username,
-                "session.created",
-                json!({"sessionId": session.id, "agent": session.agent}),
-            );
-            json_response(
+            crate::session_http::create_session(
+                app,
                 stream,
-                201,
-                &crate::models_http::session_value(app, &session),
                 cookie.as_deref(),
+                &username,
+                ip_text.as_deref(),
+                &body,
             )
         }
         "/api/events" => {
@@ -533,44 +450,15 @@ fn route(
                 return Err(HttpError::new(404, "Not found"));
             }
             match (action, request.method.as_str()) {
-                (None, "GET") => {
-                    let Some(session) = app
-                        .store
-                        .get_readable_session(
-                            &session_id,
-                            &username,
-                            public_allowed,
-                            grants_allowed,
-                        )
-                        .map_err(|e| HttpError::new(500, e))?
-                    else {
-                        return Err(HttpError::new(404, "Not found"));
-                    };
-                    let messages = app
-                        .store
-                        .list_readable_messages(
-                            &session_id,
-                            &username,
-                            public_allowed,
-                            grants_allowed,
-                            1000,
-                        )
-                        .map_err(|e| HttpError::new(500, e))?;
-                    let mut body = crate::models_http::session_value(app, &session);
-                    body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
-                    // Decrypted with the row's owner, so readers of a shared
-                    // session can see the goal without owning its key.
-                    let goal = crate::goals::load(&app.store, &session.id)
-                        .map_err(|e| HttpError::new(500, e))?;
-                    body["goal"] = serde_json::to_value(goal).unwrap_or(Value::Null);
-                    if session.username == username {
-                        body["pendingAutomations"] = json!(app
-                            .store
-                            .pending_inbox_count(&session.id, &username)
-                            .map_err(|e| HttpError::new(500, e))?);
-                    }
-                    json_response(stream, 200, &body, cookie.as_deref())
-                }
+                (None, "GET") => crate::session_http::get_session(
+                    app,
+                    stream,
+                    cookie.as_deref(),
+                    &session_id,
+                    &username,
+                    public_allowed,
+                    grants_allowed,
+                ),
                 (Some("children"), "GET") => {
                     let Some(_session) = app
                         .store
@@ -763,99 +651,83 @@ fn route(
                         cookie.as_deref(),
                     )
                 }
-                (None, "PATCH") => {
-                    let Some(session) = app
-                        .store
-                        .get_readable_session(
-                            &session_id,
-                            &username,
-                            public_allowed,
-                            grants_allowed,
-                        )
-                        .map_err(|e| HttpError::new(500, e))?
+                (Some("context"), "GET") => crate::compact_http::handle_context(
+                    app,
+                    stream,
+                    cookie.as_deref(),
+                    &session_id,
+                    &username,
+                    public_allowed,
+                    grants_allowed,
+                ),
+                (Some("compact"), "POST") => {
+                    let body = request.json()?;
+                    crate::compact_http::handle_compact(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                        &body,
+                    )
+                }
+                (Some("fork"), "POST") => {
+                    let body = request.json()?;
+                    crate::session_http::fork_session(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                        &body,
+                    )
+                }
+                (Some("inbox"), "GET") => crate::queue_http::list_inbox(
+                    app,
+                    stream,
+                    cookie.as_deref(),
+                    &session_id,
+                    &username,
+                    public_allowed,
+                    grants_allowed,
+                ),
+                (Some(action), "DELETE") if action.starts_with("inbox/") => {
+                    let entry = &action["inbox/".len()..];
+                    let Some(entry_id) = decode_segment(entry).filter(|value| !value.is_empty())
                     else {
                         return Err(HttpError::new(404, "Not found"));
                     };
-                    if session.username != username {
-                        return forbidden(stream, cookie.as_deref());
-                    }
-                    let body = request.json()?;
-                    // Title and/or model. A body with neither keeps the
-                    // historical "title is required" contract; title-only
-                    // and model-only updates are both accepted. (W3 adds
-                    // pinned/archived on this same route.)
-                    let title = body.get("title").and_then(Value::as_str);
-                    let requested = match crate::models_http::requested_model(&body) {
-                        Ok(value) => value,
-                        Err(message) => {
-                            return crate::models_http::unknown_model(
-                                stream,
-                                app,
-                                cookie.as_deref(),
-                                message,
-                            );
-                        }
-                    };
-                    if title.is_none() && requested.is_none() {
-                        return json_response(
-                            stream,
-                            400,
-                            &json!({"_tag": "BadRequest", "message": "title is required"}),
-                            cookie.as_deref(),
-                        );
-                    }
-                    if let Some(id) = &requested {
-                        if !app.models.contains(id) {
-                            return crate::models_http::unknown_model(
-                                stream,
-                                app,
-                                cookie.as_deref(),
-                                format!("unknown model: {id}"),
-                            );
-                        }
-                    }
-                    if let Some(title) = title {
-                        if title.trim().is_empty() {
-                            return json_response(
-                                stream,
-                                400,
-                                &json!({"_tag": "BadRequest", "message": "title is required"}),
-                                cookie.as_deref(),
-                            );
-                        }
-                        app.store
-                            .rename_session(&session_id, &username, title.trim())
-                            .map_err(|e| HttpError::new(500, e))?;
-                    }
-                    if let Some(id) = &requested {
-                        app.store
-                            .set_session_model(&session_id, &username, id)
-                            .map_err(|e| HttpError::new(500, e))?;
-                    }
-                    app.store.audit_best_effort(
-                        &username,
-                        "session.update",
+                    crate::queue_http::cancel_inbox(
+                        app,
+                        stream,
+                        cookie.as_deref(),
                         &session_id,
-                        ip_text.as_deref(),
-                    );
-                    app.events.publish(
+                        &entry_id,
                         &username,
-                        "session.updated",
-                        json!({"sessionId": session_id, "fields": ["title"]}),
-                    );
-                    let session = app
-                        .store
-                        .get_session(&session_id, &username)
-                        .map_err(|e| HttpError::new(500, e))?;
-                    match session {
-                        Some(session) => json_response(
-                            stream,
-                            200,
-                            &crate::models_http::session_value(app, &session),
-                            cookie.as_deref(),
-                        ),
-                        None => Err(HttpError::new(404, "Not found")),
-                    }
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                    )
+                }
+                (None, "PATCH") => {
+                    let body = request.json()?;
+                    crate::session_http::patch_session(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        public_allowed,
+                        grants_allowed,
+                        &body,
+                    )
                 }
                 (None, "DELETE") => {
                     let Some(session) = app
@@ -962,6 +834,29 @@ fn route(
                             ip_text.as_deref(),
                         );
                         return send_rate_limited(stream, retry_after_ms, cookie.as_deref());
+                    }
+                    let queue_requested = match crate::queue_http::queue_requested(&body) {
+                        Ok(value) => value,
+                        Err(message) => {
+                            return json_response(
+                                stream,
+                                400,
+                                &json!({"_tag": "BadRequest", "message": message}),
+                                cookie.as_deref(),
+                            );
+                        }
+                    };
+                    if queue_requested && app.agent.is_busy(&session_id) {
+                        return crate::queue_http::enqueue_for_busy(
+                            app,
+                            stream,
+                            cookie.as_deref(),
+                            &session_id,
+                            &username,
+                            ip_text.as_deref(),
+                            content,
+                            model_override.as_deref(),
+                        );
                     }
                     let Some(lock) = app.agent.reserve(&session_id) else {
                         return Err(HttpError::new(409, "session is already running"));
