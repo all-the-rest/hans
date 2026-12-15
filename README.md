@@ -477,7 +477,9 @@ Environment overrides: `HANS_CONFIG`, `HANS_SECRET`, `HANS_HOST`, `HANS_PORT`, `
 | `landlock` | Require Landlock; refuse to start otherwise. **Docker image default.** |
 | `local` | Filesystem-only fallback for development; refuses to run as root and refuses non-empty `sharedFolders`. **Not a security boundary.** |
 
-Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthropic` (Messages `/v1/messages` with content blocks), and `system-one`/`jev` (TypeSafe decision models: `state` + typed `questions` → typed `answers` with confidence). Jev is a decision model, not a chat model: its answer cannot bypass the agent's tool policy. `none` disables the model (the UI still works for session management), and `fake` is the deterministic provider used by the tests (it understands `shell:`, `write:` and `code:` messages). Wire formats, config examples and key handling: `docs/provider-formats.md`.
+Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthropic` (Messages `/v1/messages` with content blocks), and `system-one`/`jev` (TypeSafe decision models: `state` + typed `questions` → typed `answers` with confidence). Jev is a decision model, not a chat model: its answer cannot bypass the agent's tool policy. `none` disables the model (the UI still works for session management), and `fake` is the deterministic provider used by the tests (it understands `shell:`, `write:` and `code:` messages). `opencode` connects to an operator-run `opencode serve` HTTP Server-API (explicit `baseUrl` + `model` only; Hans never starts or discovers an OpenCode binary, and OpenCode's own tool loop runs outside the Hans sandbox) — see `docs/opencode-connector.md`. Wire formats, config examples and key handling: `docs/provider-formats.md`.
+
+Provider status and runtime keys: `GET /api/me` reports sanitized per-model status (`kind`, `hasApiKey`, `configured`, `default`, never key material or base URLs, plus cached OpenCode reachability). Admins can rotate/revoke a model's API key without editing files or restarting: `PUT /api/admin/providers/{modelId}/key` with `{"apiKey": "..."}` (strict body, rate-limited, persisted `0600` to the config file and applied live) and `DELETE .../key` (model becomes unconfigured), and probe all providers incl. live OpenCode reachability/version via `GET /api/admin/providers/status`. Hans onboarding is API-key-only (no OAuth). Details and threat notes: `docs/providers.md`.
 
 ## Web UI and API
 
@@ -485,7 +487,10 @@ The single-page UI at `/` uses HTTP Basic auth (the browser prompts) and then a 
 
 ```
 GET    /api/health
-GET    /api/me
+GET    /api/me                           includes sanitized providers status
+GET    /api/admin/providers/status       admin only; actively probes OpenCode providers
+PUT    /api/admin/providers/:modelId/key admin only; set/rotate a model API key (live, persisted 0600)
+DELETE /api/admin/providers/:modelId/key admin only; revoke key -> model unconfigured
 GET    /api/audit                        admin only, ?limit=1..1000
 GET    /api/agents                       agent registry, default id
 GET    /api/sessions

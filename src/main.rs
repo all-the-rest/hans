@@ -229,6 +229,32 @@ fn workspace_bindings(config: &Config) -> Vec<Value> {
     out
 }
 
+/// Sanitized provider status for doctor: runtime-configured providers read
+/// back from the loaded config exactly like file-configured ones (issue
+/// #60). OpenCode connectors are probed explicitly here (bounded 2 s);
+/// no key material or base URL is reported.
+fn provider_status_report(config: &Config) -> Value {
+    match hans::models::ModelRegistry::from_config(config) {
+        Ok(registry) => hans::provider_status::status_json(&registry, None, true),
+        Err(_) => {
+            let has_key = config
+                .provider
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty());
+            json!({
+                "models": [{
+                    "id": config.provider.model,
+                    "kind": config.provider.kind,
+                    "hasApiKey": has_key,
+                    "configured": hans::models::is_configured(
+                        &config.provider.kind, has_key, &config.provider),
+                }],
+            })
+        }
+    }
+}
+
 fn doctor(config: &Config) -> Value {
     let mut warn = |message: &str| eprintln!("{message}");
     let sandbox = Sandbox::create(config.sandbox.clone(), None, &mut warn);
@@ -288,7 +314,8 @@ fn doctor(config: &Config) -> Value {
         "db": db,
         "users": config.users.iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
         "sandbox": sandbox_report,
-        "provider": {"type": config.provider.kind, "model": config.provider.model},
+        "provider": {"type": config.provider.kind, "model": config.provider.model,
+            "providers": provider_status_report(config)},
         "codeMode": {"engine": "psychoscript", "hostFunctions": ["shell", "read_file", "write_file", "edit_file", "list_files", "glob", "grep"]},
         "encryption": encryption,
         "sso": {

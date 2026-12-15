@@ -19,7 +19,7 @@
 //! every authenticated user.
 
 use crate::config::Config;
-use crate::provider::{create_provider, NoProvider, Provider};
+use crate::provider::{create_provider, Provider};
 use crate::provider_config::{none_provider, ProviderConfig};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
@@ -44,6 +44,36 @@ pub struct ModelEntry {
 struct RegistryInner {
     entries: Vec<ModelEntry>,
     decision: Option<Arc<dyn Provider>>,
+    decision_config: Option<ProviderConfig>,
+}
+
+/// Sanitized snapshot of one model entry (never contains key material or the
+/// base URL except inside `config` for in-process probing callers; HTTP
+/// surfaces must use the JSON builders, which omit both).
+#[derive(Clone, Debug)]
+pub struct EntrySnapshot {
+    pub id: String,
+    pub label: String,
+    pub provider_name: String,
+    pub kind: String,
+    pub context_limit: Option<u64>,
+    pub is_default: bool,
+    pub has_api_key: bool,
+    pub configured: bool,
+    pub config: ProviderConfig,
+}
+
+/// Whether a provider config is usable, without network access.
+pub fn is_configured(kind: &str, has_api_key: bool, config: &ProviderConfig) -> bool {
+    match kind {
+        "openai" | "anthropic" | "system-one" | "jev" => has_api_key,
+        "opencode" => {
+            !config.base_url.as_deref().unwrap_or("").is_empty()
+                && !config.model.as_deref().unwrap_or("").is_empty()
+        }
+        "fake" => true,
+        _ => false,
+    }
 }
 
 pub struct ModelRegistry {
@@ -103,7 +133,11 @@ impl ModelRegistry {
             }
         }
         Ok(Self {
-            inner: RwLock::new(RegistryInner { entries, decision }),
+            inner: RwLock::new(RegistryInner {
+                entries,
+                decision,
+                decision_config: config.decision_provider.clone(),
+            }),
         })
     }
 
@@ -265,7 +299,11 @@ impl ModelRegistry {
             })
             .collect();
         Self {
-            inner: RwLock::new(RegistryInner { entries, decision }),
+            inner: RwLock::new(RegistryInner {
+                entries,
+                decision,
+                decision_config: None,
+            }),
         }
     }
 
@@ -285,35 +323,131 @@ impl ModelRegistry {
             .is_some_and(|entry| entry.key_present)
     }
 
+    /// Provider name backing a model id (admin credential routing, #60).
+    pub fn provider_name_for(&self, id: &str) -> Option<String> {
+        self.read()
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.provider_name.clone())
+    }
+
+    /// Apply `key` to every entry sharing the target model's provider (one
+    /// provider config backs many models; the decision instance follows when
+    /// the shared provider is `decision`).
     pub fn replace_key(&self, id: &str, key: String) -> Result<(), String> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let entry = Self::entry_mut(&mut inner, id)?;
-        entry.key_present = !key.is_empty();
-        entry.config.api_key = Some(key);
-        entry.provider = create_provider(&entry.config);
+        let provider_name = Self::entry_mut(&mut inner, id)?.provider_name.clone();
+        let mut decision_config: Option<ProviderConfig> = None;
+        for entry in inner
+            .entries
+            .iter_mut()
+            .filter(|e| e.provider_name == provider_name)
+        {
+            entry.key_present = !key.is_empty();
+            entry.config.api_key = Some(key.clone());
+            entry.provider = create_provider(&entry.config);
+            decision_config = Some(entry.config.clone());
+        }
+        if provider_name == "decision" {
+            if let Some(config) = decision_config.clone().or(inner.decision_config.clone()) {
+                inner.decision = Some(create_provider(&config));
+                inner.decision_config = Some(config);
+            }
+        }
         Ok(())
     }
 
     pub fn clear_key(&self, id: &str) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Ok(entry) = Self::entry_mut(&mut inner, id) {
+        let Some(provider_name) = inner
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.provider_name.clone())
+        else {
+            return;
+        };
+        let mut decision_config: Option<ProviderConfig> = None;
+        for entry in inner
+            .entries
+            .iter_mut()
+            .filter(|e| e.provider_name == provider_name)
+        {
             entry.config.api_key = None;
             entry.key_present = false;
-            entry.provider = Arc::new(NoProvider);
+            // Remote kinds resolve to NoProvider guidance via
+            // `create_provider`; opencode keeps its (key-optional) connector.
+            entry.provider = create_provider(&entry.config);
+            decision_config = Some(entry.config.clone());
+        }
+        if provider_name == "decision" {
+            if let Some(config) = decision_config.clone().or(inner.decision_config.clone()) {
+                inner.decision = Some(create_provider(&config));
+                inner.decision_config = Some(config);
+            }
         }
     }
 
-    pub fn provider_status(&self) -> Value {
+    fn snapshot(entry: &ModelEntry) -> EntrySnapshot {
+        EntrySnapshot {
+            id: entry.id.clone(),
+            label: entry.label.clone(),
+            provider_name: entry.provider_name.clone(),
+            kind: entry.kind.clone(),
+            context_limit: entry.context_limit,
+            is_default: entry.is_default,
+            has_api_key: entry.key_present,
+            configured: is_configured(&entry.kind, entry.key_present, &entry.config),
+            config: entry.config.clone(),
+        }
+    }
+
+    /// All entries, unfiltered (admin/doctor surfaces).
+    pub fn snapshots(&self) -> Vec<EntrySnapshot> {
+        self.read().entries.iter().map(Self::snapshot).collect()
+    }
+
+    /// Entries visible to `user` (same rule as the catalogue).
+    pub fn snapshots_for_user(&self, user: &str) -> Vec<EntrySnapshot> {
         let inner = self.read();
-        let data: Vec<Value> = inner
+        inner
             .entries
+            .iter()
+            .filter(|entry| Self::allowed(entry, Some(user)))
+            .map(Self::snapshot)
+            .collect()
+    }
+
+    /// Decision-provider snapshot, when a decision provider is configured.
+    pub fn decision_snapshot(&self) -> Option<EntrySnapshot> {
+        let inner = self.read();
+        let config = inner.decision_config.clone()?;
+        let has_api_key = config.api_key.as_deref().is_some_and(|key| !key.is_empty());
+        Some(EntrySnapshot {
+            id: "decision".to_string(),
+            label: "decision".to_string(),
+            provider_name: "decision".to_string(),
+            kind: config.kind.clone(),
+            context_limit: None,
+            is_default: false,
+            has_api_key,
+            configured: is_configured(&config.kind, has_api_key, &config),
+            config,
+        })
+    }
+
+    pub fn provider_status(&self) -> Value {
+        let data: Vec<Value> = self
+            .snapshots()
             .iter()
             .map(|entry| {
                 let mut item = json!({
                     "id": entry.id,
                     "label": entry.label,
                     "kind": entry.kind,
-                    "hasApiKey": entry.key_present,
+                    "hasApiKey": entry.has_api_key,
+                    "configured": entry.configured,
                     "default": entry.is_default,
                 });
                 if let Some(limit) = entry.context_limit {

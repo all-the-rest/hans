@@ -1,0 +1,90 @@
+# Providers: status and runtime credential configuration (issue #60)
+
+Hans onboarding is **API-key-only**. There is no OAuth/device flow in Hans;
+OpenChat hides the OAuth path when its backend is Hans and walks the owner
+through entering an API key instead. API keys can be configured at startup
+in `hans.json` (or via legacy env overrides) **or** rotated at runtime by
+an admin through the endpoints below.
+
+## Sanitized provider status
+
+`GET /api/me` (any authenticated user) includes:
+
+```jsonc
+{
+  "providers": {
+    "models": [
+      {"id": "m1", "label": "m1", "kind": "openai",
+       "hasApiKey": true, "configured": true, "default": true}
+    ],
+    "decision": {"configured": true, "hasApiKey": true, "kind": "fake"},
+    "opencode": {"configured": true, "reachable": true, "version": "1.2.3"}
+  }
+}
+```
+
+- `hasApiKey` is a boolean only. Key material and base URLs are **never**
+  returned by any endpoint (a base URL can embed credentials).
+- `configured` means usable without network access: remote kinds
+  (`openai`/`anthropic`/`system-one`/`jev`) need a non-empty key; `fake`
+  is always configured; `none` never is; `opencode` needs baseUrl + model
+  (its key is optional). `/api/me` filters models by `allowedUsers` and
+  reports OpenCode reachability from the last handshake/probe cache.
+- `GET /api/admin/providers/status` (admin only) lists every model and
+  actively probes each configured OpenCode provider (`GET {base}/version`,
+  2 s cap) for `reachable`/`version`.
+- `hans doctor` reports the same sanitized status — a runtime-configured
+  provider looks identical to a file-configured one (it loads the config
+  file, so a key written by the admin API shows up the same way). Doctor
+  probes OpenCode explicitly; it never prints keys or base URLs.
+
+## Runtime credential configuration (admin only)
+
+| Route | Effect |
+|---|---|
+| `PUT /api/admin/providers/{modelId}/key` `{"apiKey": "..."}` | Set/rotate the model's provider key. |
+| `DELETE /api/admin/providers/{modelId}/key` | Revoke: the model becomes unconfigured. |
+
+Rules:
+
+- **Admin role required** (`403` for everyone else, checked before any
+  other handling). Attempts are rate-limited per user (10/min → `429`).
+- The body is strict: exactly `{"apiKey": string}`, non-empty, ≤ 4096
+  bytes, no control characters; unknown keys or bad shapes are `400`.
+  Unknown model ids are `404`. Only the apiKey can change at runtime —
+  kind/baseUrl/model edits stay operator file changes.
+- The key is **written through atomically to the operator config file**
+  (`0600`, temp file + rename, unknown fields preserved): legacy root
+  `provider`, `providers.<name>`, or an inline `models[i].provider`,
+  whichever backs the model. All models sharing that provider pick the
+  key up together. The change is **applied live** to the provider
+  registry (including a shared `providers.decision` instance), so the
+  next turn uses it with no restart; the file carries it across restarts.
+- `DELETE` writes an explicit `"apiKey": ""`. That is a valid
+  unconfigured state: the model loads, reports `configured: false`, and
+  turns answer with the existing "No model provider is configured…"
+  guidance. (An *absent* apiKey on a remote provider is still a startup
+  error, fail-closed as before.)
+- If the config file path is unavailable, the routes answer
+  `409 runtime configuration is unavailable`. If the (legacy) provider key
+  is managed by the environment (`HANS_API_KEY` / `HANS_PROVIDER*` set),
+  they answer `409 provider key is managed by the environment` and write
+  nothing. (`providers`/`models` mode has no env overrides.)
+- Audit records `provider.key_set` / `provider.key_clear` with the model
+  id only. The key never appears in responses, logs, audit rows, or bus
+  events — this is covered by marker-secret tests.
+
+## Threat note
+
+- The caller must hold the **admin role**, which is operator-equivalent.
+- Transport: trusted proxy or loopback/container network only, with TLS
+  terminated at the reverse proxy in front of Hans (the key travels in the
+  request body). Do not expose these routes on plain-HTTP public listeners.
+- The config file stays `0600`; anyone who can read it already owns the
+  deployment. Rate limiting bounds online guessing of the endpoint, not
+  of the provider key itself.
+- Rotation = `PUT` a fresh key (old key revoked at the provider first if
+  it leaked). Revocation = `DELETE`, which also unconfigures the model
+  until a new key is set.
+- OAuth is not implemented; client apps must not offer it against a Hans
+  backend.

@@ -26,8 +26,29 @@ fn fail<T>(message: impl Into<String>) -> Result<T, String> {
     Err(message.into())
 }
 
+/// Remote API kinds that need a non-empty apiKey to be usable.
+pub fn is_remote_kind(kind: &str) -> bool {
+    is_remote(kind)
+}
+
 fn is_remote(kind: &str) -> bool {
     matches!(kind, "openai" | "anthropic" | "system-one" | "jev")
+}
+
+/// Kinds whose effective model is mandatory (a `models` entry may supply it).
+fn requires_model(kind: &str) -> bool {
+    is_remote(kind) || kind == "opencode"
+}
+
+fn has_url_userinfo(url: &str) -> bool {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    authority.contains('@')
 }
 
 /// Strict provider-object parser. `name` selects the error prefix: `None`
@@ -60,16 +81,31 @@ fn parse_provider_with_prefix(
     let kind = string_field("type")?.unwrap_or_else(|| "none".to_string());
     if !matches!(
         kind.as_str(),
-        "none" | "openai" | "fake" | "anthropic" | "system-one" | "jev"
+        "none" | "openai" | "fake" | "anthropic" | "system-one" | "jev" | "opencode"
     ) {
         return fail(format!(
-            "{prefix}.type must be \"none\", \"openai\", \"anthropic\", \"system-one\", \"jev\" or \"fake\""
+            "{prefix}.type must be \"none\", \"openai\", \"anthropic\", \"system-one\", \"jev\", \"fake\" or \"opencode\""
         ));
     }
     let base_url = string_field("baseUrl")?;
     let api_key = string_field("apiKey")?;
     let model = string_field("model")?;
-    if is_remote(&kind) {
+    if kind == "opencode" {
+        // Explicit operator config only: a serve base URL plus a model
+        // allowlist (here or on the referencing model entry). The bearer key
+        // is optional and never auto-discovered. URL credentials are refused
+        // so a key cannot hide in `baseUrl` and leak via status output.
+        let url = base_url.as_deref().unwrap_or("");
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return fail(format!("{prefix}.baseUrl must be an http(s) URL"));
+        }
+        if has_url_userinfo(url) {
+            return fail(format!("{prefix}.baseUrl must not contain URL credentials"));
+        }
+        if require_model && model.as_deref().unwrap_or("").is_empty() {
+            return fail(format!("{prefix}.model is required"));
+        }
+    } else if is_remote(&kind) {
         let url = base_url.as_deref().unwrap_or("");
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return fail(format!("{prefix}.baseUrl must be an http(s) URL"));
@@ -77,7 +113,10 @@ fn parse_provider_with_prefix(
         if require_model && model.as_deref().unwrap_or("").is_empty() {
             return fail(format!("{prefix}.model is required"));
         }
-        if api_key.as_deref().unwrap_or("").is_empty() {
+        // An absent apiKey stays fail-closed. An explicit empty string is the
+        // runtime-unconfigured state written by `DELETE .../key` (issue #60):
+        // the model loads but resolves to NoProvider until a key is set.
+        if api_key.is_none() {
             if prefix == "provider" {
                 return fail(format!("{prefix}.apiKey is required (or set HANS_API_KEY)"));
             }
@@ -151,7 +190,7 @@ fn parse_provider_with_prefix(
 }
 
 fn require_remote_model(config: &ProviderConfig, prefix: &str) -> Result<(), String> {
-    if is_remote(&config.kind) && config.model.as_deref().unwrap_or("").is_empty() {
+    if requires_model(&config.kind) && config.model.as_deref().unwrap_or("").is_empty() {
         return fail(format!("{prefix}.model is required"));
     }
     Ok(())

@@ -529,9 +529,19 @@ impl Provider for NoProvider {
 
 pub fn create_provider(config: &ProviderConfig) -> Arc<dyn Provider> {
     match config.kind.as_str() {
+        // A remote kind without a usable key (absent, or the explicit empty
+        // key written by runtime key revocation, issue #60) resolves to the
+        // NoProvider guidance instead of failing every request remotely.
         "openai" | "anthropic" | "system-one" | "jev" => {
-            Arc::new(RemoteProvider::new(config.clone()))
+            if config.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
+                Arc::new(RemoteProvider::new(config.clone()))
+            } else {
+                Arc::new(NoProvider)
+            }
         }
+        "opencode" => Arc::new(crate::provider_opencode::OpenCodeProvider::new(
+            config.clone(),
+        )),
         "fake" => Arc::new(FakeProvider::new(config)),
         _ => Arc::new(NoProvider),
     }
