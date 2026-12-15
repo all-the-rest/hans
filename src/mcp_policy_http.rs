@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 const RUN_RATE_MAX: u32 = 20;
 const RUN_RATE_WINDOW_MS: u64 = 60_000;
+const PROBE_RATE_MAX: u32 = 10;
+const PROBE_RATE_WINDOW_MS: u64 = 60_000;
 const MAX_RUN_ARGUMENTS_BYTES: usize = 64 * 1024;
 
 type Cookie<'a> = Option<&'a str>;
@@ -95,6 +97,11 @@ fn tool_json(
 
 fn detail_json(app: &App, name: &str) -> Value {
     let info = app.mcp.server_info(name);
+    let secrets = app
+        .mcp
+        .server_config(name)
+        .map(|config| crate::mcp_policy_gate::server_secrets(&config))
+        .unwrap_or_default();
     let tools: Vec<Value> = app
         .mcp
         .server_tool_details(name)
@@ -108,7 +115,10 @@ fn detail_json(app: &App, name: &str) -> Value {
         "protocolVersion": info.as_ref().and_then(|i| i.protocol_version.clone()),
         "eventsCapable": info.as_ref().map(|i| i.events_capable).unwrap_or(false),
         "disabled": info.as_ref().map(|i| i.disabled).unwrap_or(false),
-        "description": info.as_ref().and_then(|i| i.description.clone()),
+        "description": info
+            .as_ref()
+            .and_then(|i| i.description.clone())
+            .map(|text| crate::mcp_policy_store::scrub_text(&text, &secrets)),
         "tools": tools,
     })
 }
@@ -158,6 +168,14 @@ fn refresh(
 ) -> Result<(), HttpError> {
     if !is_admin(app, username) {
         return forbidden(stream, cookie);
+    }
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("mcp_probe:{username}"),
+        PROBE_RATE_MAX,
+        PROBE_RATE_WINDOW_MS,
+        now_ms().max(0) as u64,
+    ) {
+        return send_rate_limited(stream, retry_after_ms, cookie);
     }
     if app.mcp.server_config(name).is_none() {
         return not_found(stream, cookie);

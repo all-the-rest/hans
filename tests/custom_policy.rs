@@ -113,6 +113,27 @@ fn sealed_at_rest_rekey_and_wipe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn undecryptable_rule_store_evaluates_err_not_silent_none() {
+    // #70 F6: a corrupted/undecryptable rule row must surface Err so the
+    // gate denies, instead of silently dropping every ask/handoff rule.
+    let dir = temp_dir("corrupt-eval");
+    let db = dir.join("hans.db");
+    {
+        let store = Store::open_with_crypto(&db, Crypto::new([7u8; 32])).unwrap();
+        hans::policy_store::create_rule(&store, "alice",
+            hans::policy_store::ActionPattern { tool: Some("shell".into()), server: None, resource: None },
+            "ask", None).unwrap();
+        let rule = hans::policy_store::evaluate(&store, "alice", "shell", &json!({"command": "echo hi"})).unwrap();
+        assert!(rule.is_some());
+    }
+    {
+        let store = Store::open_with_crypto(&db, Crypto::new([9u8; 32])).unwrap();
+        assert!(hans::policy_store::evaluate(&store, "alice", "shell", &json!({"command": "echo hi"})).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- HTTP harness (mirrors tests/gates.rs) ----------
 
 struct TestServer { port: u16, shutdown: Arc<AtomicBool>, dir: PathBuf, app: App }

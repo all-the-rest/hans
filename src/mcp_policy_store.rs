@@ -204,8 +204,10 @@ fn server_owner(conn: &Connection, server: &str) -> Result<Option<String>, Strin
 /// Whether a server row exists (snapshot bootstrapped or reset at least
 /// once). Gate/manager checks use this to fail closed for unknown tools
 /// of a policy-managed server while staying legacy for unmanaged ones.
-pub fn server_initialized(store: &Store, server: &str) -> bool {
-    server_owner(&store.lock(), server).ok().flatten().is_some()
+/// Errors propagate so gate callers can deny instead of treating a
+/// broken store as "unmanaged" (fail-open).
+pub fn server_initialized(store: &Store, server: &str) -> Result<bool, String> {
+    Ok(server_owner(&store.lock(), server)?.is_some())
 }
 
 type ToolRow = (String, i64, String, i64, i64, String, String, String);

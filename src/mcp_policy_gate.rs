@@ -119,7 +119,9 @@ impl McpManager {
         match crate::mcp_policy_store::get_tool(&attach.store, server, tool) {
             Ok(Some(policy)) => policy.approved && policy.enabled && policy.mode != "block",
             // No row for a policy-managed server: fail closed.
-            Ok(None) => !crate::mcp_policy_store::server_initialized(&attach.store, server),
+            Ok(None) => crate::mcp_policy_store::server_initialized(&attach.store, server)
+                .map(|initialized| !initialized)
+                .unwrap_or(false),
             Err(_) => false,
         }
     }
@@ -132,8 +134,10 @@ impl McpManager {
         let Some(attach) = self.tool_policy_attach_get() else {
             return Ok(());
         };
-        if !crate::mcp_policy_store::server_initialized(&attach.store, server) {
-            return Ok(());
+        match crate::mcp_policy_store::server_initialized(&attach.store, server) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(_) => return Err("MCP tool is not available".to_string()),
         }
         match crate::mcp_policy_store::get_tool(&attach.store, server, tool) {
             Ok(Some(policy)) if policy.pending || !policy.enabled => {
@@ -160,10 +164,14 @@ impl McpManager {
     pub fn server_tool_details(&self, name: &str) -> Vec<crate::mcp_policy_store::ToolPolicy> {
         if let Some(attach) = self.tool_policy_attach_get() {
             if let Ok(rows) = crate::mcp_policy_store::list_tools(&attach.store, name) {
-                if !rows.is_empty()
-                    || crate::mcp_policy_store::server_initialized(&attach.store, name)
-                {
+                if !rows.is_empty() {
                     return rows;
+                }
+                match crate::mcp_policy_store::server_initialized(&attach.store, name) {
+                    // Fail closed on store errors: show the (empty) policy
+                    // rows rather than legacy synthetic tool entries.
+                    Ok(true) | Err(_) => return rows,
+                    Ok(false) => {}
                 }
             }
         }

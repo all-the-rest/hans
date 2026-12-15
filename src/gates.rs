@@ -808,7 +808,12 @@ impl TurnGate for ConfigGate {
         // When a custom rule would also ask, its id tags the same single
         // request instead of creating a duplicate.
         if let Some((server, bare)) = crate::mcp::parse_full_name(ctx.tool) {
-            if crate::mcp_policy_store::server_initialized(&self.store, &server) {
+            let mcp_initialized =
+                match crate::mcp_policy_store::server_initialized(&self.store, &server) {
+                    Ok(initialized) => initialized,
+                    Err(_) => return GateDecision::Deny("permission denied".to_string()),
+                };
+            if mcp_initialized {
                 match crate::mcp_policy_store::get_tool(&self.store, &server, &bare) {
                     Ok(Some(policy)) if policy.pending || !policy.enabled => {
                         return GateDecision::Deny("MCP tool is not available".to_string());
@@ -817,12 +822,15 @@ impl TurnGate for ConfigGate {
                         return GateDecision::Deny("MCP tool is blocked by policy".to_string());
                     }
                     Ok(Some(policy)) if policy.mode == "ask" => {
-                        let rule = crate::policy_store::evaluate(
+                        let rule = match crate::policy_store::evaluate(
                             &self.store,
                             ctx.username,
                             ctx.tool,
                             ctx.arguments,
-                        );
+                        ) {
+                            Ok(rule) => rule,
+                            Err(_) => return GateDecision::Deny("permission denied".to_string()),
+                        };
                         match rule {
                             Some(rule) if rule.mode == "handoff" => {}
                             Some(rule) if matches!(rule.mode.as_str(), "ask" | "explicit-only") => {
@@ -837,9 +845,13 @@ impl TurnGate for ConfigGate {
                 }
             }
         }
-        if let Some(rule) =
-            crate::policy_store::evaluate(&self.store, ctx.username, ctx.tool, ctx.arguments)
-        {
+        let custom_rule =
+            match crate::policy_store::evaluate(&self.store, ctx.username, ctx.tool, ctx.arguments)
+            {
+                Ok(rule) => rule,
+                Err(_) => return GateDecision::Deny("permission denied".to_string()),
+            };
+        if let Some(rule) = custom_rule {
             match rule.mode.as_str() {
                 "auto" => {
                     self.audit_rule(ctx, &rule, "allowed");

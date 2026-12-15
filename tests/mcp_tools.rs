@@ -322,10 +322,7 @@ fn snapshot_diff_lifecycle_persists_across_restart_and_server_delete() {
         None,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(hans::mcp_policy_store::server_initialized(
-        &server2.app.store,
-        "apiweb"
-    ));
+    assert!(hans::mcp_policy_store::server_initialized(&server2.app.store, "apiweb").unwrap());
     let (status, body) = request(
         server2.port,
         "DELETE",
@@ -334,10 +331,7 @@ fn snapshot_diff_lifecycle_persists_across_restart_and_server_delete() {
         None,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(!hans::mcp_policy_store::server_initialized(
-        &server2.app.store,
-        "apiweb"
-    ));
+    assert!(!hans::mcp_policy_store::server_initialized(&server2.app.store, "apiweb").unwrap());
     let (status, _) = detail(&server2, &alice(), "apiweb");
     assert_eq!(status, 404);
 }

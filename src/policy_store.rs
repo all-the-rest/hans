@@ -560,8 +560,15 @@ pub fn mode_rank(mode: &str) -> u32 {
 
 /// The winning rule for a tool call, if any: most specific first, then
 /// restrictive mode, then rule id (deterministic).
-pub fn evaluate(store: &Store, username: &str, tool: &str, args: &Value) -> Option<CustomRule> {
-    let rules = list_rules(store, username).ok()?;
+pub fn evaluate(
+    store: &Store,
+    username: &str,
+    tool: &str,
+    args: &Value,
+) -> Result<Option<CustomRule>, String> {
+    // Fail-closed: a list/decrypt error propagates so callers deny instead
+    // of silently falling through to static rules / default-allow.
+    let rules = list_rules(store, username)?;
     let resource = resource_string(tool, args);
     let mut matching: Vec<CustomRule> = rules
         .into_iter()
@@ -573,7 +580,7 @@ pub fn evaluate(store: &Store, username: &str, tool: &str, args: &Value) -> Opti
             .then_with(|| mode_rank(&b.mode).cmp(&mode_rank(&a.mode)))
             .then_with(|| a.id.cmp(&b.id))
     });
-    matching.into_iter().next()
+    Ok(matching.into_iter().next())
 }
 
 /// Whether a client turn marker authorises an `explicit-only` rule. A
