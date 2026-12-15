@@ -31,6 +31,7 @@ Stand: v0.8.0. Die frühere Fork-Entscheidung aus der ersten Runde ist **überho
 | 28 | Session-Sharing (#30) | **Opt-in-Leserechte pro Session**, Owner-only-Verwaltung, mit `Config::can_share_with` als einzigem Tor. | Kein anonymer und kein Schreibzugriff; public heißt nur „alle authentifizierten konfigurierten User“. Deaktivierte Freigaben bleiben in der DB, sind aber wirkungslos; vollständiges Transkript ohne Redaktion oder Ablauf. |
 | 33 | Mehrere SSO-Header-Namen (#33) | **Liste `sso.headers` erlaubt; das alte `sso.header` bleibt als ein Element gültig, beides zusammen ist ein Konfigurationsfehler.** | Genau ein konfigurierter Name darf genau einmal im Request vorkommen; Doppel oder zwei Aliase führen zu `401` vor jedem Basic-/Cookie-Fallback, auch mit `allowBasicAuth`. Kein anonymer Zugriff, kein IdP im Server. |
 | 34 | Rollenberechtigungen für MCP (#39) | **Rollen mit Berechtigungslisten; `mcp.servers[].permission` gilt zusätzlich zur Agent-Allowlist für stdio und HTTP-URL.** | Fail-closed ohne Konfigurationswert: keine Berechtigung → kein Schema und kein `tools/call`. Subagenten erben die Rechte des Session-Owners; die Konfigurationsdatei bleibt `0600` und ist weder in geteilten Ordnern noch in User-Workspaces noch in einer API-Antwort sichtbar. |
+| 45 | OpenCode-Update-Check + Utility-Funktionen (#68, 2026-12-15) | **Kein Update seit `v2.5.1` (2026-12-09); keine Migration. Persistierte Funktionen (#44) decken globale und automation-gebundene Utilities ab.** | `releases/latest` liefert weiterhin `v2.5.1`; neuere Tags sind fremde Komponenten/Previews (`process-daemon-v0.6.1`, `cli-rs-v0.1.0-preview.6`). Grenzen (Tiefe 0, 7 Sandbox-Globals, ≤64 KiB, `plan` ohne `code`, nur mit `functions.enabled`) sind dokumentierte Entscheidungen — Begründung unten. |
 
 ## Begründungen
 
@@ -252,6 +253,70 @@ Provider-/Modellkonfiguration hat zwei exklusive Formen: das alte
 für Provider-Instanzen (inklusive Default-Provider des Agenten und
 Decision-Provider), `allowedUsers` wird in Katalog und Auflösung fail-closed
 durchgesetzt.
+
+### 45. OpenCode-Update-Check (2026-12-15, #68) und Utility-Funktionen bestätigt
+
+**Update-Check.** Am 2026-12-15 wurde gegen die #44-Baseline
+`v2.5.1` (2026-12-09) geprüft, ausgeführt mit:
+
+```sh
+gh release list -R sst/opencode --limit 5
+gh api repos/sst/opencode/releases/latest --jq '{tag_name,published_at,name,html_url}'
+gh api repos/anomalyco/opencode/releases/latest --jq '{tag_name,published_at,name,html_url}'
+gh api "repos/anomalyco/opencode/compare/v2.5.1...dev" --jq '{status,ahead_by,total_commits}'
+```
+
+Ergebnisse: Beide Slugs liefern `{"tag_name":"v2.5.1",
+"published_at":"2026-12-09T20:39:51Z"}` — `sst/opencode` leitet auf
+`anomalyco/opencode` um (Default-Branch `dev`), und `releases/latest`
+ist weiterhin **v2.5.1**. Es gibt **kein neueres stabiles
+OpenCode-Release**; eine Migration ist nicht nötig und ein
+Versions-Bump findet nicht statt. Die einzigen neueren Tags sind
+fremde Komponenten bzw. Previews, keine Hans-relevanten stabilen
+Releases: `process-daemon-v0.6.1` (2026-12-11, `@opencode/pty`,
+„opencode-pty 0.6.1 (protocol 9) from packages/process-daemon“) und
+`cli-rs-v0.1.0-preview.6` (2026-12-11, Pre-Release der neuen
+Rust-TUI `opencode-native`). Keines davon ändert Plugin-SDK-/
+`ctx.storage`-Semantik, Code-Mode-Lifecycle oder die Sandbox-Globals,
+die Hans spiegelt; die Release-Notes zu v2.5.1 selbst nennen für Code
+Mode nur Bugfixes an Interrupt-/Schema-Behandlung. Der
+`compare/v2.5.1...dev`-Abgleich (5721 Commits, `diverged`) beschreibt
+den unreleased Dev-Branch, kein Release — Hans adoptiert Dev-Stand
+grundsätzlich nicht still (Entscheidung 13: psychoscript ist vendored
+und gepinnt, Commit `86d813d…`, vendored 2026-11-30). Sollte ein
+künftiges stabiles Release Plugin-SDK/`ctx.storage`/Code Mode
+ändern, ist das ein benanntes Folge-Issue (Migration), keine stille
+Anpassung. **Status: geprüft, kein Update, keine Migration.**
+
+**Utility-Funktionen.** Die persistierten Funktionen aus #44
+(`user_functions`, AEAD-versiegelt und owner-/projekt-scoped,
+`functions.enabled=false` Default, `invoke_function` aus Chat-`code`
+und Automations-`code`, `save_function`, HTTP `/api/functions`)
+decken den Bedarf „Utility-Funktionen global oder als Teil einer
+Automation speichern und aufrufen“ ab:
+
+- *Global:* pro Benutzer (optionaler `project`-Scope, Default `""`)
+  gespeicherte Funktion, z. B. ein Datums-/Format-Helfer
+  (`format-date`), von überall mit wechselnden `args` aufgerufen.
+- *Automation-gebunden:* dieselbe Funktion, aus dem `code`-Action
+  genau dieser Automation aufgerufen. Die Bindung ist der Aufrufkontext,
+  kein eigener Funktionstyp. Die gespeicherte Funktion sieht **nur**
+  ihre eigene Source und den `args`-Wert des Aufrufers — Automation-
+  `state`/`now`/`runs`/`args` kommen nur explizit über
+  `invoke_function({args})` hinein.
+
+Als **dokumentierte Grenzen** (Entscheidungen, keine stillen Annahmen)
+gelten: Verschachtelungstiefe **0** (keine `invoke_function`/
+`save_function`/`code`-Globals in gespeicherten Funktionen, keine
+Rekursion), nur die sieben Sandbox-Globals (`shell`, `read_file`,
+`write_file`, `edit_file`, `list_files`, `glob`, `grep`) — keine
+Code-/Session-Hooks/Automation-State-Globals außer via `args`,
+Source ≤ 64 KiB, `plan` ohne `code`-Tool, Aufruf nur in erlaubtem
+`code`/Automation-Kontext **und** mit `functions.enabled=true`;
+Username, Tool-Rate-Limit und Sandbox des Aufrufers gelten, Audit
+ohne Source-Text. Beispiele und vollständige Liste:
+[`docs/guide/code-mode.md`](guide/code-mode.md) und README-Abschnitt
+„Persisted functions“.
 
 ## Verworfene Alternativen
 

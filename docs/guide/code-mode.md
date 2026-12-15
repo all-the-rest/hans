@@ -135,6 +135,52 @@ Example — save once, then reuse it from an automation
 return { send: { prompt: "Log size check" }, state: invoke_function({ name: "count-lines", args: { path: "app.log" } }) };
 ```
 
+### Utility functions: global and automation-bound (issue #68)
+
+Persisted functions cover both readings of "utility function":
+
+- **Global (per user/project):** save once under the default scope
+  (`project: ""`) or a named scope, then call it from any chat `code`
+  program or any automation you own. Example — a date/format helper:
+
+  ```js
+  // POST /api/functions {"name":"format-date","source":"return { iso: new Date(args.epochMs).toISOString(), label: String(args.label || '').trim() };"}
+  // chat code tool:
+  return invoke_function({ name: "format-date", args: { epochMs: 1765800000000, label: "  standup " } });
+  ```
+
+- **Automation-bound:** the *same* stored function, called from one
+  automation's `code` action. The binding is the call site — there is no
+  separate "automation function" type. The stored program does **not**
+  see the automation's `state`, `now`, `runs` or create-time `args`
+  unless the automation code passes them explicitly:
+
+  ```js
+  // automation code action (state/now/runs/args are automation globals here):
+  const r = invoke_function({ name: "count-lines", args: { path: "app.log", since: state.since, now } });
+  return { state: { ...state, lines: r.lines }, done: r.lines === 0 };
+  ```
+
+#### Known limits (documented decisions)
+
+- **Depth 0:** stored functions cannot call `invoke_function` /
+  `save_function` / `code` (no nesting, no recursion, no re-saving).
+- **Seven globals only:** `shell`, `read_file`, `write_file`,
+  `edit_file`, `list_files`, `glob`, `grep` — no code tool, no session
+  hooks (`task`, `ui`, …), no automation state unless passed via `args`.
+- **Source ≤ 64 KiB**, non-empty; names/projects validated as above.
+- **`plan` has no `code` tool**, so it cannot save/invoke from chat.
+- Invocation requires an allowed execution context (chat `code` tool or
+  automation `code`) **and** `functions.enabled: true`; otherwise the
+  call fails closed (`functions are disabled` / `403` on the API).
+- The **caller's** username, tool-call rate limit, cancellation flag and
+  kernel sandbox govern the run; saves/deletes are audited without
+  source text.
+
+Update check (#68, 2026-12-15): OpenCode's latest stable release is
+still `v2.5.1` (2026-12-09), the #44 baseline — no migration needed.
+Evidence: [docs/decisions.md](../decisions.md) §45.
+
 Autonomous programs stay unattended: neither Code Mode nor stored
 functions can touch the network except through `shell` under the sandbox
 policy. Enforcement detail: [docs/architecture.md](../architecture.md).
