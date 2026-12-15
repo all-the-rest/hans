@@ -242,6 +242,32 @@ impl ModelRegistry {
         self.read().decision.clone()
     }
 
+    /// Build a registry directly from provider handles (embedding/tests).
+    /// The first entry becomes the default model.
+    pub fn from_parts(
+        entries: Vec<(String, Arc<dyn Provider>)>,
+        decision: Option<Arc<dyn Provider>>,
+    ) -> Self {
+        let entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, provider))| ModelEntry {
+                label: id.clone(),
+                id,
+                provider_name: String::new(),
+                kind: String::new(),
+                context_limit: None,
+                is_default: index == 0,
+                provider,
+                config: none_provider(),
+                key_present: false,
+            })
+            .collect();
+        Self {
+            inner: RwLock::new(RegistryInner { entries, decision }),
+        }
+    }
+
     fn entry_mut<'a>(inner: &'a mut RegistryInner, id: &str) -> Result<&'a mut ModelEntry, String> {
         inner
             .entries

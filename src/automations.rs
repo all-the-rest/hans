@@ -322,7 +322,7 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 /// The word scan is deliberately conservative and also matches identifiers or
 /// strings (e.g. `code`/`ui`): failing closed here is cheap, and the VM's
 /// runtime globals remain the actual authority.
-fn scan_code_source(source: &str) -> Result<bool, String> {
+pub(crate) fn scan_code_source(source: &str) -> Result<bool, String> {
     let forbidden = [
         "code",
         "automation",
@@ -382,6 +382,16 @@ pub fn authorize_action(
     username: &str,
     session: &Session,
 ) -> Result<(), String> {
+    authorize_action_with_models(action, config, username, session, None)
+}
+
+pub(crate) fn authorize_action_with_models(
+    action: &Value,
+    config: &Config,
+    username: &str,
+    session: &Session,
+    models: Option<&crate::models::ModelRegistry>,
+) -> Result<(), String> {
     let kind = string_field(action, "type")?;
     let spec = crate::agents::find(&session.agent)
         .ok_or_else(|| format!("unknown agent for session: {}", session.agent))?;
@@ -422,6 +432,9 @@ pub fn authorize_action(
                 return Err(format!("the {} agent has no shell permission", spec.id));
             }
         }
+        "decide" => {
+            crate::decide::validate_decide(action, config, username, session, models)?;
+        }
         other => return Err(format!("unknown action type: {other}")),
     }
     let _ = username;
@@ -435,6 +448,17 @@ pub fn prepare(
     store: &Store,
     config: &Config,
     mcp: &crate::mcp::McpManager,
+) -> Result<Prepared, String> {
+    prepare_with_models(body, session, store, config, mcp, None)
+}
+
+pub(crate) fn prepare_with_models(
+    body: &Value,
+    session: &Session,
+    store: &Store,
+    config: &Config,
+    mcp: &crate::mcp::McpManager,
+    models: Option<&crate::models::ModelRegistry>,
 ) -> Result<Prepared, String> {
     let name = string_field(body, "name")?;
     if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
@@ -452,13 +476,13 @@ pub fn prepare(
         .filter(|value| value.is_object())
         .ok_or_else(|| "action must be an object".to_string())?;
     let action_type = string_field(action, "type")?.to_string();
-    authorize_action(action, config, &session.username, session)?;
+    authorize_action_with_models(action, config, &session.username, session, models)?;
     crate::automation_events::validate_event_prepare(
         mcp,
         config,
         session,
         &parsed_trigger,
-        &action_type,
+        action,
     )?;
     let mut action = action.clone();
     if action_type == "code" {
@@ -469,6 +493,9 @@ pub fn prepare(
                 object.insert("allowSubagent".to_string(), json!(true));
             }
         }
+    }
+    if action_type == "decide" {
+        crate::decide::normalize_branches(&mut action, body, session, store)?;
     }
 
     let now = now_ms();
@@ -597,7 +624,14 @@ impl AutomationRuntime {
                 self.automation_config().max_per_user
             ));
         }
-        let prepared = prepare(body, session, &self.store, &self.config, &self.mcp)?;
+        let prepared = prepare_with_models(
+            body,
+            session,
+            &self.store,
+            &self.config,
+            &self.mcp,
+            self.models.as_deref(),
+        )?;
         let id = new_id("aut_");
         let automation = self.store.insert_automation(NewAutomation {
             id: id.clone(),
@@ -823,6 +857,7 @@ impl AutomationRuntime {
         match kind {
             "prompt" => self.execute_prompt(automation, now, run, event),
             "code" => self.execute_code(automation, now, run, event),
+            "decide" => self.execute_decide(automation, now, run, event),
             "shell" => {
                 if event.is_some() || stored_is_event {
                     return Err("shell actions cannot run from event triggers".to_string());
@@ -833,7 +868,7 @@ impl AutomationRuntime {
         }
     }
 
-    fn execute_prompt(
+    pub(crate) fn execute_prompt(
         &self,
         automation: &Automation,
         now: i64,
@@ -896,19 +931,21 @@ impl AutomationRuntime {
             });
         }
         let id = format!("msg_aut_{}_{}", automation.id, run);
-        self.store.enqueue_inbox(
+        if self.store.enqueue_inbox(
             &id,
             &automation.username,
             target,
             &automation.id,
             text,
             &metadata,
-        )?;
+        )? {
+            self.publish_automation_delivered(&automation.username, target, &automation.id);
+        }
         // A prompt action is a pure delivery: no model call happens here.
         Ok(ActionResult::ok(Some(format!("queued to {target}"))))
     }
 
-    fn execute_shell(&self, automation: &Automation) -> Result<ActionResult, String> {
+    pub(crate) fn execute_shell(&self, automation: &Automation) -> Result<ActionResult, String> {
         let command = automation
             .action
             .get("command")
@@ -939,7 +976,7 @@ impl AutomationRuntime {
         Ok(ActionResult::ok(Some(truncate(&output))))
     }
 
-    fn execute_code(
+    pub(crate) fn execute_code(
         &self,
         automation: &Automation,
         now: i64,
@@ -1120,14 +1157,16 @@ impl AutomationRuntime {
                 }
             });
             let id = format!("msg_aut_{}_{}", automation.id, automation.run_count);
-            self.store.enqueue_inbox(
+            if self.store.enqueue_inbox(
                 &id,
                 &automation.username,
                 &target,
                 &automation.id,
                 prompt,
                 &metadata,
-            )?;
+            )? {
+                self.publish_automation_delivered(&automation.username, &target, &automation.id);
+            }
             result.output = Some(truncate(&format!("steered session {target}")));
         }
         Ok(())
@@ -1312,12 +1351,12 @@ fn code_invoke_function(context: &FunctionContext, args: Vec<HostValue>) -> Host
 }
 
 #[derive(Debug)]
-struct ActionResult {
-    outcome: &'static str,
-    output: Option<String>,
-    state: Option<String>,
-    done: bool,
-    paused: bool,
+pub(crate) struct ActionResult {
+    pub(crate) outcome: &'static str,
+    pub(crate) output: Option<String>,
+    pub(crate) state: Option<String>,
+    pub(crate) done: bool,
+    pub(crate) paused: bool,
 }
 
 impl ActionResult {

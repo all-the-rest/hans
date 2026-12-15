@@ -753,6 +753,7 @@ impl Agent {
                     ..Default::default()
                 },
             )?;
+            self.publish_message_added(username, &session.id, &message);
             if !emit(&json!({"type": "user", "message": message, "automation": true})) {
                 return Err("client disconnected".to_string());
             }
@@ -867,7 +868,7 @@ impl Agent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_unlocked(
+    pub(crate) fn run_turn_inner(
         &self,
         session: &Session,
         username: &str,
@@ -897,6 +898,7 @@ impl Agent {
                 ..Default::default()
             },
         )?;
+        self.publish_message_added(username, &session.id, &user_message);
         if session.title.is_empty() {
             self.store
                 .rename_session(&session.id, username, &title_from(content))?;
@@ -953,6 +955,7 @@ impl Agent {
                 effective_model.as_deref(),
                 emit,
             )?;
+            self.publish_message_added(username, &session.id, &assistant);
 
             if calls.is_empty() {
                 if !emit(&json!({"type": "assistant", "message": assistant})) {
@@ -1003,6 +1006,7 @@ impl Agent {
                             ..Default::default()
                         },
                     )?;
+                    self.publish_message_added(username, &session.id, &tool_message);
                     if !emit(&json!({
                         "type": "tool_result",
                         "id": call.id,
@@ -1172,6 +1176,7 @@ impl Agent {
                         ..Default::default()
                     },
                 )?;
+                self.publish_message_added(username, &session.id, &tool_message);
                 if !emit(&json!({
                     "type": "tool_result",
                     "id": call.id,
@@ -1197,6 +1202,7 @@ impl Agent {
                 ..Default::default()
             },
         )?;
+        self.publish_message_added(username, &session.id, &limit_message);
         if !emit(&json!({"type": "assistant", "message": limit_message})) {
             return Err("client disconnected".to_string());
         }

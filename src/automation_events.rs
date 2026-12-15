@@ -64,7 +64,7 @@ pub(crate) fn validate_event_prepare(
     config: &Config,
     session: &Session,
     parsed: &Trigger,
-    action_type: &str,
+    action: &Value,
 ) -> Result<(), String> {
     let Trigger::Event {
         server,
@@ -74,7 +74,12 @@ pub(crate) fn validate_event_prepare(
     else {
         return Ok(());
     };
-    if !matches!(action_type, "prompt" | "code") {
+    let action_type = action.get("type").and_then(Value::as_str).unwrap_or("");
+    // A decide action may only route to prompt/code branches from events.
+    let branch_types = crate::decide::branch_types(action);
+    if !matches!(action_type, "prompt" | "code" | "decide")
+        || branch_types.iter().any(|kind| kind == "shell")
+    {
         return Err(
             "event triggers require a prompt or code action (shell is not allowed)".to_string(),
         );

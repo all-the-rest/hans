@@ -80,7 +80,10 @@ pub(crate) fn stream_step(
         Ok(response) => response,
         Err(error) => {
             let _ = store.delete_message(&draft_id, username);
-            return Err(error);
+            return Err(format!(
+                "{}provider:{error}",
+                crate::agent_events::PROVIDER_ERR_PREFIX
+            ));
         }
     };
     if disconnected {
