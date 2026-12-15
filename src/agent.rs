@@ -261,6 +261,25 @@ impl Agent {
         self.jobs.clone()
     }
 
+    /// Begin a #59 job row for one turn: `turn` at depth 0, `subagent`
+    /// below that. Label is the session's agent id only — never user text.
+    fn job_begin(&self, session: &Session, username: &str, depth: u32) -> Option<String> {
+        self.jobs.as_ref().map(|jobs| {
+            jobs.begin(
+                username,
+                if depth > 0 { "subagent" } else { "turn" },
+                Some(&session.id),
+                &session.agent,
+            )
+        })
+    }
+
+    fn job_finish(&self, job_id: &Option<String>, ok: bool) {
+        if let (Some(jobs), Some(id)) = (&self.jobs, job_id) {
+            jobs.finish(id, if ok { "finished" } else { "failed" });
+        }
+    }
+
     pub fn is_busy(&self, session_id: &str) -> bool {
         self.locks
             .lock()
@@ -789,7 +808,9 @@ impl Agent {
             return Err("subagent session is already running".to_string());
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let job_id = self.job_begin(&child, username, 1);
         let result = self.run_unlocked(&child, username, prompt, &mut |_| true, &cancel, 1, None);
+        self.job_finish(&job_id, result.is_ok());
         self.release(&child.id, lock);
         result
             .map(|message| message.content)
@@ -826,7 +847,9 @@ impl Agent {
                 None => return Err("session is already running".to_string()),
             },
         };
+        let job_id = self.job_begin(session, username, 0);
         let result = self.run_unlocked(session, username, text, emit, cancel, 0, model_override);
+        self.job_finish(&job_id, result.is_ok());
         if owned {
             self.release(&session.id, token);
         }
@@ -1300,6 +1323,7 @@ impl Agent {
         // The child runs inside the parent's turn but stays interruptible on
         // its own session id from a second connected client.
         self.register_turn(&child.id, cancel);
+        let job_id = self.job_begin(&child, username, depth + 1);
         let result = self.run_unlocked(
             &child,
             username,
@@ -1309,6 +1333,7 @@ impl Agent {
             depth + 1,
             None,
         );
+        self.job_finish(&job_id, result.is_ok());
         self.end_turn(&child.id, cancel);
         self.release(&child.id, lock);
 

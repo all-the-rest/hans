@@ -77,6 +77,10 @@ bleiben exklusiv dem Owner.
 | `src/function_tests.rs::function_secrets_are_bound_to_the_owner_key`, `owner_scope_hides_foreign_rows`, `list_returns_metadata_without_source` | Funktions-Quelltext ist mit dem Owner-Key verschlüsselt und AEAD-an den Benutzernamen gebunden; fremde IDs/Namen sind unsichtbar, Listen enthalten keinen Quelltext. |
 | `tests/functions_http.rs::disabled_feature_has_no_api`, `functions_are_owner_scoped_and_list_hides_the_source`, `chat_code_tool_fails_closed_when_functions_are_disabled` | `functions.enabled=false` sperrt API und Chat-Globals fail-closed (403 bzw. ToolError); fremde Funktions-IDs liefern 404. |
 | `tests/functions_runtime.rs::stored_functions_run_at_depth_zero_without_function_globals`, `automation_invoke_fails_closed_when_functions_are_disabled` | Gespeicherte Funktionen erhalten keine `invoke_function`/`save_function`-Globals (Tiefe 0) und laufen nur mit den sieben Sandbox-Globals; Automations erben das Deaktiviert-Gate. |
+| `tests/mcp_inventory.rs::inventory_is_sanitized_and_permission_shaped_per_caller`, `toggles_are_admin_only_audited_and_hide_tools_from_new_turns` | MCP-Inventar ohne Command/Args/Env/URL (Marker-Test), Permission-Minimalansicht, Admin-only-Toggles, Audit nur `name:action`, Tools nach Disconnect in der nächsten Turn nicht aufrufbar. |
+| `tests/workspaces.rs::jobs_are_owner_scoped_and_update_live`, `automation_run_registers_a_job` | Jobs sind owner-scoped, live (running → finished), Labels ohne Prompt-Inhalte; Automation-Läufe registrieren genau einen Job. |
+| `tests/workspaces.rs::worktree_create_list_remove_round_trip` | Worktree-Roundtrip im Temp-Repo: Branch-Validierung, Dirty-Refusal (409) und Force-Pfad, Haupt-Workspace/Traversal/Unbekannt als 400/400/404, Nicht-Repo als 400. |
+| `tests/workspaces.rs::search_covers_workspace_and_own_chats_only` | Suche trifft nur eigene Workspace-Dateien und eigene Chats; Symlink-Escape, Binär- und >256-KiB-Dateien werden übersprungen, fremde Chats nie gefunden. |
 
 Die Negativtests für den Web-Client und den Tunnel laufen ohne echte
 Credentials: der Tunnel-Client injiziert einen falschen SDK-Client, der
@@ -162,6 +166,43 @@ Serverprozess; Backups außerhalb von Hans sind wie bisher Sache des Betreibers.
 Bei aktiviertem `sandbox.allowNetwork` kann eine Code-/Shell-Action über
 `shell` wie jeder andere Tool-Call auf das Netz zugreifen — es gibt keine
 Zieladress-Allowlist (siehe `docs/architecture.md`).
+
+## Jobs, Worktrees, Suche und MCP-Inventar (#58/#59)
+
+`GET /api/jobs` liefert nur die eigenen Jobs (Turns, Subagenten, Automations-
+und Shell-Läufe) mit Kind, Session-ID, Status und Zeitstempeln; das Label ist
+die Agent- bzw. Automation-ID — nie Prompt-, Code- oder Ausgabeinhalte. Eine
+fremde Session erscheint nie, auch nicht als Job-Zeile.
+
+Worktrees entstehen ausschließlich unter `<workspace>/.worktrees/` des
+Callers und laufen über die Sandbox (`Sandbox::exec` mit der UID des
+Benutzers), nie als Host-`git` des Serverprozesses. Branch- und Ref-Namen
+werden gegen ein sicheres Zeichenschema geprüft, Ziele kanonisch im
+Worktree-Bereich enthalten geprüft; der Haupt-Workspace ist nicht entfernbar,
+ein schmutziger Baum braucht explizit `force`. Fehler werden um den
+Workspace-Pfad bereinigt, damit keine Host-Pfade nach außen zeigen.
+
+`POST /api/search` liest nur zwei Quellen des Callers: Dateien im eigenen
+Workspace (keine Symlinks, kein `.git`, keine Binärdateien, ≤256 KiB, ≤5000
+Dateien) und die eigenen — entschlüsselten — Sessions (≤200 Sessions, ≤500
+Nachrichten je Session; `command`/`note`-Zeilen sind keine Chattexte).
+`sharedFolders` und fremde Workspaces werden für die Suche nie gelesen, auch
+nicht, wenn Datei-Tools sie lesen dürften. Treffer sind relative Pfade bzw.
+Session-/Message-IDs mit einem auf 200 Zeichen gekürzten Snippet; die
+Antwort enthält nie fremde Inhalte.
+
+`GET /api/mcp/servers` ist ein sanitisiertes Runtime-Inventar: Name, Status,
+Protokollversion, Events-Fähigkeit, Tool-Namen/-Beschreibungen und die
+konfigurierten Agenten — nie Command, Args, Env, URL oder Credentials. Wer
+die `permission` eines Servers nicht hat, sieht nur `{name, status:
+"permission", protocolVersion: null, eventsCapable: false, tools: [],
+agents: []}`. Connect/Disconnect (`POST .../connect|disconnect`) ist
+admin-only, reiner Runtime-Zustand (Reset beim Neustart, Config auf Disk
+unverändert) und wird als `mcp.toggle` mit `name:connect|disconnect`
+auditiert — ohne Payloads. Ein disconnectetes Server-Angebot verschwindet
+ab der nächsten Turn; ein laufender RPC wartet auf das Verbindungs-Mutex und
+endet regulär (dokumentierte Semantik). Der Schlüssel `skills` ist ein
+dokumentierter Platzhalter und bis auf Weiteres immer `[]`.
 
 ## Offene Punkte
 

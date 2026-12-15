@@ -115,6 +115,7 @@ fn fixture(enabled: bool) -> Fixture {
         listeners: hans::automation_events::ListenerRegistry::new(),
         models: None,
         events: Arc::new(hans::events::EventBus::new()),
+        jobs: None,
     };
     Fixture {
         dir,
