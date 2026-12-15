@@ -330,7 +330,13 @@ pub(crate) fn handle(
 
     if path == "/api/admin/providers/status" {
         if method != "GET" {
-            return fixed(stream, 405, "BadRequest", "method not allowed", cookie);
+            return fixed(
+                stream,
+                405,
+                "MethodNotAllowed",
+                "method not allowed",
+                cookie,
+            );
         }
         let body = crate::provider_status::status_json(&app.models, None, true);
         return json_response(stream, 200, &body, cookie);
@@ -347,7 +353,13 @@ pub(crate) fn handle(
         if action != "key" {
             return fixed(stream, 404, "NotFoundError", "Not found", cookie);
         }
-        return fixed(stream, 405, "BadRequest", "method not allowed", cookie);
+        return fixed(
+            stream,
+            405,
+            "MethodNotAllowed",
+            "method not allowed",
+            cookie,
+        );
     }
     let Some(model_id) = crate::http_path::decode_segment(raw_model) else {
         return fixed(stream, 404, "NotFoundError", "Not found", cookie);
@@ -361,7 +373,13 @@ pub(crate) fn handle(
     } else if method == "DELETE" {
         None
     } else {
-        return fixed(stream, 405, "BadRequest", "method not allowed", cookie);
+        return fixed(
+            stream,
+            405,
+            "MethodNotAllowed",
+            "method not allowed",
+            cookie,
+        );
     };
 
     if !app.models.contains(&model_id) {

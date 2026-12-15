@@ -36,7 +36,7 @@ pub struct Response {
 fn error(status: u16, message: &str) -> Response {
     Response {
         status,
-        body: json!({"_tag": "BadRequest", "message": message}),
+        body: json!({"_tag": crate::http_io::tag_for_status(status), "message": message}),
     }
 }
 
@@ -50,7 +50,9 @@ fn not_found() -> Response {
 fn forbidden() -> Response {
     Response {
         status: 403,
-        body: json!({"_tag": "ForbiddenError", "message": "automations are disabled"}),
+        // Distinct stable code (#72): clients must not guess
+        // "automations disabled" from a generic authz 403.
+        body: json!({"_tag": "AutomationsDisabled", "message": "automations are disabled"}),
     }
 }
 
@@ -103,7 +105,7 @@ pub(crate) fn respond_http(
         Err((s, m)) => crate::http::json_response(
             stream,
             s,
-            &json!({"_tag": "BadRequest", "message": m}),
+            &json!({"_tag": crate::http_io::tag_for_status(s), "message": m}),
             cookie,
         ),
     }

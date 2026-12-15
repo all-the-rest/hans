@@ -217,7 +217,7 @@ fn create(app: &App, username: &str, body: &Value) -> Response {
     }
     let root = match workspace_root(app, username) {
         Ok(root) => root,
-        Err(message) => return error(500, "BadRequest", &message),
+        Err(message) => return error(500, "InternalError", &message),
     };
     let worktrees_root = root.join(".worktrees");
     // Target mirrors the branch path under .worktrees/.
@@ -236,7 +236,7 @@ fn create(app: &App, username: &str, body: &Value) -> Response {
         );
         match made {
             Ok(result) if result.code == 0 => {}
-            _ => return error(500, "BadRequest", "cannot create worktree area"),
+            _ => return error(500, "InternalError", "cannot create worktree area"),
         }
     }
     // Canonical containment: the target parent must stay in .worktrees/.
@@ -273,7 +273,7 @@ fn create(app: &App, username: &str, body: &Value) -> Response {
     };
     let result = match exec(app, username, &root, &command) {
         Ok(result) => result,
-        Err(message) => return error(500, "BadRequest", &sanitize(&root, &message)),
+        Err(message) => return error(500, "InternalError", &sanitize(&root, &message)),
     };
     if result.code != 0 {
         // Clean up a partially created target directory only if it is a
@@ -356,7 +356,7 @@ fn remove(app: &App, username: &str, query: &str) -> Response {
     }
     let root = match workspace_root(app, username) {
         Ok(root) => root,
-        Err(message) => return error(500, "BadRequest", &message),
+        Err(message) => return error(500, "InternalError", &message),
     };
     let entries = match list_worktrees(app, username, &root) {
         Ok(entries) => entries,
@@ -392,7 +392,7 @@ fn remove(app: &App, username: &str, query: &str) -> Response {
     command.push_str(&shell_quote(&target.to_string_lossy()));
     let result = match exec(app, username, &root, &command) {
         Ok(result) => result,
-        Err(message) => return error(500, "BadRequest", &sanitize(&root, &message)),
+        Err(message) => return error(500, "InternalError", &sanitize(&root, &message)),
     };
     if result.code != 0 {
         // A concurrent removal is a conflict/404, never a 500.
@@ -436,7 +436,7 @@ pub fn handle(
         "GET" => {
             let root = match workspace_root(app, username) {
                 Ok(root) => root,
-                Err(message) => return Ok(error(500, "BadRequest", &message)),
+                Err(message) => return Ok(error(500, "InternalError", &message)),
             };
             match list_worktrees(app, username, &root) {
                 Ok(entries) => Response {
@@ -448,6 +448,6 @@ pub fn handle(
         }
         "POST" => create(app, username, body),
         "DELETE" => remove(app, username, query),
-        _ => error(405, "BadRequest", "method not allowed"),
+        _ => error(405, "MethodNotAllowed", "method not allowed"),
     })
 }

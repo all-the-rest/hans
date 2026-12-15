@@ -21,7 +21,7 @@ pub fn handle(
     if method != "GET" {
         return Ok(Response {
             status: 405,
-            body: json!({"_tag": "BadRequest", "message": "method not allowed"}),
+            body: json!({"_tag": crate::http_io::tag_for_status(405), "message": "method not allowed"}),
         });
     }
     let limit = query_param(query, "limit")

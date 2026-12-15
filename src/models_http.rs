@@ -57,7 +57,7 @@ pub fn handle(app: &App, method: &str, username: &str) -> Result<Response, (u16,
     if method != "GET" {
         return Ok(Response {
             status: 405,
-            body: json!({"_tag": "BadRequest", "message": "method not allowed"}),
+            body: json!({"_tag": crate::http_io::tag_for_status(405), "message": "method not allowed"}),
         });
     }
     Ok(Response {

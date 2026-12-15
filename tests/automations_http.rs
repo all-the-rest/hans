@@ -136,10 +136,13 @@ fn disabled_feature_has_no_api_and_no_slash_command() {
     ));
     let server = start(config(&dir, false));
     let admin = basic("admin", "admin-password");
-    let (status, _) = request(server.port, "GET", "/api/automations", &admin, None);
+    let (status, body) = request(server.port, "GET", "/api/automations", &admin, None);
     assert_eq!(status, 403);
-    let (status, _) = request(server.port, "POST", "/api/automations", &admin, Some("{}"));
+    // #72: distinct stable code, not a generic authz 403.
+    assert_eq!(json_body(&body)["_tag"], "AutomationsDisabled");
+    let (status, body) = request(server.port, "POST", "/api/automations", &admin, Some("{}"));
     assert_eq!(status, 403);
+    assert_eq!(json_body(&body)["_tag"], "AutomationsDisabled");
 
     // A session is still available; its command reports the disabled gate.
     let (_, body) = request(server.port, "POST", "/api/sessions", &admin, Some("{}"));

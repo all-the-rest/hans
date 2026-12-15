@@ -13,7 +13,7 @@ pub struct Response {
 fn error(status: u16, message: &str) -> Response {
     Response {
         status,
-        body: json!({"_tag": "BadRequest", "message": message}),
+        body: json!({"_tag": crate::http_io::tag_for_status(status), "message": message}),
     }
 }
 
@@ -43,7 +43,7 @@ pub(crate) fn respond_http(
         Err((s, m)) => crate::http::json_response(
             stream,
             s,
-            &json!({"_tag": "BadRequest", "message": m}),
+            &json!({"_tag": crate::http_io::tag_for_status(s), "message": m}),
             cookie,
         ),
     }

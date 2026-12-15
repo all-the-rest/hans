@@ -791,7 +791,13 @@ pub(crate) fn try_handle(
             return forbidden(stream, cookie);
         }
         if action == "method" {
-            return fixed(stream, 405, "BadRequest", "method not allowed", cookie);
+            return fixed(
+                stream,
+                405,
+                "MethodNotAllowed",
+                "method not allowed",
+                cookie,
+            );
         }
         let Some(name) = crate::http_path::decode_segment(raw_name) else {
             return not_found(stream, cookie);

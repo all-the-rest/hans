@@ -32,12 +32,7 @@ fn scope_check(
 }
 
 fn send_error(stream: &mut TcpStream, cookie: Option<&str>, error: (u16, String)) -> GateResult {
-    let tag = match error.0 {
-        403 => "ForbiddenError",
-        404 => "NotFoundError",
-        409 => "Conflict",
-        _ => "BadRequest",
-    };
+    let tag = crate::http_io::tag_for_status(error.0);
     json_response(
         stream,
         error.0,

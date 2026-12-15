@@ -193,7 +193,7 @@ fn refresh(
                 &format!("{name}:error"),
                 ip,
             );
-            fixed(stream, 502, "BadRequest", "MCP server unavailable", cookie)
+            fixed(stream, 502, "BadGateway", "MCP server unavailable", cookie)
         }
     }
 }
@@ -549,7 +549,7 @@ fn run(
         }
         Err(_) => {
             audit("error");
-            fixed(stream, 502, "BadRequest", "MCP tool call failed", cookie)
+            fixed(stream, 502, "BadGateway", "MCP tool call failed", cookie)
         }
     }
 }
@@ -609,7 +609,13 @@ pub(crate) fn try_handle(
             patch(app, request, stream, username, cookie, ip, name, &tool)
         }
         ([name, tail, ..], _) if tail == "tools" || tail == "refresh" || tail == "approve" => {
-            fixed(stream, 405, "BadRequest", "method not allowed", cookie)
+            fixed(
+                stream,
+                405,
+                "MethodNotAllowed",
+                "method not allowed",
+                cookie,
+            )
         }
         _ => return None,
     };

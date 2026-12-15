@@ -174,7 +174,7 @@ pub fn handle(
     username: &str,
 ) -> Result<Response, (u16, String)> {
     if method != "POST" {
-        return Ok(error(405, "BadRequest", "method not allowed"));
+        return Ok(error(405, "MethodNotAllowed", "method not allowed"));
     }
     if let Err(retry_ms) = app.limiter.check(
         &format!("search:{username}"),
