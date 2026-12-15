@@ -2,6 +2,7 @@
 //! a confined JavaScript Code Mode.
 
 pub mod agent;
+pub mod agent_stream;
 pub mod agents;
 pub mod auth;
 pub mod automation_events;
@@ -43,6 +44,7 @@ pub mod models;
 pub mod models_http;
 pub mod provider;
 pub mod provider_config;
+pub mod provider_stream;
 pub mod queue_store;
 pub mod ratelimit;
 pub mod sandbox;

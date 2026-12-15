@@ -381,6 +381,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS sessions_public_idx ON sessions(shared_public, updated_at DESC);",
         )
         .map_err(|e| format!("cannot index sessions.parent_id: {e}"))?;
+        // Orphan streaming placeholders from a crashed turn never surface.
+        conn.execute("DELETE FROM messages WHERE role = 'assistant_draft'", [])
+            .map_err(|e| format!("cannot sweep draft messages: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
             crypto,
@@ -779,7 +782,8 @@ impl Store {
                    WHERE m.session_id = ?1 AND s.username = ?2{}
                    ORDER BY m.id DESC LIMIT ?3
                  ) ORDER BY id ASC",
-                if for_provider { " AND m.role NOT IN ('command','note')" } else { "" }
+                // assistant_draft placeholders are never transcript or history.
+                if for_provider { " AND m.role NOT IN ('command','note','assistant_draft')" } else { " AND m.role <> 'assistant_draft'" }
             ))
             .map_err(|e| e.to_string())?;
         let raw: Vec<MessageRow> = statement

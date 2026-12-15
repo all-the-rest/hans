@@ -97,7 +97,7 @@ impl Store {
         let model_text = model.or(stored_model.as_deref());
         let now = now_ms();
         conn.execute(
-            "UPDATE messages SET content = ?1, tool_calls = ?2, usage = ?3, model = ?4 WHERE id = ?5",
+            "UPDATE messages SET role = 'assistant', content = ?1, tool_calls = ?2, usage = ?3, model = ?4 WHERE id = ?5",
             params![sealed_content, calls_text, usage_text, model_text, id],
         )
         .map_err(|e| e.to_string())?;
@@ -108,6 +108,19 @@ impl Store {
         .map_err(|e| e.to_string())?;
         drop(conn);
         self.owned_message(id, username)
+    }
+
+    /// Set (or clear, with `None` filtered by the caller) the stored model
+    /// for an owned session. Returns `false` for foreign/unknown sessions.
+    pub fn set_session_model(&self, id: &str, username: &str, model: &str) -> Result<bool, String> {
+        let changes = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                params![model, now_ms(), id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
     }
 
     /// Delete one message owned by `username`. Foreign or unknown ids are

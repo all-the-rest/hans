@@ -1,7 +1,7 @@
 use crate::config::ProviderConfig;
 use crate::db::ToolCall;
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -183,7 +183,7 @@ fn http_json(url: &str, config: &ProviderConfig, headers: &[(&str, &str)], body:
 }
 
 #[rustfmt::skip]
-fn normalize_tool_calls(raw: Option<&Value>) -> Vec<ToolCall> {
+pub(crate) fn normalize_tool_calls(raw: Option<&Value>) -> Vec<ToolCall> {
     let Some(array) = raw.and_then(Value::as_array) else { return Vec::new() };
     array.iter().filter_map(|entry| {
         let function = entry.get("function").unwrap_or(entry);
@@ -224,7 +224,7 @@ fn json_input(value: Option<&Value>) -> Value {
 /// (system prompt, Anthropic messages). Consecutive tool results are merged
 /// into one user message, as required by the Messages API.
 #[rustfmt::skip]
-fn anthropic_messages(messages: &[Value]) -> (Option<String>, Vec<Value>) {
+pub(crate) fn anthropic_messages(messages: &[Value]) -> (Option<String>, Vec<Value>) {
     let (mut system, mut out, mut results) = (String::new(), Vec::new(), Vec::new());
     for message in messages {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
@@ -254,7 +254,7 @@ fn anthropic_messages(messages: &[Value]) -> (Option<String>, Vec<Value>) {
 
 /// OpenAI definitions use `function.parameters`; Anthropic uses `input_schema`.
 #[rustfmt::skip]
-fn anthropic_tools(tools: &[Value]) -> Vec<Value> {
+pub(crate) fn anthropic_tools(tools: &[Value]) -> Vec<Value> {
     tools.iter().filter_map(|tool| {
         let function = tool.get("function").unwrap_or(tool);
         let name = function.get("name")?.as_str()?;
@@ -312,6 +312,9 @@ impl RemoteProvider {
     pub fn new(config: ProviderConfig) -> Self {
         Self { config }
     }
+    pub(crate) fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
 }
 
 #[rustfmt::skip]
@@ -356,6 +359,20 @@ impl Provider for RemoteProvider {
             _ => parse_openai(&payload),
         }
     }
+
+    fn chat_stream(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+    ) -> Result<ChatResponse, String> {
+        match self.config.kind.as_str() {
+            "openai" | "anthropic" => self.chat_stream_impl(messages, tools, cancel, on_delta),
+            // system-one/jev and unknown kinds keep the default trait method.
+            _ => Provider::chat_stream(self, messages, tools, cancel, on_delta),
+        }
+    }
 }
 
 /// Deterministic provider for tests and smoke runs: scripted replies or the
@@ -370,24 +387,118 @@ impl FakeProvider {
         }
     }
 }
+/// Deterministic fake usage (issues #52/#54): `prompt_tokens` is the total
+/// character count of the request messages divided by 4 (integer), plus 1;
+/// `completion_tokens` is the reply content length divided by 4, plus 1. A
+/// script entry's explicit `"usage"` object always wins.
+fn fake_usage(messages: &[Value], content: &str, explicit: Option<&Value>) -> Value {
+    if let Some(value) = explicit.filter(|v| !v.is_null()) {
+        return value.clone();
+    }
+    let prompt_chars: usize = messages
+        .iter()
+        .map(|message| message.to_string().len())
+        .sum();
+    json!({
+        "prompt_tokens": (prompt_chars / 4 + 1) as u64,
+        "completion_tokens": (content.chars().count() / 4 + 1) as u64,
+    })
+}
+
 #[rustfmt::skip]
 impl Provider for FakeProvider {
-    fn chat(&self, messages: &[Value], _tools: &[Value], _cancel: &AtomicBool) -> Result<ChatResponse, String> {
-        let reply = |content: String, tool: Option<(&str, Value)>| ChatResponse {
-            content,
-            tool_calls: tool.map(|(name, arguments)| ToolCall { id: random_call_id(), name: name.into(), arguments }).into_iter().collect(),
-            usage: Value::Null,
-        };
-        if let Some(entry) = self.script.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
-            if let Some(content) = entry.get("content").and_then(Value::as_str) { return Ok(reply(content.to_string(), None)); }
-            if let Some(tool) = entry.get("tool").and_then(Value::as_str) {
-                return Ok(reply(String::new(), Some((tool, entry.get("args").cloned().unwrap_or_else(|| json!({}))))));
+    fn chat(&self, messages: &[Value], tools: &[Value], cancel: &AtomicBool) -> Result<ChatResponse, String> {
+        self.fake_chat(messages, tools, cancel, &mut |_| {})
+    }
+    fn chat_stream(&self, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, String> {
+        self.fake_chat(messages, tools, cancel, on_delta)
+    }
+}
+
+impl FakeProvider {
+    /// Shared script/shortcut logic. Script entries may carry `"deltas"`
+    /// (text), `"reasoning_deltas"`, `"tool_args_deltas"` (strings, or
+    /// `{"toolCallId","delta"}` objects) and `"usage"`. Ordinals are
+    /// monotonic per kind (tool args per tool call), starting at 0.
+    #[rustfmt::skip]
+    fn fake_chat(&self, messages: &[Value], _tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, String> {
+        let mut text_ord = 0u64;
+        let mut reason_ord = 0u64;
+        let mut emit_text = |on_delta: &mut dyn FnMut(&ProviderDelta), text: &str| -> Result<(), String> {
+            if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
+            if !text.is_empty() {
+                on_delta(&ProviderDelta { kind: DeltaKind::Text, text: text.to_string(), tool_call_id: None, ordinal: text_ord });
+                text_ord += 1;
             }
+            Ok(())
+        };
+        let entry = self.script.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        if let Some(entry) = entry {
+            let usage = entry.get("usage");
+            let mut tool_obj: HashMap<String, u64> = HashMap::new();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut content = String::new();
+            if let Some(deltas) = entry.get("deltas").and_then(Value::as_array) {
+                for delta in deltas {
+                    let part = delta.as_str().unwrap_or("");
+                    content.push_str(part);
+                    emit_text(on_delta, part)?;
+                }
+            }
+            if let Some(deltas) = entry.get("reasoning_deltas").and_then(Value::as_array) {
+                for delta in deltas {
+                    if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
+                    let part = delta.as_str().unwrap_or("");
+                    if !part.is_empty() {
+                        on_delta(&ProviderDelta { kind: DeltaKind::Reasoning, text: part.to_string(), tool_call_id: None, ordinal: reason_ord });
+                        reason_ord += 1;
+                    }
+                }
+            }
+            if let Some(text) = entry.get("content").and_then(Value::as_str) {
+                if content.is_empty() { emit_text(on_delta, text)?; }
+                content = text.to_string();
+            }
+            if let Some(tool) = entry.get("tool").and_then(Value::as_str) {
+                let mut arguments = entry.get("args").cloned().unwrap_or_else(|| json!({}));
+                let call_id = entry.get("tool_call_id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(random_call_id);
+                if let Some(deltas) = entry.get("tool_args_deltas").and_then(Value::as_array) {
+                    let mut joined = String::new();
+                    for delta in deltas {
+                        if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
+                        let (part, id) = match delta {
+                            Value::String(s) => (s.as_str(), call_id.clone()),
+                            other => (other.get("delta").and_then(Value::as_str).unwrap_or(""), other.get("toolCallId").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| call_id.clone())),
+                        };
+                        joined.push_str(part);
+                        let ord = tool_obj.entry(id.clone()).or_insert(0);
+                        if !part.is_empty() || true {
+                            on_delta(&ProviderDelta { kind: DeltaKind::ToolArgs, text: part.to_string(), tool_call_id: Some(id.clone()), ordinal: *ord });
+                            *ord += 1;
+                        }
+                    }
+                    if entry.get("args").is_none() && !joined.is_empty() {
+                        arguments = serde_json::from_str(&joined).unwrap_or_else(|_| json!({"_raw": joined}));
+                    }
+                    if !arguments.is_object() { arguments = json!({}); }
+                }
+                tool_calls.push(ToolCall { id: call_id, name: tool.to_string(), arguments });
+            }
+            return Ok(ChatResponse { content: content.clone(), tool_calls, usage: fake_usage(messages, &content, usage) });
         }
+        let reply = |content: String, tool: Option<(&str, Value)>, on_delta: &mut dyn FnMut(&ProviderDelta), text_ord: &mut u64| -> Result<ChatResponse, String> {
+            if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
+            if !content.is_empty() {
+                on_delta(&ProviderDelta { kind: DeltaKind::Text, text: content.clone(), tool_call_id: None, ordinal: *text_ord });
+                *text_ord += 1;
+            }
+            let tool_calls = tool.map(|(name, arguments)| ToolCall { id: random_call_id(), name: name.into(), arguments }).into_iter().collect();
+            Ok(ChatResponse { content: content.clone(), tool_calls, usage: fake_usage(messages, &content, None) })
+        };
         let last = messages.last().cloned().unwrap_or(Value::Null);
         if last.get("role").and_then(Value::as_str) == Some("tool") {
             let output = last.get("content").and_then(Value::as_str).unwrap_or("");
-            return Ok(reply(format!("Tool result:\n{output}"), None));
+            return reply(format!("Tool result:\n{output}"), None, on_delta, &mut text_ord);
         }
         let user_text = if last.get("role").and_then(Value::as_str) == Some("user") {
             last.get("content").and_then(Value::as_str).unwrap_or("")
@@ -396,8 +507,8 @@ impl Provider for FakeProvider {
             .or_else(|| user_text.strip_prefix("write:").and_then(|r| r.split_once('|'))
                 .map(|(p,c)| ("write_file", json!({"path":p.trim(),"content":c}))))
             .or_else(|| user_text.strip_prefix("code:").map(|v| ("code", json!({"source":v.trim()}))));
-        if let Some((name, arguments)) = shortcut { return Ok(reply(String::new(), Some((name, arguments)))); }
-        Ok(reply(format!("Echo: {user_text}"), None))
+        if let Some((name, arguments)) = shortcut { return reply(String::new(), Some((name, arguments)), on_delta, &mut text_ord); }
+        reply(format!("Echo: {user_text}"), None, on_delta, &mut text_ord)
     }
 }
 

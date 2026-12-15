@@ -832,6 +832,31 @@ impl Agent {
         result
     }
 
+    /// Effective provider + model id for a turn: per-turn override wins,
+    /// then the session's stored model, then the registry default. Without a
+    /// registry the legacy provider is used (tests). An unknown explicit id
+    /// is an error rather than a silent fallback.
+    fn resolve_model(
+        &self,
+        session: &Session,
+        username: &str,
+        model_override: Option<&str>,
+    ) -> Result<(Arc<dyn Provider>, Option<String>), String> {
+        let wanted = model_override
+            .map(str::to_string)
+            .or_else(|| session.model.clone());
+        match &self.models {
+            Some(registry) => match registry.resolve_for_user(wanted.as_deref(), username) {
+                Some((id, provider)) => Ok((provider, Some(id))),
+                None => match wanted {
+                    Some(id) => Err(format!("unknown model: {id}")),
+                    None => Ok((self.provider.clone(), None)),
+                },
+            },
+            None => Ok((self.provider.clone(), wanted)),
+        }
+    }
+
     /// Provider history for a session: recent transcript rows converted to
     /// provider messages (system prompt is prepended by the caller).
     fn build_history(&self, session: &Session, username: &str) -> Result<Vec<Value>, String> {
@@ -852,9 +877,6 @@ impl Agent {
         depth: u32,
         model_override: Option<String>,
     ) -> Result<Message, String> {
-        // Model selection lands with the streaming waves; the override is
-        // threaded through now so call sites stay stable.
-        let _ = &model_override;
         let content = text.trim();
         if content.is_empty() {
             return Err("message must not be empty".to_string());
@@ -906,6 +928,8 @@ impl Agent {
         let permissions = self.app_config.permissions_for_user(username);
         let mut tools = tool_definitions_for_agent(spec, can_spawn);
         tools.extend(self.mcp.tool_definitions(spec.id, &permissions));
+        let (provider, effective_model) =
+            self.resolve_model(session, username, model_override.as_deref())?;
 
         for step in 1..=self.config.max_steps {
             if cancel.load(Ordering::Relaxed) {
@@ -918,22 +942,19 @@ impl Agent {
             let mut messages = vec![system_message.clone()];
             messages.extend(self.build_history(session, username)?);
 
-            let response = self.provider.chat(&messages, &tools, cancel)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("aborted".to_string());
-            }
-            let calls = response.tool_calls;
+            let (assistant, calls) = crate::agent_stream::stream_step(
+                &self.store,
+                &provider,
+                session,
+                username,
+                &messages,
+                &tools,
+                cancel,
+                effective_model.as_deref(),
+                emit,
+            )?;
 
             if calls.is_empty() {
-                let assistant = self.store.add_message(
-                    &session.id,
-                    username,
-                    NewMessage {
-                        role: "assistant",
-                        content: &response.content,
-                        ..Default::default()
-                    },
-                )?;
                 if !emit(&json!({"type": "assistant", "message": assistant})) {
                     return Err("client disconnected".to_string());
                 }
@@ -941,16 +962,6 @@ impl Agent {
                 return Ok(assistant);
             }
 
-            let assistant = self.store.add_message(
-                &session.id,
-                username,
-                NewMessage {
-                    role: "assistant",
-                    content: &response.content,
-                    tool_calls: Some(&calls),
-                    ..Default::default()
-                },
-            )?;
             if !emit(&json!({"type": "assistant", "message": assistant})) {
                 return Err("client disconnected".to_string());
             }

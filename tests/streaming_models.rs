@@ -1,0 +1,697 @@
+//! Wave 1: streaming provider deltas (OpenAI/Anthropic/Fake) and the
+//! multi-model session API (issues #52/#53, usage part of #54).
+
+use base64::Engine;
+use hans::auth::hash_password;
+use hans::config::{validate_config, Config, ProviderConfig};
+use hans::http::{bind, serve_listener, App};
+use hans::provider::{create_provider, ChatResponse, DeltaKind, Provider, ProviderDelta};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ---------- SSE stub provider ----------
+
+struct Stub {
+    url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sink = requests.clone();
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let Ok(stream) = stream else { continue };
+            let mut stream = stream;
+            let (mut data, mut buffer) = (Vec::new(), [0u8; 4096]);
+            let header_end = loop {
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    break None;
+                }
+                data.extend_from_slice(&buffer[..count]);
+                if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(at + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let header = String::from_utf8_lossy(&data[..header_end]).into_owned();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + length {
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..count]);
+            }
+            let end = (header_end + length).min(data.len());
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&data[header_end..end]).unwrap_or(Value::Null));
+            let body = frames.join("");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            if index == 0 {
+                if let Some(delay) = delay_after_first {
+                    // Split after the first SSE frame so a test can cancel
+                    // while the provider is blocked mid-stream.
+                    let split = response
+                        .find("\n\n")
+                        .map(|at| at + 2)
+                        .unwrap_or(response.len());
+                    let _ = stream.write_all(&response.as_bytes()[..split]);
+                    let _ = stream.flush();
+                    std::thread::sleep(delay);
+                    let _ = stream.write_all(&response.as_bytes()[split..]);
+                    continue;
+                }
+            }
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    Stub { url, requests }
+}
+
+fn openai_frames(with_usage: bool) -> Vec<String> {
+    let frame = |delta: Value| format!("data: {}\n\n", json!({"choices": [{"delta": delta}]}));
+    let mut frames = vec![
+        frame(json!({"role": "assistant"})),
+        frame(json!({"reasoning_content": "thinking "})),
+        frame(json!({"content": "Hel"})),
+        frame(json!({"content": "lo"})),
+    ];
+    if with_usage {
+        frames.push(format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{"delta": {}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 4,
+                          "completion_tokens_details": {"reasoning_tokens": 2},
+                          "prompt_tokens_details": {"cached_tokens": 3}}
+            })
+        ));
+    }
+    frames.push("data: [DONE]\n\n".to_string());
+    frames
+}
+
+fn provider_config(kind: &str, url: &str) -> ProviderConfig {
+    ProviderConfig {
+        kind: kind.to_string(),
+        base_url: Some(url.to_string()),
+        api_key: Some("unit-test-key".to_string()),
+        model: Some("unit-model".to_string()),
+        temperature: 0.2,
+        max_tokens: Some(256),
+        timeout_ms: 5000,
+        script: Vec::new(),
+        questions: None,
+        allowed_users: Vec::new(),
+    }
+}
+
+fn collect(
+    provider: &dyn Provider,
+    messages: &[Value],
+    tools: &[Value],
+) -> (Vec<ProviderDelta>, Result<ChatResponse, String>) {
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let sink = deltas.clone();
+    let result = provider.chat_stream(messages, tools, &AtomicBool::new(false), &mut |delta| {
+        sink.lock().unwrap().push(delta.clone());
+    });
+    let out = deltas.lock().unwrap().clone();
+    (out, result)
+}
+
+#[test]
+fn openai_stream_tool_args_and_usage() {
+    let mut frames = openai_frames(false);
+    frames.insert(
+        4,
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "call_9", "function": {"name": "shell", "arguments": "{\"com"}}]}}]})
+        ),
+    );
+    frames.insert(
+        5,
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": "mand\":\"pwd\"}"}}]}}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 4}})
+        ),
+    );
+    frames.insert(6, "data: [DONE]\n\n".to_string());
+    let stub = sse_stub(frames, None);
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let (deltas, result) = collect(
+        provider.as_ref(),
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    let response = result.unwrap();
+    let text: String = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::Text)
+        .map(|d| d.text.as_str())
+        .collect();
+    let reasoning: String = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::Reasoning)
+        .map(|d| d.text.as_str())
+        .collect();
+    let args: String = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::ToolArgs)
+        .map(|d| d.text.as_str())
+        .collect();
+    assert_eq!(text, "Hello");
+    assert_eq!(response.content, "Hello");
+    assert_eq!(reasoning, "thinking ");
+    assert_eq!(
+        deltas
+            .iter()
+            .filter(|d| d.kind == DeltaKind::Text)
+            .map(|d| d.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(args, "{\"command\":\"pwd\"}");
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].id, "call_9");
+    assert_eq!(response.tool_calls[0].arguments["command"], "pwd");
+    assert_eq!(response.usage["prompt_tokens"], 11);
+    assert_eq!(stub.requests.lock().unwrap()[0]["stream"], true);
+}
+
+#[test]
+fn anthropic_stream_text_thinking_and_tool_args() {
+    let frame = |event: &str, data: Value| format!("event: {event}\ndata: {data}\n\n");
+    let frames = vec![
+        frame(
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 7, "output_tokens": 1}}}),
+        ),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "ponder"}}),
+        ),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Anth"}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ropic"}}),
+        ),
+        frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "tu_7", "name": "shell", "input": {}}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":"}}),
+        ),
+        frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "\"pwd\"}"}}),
+        ),
+        frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 2}),
+        ),
+        frame(
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9, "cache_read_input_tokens": 2}}),
+        ),
+        frame("message_stop", json!({"type": "message_stop"})),
+    ];
+    let stub = sse_stub(frames, None);
+    let provider = create_provider(&provider_config("anthropic", &stub.url));
+    let (deltas, result) = collect(
+        provider.as_ref(),
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    let response = result.unwrap();
+    let text: String = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::Text)
+        .map(|d| d.text.as_str())
+        .collect();
+    let reasoning: String = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::Reasoning)
+        .map(|d| d.text.as_str())
+        .collect();
+    let args: String = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::ToolArgs)
+        .map(|d| d.text.as_str())
+        .collect();
+    assert_eq!(text, "Anthropic");
+    assert_eq!(response.content, "Anthropic");
+    assert_eq!(reasoning, "ponder");
+    assert_eq!(args, "{\"command\":\"pwd\"}");
+    assert!(deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::ToolArgs)
+        .all(|d| d.tool_call_id.as_deref() == Some("tu_7")));
+    assert_eq!(response.tool_calls[0].id, "tu_7");
+    assert_eq!(response.tool_calls[0].arguments["command"], "pwd");
+    let usage = hans::provider::Usage::from_provider_value("anthropic", &response.usage);
+    assert_eq!(usage.input_tokens, Some(7));
+    assert_eq!(usage.output_tokens, Some(9));
+    assert_eq!(usage.cache_read_tokens, Some(2));
+    assert_eq!(stub.requests.lock().unwrap()[0]["stream"], true);
+}
+
+#[test]
+fn fake_provider_script_deltas_and_default_usage() {
+    let mut config = provider_config("fake", "");
+    config.script = vec![json!({
+        "deltas": ["fa", "ke"], "reasoning_deltas": ["hum"],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 3}})];
+    let provider = create_provider(&config);
+    let messages = [json!({"role": "user", "content": "hi"})];
+    let (deltas, result) = collect(provider.as_ref(), &messages, &[]);
+    let response = result.unwrap();
+    assert_eq!(response.content, "fake");
+    assert_eq!(
+        deltas
+            .iter()
+            .filter(|d| d.kind == DeltaKind::Text)
+            .map(|d| d.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(response.usage["prompt_tokens"], 5);
+
+    // No explicit usage: deterministic formula (chars/4 + 1).
+    config.script = vec![json!({"deltas": ["abcd"]})];
+    let provider = create_provider(&config);
+    let (_, result) = collect(provider.as_ref(), &messages, &[]);
+    let response = result.unwrap();
+    assert_eq!(response.usage["completion_tokens"], 2); // 4/4+1
+    let prompt_chars = messages[0].to_string().len();
+    assert_eq!(
+        response.usage["prompt_tokens"],
+        (prompt_chars / 4 + 1) as u64
+    );
+}
+
+#[test]
+fn cancel_between_frames_aborts() {
+    let frames = openai_frames(false);
+    let stub = sse_stub(frames, Some(Duration::from_secs(2)));
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let cancel = AtomicBool::new(false);
+    let mut seen = 0u64;
+    let result = provider.chat_stream(
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        &cancel,
+        &mut |delta| {
+            seen += 1;
+            if delta.kind == DeltaKind::Text {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert_eq!(result.unwrap_err(), "aborted");
+    assert!(seen >= 1);
+}
+
+// ---------- HTTP harness ----------
+
+struct TestServer {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    store: Arc<hans::db::Store>,
+    dir: PathBuf,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+fn http_config(dir: &Path, stub_url: &str) -> Config {
+    let password = hash_password("alice-password").unwrap();
+    let value = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "host": "127.0.0.1",
+        "port": 8787,
+        "db": dir.join("hans.db"),
+        "users": [{"username": "alice", "passwordHash": password, "role": "admin"}],
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes")},
+        "providers": {
+            "main": {"type": "openai", "baseUrl": stub_url, "apiKey": "k", "model": "stub-model", "timeoutMs": 5000},
+            "alt": {"type": "fake", "model": "alt-model",
+                    "script": [{"deltas": ["Alt ", "reply"], "usage": {"prompt_tokens": 6, "completion_tokens": 2}}]}
+        },
+        "models": [
+            {"id": "main-model", "provider": "main", "label": "Main"},
+            {"id": "alt-model", "provider": "alt", "label": "Alt"}
+        ]
+    });
+    validate_config(&value, "test").unwrap()
+}
+
+fn start(dir: PathBuf, stub_url: &str) -> TestServer {
+    let app = App::create(http_config(&dir, stub_url), &mut |_| {}).unwrap();
+    let store = app.store.clone();
+    let (listener, port) = bind("127.0.0.1", 0).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = shutdown.clone();
+    std::thread::spawn(move || serve_listener(app, listener, flag));
+    TestServer {
+        port,
+        shutdown,
+        store,
+        dir,
+    }
+}
+
+fn fresh_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "hans-w1-{tag}-{}-{}",
+        std::process::id(),
+        hans::db::now_ms()
+    ))
+}
+
+fn basic() -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:alice-password")
+    )
+}
+
+fn raw_request(port: u16, text: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn request(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {}\r\nContent-Length: {}\r\n", basic(), payload.len());
+    if body.is_some() {
+        text.push_str("Content-Type: application/json\r\n");
+    }
+    text.push_str("\r\n");
+    text.push_str(&payload);
+    let response = raw_request(port, &text);
+    let status = response
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body_text = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("");
+    (
+        status,
+        serde_json::from_str(body_text).unwrap_or(Value::Null),
+    )
+}
+
+fn sse_events(port: u16, session_id: &str, body: &Value) -> Vec<Value> {
+    let payload = body.to_string();
+    let text = format!(
+        "POST /api/sessions/{session_id}/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        basic(), payload.len(), payload
+    );
+    let response = raw_request(port, &text);
+    response
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn make_session(server: &TestServer, body: Value) -> Value {
+    let (status, created) = request(server.port, "POST", "/api/sessions", Some(&body));
+    assert_eq!(status, 201, "{created}");
+    created
+}
+
+#[test]
+fn streaming_turn_deltas_usage_and_model_persistence() {
+    let stub = sse_stub(openai_frames(true), None);
+    let server = start(fresh_dir("turn"), &stub.url);
+    let session = make_session(&server, json!({"title": "t"}));
+    assert_eq!(session["model"], "main-model");
+    let id = session["id"].as_str().unwrap().to_string();
+
+    let events = sse_events(server.port, &id, &json!({"content": "hi"}));
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(kinds.contains(&"text_delta"), "{events:?}");
+    assert!(kinds.contains(&"reasoning_delta"), "{events:?}");
+    assert!(kinds.contains(&"assistant"), "{events:?}");
+    assert!(kinds.contains(&"done"), "{events:?}");
+    let text: String = events
+        .iter()
+        .filter(|e| e["type"] == "text_delta")
+        .map(|e| e["delta"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(text, "Hello");
+    let message_id = events
+        .iter()
+        .find(|e| e["type"] == "assistant")
+        .and_then(|e| e["message"]["id"].as_i64());
+    assert!(events
+        .iter()
+        .filter(|e| e["type"] == "text_delta")
+        .all(|e| e["messageId"].as_i64() == message_id));
+
+    let (status, detail) = request(server.port, "GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status, 200);
+    let messages = detail["messages"].as_array().unwrap();
+    assert!(messages.iter().all(|m| m["role"] != "assistant_draft"));
+    let assistant = messages
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant row");
+    assert_eq!(assistant["content"], "Hello");
+    assert_eq!(assistant["model"], "main-model");
+    assert_eq!(assistant["usage"]["inputTokens"], 11);
+    assert_eq!(assistant["usage"]["outputTokens"], 4);
+    assert_eq!(assistant["usage"]["reasoningTokens"], 2);
+    assert_eq!(assistant["usage"]["cacheReadTokens"], 3);
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn usage_absent_stays_absent() {
+    let stub = sse_stub(openai_frames(false), None);
+    let server = start(fresh_dir("nousage"), &stub.url);
+    let session = make_session(&server, json!({}));
+    let id = session["id"].as_str().unwrap().to_string();
+    let events = sse_events(server.port, &id, &json!({"content": "hi"}));
+    assert!(events.iter().any(|e| e["type"] == "assistant"));
+    let (_, detail) = request(server.port, "GET", &format!("/api/sessions/{id}"), None);
+    let assistant = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant row")
+        .clone();
+    assert!(assistant.get("usage").is_none(), "{assistant}");
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn cancel_mid_stream_deletes_draft() {
+    let stub = sse_stub(openai_frames(false), Some(Duration::from_secs(3)));
+    let server = start(fresh_dir("cancel"), &stub.url);
+    let session = make_session(&server, json!({}));
+    let id = session["id"].as_str().unwrap().to_string();
+
+    let port = server.port;
+    let id_clone = id.clone();
+    let handle = std::thread::spawn(move || {
+        let body = json!({"content": "hi"}).to_string();
+        let text = format!(
+            "POST /api/sessions/{id_clone}/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            basic(), body.len(), body
+        );
+        raw_request(port, &text)
+    });
+    // Give the turn time to reach the provider, then interrupt.
+    std::thread::sleep(Duration::from_millis(700));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{id}/interrupt"),
+        Some(&json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["interrupted"], true);
+    let response = handle.join().unwrap();
+    let (_, detail) = request(server.port, "GET", &format!("/api/sessions/{id}"), None);
+    let messages = detail["messages"].as_array().unwrap().clone();
+    assert!(
+        messages
+            .iter()
+            .all(|m| m["role"] != "assistant" && m["role"] != "assistant_draft"),
+        "{messages:?}"
+    );
+    assert!(
+        response.contains("text_delta") || !response.contains("\"assistant\""),
+        "{response}"
+    );
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn model_selection_api_and_persistence() {
+    let stub = sse_stub(openai_frames(false), None);
+    let dir = fresh_dir("models");
+    let server = start(dir.clone(), &stub.url);
+
+    // Unknown model on create: 400 with the catalogue ids.
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&json!({"model": "nope"})),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(body["_tag"], "BadRequest");
+    assert_eq!(body["message"], "unknown model: nope");
+    assert_eq!(body["models"], json!(["main-model", "alt-model"]));
+
+    // Default model stored explicitly when absent.
+    let session = make_session(&server, json!({"title": "x"}));
+    assert_eq!(session["model"], "main-model");
+    let id = session["id"].as_str().unwrap().to_string();
+
+    // Legacy row (model NULL in DB) shows the default at the HTTP boundary.
+    let legacy = server
+        .store
+        .create_agent_session("alice", "legacy", "general", None)
+        .unwrap();
+    assert_eq!(
+        server
+            .store
+            .get_session(&legacy.id, "alice")
+            .unwrap()
+            .unwrap()
+            .model,
+        None
+    );
+    let (status, list) = request(server.port, "GET", "/api/sessions", None);
+    assert_eq!(status, 200);
+    let shown = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == legacy.id)
+        .expect("legacy session listed");
+    assert_eq!(shown["model"], "main-model");
+
+    // Unknown model on PATCH (model-only and with title).
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        Some(&json!({"model": "nope"})),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(body["models"], json!(["main-model", "alt-model"]));
+
+    // Model-only PATCH works and keeps the title.
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        Some(&json!({"model": "alt-model"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["model"], "alt-model");
+    assert_eq!(body["title"], "x");
+
+    // Empty PATCH keeps the historical contract.
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        Some(&json!({})),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "title is required");
+
+    // Unknown per-turn override: 400 before any turn starts.
+    let (status, body) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        Some(&json!({"content": "hi", "model": "nope"})),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(body["models"], json!(["main-model", "alt-model"]));
+
+    // Per-turn override does not rewrite the session model.
+    let other = make_session(&server, json!({"title": "y"}));
+    let oid = other["id"].as_str().unwrap().to_string();
+    let events = sse_events(
+        server.port,
+        &oid,
+        &json!({"content": "hi", "model": "alt-model"}),
+    );
+    let assistant = events
+        .iter()
+        .find(|e| e["type"] == "assistant")
+        .expect("assistant event");
+    assert_eq!(assistant["message"]["model"], "alt-model");
+    assert_eq!(assistant["message"]["content"], "Alt reply");
+    let (_, detail) = request(server.port, "GET", &format!("/api/sessions/{oid}"), None);
+    assert_eq!(detail["model"], "main-model");
+    drop(server);
+
+    // Persisted across restart.
+    let server = start(dir.clone(), &stub.url);
+    let (_, detail) = request(server.port, "GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(detail["model"], "alt-model");
+    let _ = std::fs::remove_dir_all(&server.dir);
+}

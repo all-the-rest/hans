@@ -100,6 +100,7 @@ pub(crate) fn stream_messages(
     session: &Session,
     username: &str,
     content: &str,
+    model_override: Option<String>,
     lock: u64,
     cancel: Arc<AtomicBool>,
     cookie: Option<&str>,
@@ -150,10 +151,15 @@ pub(crate) fn stream_messages(
         out.write_all(line.as_bytes()).is_ok()
     };
 
-    match app
-        .agent
-        .run(session, username, content, &mut emit, &cancel, Some(lock))
-    {
+    match app.agent.run_with_model(
+        session,
+        username,
+        content,
+        &mut emit,
+        &cancel,
+        Some(lock),
+        model_override,
+    ) {
         Ok(_) => {
             let _ =
                 crate::goals::auto_verify(&app.store, &app.sandbox, session, username, &mut emit);

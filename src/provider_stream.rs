@@ -1,0 +1,461 @@
+//! True incremental streaming for the remote providers (issue #52).
+//!
+//! OpenAI-compatible and Anthropic wire formats are read as SSE frames over
+//! a blocking ureq reader with a short read timeout: the loop retries on
+//! timeout while checking the turn cancellation flag and an overall
+//! deadline, so `interrupt` / client disconnect lands between frames (the
+//! same `aborted` error the non-streaming path returns). Other kinds
+//! (`system-one`/`jev`) keep the default trait implementation.
+//!
+//! Ordinals are monotonic per delta kind, starting at 0: text and reasoning
+//! have one counter each per call; tool-argument deltas have one counter per
+//! tool call. Concatenating text deltas in ordinal order equals the final
+//! `ChatResponse.content`.
+
+use crate::config::ProviderConfig;
+use crate::provider::{
+    anthropic_messages, anthropic_tools, normalize_tool_calls, ChatResponse, DeltaKind, Provider,
+    ProviderDelta, RemoteProvider,
+};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+fn emit(
+    on_delta: &mut dyn FnMut(&ProviderDelta),
+    kind: DeltaKind,
+    text: &str,
+    id: Option<String>,
+    ord: &mut u64,
+) {
+    if text.is_empty() && kind != DeltaKind::ToolArgs {
+        return;
+    }
+    on_delta(&ProviderDelta {
+        kind,
+        text: text.to_string(),
+        tool_call_id: id,
+        ordinal: *ord,
+    });
+    *ord += 1;
+}
+
+struct ToolAcc {
+    id: Option<String>,
+    name: String,
+    args: String,
+}
+
+fn redact(config: &ProviderConfig, text: String) -> String {
+    text.replace(config.api_key.as_deref().unwrap_or("\0"), "[redacted]")
+}
+
+/// POST and return the response reader. A short read timeout lets the read
+/// loop poll cancellation; the overall deadline is enforced by the caller.
+fn post_stream(
+    url: &str,
+    config: &ProviderConfig,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> Result<Box<dyn Read + Send>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_millis(200))
+        .timeout_connect(Duration::from_millis(config.timeout_ms.min(30_000)))
+        .build();
+    let mut request = agent.post(url).set("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    match request.send_string(&body.to_string()) {
+        Ok(response) => Ok(response.into_reader()),
+        Err(ureq::Error::Status(status, response)) => {
+            let detail = redact(config, response.into_string().unwrap_or_default());
+            Err(format!(
+                "provider returned HTTP {status}: {}",
+                detail.chars().take(500).collect::<String>()
+            ))
+        }
+        Err(error) => Err(format!("provider request failed: {error}")),
+    }
+}
+
+/// Read SSE frames (`data:` lines, blank-line separated) until EOF,
+/// invoking `on_frame(event_name, data)` for each complete frame.
+fn read_frames(
+    mut reader: Box<dyn Read + Send>,
+    cancel: &AtomicBool,
+    timeout_ms: u64,
+    mut on_frame: impl FnMut(Option<&str>, &str) -> Result<bool, String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("aborted".to_string());
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "provider request failed: timed out after {timeout_ms} ms"
+                    ));
+                }
+                continue;
+            }
+            Err(error) => return Err(format!("provider request failed: {error}")),
+        }
+        while let Some((frame, rest)) = take_frame(&buffer) {
+            buffer = rest;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("aborted".to_string());
+            }
+            let text = String::from_utf8_lossy(&frame).into_owned();
+            let (mut event, mut data) = (None, String::new());
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                } else if let Some(value) = line.strip_prefix("event:") {
+                    event = Some(value.trim());
+                }
+            }
+            if data.is_empty() && event.is_none() {
+                continue;
+            }
+            if !on_frame(event, &data)? {
+                return Ok(());
+            }
+        }
+    }
+    if !buffer.is_empty() {
+        let text = String::from_utf8_lossy(&buffer).into_owned();
+        let data = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|v| v.strip_prefix(' ').unwrap_or(v))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !data.is_empty() {
+            on_frame(None, &data)?;
+        }
+    }
+    Ok(())
+}
+
+fn take_frame(buffer: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let crlf = buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| (at, 4));
+    let lf = buffer
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|at| (at, 2));
+    match (crlf, lf) {
+        (Some((a, n)), Some((b, m))) => {
+            let (at, sep) = if a + n <= b + m { (a, n) } else { (b, m) };
+            Some((buffer[..at].to_vec(), buffer[at + sep..].to_vec()))
+        }
+        (Some((at, sep)), None) | (None, Some((at, sep))) => {
+            Some((buffer[..at].to_vec(), buffer[at + sep..].to_vec()))
+        }
+        (None, None) => None,
+    }
+}
+
+fn stream_openai(
+    config: &ProviderConfig,
+    url: &str,
+    headers: &[(&str, &str)],
+    mut body: Value,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&ProviderDelta),
+) -> Result<ChatResponse, String> {
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage": true});
+    let reader = post_stream(url, config, headers, &body)?;
+    let (mut content, mut usage) = (String::new(), Value::Null);
+    let (mut text_ord, mut reason_ord) = (0u64, 0u64);
+    let mut calls: Vec<ToolAcc> = Vec::new();
+    let mut tool_ords: HashMap<String, u64> = HashMap::new();
+    let mut finished = false;
+    read_frames(reader, cancel, config.timeout_ms, |_event, data| {
+        let data = data.trim();
+        if data == "[DONE]" {
+            finished = true;
+            return Ok(false);
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(data) else {
+            return Ok(true);
+        };
+        if let Some(value) = payload.get("usage").filter(|v| !v.is_null()) {
+            usage = value.clone();
+        }
+        let Some(delta) = payload
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"))
+        else {
+            return Ok(true);
+        };
+        if let Some(text) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            content.push_str(text);
+            emit(on_delta, DeltaKind::Text, text, None, &mut text_ord);
+        }
+        let reasoning = delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning").and_then(Value::as_str));
+        if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
+            emit(on_delta, DeltaKind::Reasoning, text, None, &mut reason_ord);
+        }
+        if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (pos, entry) in deltas.iter().enumerate() {
+                let index = entry
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64) as usize;
+                while calls.len() <= index {
+                    calls.push(ToolAcc {
+                        id: None,
+                        name: String::new(),
+                        args: String::new(),
+                    });
+                }
+                let call = &mut calls[index];
+                if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        call.id = Some(id.to_string());
+                    }
+                }
+                let function = entry.get("function");
+                if let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) {
+                    if !name.is_empty() {
+                        call.name = name.to_string();
+                    }
+                }
+                if let Some(args) = function
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    call.args.push_str(args);
+                    let id = call.id.clone().unwrap_or_else(|| format!("tc_{index}"));
+                    let ord = tool_ords.entry(id.clone()).or_insert(0);
+                    emit(on_delta, DeltaKind::ToolArgs, args, Some(id), ord);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    let _ = finished;
+    let raw_calls: Vec<Value> = calls.iter().filter(|c| !c.name.is_empty()).map(|c| {
+        json!({"id": c.id.clone().unwrap_or_default(), "function": {"name": c.name, "arguments": c.args}})
+    }).collect();
+    Ok(ChatResponse {
+        content,
+        tool_calls: normalize_tool_calls(Some(&Value::Array(raw_calls))),
+        usage,
+    })
+}
+
+fn stream_anthropic(
+    config: &ProviderConfig,
+    url: &str,
+    headers: &[(&str, &str)],
+    mut body: Value,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&ProviderDelta),
+) -> Result<ChatResponse, String> {
+    body["stream"] = json!(true);
+    let reader = post_stream(url, config, headers, &body)?;
+    let (mut content, mut usage) = (String::new(), Map::new());
+    let (mut text_ord, mut reason_ord) = (0u64, 0u64);
+    let mut calls: HashMap<u64, ToolAcc> = HashMap::new();
+    let mut tool_ords: HashMap<String, u64> = HashMap::new();
+    read_frames(reader, cancel, config.timeout_ms, |event, data| {
+        let Ok(payload) = serde_json::from_str::<Value>(data.trim()) else {
+            return Ok(true);
+        };
+        let kind = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event)
+            .unwrap_or("");
+        match kind {
+            "error" => {
+                let message = payload
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("provider stream error");
+                return Err(format!("provider stream error: {message}"));
+            }
+            "message_start" => merge_usage(
+                &mut usage,
+                payload.get("message").and_then(|m| m.get("usage")),
+            ),
+            "message_delta" => merge_usage(&mut usage, payload.get("usage")),
+            "content_block_start" => {
+                let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    // The streamed `input` at block start is an empty object;
+                    // the real JSON arrives via input_json_delta fragments.
+                    calls.insert(
+                        index,
+                        ToolAcc {
+                            id: block.get("id").and_then(Value::as_str).map(str::to_string),
+                            name: block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            args: String::new(),
+                        },
+                    );
+                }
+            }
+            "content_block_delta" => {
+                let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let delta = payload.get("delta").cloned().unwrap_or(Value::Null);
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                        content.push_str(text);
+                        emit(on_delta, DeltaKind::Text, text, None, &mut text_ord);
+                    }
+                    "thinking_delta" => {
+                        let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                        emit(on_delta, DeltaKind::Reasoning, text, None, &mut reason_ord);
+                    }
+                    "input_json_delta" => {
+                        let fragment = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let entry = calls.entry(index).or_insert_with(|| ToolAcc {
+                            id: None,
+                            name: String::new(),
+                            args: String::new(),
+                        });
+                        entry.args.push_str(fragment);
+                        let id = entry.id.clone().unwrap_or_else(|| format!("tc_{index}"));
+                        let ord = tool_ords.entry(id.clone()).or_insert(0);
+                        emit(on_delta, DeltaKind::ToolArgs, fragment, Some(id), ord);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    let mut ordered: Vec<(u64, ToolAcc)> = calls.into_iter().collect();
+    ordered.sort_by_key(|(index, _)| *index);
+    let raw_calls: Vec<Value> = ordered.into_iter()
+        .map(|(_, c)| json!({"id": c.id.clone().unwrap_or_default(), "function": {"name": c.name, "arguments": c.args}}))
+        .collect();
+    Ok(ChatResponse {
+        content,
+        tool_calls: normalize_tool_calls(Some(&Value::Array(raw_calls))),
+        usage: if usage.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(usage)
+        },
+    })
+}
+
+fn merge_usage(into: &mut Map<String, Value>, from: Option<&Value>) {
+    if let Some(object) = from.and_then(Value::as_object) {
+        for (key, value) in object {
+            into.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+impl RemoteProvider {
+    /// Streaming entry point dispatched from the `Provider` impl in
+    /// `provider.rs` via [`RemoteProvider::chat_stream_impl`].
+    pub fn chat_stream_impl(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+    ) -> Result<ChatResponse, String> {
+        let config = self.config();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("aborted".to_string());
+        }
+        let base = config.base_url.as_deref().unwrap_or("");
+        let key = config.api_key.clone().unwrap_or_default();
+        let auth = format!("Bearer {key}");
+        match config.kind.as_str() {
+            "anthropic" => {
+                let root = if base.is_empty() {
+                    "https://api.anthropic.com"
+                } else {
+                    base
+                };
+                let (system, converted) = anthropic_messages(messages);
+                let mut body = json!({"model": config.model, "max_tokens": config.max_tokens.unwrap_or(4096), "messages": converted});
+                if let Some(system) = system {
+                    body["system"] = json!(system);
+                }
+                let definitions = anthropic_tools(tools);
+                if !definitions.is_empty() {
+                    body["tools"] = Value::Array(definitions);
+                }
+                let url = format!("{}/v1/messages", root.trim_end_matches('/'));
+                stream_anthropic(
+                    config,
+                    &url,
+                    &[
+                        ("x-api-key", key.as_str()),
+                        ("anthropic-version", "2023-06-01"),
+                    ],
+                    body,
+                    cancel,
+                    on_delta,
+                )
+            }
+            "openai" => {
+                let mut body = json!({"model": config.model, "messages": messages, "temperature": config.temperature});
+                if !tools.is_empty() {
+                    body["tools"] = Value::Array(tools.to_vec());
+                    body["tool_choice"] = json!("auto");
+                }
+                if let Some(max_tokens) = config.max_tokens {
+                    body["max_tokens"] = json!(max_tokens);
+                }
+                let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+                stream_openai(
+                    config,
+                    &url,
+                    &[("authorization", auth.as_str())],
+                    body,
+                    cancel,
+                    on_delta,
+                )
+            }
+            _ => self.chat(messages, tools, cancel),
+        }
+    }
+}
