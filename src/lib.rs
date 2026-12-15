@@ -9,6 +9,7 @@ pub mod agents;
 pub mod auth;
 pub mod automation_code;
 pub mod automation_events;
+pub mod automation_history;
 pub mod automation_http;
 pub mod automation_slash;
 pub mod automation_store;

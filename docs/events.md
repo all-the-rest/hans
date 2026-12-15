@@ -40,6 +40,7 @@ error bodies, automation payloads or keys.
 | `run.failed` | `{"sessionId", "category"}` | the turn failed for another reason; `category` is exactly one of `provider`, `internal` (never error text) |
 | `run.interrupted` | `{"sessionId"}` | the turn was cancelled, aborted or its client disconnected — emitted instead of `run.failed` |
 | `automation.delivered` | `{"sessionId", "automationId"}` | an automation prompt (including a `decide` prompt branch and code `send.prompt`) was enqueued into a session inbox |
+| `automation.run.finished` | `{"automationId", "run", "outcome", "trigger", "action", "durationMs"}` | a claimed automation run settled (#61), including lease-expiry `failed` settlements; ids/metadata only — never output/error/preview text (clients fetch `GET /api/automations/:id/runs` for detail) |
 | `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
 
 Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names. Reserved for later waves (not emitted by these routes): `permission.asked`, `form.asked`.

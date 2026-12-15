@@ -189,7 +189,9 @@ answers `403`, `/automation` is inactive and no scheduler thread starts.
   escalates when its `send` says so (`{prompt}` steers the creating session,
   `{prompt, to:{subagent:"build"}}` starts one silent child).
 - API: `POST /api/automations`, `GET /api/automations`,
-  `GET /api/automations/:id`, `POST /api/automations/:id/{pause,resume,run}`,
+  `GET /api/automations/:id`, `GET /api/automations/:id/runs?limit=N`
+  (per-run history, newest first, default 20, cap 100),
+  `POST /api/automations/:id/{pause,resume,run}`,
   `DELETE /api/automations/:id`. All routes are owner-scoped; foreign ids
   answer `404`. `GET /api/sessions/:id` reports `pendingAutomations` for the
   owner. Create takes `name`, `trigger`, `action`, `sessionId` and optional
@@ -209,6 +211,12 @@ changes `next_due_at`. Errors retry after five minutes, and a job whose user or
 session disappeared is paused and retried after one hour. Names, actions,
 arguments, state, outputs and inbox text are encrypted with the owner key and
 AEAD-bound to the username. See `docs/architecture.md` and `docs/privacy.md`.
+
+Every claimed run also leaves one sealed history row (outcome
+`done`/`skipped`/`retry`), capped previews (32 KiB), and a payload-free
+`automation.run.finished` event; a crashed run settles to `failed` when its
+lease expires. Retention keeps the newest `automations.historyMaxPerAutomation`
+runs per automation (default 100). Deleting an automation deletes its history.
 
 ## MCP servers
 
@@ -458,7 +466,8 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "minIntervalSecs": 60,
     "codeMinIntervalSecs": 15,
     "tickSecs": 5,
-    "codeTimeoutMs": 30000
+    "codeTimeoutMs": 30000,
+    "historyMaxPerAutomation": 100
   },
   "functions": {
     "enabled": false,
