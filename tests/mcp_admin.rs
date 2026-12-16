@@ -313,10 +313,6 @@ fn lifecycle_create_test_connect_reconnect_delete() {
     let created = json_body(&body);
     assert_eq!(created["status"], "disabled", "{body}");
     assert_eq!(created["managedBy"], "api", "{body}");
-    assert!(
-        created["stoppedAt"].is_null(),
-        "API-created trusted server must not carry stoppedAt: {body}"
-    );
     assert!(!body.contains("127.0.0.1"), "url leaked: {body}");
     #[cfg(unix)]
     {
@@ -363,6 +359,10 @@ fn lifecycle_create_test_connect_reconnect_delete() {
     assert_eq!(apiweb["status"], "disabled", "{apiweb}");
     assert_eq!(apiweb["description"], "API web", "{apiweb}");
     assert_eq!(apiweb["tools"], json!([]), "{apiweb}");
+    assert!(
+        apiweb["stoppedAt"].is_null(),
+        "API-created trusted server must not stamp stoppedAt: {apiweb}"
+    );
 
     // Test: ready + tool names, credential actually sent, still disabled.
     let (s, h, b) = request(
