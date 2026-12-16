@@ -1,5 +1,8 @@
-use super::connection::{parse_tools, result_from};
+use super::connection::{flatten_result, parse_tools, result_from};
 use super::*;
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 #[test]
 fn tool_names_round_trip_and_reject_junk() {
@@ -256,6 +259,9 @@ fn http_config(url: &str) -> McpConfig {
             auth: None,
             principal_secret: None,
             idle_ttl_seconds: None,
+            sandbox: false,
+            sandbox_env: Vec::new(),
+            sandbox_allow_network: false,
         }],
         agents,
         timeout_ms: 2000,

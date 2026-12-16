@@ -115,6 +115,11 @@ fn detail_json(app: &App, name: &str) -> Value {
         "protocolVersion": info.as_ref().and_then(|i| i.protocol_version.clone()),
         "eventsCapable": info.as_ref().map(|i| i.events_capable).unwrap_or(false),
         "disabled": info.as_ref().map(|i| i.disabled).unwrap_or(false),
+        "sandbox": info.as_ref().map(|i| i.sandbox).unwrap_or(false),
+        "sandboxAllowNetwork": info
+            .as_ref()
+            .map(|i| i.sandbox_allow_network)
+            .unwrap_or(false),
         "description": info
             .as_ref()
             .and_then(|i| i.description.clone())
@@ -180,7 +185,14 @@ fn refresh(
     if app.mcp.server_config(name).is_none() {
         return not_found(stream, cookie);
     }
-    match app.mcp.refresh_server(name) {
+    let principal = crate::mcp::McpPrincipal {
+        username: username.to_string(),
+        session_id: None,
+    };
+    match app
+        .mcp
+        .refresh_server_with_principal(name, Some(&principal))
+    {
         Ok(_) => {
             app.store
                 .audit_best_effort(username, "mcp.tools.refresh", name, ip);

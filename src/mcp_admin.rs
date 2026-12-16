@@ -394,6 +394,9 @@ fn manager_config(server: &NewServer) -> McpServerConfig {
         auth: (server.auth.kind != "none").then(|| server.auth.clone()),
         principal_secret: None,
         idle_ttl_seconds: None,
+        sandbox: false,
+        sandbox_env: Vec::new(),
+        sandbox_allow_network: false,
     }
 }
 
@@ -567,23 +570,28 @@ fn test_server(
         return not_found(stream, cookie);
     };
     let secrets = config_secrets(&config);
-    let (status, error, protocol, tools) = match app.mcp.probe_server(name) {
-        Ok(probe) => (
-            "ready",
-            Value::Null,
-            sanitized_protocol(&probe.protocol_version),
-            sanitize_tool_names(probe.tools, &secrets),
-        ),
-        Err(probe_error) => {
-            let code = crate::mcp::classify_probe_error(&probe_error);
-            let status = if code == "authentication_failed" {
-                "needs_auth"
-            } else {
-                "unavailable"
-            };
-            (status, json!(code), Value::Null, Vec::new())
-        }
+    let principal = crate::mcp::McpPrincipal {
+        username: username.to_string(),
+        session_id: None,
     };
+    let (status, error, protocol, tools) =
+        match app.mcp.probe_server_with_principal(name, Some(&principal)) {
+            Ok(probe) => (
+                "ready",
+                Value::Null,
+                sanitized_protocol(&probe.protocol_version),
+                sanitize_tool_names(probe.tools, &secrets),
+            ),
+            Err(probe_error) => {
+                let code = crate::mcp::classify_probe_error(&probe_error);
+                let status = if code == "authentication_failed" {
+                    "needs_auth"
+                } else {
+                    "unavailable"
+                };
+                (status, json!(code), Value::Null, Vec::new())
+            }
+        };
     app.store
         .audit_best_effort(username, "mcp.server.test", &format!("{name}:{status}"), ip);
     let count = tools.len();
@@ -621,7 +629,14 @@ fn reconnect(
         return not_found(stream, cookie);
     };
     let secrets = config_secrets(&config);
-    let body = match app.mcp.reconnect_server(name) {
+    let principal = crate::mcp::McpPrincipal {
+        username: username.to_string(),
+        session_id: None,
+    };
+    let body = match app
+        .mcp
+        .reconnect_server_with_principal(name, Some(&principal))
+    {
         Ok(info) => {
             let tools = sanitize_tool_names(
                 app.mcp
@@ -674,11 +689,77 @@ fn reconnect(
     json_response(stream, 200, &body, cookie)
 }
 
-/// Manual idle-stop (#79): drops the live connection/process now;
-/// the next call restarts it transparently.
+/// Parse optional `username`/`session` identification for a sandboxed pool
+/// entry from the query string or JSON body (`session`/`sessionId`).
+fn stop_entry_identity(
+    request: &Request,
+    body: &Value,
+) -> Result<(String, Option<String>), &'static str> {
+    let query_value = |name: &str| -> Result<Option<String>, &'static str> {
+        match request.query_param(name) {
+            None => Ok(None),
+            Some(raw) => crate::http_path::decode_segment(raw)
+                .map(Some)
+                .ok_or("invalid stop identity"),
+        }
+    };
+    let body_object = body.as_object().ok_or("invalid stop identity")?;
+    if body_object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "username" | "session" | "sessionId"))
+    {
+        return Err("invalid stop identity");
+    }
+    let mut username = query_value("username")?;
+    if username.is_none() {
+        username = match body_object.get("username") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err("invalid stop identity"),
+        };
+    }
+    let mut session = query_value("session")?;
+    if session.is_none() {
+        session = query_value("sessionId")?;
+    }
+    if session.is_none() {
+        let pick = |key: &str| -> Result<Option<String>, &'static str> {
+            match body_object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err("invalid stop identity"),
+            }
+        };
+        let from_session = pick("session")?;
+        let from_session_id = pick("sessionId")?;
+        if from_session.is_some() && from_session_id.is_some() && from_session != from_session_id {
+            return Err("invalid stop identity");
+        }
+        session = from_session.or(from_session_id);
+    }
+    let Some(username) = username else {
+        return Err("username is required");
+    };
+    if !crate::config::valid_username(&username) {
+        return Err("invalid stop identity");
+    }
+    if session.as_deref().is_some_and(|value| {
+        value.is_empty() || value.len() > 128 || value.chars().any(char::is_control)
+    }) {
+        return Err("invalid stop identity");
+    }
+    Ok((username, session))
+}
+
+/// Manual idle-stop (#79 / #77): drops a live connection/process now; the
+/// next call restarts transparently. Trusted servers stop their singleton
+/// exactly as before. Sandboxed stdio servers stop one pool entry selected
+/// by `username` and optional `session` (None = deterministic
+/// `user:<username>` fallback entry) via query string or JSON body.
 #[allow(clippy::too_many_arguments)]
 fn stop_server(
     app: &App,
+    request: &Request,
     stream: &mut TcpStream,
     username: &str,
     cookie: Option<&str>,
@@ -691,24 +772,46 @@ fn stop_server(
     if probe_rate_limited(app, stream, username, cookie)? {
         return Ok(());
     }
-    if !app.mcp.stop_server(name) {
+    let Some(config) = app.mcp.server_config(name) else {
         return not_found(stream, cookie);
-    }
+    };
+    let (stopped_info, identity) = if config.sandbox {
+        let body = request.json()?;
+        let (entry_user, session) = match stop_entry_identity(request, &body) {
+            Ok(identity) => identity,
+            Err(message) => return fixed(stream, 400, "BadRequest", message, cookie),
+        };
+        match app
+            .mcp
+            .stop_server_entry(name, Some(&entry_user), session.as_deref())
+        {
+            Ok(Some(info)) => (info, Some((entry_user, session))),
+            Ok(None) => return not_found(stream, cookie),
+            Err(message) => return fixed(stream, 400, "BadRequest", &message, cookie),
+        }
+    } else {
+        if !app.mcp.stop_server(name) {
+            return not_found(stream, cookie);
+        }
+        let Some(info) = app.mcp.server_info(name) else {
+            return not_found(stream, cookie);
+        };
+        (info, None)
+    };
     app.store
         .audit_best_effort(username, "mcp.server.stop", name, ip);
-    let info = app.mcp.server_info(name);
-    json_response(
-        stream,
-        200,
-        &json!({
-            "name": name,
-            "status": info.as_ref().map(|i| i.status.clone()).unwrap_or_else(|| "stopped".to_string()),
-            "stoppedAt": info.as_ref().and_then(|i| i.stopped_at),
-            "lastUsedAt": info.as_ref().and_then(|i| i.last_used_at),
-            "idleTtlSeconds": info.as_ref().and_then(|i| i.idle_ttl_seconds),
-        }),
-        cookie,
-    )
+    let mut body = json!({
+        "name": name,
+        "status": stopped_info.status,
+        "stoppedAt": stopped_info.stopped_at,
+        "lastUsedAt": stopped_info.last_used_at,
+        "idleTtlSeconds": stopped_info.idle_ttl_seconds,
+    });
+    if let Some((entry_user, session)) = identity {
+        body["username"] = json!(entry_user);
+        body["session"] = json!(session);
+    }
+    json_response(stream, 200, &body, cookie)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -846,7 +949,7 @@ pub(crate) fn try_handle(
         match action {
             "test" => test_server(app, stream, username, cookie, ip, &name),
             "reconnect" => reconnect(app, stream, username, cookie, ip, &name),
-            "stop" => stop_server(app, stream, username, cookie, ip, &name),
+            "stop" => stop_server(app, request, stream, username, cookie, ip, &name),
             _ => delete(app, stream, username, cookie, ip, &name),
         }
     })();

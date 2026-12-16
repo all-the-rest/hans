@@ -162,10 +162,21 @@ pub struct McpServerConfig {
     /// user/session. Absent = feature inert (legacy behaviour).
     pub principal_secret: Option<String>,
     /// Idle lifetime (#79): seconds without use after which the live
-    /// connection/process is stopped; `None`/0 = exempt (trusted
-    /// singleton semantics unchanged). Per-user sandboxed pools
-    /// (#77) will reuse this field per process.
+    /// connection/process is stopped; `None`/0 = exempt for trusted
+    /// singletons. Sandboxed stdio pool entries (#77) default to 3600
+    /// seconds (parser fills this in); 0 explicitly exempts them.
     pub idle_ttl_seconds: Option<u64>,
+    /// Opt-in per-session sandboxed stdio MCP mode (#77), stdio only.
+    /// Never falls back to a trusted spawn when confinement is
+    /// unavailable (status `sandbox-unavailable`).
+    pub sandbox: bool,
+    /// Names from this server's own `env` map that may pass into the
+    /// sandboxed process; default empty (fixed sandbox allowlist only).
+    pub sandbox_env: Vec<String>,
+    /// Opt into AF_INET/AF_INET6 sockets for this sandboxed stdio server
+    /// (default false = AF_UNIX only), independent of
+    /// `sandbox.allowNetwork`.
+    pub sandbox_allow_network: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -422,7 +433,7 @@ pub fn validate_shared_folders(
     Ok(validated)
 }
 
-fn valid_username(name: &str) -> bool {
+pub fn valid_username(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return false;
@@ -1004,208 +1015,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         crate::update::validate_public_key(key)?;
     }
 
-    let mcp_input = root.get("mcp").and_then(Value::as_object);
-    let mcp_timeout_ms = integer(mcp_input.and_then(|m| m.get("timeoutMs"))).unwrap_or(30_000);
-    if !(1000..=600_000).contains(&mcp_timeout_ms) {
-        return fail("mcp.timeoutMs must be between 1000 and 600000");
-    }
-    let mut servers = Vec::new();
-    for entry in mcp_input
-        .and_then(|m| m.get("servers"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(name) = entry.get("name").and_then(Value::as_str) else {
-            return fail("mcp server needs a name");
-        };
-        if !valid_mcp_server_name(name) {
-            return fail(format!(
-                "invalid MCP server name: {name} (double underscore is reserved)"
-            ));
-        }
-        if servers
-            .iter()
-            .any(|server: &McpServerConfig| server.name == name)
-        {
-            return fail(format!("duplicate MCP server: {name}"));
-        }
-        let command = entry
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let url = entry.get("url").and_then(Value::as_str).map(str::to_string);
-        match (&command, &url) {
-            (Some(_), None) | (None, Some(_)) => {}
-            _ => {
-                return fail(format!(
-                    "mcp server {name} needs exactly one of command or url"
-                ))
-            }
-        }
-        if command
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            return fail(format!("mcp server {name} has an empty command"));
-        }
-        if let Some(url) = &url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return fail(format!("mcp server {name} url must be http(s)"));
-            }
-            if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return fail(format!("mcp server {name} url must not contain whitespace"));
-            }
-            let authority = url
-                .split("://")
-                .nth(1)
-                .unwrap_or("")
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("");
-            if authority.contains('@') {
-                return fail(format!(
-                    "mcp server {name} url must not contain credentials"
-                ));
-            }
-        }
-        let args = entry
-            .get("args")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|arg| arg.as_str().map(str::to_string))
-            .collect();
-        let mut env = BTreeMap::new();
-        for (key, value) in entry
-            .get("env")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-        {
-            let Some(value) = value.as_str() else {
-                return fail(format!("mcp server {name} env {key} must be a string"));
-            };
-            env.insert(key.clone(), value.to_string());
-        }
-        let permission = match entry.get("permission") {
-            None => None,
-            Some(Value::String(value)) if valid_permission(value) => Some(value.clone()),
-            Some(_) => {
-                return fail(format!(
-                    "mcp server {name} permission must match ^[a-z0-9][a-z0-9:_-]{{0,63}}$"
-                ))
-            }
-        };
-        let description = match entry.get("description") {
-            None => None,
-            Some(Value::String(value))
-                if value.chars().count() <= 512 && !value.chars().any(char::is_control) =>
-            {
-                Some(value.clone())
-            }
-            Some(_) => {
-                return fail(format!(
-                    "mcp server {name} description must be a string of at most 512 characters"
-                ))
-            }
-        };
-        let managed_by = match entry.get("managedBy") {
-            None => None,
-            Some(Value::String(value)) if value == "api" => Some(value.clone()),
-            Some(_) => return fail(format!("mcp server {name} managedBy must be \"api\"")),
-        };
-        let principal_secret = match entry.get("principalSecret") {
-            None => None,
-            Some(Value::String(value))
-                if !value.is_empty()
-                    && value.len() <= 512
-                    && !value.chars().any(|c| c.is_control() || c.is_whitespace()) =>
-            {
-                if command.is_some() {
-                    return fail(format!(
-                        "mcp server {name} principalSecret requires a url transport"
-                    ));
-                }
-                Some(value.clone())
-            }
-            Some(_) => {
-                return fail(format!(
-                    "mcp server {name} principalSecret must be a non-empty string of at most 512 bytes without whitespace"
-                ))
-            }
-        };
-        let idle_ttl_seconds = match entry.get("idleTtlSeconds") {
-            None => None,
-            Some(Value::Number(number)) => match number.as_u64() {
-                Some(value) if value <= 86_400 => Some(value),
-                _ => {
-                    return fail(format!(
-                        "mcp server {name} idleTtlSeconds must be an integer between 0 and 86400"
-                    ))
-                }
-            },
-            Some(_) => {
-                return fail(format!(
-                    "mcp server {name} idleTtlSeconds must be an integer between 0 and 86400"
-                ))
-            }
-        };
-        let auth = match entry.get("auth") {
-            None => None,
-            Some(value) => {
-                if command.is_some() {
-                    return fail(format!("mcp server {name} auth requires a url transport"));
-                }
-                Some(crate::config_mcp::parse_mcp_auth(name, value)?)
-            }
-        };
-        servers.push(McpServerConfig {
-            name: name.to_string(),
-            command,
-            args,
-            env,
-            url,
-            permission,
-            description,
-            managed_by,
-            auth,
-            principal_secret,
-            idle_ttl_seconds,
-        });
-    }
-    let mut mcp_agents = BTreeMap::new();
-    for (agent, value) in mcp_input
-        .and_then(|m| m.get("agents"))
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        if !crate::agents::is_valid(agent) {
-            return fail(format!("mcp.agents refers to unknown agent: {agent}"));
-        }
-        let Some(list) = value.as_array() else {
-            return fail(format!("mcp.agents.{agent} must be an array"));
-        };
-        let mut allowed = Vec::new();
-        for entry in list {
-            let Some(server) = entry.as_str() else {
-                return fail(format!("mcp.agents.{agent} must contain server names"));
-            };
-            if !servers.iter().any(|configured| configured.name == server) {
-                return fail(format!(
-                    "mcp.agents.{agent} refers to unknown server: {server}"
-                ));
-            }
-            allowed.push(server.to_string());
-        }
-        mcp_agents.insert(agent.clone(), allowed);
-    }
-    let mcp = McpConfig {
-        servers,
-        agents: mcp_agents,
-        timeout_ms: mcp_timeout_ms as u64,
-    };
+    let mcp = crate::config_mcp::parse_mcp(root.get("mcp").and_then(Value::as_object))?;
 
     let web_input = root.get("web").and_then(Value::as_object);
     let app_bundles: Vec<AppBundle> = match web_input.and_then(|web| web.get("appBundles")) {

@@ -79,6 +79,7 @@ bleiben exklusiv dem Owner.
 | `tests/functions_runtime.rs::stored_functions_run_at_depth_zero_without_function_globals`, `automation_invoke_fails_closed_when_functions_are_disabled` | Gespeicherte Funktionen erhalten keine `invoke_function`/`save_function`-Globals (Tiefe 0) und laufen nur mit den sieben Sandbox-Globals; Automations erben das Deaktiviert-Gate. |
 | `src/kv_tests.rs::values_are_sealed_and_bound_to_owner_and_namespace`, `rekey_rotates_kv_values`, `limits_and_validation_are_hard_errors`, `tests/kv_storage.rs::http_global_cleanup_is_owner_scoped_and_value_free`, `chat_code_tool_global_works_automation_scope_fails_closed`, `automation_delete_cascades_only_its_namespace` | KV-Werte sind AEAD an Owner+Namespace gebunden (kopierte/umbenannte Zeilen entschlüsseln nicht), Rotensatz/ Rohdaten ohne Marker; fremde Keys sind unsichtbar (404), HTTP-Listen/Audit ohne Werte; Chat-`storage_get` ohne Automation-Kontext fail-closed; Automations-Löschen kaskadiert nur in den eigenen Namespace. |
 | `tests/mcp_inventory.rs::inventory_is_sanitized_and_permission_shaped_per_caller`, `toggles_are_admin_only_audited_and_hide_tools_from_new_turns` | MCP-Inventar ohne Command/Args/Env/URL (Marker-Test), Permission-Minimalansicht, Admin-only-Toggles, Audit nur `name:action`, Tools nach Disconnect in der nächsten Turn nicht aufrufbar. |
+| `tests/mcp_sandbox.rs::sandboxed_stdio_is_per_session_with_env_allowlist_and_workspace_confinement`, `sandboxed_pool_manual_stop_and_idle_reap_target_one_entry`, `sandbox_allow_network_is_a_per_server_opt_in`, `sandboxed_stdio_fails_closed_when_confinement_is_unavailable`, `sandbox_unavailable_inventory_and_admin_stop_route` | Sandboxierte stdio-MCP-Server (#77): getrennte Prozesse/UID/Workspaces pro Session, `sandboxEnv`-Allowlist und keine geerbten Secrets, Workspace-Boundary, fail-closed `sandbox-unavailable` ohne Markerleck, Idle-/Manual-Stop pro Pool-Eintrag; Admin-Stop identifiziert Username/Session. |
 | `tests/workspaces.rs::jobs_are_owner_scoped_and_update_live`, `automation_run_registers_a_job` | Jobs sind owner-scoped, live (running → finished), Labels ohne Prompt-Inhalte; Automation-Läufe registrieren genau einen Job. |
 | `tests/workspaces.rs::worktree_create_list_remove_round_trip` | Worktree-Roundtrip im Temp-Repo: Branch-Validierung, Dirty-Refusal (409) und Force-Pfad, Haupt-Workspace/Traversal/Unbekannt als 400/400/404, Nicht-Repo als 400. |
 | `tests/workspaces.rs::search_covers_workspace_and_own_chats_only` | Suche trifft nur eigene Workspace-Dateien und eigene Chats; Symlink-Escape, Binär- und >256-KiB-Dateien werden übersprungen, fremde Chats nie gefunden. |
@@ -114,15 +115,30 @@ Audit und UI zeigen nur Benutzernamen, nie Nachrichteninhalte.
 |---|---|---|
 | Browser / Rune-Web | Die Antworten des eigenen Benutzers, Basic-Auth-Header im Speicher | Passwörter anderer Benutzer, fremde Sessions |
 | OpenTunnel-Relay (optional, #14) | Verbindungsmetadata wie Zeit und Volumen; TLS-Ciphertext | HTTP-Klartext, Basic Auth, Private Key, Session-Inhalte. TLS terminiert im Hans-Tunnel-Prozess. |
-| MCP-Server (Admin-konfiguriert) | Argumente der aufgerufenen Tools des freigegebenen Agenten | Fremde Sessions, Sandbox-Dateien anderer Benutzer — sofern der Betreiber den Helfer nicht ausdrücklich anders konfiguriert |
+| MCP-Server (Admin-konfiguriert) | Argumente der aufgerufenen Tools des freigegebenen Agenten; sandboxierte stdio-Server sehen nur Workspace/tmp und die per `sandboxEnv` freigegebenen Env-Werte des eigenen Benutzers | Fremde Sessions, Sandbox-Dateien anderer Benutzer — bei trusted stdio/HTTP nur sofern der Betreiber den Helfer nicht ausdrücklich anders konfiguriert |
 | Hans-Betreiber | Konfiguration, Audit-Log, Master-Key | Klartext der Nachrichten ohne den jeweiligen Benutzer-Key |
 
-MCP-Prozesse erben die Server-Umgebung (`HANS_SECRET`, `HANS_API_KEY`,
+Vertrauenswürdige MCP-Prozesse (stdio ohne `sandbox: true` sowie HTTP)
+erben die Server-Umgebung (`HANS_SECRET`, `HANS_API_KEY`,
 `HANS_ENCRYPTION_KEY`) und sind deshalb **vollständig vertrauenswürdige
-Helfer**; sie sind keine Benutzer-Erweiterung. Ein Benutzer kann über den
-`task`-Aufruf keine höheren Rechte erlangen: `plan` darf keine Subagenten
-starten, und jeder Agent behält seine eigene Tool-Policy und seinen eigenen
-Benutzernamen.
+Helfer**; sie sind keine Benutzer-Erweiterung. Ein Betreiber kann einen
+stdio-Server stattdessen mit `sandbox: true` explizit sandboxen (#77,
+`docs/mcp-sandbox.md`): Das Kind läuft dann über denselben
+`hans sandbox-exec`-Helper wie native Tools (Landlock, Seccomp,
+dedizierte UID, Prozessgruppe), mit geleerter Umgebung plus fester Allowlist
+und ausschließlich den in `sandboxEnv` genannten Werten aus dem Server-`env`;
+`HANS_SECRET`/`HANS_API_KEY`/`HANS_ENCRYPTION_KEY` werden nie geerbt. Seine
+Dateisicht ist auf den eigenen Workspace und tmp beschränkt (keine
+`sharedFolders`), `sandboxAllowNetwork` ist pro Server standardmäßig aus
+(AF_UNIX only), und Pool-Einträge sind pro `(server, session_id)` (Fallback
+ohne Session: `user:<username>`) getrennt. Ist die Sandbox nicht verfügbar
+(`local`, fehlender Helper, UID-/Workspace-Fehler), bleibt der Server
+`sandbox-unavailable` ohne Trusted-Fallback; Tools fehlen und Aufrufe
+scheitern mit festem Fehler. Inventar/Detail zeigen Status sowie `sandbox`/
+`sandboxAllowNetwork`, nie Command, Args, Env-Werte oder URL. Ein Benutzer
+kann über den `task`-Aufruf keine höheren Rechte erlangen: `plan` darf keine
+Subagenten starten, und jeder Agent behält seine eigene Tool-Policy und
+seinen eigenen Benutzernamen.
 
 ## Automations (Welle 11, #43)
 
@@ -280,11 +296,13 @@ Snapshot und Tool-Zustand mit; pending/disabled/blockierte Tools erreichen das
 Modell nie und Aufrufe scheitern fail-closed mit festem Fehler.
 
 `GET /api/mcp/servers` ist ein sanitisiertes Runtime-Inventar: Name, Status,
-Protokollversion, Events-Fähigkeit, Tool-Namen/-Beschreibungen und die
-konfigurierten Agenten — nie Command, Args, Env, URL oder Credentials. Wer
+Protokollversion, Events-Fähigkeit, Tool-Namen/-Beschreibungen, `sandbox`/
+`sandboxAllowNetwork`, Idle-Timestamps und die konfigurierten Agenten — nie
+Command, Args, Env, URL oder Credentials; sandboxierte Server melden
+`status: "sandbox-unavailable"` statt Befehls-/Env-Details. Wer
 die `permission` eines Servers nicht hat, sieht nur `{name, status:
-"permission", protocolVersion: null, eventsCapable: false, tools: [],
-agents: []}`. Connect/Disconnect (`POST .../connect|disconnect`) ist
+"permission", protocolVersion: null, eventsCapable: false,
+sandbox, sandboxAllowNetwork, tools: [], agents: []}`. Connect/Disconnect (`POST .../connect|disconnect`) ist
 admin-only, reiner Runtime-Zustand (Reset beim Neustart, Config auf Disk
 unverändert) und wird als `mcp.toggle` mit `name:connect|disconnect`
 auditiert — ohne Payloads. Ein disconnectetes Server-Angebot verschwindet

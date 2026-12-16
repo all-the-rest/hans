@@ -935,10 +935,14 @@ impl Agent {
         // the session owner's role permissions without a new parameter.
         let permissions = self.app_config.permissions_for_user(username);
         let mut tools = tool_definitions_for_agent(spec, can_spawn);
-        tools.extend(self.mcp.tool_definitions(
+        tools.extend(self.mcp.tool_definitions_with_principal(
             spec.id,
             &permissions,
             session.mcp_servers.as_deref(),
+            Some(&crate::mcp::McpPrincipal {
+                username: username.to_string(),
+                session_id: Some(session.id.clone()),
+            }),
         ));
         let (provider, effective_model) =
             self.resolve_model(session, username, model_override.as_deref())?;

@@ -16,7 +16,8 @@ shared by the whole instance like a file-configured one.
 |---|---|
 | `POST /api/mcp/servers` | Validate, persist to the operator config (0600, atomic), register runtime-disabled. `201` sanitized summary. |
 | `POST /api/mcp/servers/:name/test` | Throwaway `initialize` + `tools/list` handshake; sanitized status + tool names. Never changes connection/toggle state. |
-| `POST /api/mcp/servers/:name/reconnect` | Clear failure state, enable, retry the real handshake; clears `needs_auth` on success. |
+| `POST /api/mcp/servers/:name/reconnect` | Clear failure state, enable, retry the real handshake; clears `needs_auth` on success. For sandboxed stdio servers this targets the admin username's fallback pool entry. |
+| `POST /api/mcp/servers/:name/stop` | Stop a live connection/process now; the next call restarts transparently. Trusted servers stop their singleton unchanged. Sandboxed stdio servers target one pool entry and require `username` plus optional `session` (query `?username=…&session=…` or JSON body `{"username": "…", "session": "…"}`; omitted session = deterministic `user:<username>` fallback); missing username answers `400`, unknown server/entry `404`. Audited as `mcp.server.stop` with the server name only. |
 | `DELETE /api/mcp/servers/:name` | Only for API-created servers: removes the config entry and the runtime registration. Operator-file servers answer `409` (`server is operator-managed`). |
 
 Test and reconnect answer `200` with a sanitized body even when the
@@ -115,6 +116,14 @@ upstream rotated its token, an operator updates the credential in the
 config file (or deletes and re-creates the server).
 
 ## Limits and audit
+
+Test (`…/test`) for a sandboxed stdio server spawns a throwaway confined
+process under the admin username's fallback identity and still returns the
+sanitized fixed codes; when confinement is unavailable the handshake fails
+closed (`unavailable`). The inventory/detail views report
+`status: "sandbox-unavailable"` plus additive `sandbox`/`sandboxAllowNetwork`
+flags, never command, args, env or URL. HTTP servers created over the API
+remain unsandboxed.
 
 Creation attempts are rate-limited per user (10/min, login-limiter
 pattern): excess attempts answer `429` with `Retry-After` before any

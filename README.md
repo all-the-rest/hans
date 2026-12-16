@@ -223,10 +223,9 @@ runs per automation (default 100). Deleting an automation deletes its history.
 ## MCP servers
 
 Hans can attach [Model Context Protocol](https://modelcontextprotocol.io) tools
-to agents. Servers are configured by the operator and started with the server
-process; their tools appear to the model as `mcp__<server>__<tool>`. Only the
-agents listed in `mcp.agents` get a server, so `plan` stays read-only by
-default (no entry means no MCP tools).
+to agents. Servers are configured by the operator; their tools appear to the
+model as `mcp__<server>__<tool>`. Only the agents listed in `mcp.agents` get a
+server, so `plan` stays read-only by default (no entry means no MCP tools).
 
 ```json
 "mcp": {
@@ -248,17 +247,48 @@ event types with `events/list`, and can drive `event` automations from
 `events/stream` — see `docs/mcp-events.md`. With automations disabled (the
 default) every server sees the byte-identical legacy handshake, and if a
 modern `initialize` fails Hans retries once with legacy. Legacy servers
-simply negotiate down and keep serving tools. Configured servers are
-started with Hans; a failure is logged once, the server backs off exponentially
-(500 ms → 30 s) and its tools are absent until a restart succeeds. An agent call
-after a crash drops the dead connection and triggers that retry.
+simply negotiate down and keep serving tools. Trusted servers are started
+eagerly with Hans; sandboxed stdio servers start lazily on first use. A
+failure is logged once, the server backs off
+exponentially (500 ms → 30 s) and its tools are absent until a restart
+succeeds. An agent call after a crash drops the dead connection and triggers
+that retry.
 
-MCP servers run **outside** the per-user sandbox: they are admin-configured,
-trusted helper processes, not user code. They inherit the server process
-environment (including `HANS_SECRET`, `HANS_API_KEY` and `HANS_ENCRYPTION_KEY`),
-so treat them as fully trusted — do not install an untrusted MCP server or point
-one at another user's workspace. Every call is written to the audit log with
-server, tool, duration and success, never with payloads.
+By default trusted MCP servers run **outside** the per-user sandbox: they are
+admin-configured, trusted helper processes, not user code. They inherit the
+server process environment (including `HANS_SECRET`, `HANS_API_KEY` and
+`HANS_ENCRYPTION_KEY`), so treat them as fully trusted — do not install an
+untrusted MCP server or point one at another user's workspace. Every call is
+written to the audit log with server, tool, duration and success, never with
+payloads.
+
+Stdio servers can opt into kernel confinement per server:
+
+```json
+{"name": "local-mcp", "command": "python3", "args": ["server.py"],
+ "env": {"MCP_TOKEN": "secret", "UNUSED": "hidden"},
+ "sandbox": true, "sandboxEnv": ["MCP_TOKEN"],
+ "sandboxAllowNetwork": false, "idleTtlSeconds": 3600}
+```
+
+`sandbox: true` runs the direct argv through the same `hans sandbox-exec`
+helper as native tools (Landlock, seccomp, dedicated UID when root, process
+group cleanup) with the user's workspace/tmp only and a cleared environment
+plus the fixed allowlist and only the names listed in `sandboxEnv` from that
+server's own `env` map. `sandboxAllowNetwork` defaults to false (AF_UNIX
+only). Each `(server, session_id)` gets its own pooled process (multiple
+sessions of the same user never share one; admin/direct calls without a
+session use a username-scoped fallback), with per-entry backoff, `lastUsedAt`,
+`stoppedAt` and a default one-hour idle TTL (`idleTtlSeconds`; explicit `0`
+exempts, trusted servers stay exempt unless configured). If confinement is
+unavailable — `local` runtime, missing helper, UID/workspace failure — the
+server reports `sandbox-unavailable`, offers no tools and calls fail closed;
+there is never a trusted fallback. Inventory/detail expose `sandbox`,
+`sandboxAllowNetwork` and the status, never command/args/env/url. Manual admin
+stop for a sandboxed server targets one entry via
+`POST /api/mcp/servers/:name/stop` with `username` and optional `session`
+(query or JSON body); trusted servers keep the unchanged singleton stop.
+See `docs/mcp-sandbox.md`.
 
 Admins can also review tools per server (`GET /api/mcp/servers/:name`:
 bounded description/schema, a `read`/`write`/`unknown` classification
@@ -272,8 +302,8 @@ rate-limited, audited without arguments/results). See
 `docs/mcp-tools.md`.
 
 `hans mcp-echo` is a tiny built-in MCP server used by the test suite. MCP
-`url`, `args` and `env` are operator-only configuration: no HTTP endpoint
-returns them (including `/api/me`, `/api/agents` and `/api/sessions`).
+`url`, `command`, `args` and `env` are operator-only configuration: no HTTP
+endpoint returns them (including `/api/me`, `/api/agents` and `/api/sessions`).
 
 Admins can also create HTTP MCP servers at runtime —
 `POST /api/mcp/servers` with `{name, description?, transport: "url", url,
