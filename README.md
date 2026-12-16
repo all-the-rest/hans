@@ -3,7 +3,7 @@
 Multi-user agent harness: **one server, one shared SQLite database, many users**, with a kernel-enforced sandbox per command and a confined JavaScript **Code Mode**. Hans is an independent harness — not a fork and not a wrapper around OpenCode.
 
 - Repo: <https://github.com/all-the-rest/hans> (public)
-- Status: **v0.10.0** — Rust implementation; APIs may still change
+- Status: **v0.11.0** — Rust implementation; APIs may still change
 - Commission: GitHub issue #1
 - v0.1.0 (Node.js) is preserved in the `v0.1.0` git tag; the current tree is Rust-only
 
