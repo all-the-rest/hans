@@ -239,15 +239,15 @@ fn sandboxed_mcp_config_is_strict_and_defaults_safely() {
         "servers": [{
             "name": "sbx",
             "command": "python3",
-            "env": {"A": "one", "B": "two"},
+            "env": {"A": "one", "B": "two", "_A1": "three"},
             "sandbox": true,
-            "sandboxEnv": ["A"]
+            "sandboxEnv": ["A", "_A1"]
         }]
     });
     let config = validate_config(&value, "test").unwrap();
     let server = &config.mcp.servers[0];
     assert!(server.sandbox);
-    assert_eq!(server.sandbox_env, vec!["A".to_string()]);
+    assert_eq!(server.sandbox_env, vec!["A".to_string(), "_A1".to_string()]);
     assert!(!server.sandbox_allow_network);
     // D77-5: sandboxed stdio entries default to one hour idle TTL.
     assert_eq!(server.idle_ttl_seconds, Some(3600));

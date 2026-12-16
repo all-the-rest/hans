@@ -313,6 +313,10 @@ fn lifecycle_create_test_connect_reconnect_delete() {
     let created = json_body(&body);
     assert_eq!(created["status"], "disabled", "{body}");
     assert_eq!(created["managedBy"], "api", "{body}");
+    assert!(
+        created["stoppedAt"].is_null(),
+        "API-created trusted server must not carry stoppedAt: {body}"
+    );
     assert!(!body.contains("127.0.0.1"), "url leaked: {body}");
     #[cfg(unix)]
     {

@@ -25,9 +25,11 @@ sandbox is an explicit per-server opt-in on stdio servers only.
   URL server is rejected; all MCP server keys are strictly validated
   (unknown keys fail config load).
 - `sandboxEnv` (array of strings, default empty) selects names from that
-  server's own `env` map that may pass into the sandboxed process. Unknown
-  names (not present in `env`), duplicates, non-strings and non-array values
-  fail config load. Values not selected are never passed; ambient server
+  server's own `env` map that may pass into the sandboxed process. Names must
+  be strict POSIX identifiers (`[A-Za-z_][A-Za-z0-9_]*`); names with spaces,
+  leading digits/dashes or other characters fail config load. Unknown names
+  (not present in `env`), duplicates, non-strings and non-array values fail
+  config load. Values not selected are never passed; ambient server
   environment variables are never inherited.
 - `sandboxAllowNetwork` (boolean, default `false`) opts that single server into
   `AF_INET`/`AF_INET6` sockets (`--allow-network`). It is independent of the
@@ -89,6 +91,14 @@ server is marked `sandbox-unavailable`:
   `sandbox` / `sandboxAllowNetwork` flags) without ever exposing command, args,
   env values or URLs;
 - there is **no fallback** to a trusted spawn.
+
+Confinement availability is re-checked dynamically on inventory/detail reads,
+`ensure`/selected calls, reconnect, toggles and probes (`confinement_problem()`
+becoming non-`None`, for example a removed/non-executable helper). The server
+persists `sandbox-unavailable` and stops every pooled sandboxed process; a
+spawn that raced a concurrent transition is re-checked after the handshake and
+dropped/stopped before any success is returned. A prefixed workspace/spawn
+failure from a probe marks the server unavailable the same way.
 
 Known OAuth-style `needs_auth` stays HTTP-only; sandboxed stdio process
 failures keep the regular per-entry exponential backoff.
