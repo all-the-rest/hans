@@ -344,7 +344,7 @@ fn storage_report(config: &Config) -> Value {
             "SELECT COUNT(*) FROM handoff_items WHERE status = 'handled' AND handled_at IS NOT NULL AND handled_at < {cutoff}"
         )),
         "compactionsNotLatest": scalar(
-            "SELECT COUNT(*) FROM session_compactions c WHERE EXISTS (SELECT 1 FROM session_compactions n WHERE n.session_id = c.session_id AND (n.created_at, n.id) > (c.created_at, c.id))"
+            "SELECT COUNT(*) FROM session_compactions c WHERE EXISTS (SELECT 1 FROM session_compactions n WHERE n.session_id = c.session_id AND (n.created_at, n.upto_message_id, n.id) > (c.created_at, c.upto_message_id, c.id))"
         ),
         "assistantDraftsStale24h": scalar(&format!(
             "SELECT COUNT(*) FROM messages WHERE role = 'assistant_draft' AND created_at < {stale_draft_cutoff}"
