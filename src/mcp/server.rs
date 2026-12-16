@@ -402,14 +402,7 @@ impl Server {
     }
 
     pub(super) fn sandbox_unavailable(&self) -> bool {
-        if !self.config.sandbox {
-            return false;
-        }
-        self.sandbox_unavailable.load(Ordering::Relaxed)
-            || self
-                .sandbox
-                .as_ref()
-                .is_none_or(|sandbox| sandbox.confinement_problem().is_some())
+        self.enforce_confinement()
     }
 
     fn fixed_unavailable_error(&self) -> String {
@@ -432,7 +425,15 @@ impl Server {
         }
         let user = self.sandbox_user(principal)?;
         match Connection::start(&self.config, timeout, self.events_enabled, Some(&user)) {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                // A concurrent unavailability transition may have run
+                // stop_all before this probe's process was spawned; re-check
+                // and drop the throwaway connection instead of returning it.
+                if self.enforce_confinement() {
+                    return Err(self.fixed_unavailable_error());
+                }
+                Ok(result)
+            }
             Err(error) if is_sandbox_unavailable_error(&error) => {
                 self.mark_sandbox_unavailable(&error);
                 Err(self.fixed_unavailable_error())
@@ -581,6 +582,7 @@ impl Server {
                 state.stopped_at,
             );
         }
+        let unavailable = self.sandbox_unavailable();
         let entries: Vec<Arc<Entry>> = self
             .entries
             .lock()
@@ -589,7 +591,6 @@ impl Server {
             .cloned()
             .collect();
         let states: Vec<EntrySnapshot> = entries.iter().map(|entry| entry.snapshot()).collect();
-        let unavailable = self.sandbox_unavailable();
         let connected_state = states.iter().find(|state| state.connected);
         let connected = connected_state.is_some();
         let protocol_version = connected_state.and_then(|state| state.protocol_version.clone());
@@ -624,9 +625,9 @@ impl Server {
     }
 
     fn entry_info(&self, entry: &Entry) -> McpServerInfo {
-        let state = entry.snapshot();
         let disabled = self.is_disabled();
         let unavailable = self.sandbox_unavailable();
+        let state = entry.snapshot();
         let status = entry_status(&state);
         self.info_from(
             disabled,
@@ -836,6 +837,13 @@ impl Server {
                 return Err(self.fixed_unavailable_error());
             }
             return Err(error);
+        }
+        // Fail-closed race guard: if confinement became unavailable while
+        // this entry was starting (another thread may already have run
+        // stop_all before the connection was installed), stop every pooled
+        // process again, including the one just installed.
+        if self.enforce_confinement() {
+            return Err(self.fixed_unavailable_error());
         }
         Ok(())
     }

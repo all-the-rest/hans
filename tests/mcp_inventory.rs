@@ -357,12 +357,20 @@ fn toggles_are_admin_only_audited_and_hide_tools_from_new_turns() {
     let parsed = json_body(&body);
     assert_eq!(parsed["status"], "disabled", "{body}");
     assert_eq!(parsed["disabled"], true, "{body}");
+    assert!(
+        parsed["stoppedAt"].is_null(),
+        "trusted disconnect must not stamp #79 stoppedAt: {body}"
+    );
     let (status, body) = request(server.port, "GET", "/api/mcp/servers", &alice, None);
     assert_eq!(status, 200, "{body}");
     let data = json_body(&body)["data"].as_array().unwrap().clone();
     let echo = entry(&data, "echo");
     assert_eq!(echo["status"], "disabled", "{echo}");
     assert_eq!(echo["tools"], json!([]), "{echo}");
+    assert!(
+        echo["stoppedAt"].is_null(),
+        "trusted inventory must not expose stoppedAt after disconnect: {echo}"
+    );
 
     // The next turn cannot call the disconnected server's tools.
     let result = turn("add 1 and 2");
