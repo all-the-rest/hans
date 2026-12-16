@@ -96,6 +96,18 @@ fn fail<T>(message: impl Into<String>) -> Result<T, String> {
     Err(message.into())
 }
 
+/// Strict POSIX-style environment name used by `sandboxEnv`: this is an
+/// operator-facing allowlist key, not an arbitrary kernel env string, so
+/// spaces, leading digits/dashes and other non-identifiers are rejected.
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn valid_permission(permission: &str) -> bool {
     let bytes = permission.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
@@ -259,11 +271,7 @@ pub(crate) fn parse_mcp(mcp_input: Option<&Map<String, Value>>) -> Result<McpCon
                             "mcp server {name} sandboxEnv[{index}] must be a string"
                         ));
                     };
-                    if env_name.is_empty()
-                        || env_name.contains('=')
-                        || env_name.contains('\0')
-                        || env_name.chars().any(char::is_control)
-                    {
+                    if !valid_env_name(env_name) {
                         return fail(format!(
                             "mcp server {name} sandboxEnv[{index}] is not a valid environment variable name"
                         ));

@@ -159,6 +159,14 @@ impl Entry {
         *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::db::now_ms());
     }
 
+    /// Legacy #58 disconnect: drop the connection and caches without
+    /// stamping `stopped_at`, preserving byte-identical trusted toggle
+    /// responses/inventory (the #79 idle/manual stop stamps separately).
+    fn disconnect_legacy(&self) {
+        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_events_cache();
+    }
+
     fn clear_tools(&self) {
         *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
     }
@@ -419,11 +427,18 @@ impl Server {
         if !self.config.sandbox {
             return Connection::start(&self.config, timeout, self.events_enabled, None);
         }
-        if self.sandbox_unavailable() {
+        if self.enforce_confinement() {
             return Err(self.fixed_unavailable_error());
         }
         let user = self.sandbox_user(principal)?;
-        Connection::start(&self.config, timeout, self.events_enabled, Some(&user))
+        match Connection::start(&self.config, timeout, self.events_enabled, Some(&user)) {
+            Ok(result) => Ok(result),
+            Err(error) if is_sandbox_unavailable_error(&error) => {
+                self.mark_sandbox_unavailable(&error);
+                Err(self.fixed_unavailable_error())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn mark_sandbox_unavailable(&self, reason: &str) {
@@ -436,6 +451,28 @@ impl Server {
         // Fail closed for the whole server: no previously pooled sandboxed
         // process may stay alive once confinement is reported unavailable.
         self.stop_all();
+    }
+
+    /// Re-check live confinement availability. When a previously usable
+    /// sandbox became unavailable (e.g. helper removed/non-executable),
+    /// persist the state and stop every existing pooled sandboxed process.
+    fn enforce_confinement(&self) -> bool {
+        if !self.config.sandbox {
+            return false;
+        }
+        let problem = match &self.sandbox {
+            Some(sandbox) => sandbox.confinement_problem(),
+            None => Some("sandbox is not attached".to_string()),
+        };
+        if let Some(reason) = problem {
+            self.mark_sandbox_unavailable(&reason);
+            true
+        } else if self.sandbox_unavailable.load(Ordering::Relaxed) {
+            self.stop_all();
+            true
+        } else {
+            false
+        }
     }
 
     fn pool_key_for(&self, principal: Option<&McpPrincipal>) -> Result<String, String> {
@@ -681,10 +718,6 @@ impl Server {
             .unwrap_or_default()
     }
 
-    fn clear_events_cache(&self) {
-        self.singleton.clear_events_cache();
-    }
-
     /// Force a fresh handshake + `tools/list` (#63 refresh/reconnect):
     /// drops the connection (waiting out any in-flight RPC) and re-ensures.
     pub(super) fn force_reconnect(
@@ -697,13 +730,7 @@ impl Server {
             self.singleton.force_reset();
             return self.ensure_selected(timeout, principal);
         }
-        if let Some(sandbox) = &self.sandbox {
-            self.sandbox_unavailable
-                .store(sandbox.confinement_problem().is_some(), Ordering::Relaxed);
-        } else {
-            self.sandbox_unavailable.store(true, Ordering::Relaxed);
-        }
-        if self.sandbox_unavailable() {
+        if self.enforce_confinement() {
             return Err(self.fixed_unavailable_error());
         }
         if let Some(principal) = principal {
@@ -734,12 +761,7 @@ impl Server {
             self.disabled.store(false, Ordering::Relaxed);
             self.singleton.needs_auth.store(false, Ordering::Relaxed);
             if self.config.sandbox {
-                if let Some(sandbox) = &self.sandbox {
-                    self.sandbox_unavailable
-                        .store(sandbox.confinement_problem().is_some(), Ordering::Relaxed);
-                } else {
-                    self.sandbox_unavailable.store(true, Ordering::Relaxed);
-                }
+                let _ = self.enforce_confinement();
             } else {
                 *self
                     .singleton
@@ -767,9 +789,8 @@ impl Server {
                     entry.clear_tools();
                 }
             } else {
-                self.singleton.stop_connection();
+                self.singleton.disconnect_legacy();
                 self.singleton.clear_tools();
-                self.clear_events_cache();
             }
         }
         self.info()
@@ -780,7 +801,7 @@ impl Server {
             return Err(format!("MCP server {} is disconnected", self.config.name));
         }
         if self.config.sandbox {
-            if self.sandbox_unavailable() {
+            if self.enforce_confinement() {
                 return Err(self.fixed_unavailable_error());
             }
             // Sandboxed stdio servers start lazily per authenticated session;
@@ -804,7 +825,7 @@ impl Server {
                 .singleton
                 .ensure(&self.config, self.events_enabled, timeout, None);
         }
-        if self.sandbox_unavailable() {
+        if self.enforce_confinement() {
             return Err(self.fixed_unavailable_error());
         }
         let entry = self.entry_for(principal)?;
