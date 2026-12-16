@@ -1,0 +1,663 @@
+//! Retention Ebene 2 (#76): archived-only session-tree deletion (opt-in).
+//!
+//! Decision D5: disabled by default (`retention.sessions.enabled=false`);
+//! never deletes non-archived sessions and never runs for drafts. A tree is
+//! the root session plus all `parent_id` descendants of the same owner;
+//! `fork_of` is provenance and not a tree edge (a fork has its own lifecycle,
+//! matching `delete_session`). Every node must be archived longer than
+//! `archivedDays` (`archived_at`, backfilled from `updated_at`), unpinned,
+//! unshared, not paused, without shares/`shared_public`, without an
+//! active/paused goal (goal JSON decrypted per owner; undecryptable rows
+//! fail closed as skip), without pending queue/inbox/gates/handoffs, without
+//! active or retry-paused automations, and owned by a still-configured user.
+//!
+//! Activity is `MAX(messages.created_at)` over the tree, not
+//! `sessions.updated_at` (rename/pin would bump that). Each deleted tree is
+//! one `BEGIN IMMEDIATE` transaction with a full blocker recheck, the tree
+//! delete (FK cascades), and one payload-free `retention.sessions` audit row.
+//! The daily cap `maxPerDay` counts those audit rows for the current UTC day.
+
+use crate::config::Config;
+use crate::crypto::Crypto;
+use crate::db::Store;
+use crate::goals::{Goal, GoalStatus};
+use crate::retention::table_has_column;
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPruneReport {
+    pub enabled: bool,
+    pub cutoff_ms: Option<i64>,
+    pub archived_days: u32,
+    pub max_per_day: u32,
+    pub eligible_trees: u64,
+    pub eligible_sessions: u64,
+    pub deleted_trees: u64,
+    pub deleted_sessions: u64,
+    pub deleted_today: u64,
+    pub remaining_today: u64,
+    pub blockers: BTreeMap<String, u64>,
+    pub skipped_undecryptable_goals: u64,
+    pub applied: bool,
+}
+
+type TreeNodeRow = (String, String, i64, i64, i64, bool, i64, Option<i64>);
+
+enum TreeVerdict {
+    Eligible { sessions: u64, archived_at: i64 },
+    Blocked(&'static str),
+    Skipped(&'static str),
+}
+
+const TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
+    SELECT id FROM sessions WHERE id = ?1 AND username = ?2
+    UNION
+    SELECT c.id FROM sessions c JOIN tree t ON c.parent_id = t.id WHERE c.username = ?2
+  )";
+
+fn scalar_exists(conn: &Connection, sql: &str, root: &str, owner: &str) -> Result<bool, String> {
+    conn.query_row(sql, params![root, owner], |row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
+fn pending_in_tree(
+    conn: &Connection,
+    table: &str,
+    root: &str,
+    owner: &str,
+) -> Result<bool, String> {
+    let sql = format!(
+        "{TREE_CTE}
+         SELECT EXISTS(
+           SELECT 1 FROM {table} r
+            WHERE r.session_id IN (SELECT id FROM tree) AND r.status = 'pending'
+         )"
+    );
+    scalar_exists(conn, &sql, root, owner)
+}
+
+fn evaluate_tree(
+    conn: &Connection,
+    crypto: &Crypto,
+    root: &str,
+    owner: &str,
+    config: &Config,
+    cutoff: i64,
+    archived_expr: &str,
+) -> Result<TreeVerdict, String> {
+    if config.user(owner).is_none() {
+        return Ok(TreeVerdict::Blocked("ownerRemoved"));
+    }
+    let sql = format!(
+        "{TREE_CTE}
+         SELECT id, username, archived, pinned, shared_public, paused_at IS NOT NULL,
+                updated_at, {archived_expr}
+           FROM sessions WHERE id IN (SELECT id FROM tree)"
+    );
+    let nodes: Vec<TreeNodeRow> = {
+        let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![root, owner], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    if nodes.is_empty() {
+        return Ok(TreeVerdict::Blocked("missing"));
+    }
+    let mut oldest_archive = i64::MAX;
+    for (_, username, archived, pinned, shared_public, paused, _updated, archived_at) in &nodes {
+        if username != owner {
+            return Ok(TreeVerdict::Blocked("ownerMismatch"));
+        }
+        if *archived == 0 {
+            return Ok(TreeVerdict::Blocked("notArchived"));
+        }
+        let Some(archived_at) = archived_at else {
+            return Ok(TreeVerdict::Blocked("missingArchiveTime"));
+        };
+        if *archived_at >= cutoff {
+            return Ok(TreeVerdict::Blocked("archivedTooRecently"));
+        }
+        oldest_archive = oldest_archive.max(*archived_at);
+        if *pinned != 0 {
+            return Ok(TreeVerdict::Blocked("pinned"));
+        }
+        if *shared_public != 0 {
+            return Ok(TreeVerdict::Blocked("sharedPublic"));
+        }
+        if *paused {
+            return Ok(TreeVerdict::Blocked("paused"));
+        }
+    }
+
+    // Last activity is the newest message in the whole tree, not updated_at.
+    let activity_sql = format!(
+        "{TREE_CTE}
+         SELECT MAX(created_at) FROM messages WHERE session_id IN (SELECT id FROM tree)"
+    );
+    let last_activity: Option<i64> = conn
+        .query_row(&activity_sql, params![root, owner], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if last_activity.is_some_and(|at| at >= cutoff) {
+        return Ok(TreeVerdict::Blocked("recentActivity"));
+    }
+
+    let share_sql = format!(
+        "{TREE_CTE}
+         SELECT EXISTS(
+           SELECT 1 FROM session_shares sh WHERE sh.session_id IN (SELECT id FROM tree)
+         )"
+    );
+    if scalar_exists(conn, &share_sql, root, owner)? {
+        return Ok(TreeVerdict::Blocked("shared"));
+    }
+
+    let goal_sql = format!(
+        "{TREE_CTE}
+         SELECT g.session_id, g.owner, g.goal FROM session_goals g
+          WHERE g.session_id IN (SELECT id FROM tree)"
+    );
+    let goal_rows: Vec<(String, String, String)> = {
+        let mut statement = conn.prepare(&goal_sql).map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![root, owner], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    for (_session_id, goal_owner, sealed) in goal_rows {
+        if goal_owner != owner {
+            return Ok(TreeVerdict::Skipped("goalOwnerMismatch"));
+        }
+        let plain = match crypto.decrypt(&goal_owner, &sealed) {
+            Ok(plain) => plain,
+            Err(_) => return Ok(TreeVerdict::Skipped("undecryptableGoal")),
+        };
+        let goal: Goal = match serde_json::from_str(&plain) {
+            Ok(goal) => goal,
+            Err(_) => return Ok(TreeVerdict::Skipped("undecryptableGoal")),
+        };
+        if matches!(goal.status, GoalStatus::Active | GoalStatus::Paused) {
+            return Ok(TreeVerdict::Blocked("activeGoal"));
+        }
+    }
+
+    for (table, reason) in [
+        ("session_queue", "pendingQueue"),
+        ("session_inbox", "pendingInbox"),
+        ("permission_requests", "pendingPermissionRequest"),
+        ("question_forms", "pendingQuestionForm"),
+        ("handoff_items", "pendingHandoff"),
+    ] {
+        if pending_in_tree(conn, table, root, owner)? {
+            return Ok(TreeVerdict::Blocked(reason));
+        }
+    }
+
+    let automation_sql = format!(
+        "{TREE_CTE}
+         SELECT EXISTS(
+           SELECT 1 FROM automations a
+            WHERE a.session_id IN (SELECT id FROM tree)
+              AND (a.status = 'active'
+                   OR a.claim IS NOT NULL
+                   OR a.lease_until IS NOT NULL
+                   OR (a.status = 'paused' AND a.retry_at IS NOT NULL))
+         )"
+    );
+    if scalar_exists(conn, &automation_sql, root, owner)? {
+        return Ok(TreeVerdict::Blocked("activeAutomation"));
+    }
+
+    Ok(TreeVerdict::Eligible {
+        sessions: nodes.len() as u64,
+        archived_at: oldest_archive,
+    })
+}
+
+fn tree_roots(conn: &Connection) -> Result<BTreeMap<String, (String, u64)>, String> {
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut statement = conn
+            .prepare("SELECT id, username, parent_id FROM sessions")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let mut nodes: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for (id, username, parent) in rows {
+        nodes.insert(id, (username, parent));
+    }
+    let find_root = |start: &str| -> String {
+        let mut current = start.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            if !seen.insert(current.clone()) {
+                return seen.into_iter().min().unwrap_or(current);
+            }
+            let Some((username, parent)) = nodes.get(&current) else {
+                return current;
+            };
+            match parent {
+                Some(parent_id)
+                    if nodes
+                        .get(parent_id)
+                        .is_some_and(|(parent_user, _)| parent_user == username) =>
+                {
+                    current = parent_id.clone();
+                }
+                _ => return current,
+            }
+        }
+    };
+    let mut groups: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for id in nodes.keys() {
+        let root = find_root(id);
+        let owner = nodes
+            .get(&root)
+            .map(|(username, _)| username.clone())
+            .unwrap_or_default();
+        let entry = groups.entry(root).or_insert((owner, 0));
+        entry.1 += 1;
+    }
+    Ok(groups)
+}
+
+fn count_deleted_today(conn: &Connection, now: i64) -> Result<u64, String> {
+    let day_start = now - now.rem_euclid(DAY_MS);
+    conn.query_row(
+        "SELECT COUNT(*) FROM audit_log
+          WHERE action = 'retention.sessions' AND created_at >= ?1",
+        params![day_start],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count.max(0) as u64)
+    .map_err(|error| error.to_string())
+}
+
+/// Run Ebene 2: dry-run (`apply=false`) only reports; apply deletes up to
+/// `maxPerDay` eligible trees in one immediate transaction each.
+pub fn prune_archived_sessions(
+    store: &Store,
+    config: &Config,
+    now: i64,
+    apply: bool,
+) -> Result<SessionPruneReport, String> {
+    let retention = &config.retention.sessions;
+    let mut report = SessionPruneReport {
+        enabled: retention.enabled,
+        archived_days: retention.archived_days,
+        max_per_day: retention.max_per_day,
+        applied: apply && retention.enabled,
+        ..Default::default()
+    };
+    if !retention.enabled {
+        return Ok(report);
+    }
+    let cutoff = now - i64::from(retention.archived_days) * DAY_MS;
+    report.cutoff_ms = Some(cutoff);
+    let crypto = store.crypto().clone();
+    let mut candidates: Vec<(i64, String, String)> = Vec::new();
+    {
+        let conn = store.lock();
+        let has_archived_at = table_has_column(&conn, "sessions", "archived_at")?;
+        let archived_expr = if has_archived_at {
+            "COALESCE(archived_at, updated_at)"
+        } else {
+            "updated_at"
+        };
+        report.deleted_today = count_deleted_today(&conn, now)?;
+        for (root, (owner, _)) in tree_roots(&conn)? {
+            match evaluate_tree(&conn, &crypto, &root, &owner, config, cutoff, archived_expr)? {
+                TreeVerdict::Eligible {
+                    sessions,
+                    archived_at,
+                } => {
+                    report.eligible_trees += 1;
+                    report.eligible_sessions += sessions;
+                    candidates.push((archived_at, root, owner));
+                }
+                TreeVerdict::Blocked(reason) => {
+                    *report.blockers.entry(reason.to_string()).or_default() += 1;
+                }
+                TreeVerdict::Skipped(reason) => {
+                    *report.blockers.entry(reason.to_string()).or_default() += 1;
+                    if reason == "undecryptableGoal" {
+                        report.skipped_undecryptable_goals += 1;
+                    }
+                }
+            }
+        }
+    }
+    let remaining = u64::from(retention.max_per_day).saturating_sub(report.deleted_today);
+    report.remaining_today = remaining;
+    if !apply {
+        return Ok(report);
+    }
+    candidates.sort();
+    let archived_expr = "COALESCE(archived_at, updated_at)";
+    let mut budget = remaining;
+    for (_archived_at, root, owner) in candidates {
+        if budget == 0 {
+            break;
+        }
+        let mut conn = store.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let verdict = evaluate_tree(&tx, &crypto, &root, &owner, config, cutoff, archived_expr)?;
+        let TreeVerdict::Eligible { sessions, .. } = verdict else {
+            // Blocker appeared between the scan and the transaction: leave it.
+            continue;
+        };
+        let delete_sql = format!(
+            "{TREE_CTE}
+             DELETE FROM sessions WHERE id IN (SELECT id FROM tree) AND username = ?2"
+        );
+        let deleted = tx
+            .execute(&delete_sql, params![root, owner])
+            .map_err(|error| error.to_string())?;
+        let detail = format!("sessions={sessions}");
+        tx.execute(
+            "INSERT INTO audit_log (username, action, detail, ip, created_at)
+             VALUES (?1, 'retention.sessions', ?2, NULL, ?3)",
+            params![
+                owner.chars().take(64).collect::<String>(),
+                detail.chars().take(1000).collect::<String>(),
+                now
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        drop(conn);
+        if deleted > 0 {
+            report.deleted_trees += 1;
+            report.deleted_sessions += sessions;
+            report.deleted_today += 1;
+            budget -= 1;
+        }
+    }
+    report.remaining_today = u64::from(retention.max_per_day).saturating_sub(report.deleted_today);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::validate_config;
+    use crate::db::now_ms;
+    use serde_json::json;
+
+    fn fixture(name: &str, max_per_day: u32) -> (std::path::PathBuf, Config, Store) {
+        let dir = std::env::temp_dir().join(format!(
+            "hans-retention-sessions-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = json!({
+            "secret": "0123456789abcdef0123456789abcdef",
+            "db": dir.join("hans.db"),
+            "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
+            "provider": {"type": "fake"},
+            "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes")},
+            "retention": {"sessions": {"enabled": true, "archivedDays": 30, "maxPerDay": max_per_day}},
+        });
+        let config = validate_config(&raw, "test").unwrap();
+        let store = Store::open(&config.db).unwrap();
+        (dir, config, store)
+    }
+
+    /// Create an archived session with an aged archive time and optional old
+    /// message, leaving every other field in its eligible default state.
+    fn archived_session(
+        store: &Store,
+        title: &str,
+        parent: Option<&str>,
+        archived_at: i64,
+        old_message: bool,
+    ) -> String {
+        let id = match parent {
+            Some(parent) => {
+                store
+                    .create_agent_session("alice", title, "general", Some(parent))
+                    .unwrap()
+                    .id
+            }
+            None => store.create_session("alice", title).unwrap().id,
+        };
+        store
+            .set_session_flags(&id, "alice", None, Some(true))
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![archived_at, id],
+            )
+            .unwrap();
+        if old_message {
+            store
+                .add_message(
+                    &id,
+                    "alice",
+                    crate::db::NewMessage {
+                        role: "user",
+                        content: "old",
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .lock()
+                .execute(
+                    "UPDATE messages SET created_at = ?1 WHERE session_id = ?2",
+                    params![archived_at, id],
+                )
+                .unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn archived_only_blockers_and_tree_delete() {
+        let (dir, config, store) = fixture("blockers", 10);
+        let now = now_ms();
+        let old = now - 100 * DAY_MS;
+        let recent = now - DAY_MS;
+
+        let root = archived_session(&store, "eligible-root", None, old, true);
+        let child = archived_session(&store, "eligible-child", Some(&root), old, true);
+        archived_session(&store, "not-archived", None, old, true);
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET archived = 0, archived_at = NULL, updated_at = ?1 WHERE title = ?2",
+                params![recent, store.crypto().encrypt("alice", "not-archived").unwrap()],
+            )
+            .unwrap();
+        let recent_archived = archived_session(&store, "recent-archive", None, recent, true);
+        let _ = recent_archived;
+        let recent_activity = archived_session(&store, "recent-activity", None, old, false);
+        store
+            .add_message(
+                &recent_activity,
+                "alice",
+                crate::db::NewMessage {
+                    role: "user",
+                    content: "new",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pinned = archived_session(&store, "pinned", None, old, true);
+        store
+            .set_session_flags(&pinned, "alice", Some(true), None)
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![old, pinned],
+            )
+            .unwrap();
+        let public = archived_session(&store, "public", None, old, true);
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET shared_public = 1 WHERE id = ?1",
+                params![public],
+            )
+            .unwrap();
+        let paused = archived_session(&store, "paused", None, old, true);
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET paused_at = ?1 WHERE id = ?2",
+                params![old, paused],
+            )
+            .unwrap();
+        let shared = archived_session(&store, "shared", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_shares (session_id, username, created_at) VALUES (?1, 'bob', ?2)",
+                params![shared, old],
+            )
+            .unwrap();
+        let active_goal = archived_session(&store, "active-goal", None, old, false);
+        let mut goal = Goal::new("keep working".to_string());
+        goal.status = GoalStatus::Active;
+        crate::goals::save(&store, &active_goal, "alice", &goal).unwrap();
+        let corrupt_goal = archived_session(&store, "corrupt-goal", None, old, false);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_goals (session_id, owner, goal, updated_at)
+                 VALUES (?1, 'alice', 'not-a-sealed-goal', ?2)",
+                params![corrupt_goal, old],
+            )
+            .unwrap();
+        let pending_queue = archived_session(&store, "pending-queue", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_queue (id, username, session_id, text, model, status, created_at)
+                 VALUES ('q1', 'alice', ?1, ?2, NULL, 'pending', ?3)",
+                params![
+                    pending_queue,
+                    store.crypto().encrypt("alice", "queued").unwrap(),
+                    old
+                ],
+            )
+            .unwrap();
+        let active_automation = archived_session(&store, "active-automation", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO automations (id, username, session_id, name, trigger, action, tz, status, next_due_at, created_at, updated_at)
+                 VALUES ('a1', 'alice', ?1, '', '{}', '{}', 'UTC', 'active', ?2, ?2, ?2)",
+                params![active_automation, old],
+            )
+            .unwrap();
+        // Owner removed from config.
+        store
+            .lock()
+            .execute(
+                "INSERT INTO sessions (id, username, title, agent, shared_public, created_at, updated_at, pinned, archived, archived_at)
+                 VALUES ('bob-session', 'bob', 'x', 'general', 0, ?1, ?1, 0, 1, ?1)",
+                params![old],
+            )
+            .unwrap();
+
+        let dry = prune_archived_sessions(&store, &config, now, false).unwrap();
+        assert_eq!(dry.eligible_trees, 1, "blockers: {:?}", dry.blockers);
+        assert_eq!(dry.eligible_sessions, 2);
+        assert_eq!(dry.deleted_trees, 0);
+        assert_eq!(dry.blockers.get("notArchived"), Some(&1));
+        assert_eq!(dry.blockers.get("archivedTooRecently"), Some(&1));
+        assert_eq!(dry.blockers.get("recentActivity"), Some(&1));
+        assert_eq!(dry.blockers.get("pinned"), Some(&1));
+        assert_eq!(dry.blockers.get("sharedPublic"), Some(&1));
+        assert_eq!(dry.blockers.get("paused"), Some(&1));
+        assert_eq!(dry.blockers.get("shared"), Some(&1));
+        assert_eq!(dry.blockers.get("activeGoal"), Some(&1));
+        assert_eq!(dry.blockers.get("undecryptableGoal"), Some(&1));
+        assert_eq!(dry.skipped_undecryptable_goals, 1);
+        assert_eq!(dry.blockers.get("pendingQueue"), Some(&1));
+        assert_eq!(dry.blockers.get("activeAutomation"), Some(&1));
+        assert_eq!(dry.blockers.get("ownerRemoved"), Some(&1));
+
+        let applied = prune_archived_sessions(&store, &config, now, true).unwrap();
+        assert_eq!(applied.deleted_trees, 1);
+        assert_eq!(applied.deleted_sessions, 2);
+        assert_eq!(applied.deleted_today, 1);
+        let conn = store.lock();
+        let exists = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(exists(&root), 0);
+        assert_eq!(exists(&child), 0);
+        assert_eq!(exists(&recent_activity), 1);
+        assert_eq!(exists(&active_goal), 1);
+        assert_eq!(exists("bob-session"), 1);
+        let audit_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'retention.sessions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn daily_cap_limits_deleted_trees() {
+        let (_dir, config, store) = fixture("cap", 1);
+        let now = now_ms();
+        let old = now - 100 * DAY_MS;
+        let first = archived_session(&store, "first", None, old, true);
+        let second = archived_session(&store, "second", None, old, true);
+        let one = prune_archived_sessions(&store, &config, now, true).unwrap();
+        assert_eq!(one.deleted_trees, 1);
+        assert_eq!(one.remaining_today, 0);
+        let same_day = prune_archived_sessions(&store, &config, now, true).unwrap();
+        assert_eq!(same_day.deleted_trees, 0);
+        let next_day = prune_archived_sessions(&store, &config, now + DAY_MS, true).unwrap();
+        assert_eq!(next_day.deleted_trees, 1);
+        let conn = store.lock();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 0, "both eligible sessions eventually pruned");
+        let _ = (first, second);
+    }
+}

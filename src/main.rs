@@ -44,6 +44,8 @@ Usage:
   hans update apply --yes          download, verify and replace this binary
   hans update sign --key <key> <tar> write a detached .sig for a release tarball
   hans doctor                      check config, sandbox, database and provider
+  hans prune [--dry-run|--apply]   retention prune (default dry-run; --apply deletes, never drafts offline)
+  hans prune --audit-export <path> export path for audit_log truncation (0600, required before delete)
   hans mcp-echo                    internal stdio MCP server (tests)
   hans version                     print the version
 
@@ -464,6 +466,8 @@ fn doctor(config: &Config) -> Value {
         "config": config.source,
         "db": db,
         "storage": storage_report(config),
+        "retention": config.retention.summary_json(),
+        "retentionHonesty": hans::retention_cli::HONESTY_NOTE,
         "users": config.users.iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
         "sandbox": sandbox_report,
         "provider": {"type": config.provider.kind, "model": config.provider.model,
@@ -982,6 +986,58 @@ fn main() {
         }
         return;
     }
+    if command == "prune" {
+        let mut apply = false;
+        let mut dry_run = false;
+        let mut audit_export: Option<PathBuf> = None;
+        let mut index = 2;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--apply" => apply = true,
+                "--dry-run" => dry_run = true,
+                "--audit-export" => {
+                    index += 1;
+                    let Some(path) = args.get(index) else {
+                        eprintln!("hans: --audit-export needs a path");
+                        std::process::exit(1);
+                    };
+                    audit_export = Some(PathBuf::from(path));
+                }
+                other => {
+                    eprintln!(
+                        "hans: unknown prune option: {other} (usage: hans prune [--dry-run|--apply] [--audit-export <path>])"
+                    );
+                    std::process::exit(1);
+                }
+            }
+            index += 1;
+        }
+        if apply && dry_run {
+            eprintln!("hans: --dry-run and --apply are mutually exclusive");
+            std::process::exit(1);
+        }
+        let apply = apply && !dry_run;
+        let file = config_path();
+        let config = match load_config(&file) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("hans: {error}");
+                std::process::exit(1);
+            }
+        };
+        let now = hans::db::now_ms();
+        match hans::retention_cli::run_prune(&config, apply, audit_export.as_deref(), now) {
+            Ok(outcome) => {
+                let report = hans::retention_cli::outcome_json(&config, apply, &outcome, now);
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                return;
+            }
+            Err(error) => {
+                eprintln!("hans: prune failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if command != "serve" {
         eprintln!("hans: unknown command: {command} (try: hans help)");
         std::process::exit(1);
@@ -1041,6 +1097,7 @@ fn main() {
     }
     let shutdown = Arc::new(AtomicBool::new(false));
     hans::automations::spawn_scheduler(&app, shutdown.clone());
+    hans::retention::spawn_sweeper(app.store.clone(), app.config.clone(), shutdown.clone());
     let waker = app.automation.clone();
     let watcher = shutdown.clone();
     std::thread::spawn(move || {

@@ -196,20 +196,30 @@ Cross-User-Sharing, keine anonyme KV-API; das Feature ist per
 Restrisiko: Der entschlüsselte Text liegt während eines Laufs im
 Serverprozess; Backups außerhalb von Hans sind wie bisher Sache des Betreibers.
 
-Retention (#76): Hans löscht heute nichts automatisch außer den
-oben genannten Automation-/MCP-Event-Historien. Ein
-Retention-Vertrag mit drei Ebenen (wegwerfbare Folgerows,
-archivierte Sessions per Operator-Opt-in, `audit_log` per CLI) ist
-als Entscheidungsvorlage in `docs/retention.md` entworfen —
-**noch keine Umsetzung**; die dortigen Defaults sind Vorschläge
-(Ebene 1 an, Ebenen 2/3 aus), keine Fakten. Ehrlichkeitsgrenze,
-die mit jeder künftigen Retention gilt und dort dokumentiert
-wird: Retention ist Disk-Hygiene, keine garantierte Löschung —
-Operator-Backups (Sache des Betreibers), die WAL vor einem
-Checkpoint, Client-Caches, Kopien bei Sharing-Empfängern und
-provider-seitige Prompts bleiben bestehen; ein Backup-Restore
-belebt Gelöschtes wieder. `hans doctor` meldet dafür bereits
-read-only Größen- und Orphan-Zahlen, ohne etwas zu löschen.
+Retention (#76, umgesetzt 2026-12-16): Drei Ebenen, Defaults nach
+Entscheidung D5 — Ebene 1 (wegwerfbare Folgerows: alte delivered/
+cancelled Queue-Einträge, delivered/orphaned Inbox, beantwortete/
+abgelaufene Gates, handled Handoffs, überschüssige Compactions) läuft
+standardmäßig alle 14 Tage im Server-Tick, unabhängig von
+`automations.enabled`; pending Zeilen werden nie gelöscht. Stale
+`assistant_draft` (>24 h) löscht nur der In-Server-Tick, offline/CLI
+nie. Ebene 2 (komplette archivierte Session-Bäume) ist Operator-Opt-in
+(`retention.sessions.enabled`, Default aus, strikt archived-only mit
+Blocker-Recheck, `archived_at`-Frist, täglichem `maxPerDay`-Cap) und
+Ebene 3 (`audit_log`-Kürzung) ist CLI-only, Default aus, mit
+verpflichtendem 0600-Export vor dem Löschen, wiederhergestellten
+Append-only-Triggern und Tombstone-Zeile. `hans prune
+[--dry-run|--apply]` führt die Ebenen offline aus; Dry-run ist
+read-only, `--apply` löscht nie Drafts. `PRAGMA secure_delete=ON` ist
+aktiv. Ehrlichkeitsgrenze (D6, gilt unverändert): Retention ist
+Disk-Hygiene, keine garantierte Löschung — Operator-Backups (Sache des
+Betreibers), die WAL vor einem Checkpoint, Client-Caches, Kopien bei
+Sharing-Empfängern und provider-seitige Prompts bleiben bestehen; ein
+Backup-Restore belebt Gelöschtes wieder. `hans doctor` meldet weiterhin
+read-only Größen-, Orphan- und Retention-Zahlen, ohne zu löschen;
+`src/retention.rs`, `src/retention_sessions.rs`,
+`src/retention_audit.rs`, `src/retention_cli.rs` setzen den Vertrag
+aus `docs/retention.md` um.
 Bei aktiviertem `sandbox.allowNetwork` kann eine Code-/Shell-Action über
 `shell` wie jeder andere Tool-Call auf das Netz zugreifen — es gibt keine
 Zieladress-Allowlist (siehe `docs/architecture.md`).
