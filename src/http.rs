@@ -80,7 +80,7 @@ impl App {
             .resolve(None)
             .map(|(_, provider)| provider)
             .unwrap_or_else(|| Arc::new(crate::provider::NoProvider));
-        let jobs = Arc::new(crate::jobs::JobRegistry::new());
+        let jobs = Arc::new(crate::jobs::JobRegistry::with_events(events.clone()));
         let mut agent = Agent::new(
             store.clone(),
             sandbox.clone(),

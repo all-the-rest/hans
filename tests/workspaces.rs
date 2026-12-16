@@ -532,3 +532,227 @@ fn search_covers_workspace_and_own_chats_only() {
         assert_eq!(status, 400, "{body}");
     }
 }
+
+#[test]
+fn job_lifecycle_events_are_owner_scoped_and_correlate_to_jobs() {
+    let server = start(
+        "job-events",
+        json!({
+            "provider": {"type": "fake", "script": [
+                {"tool": "task", "args": {
+                    "description": "inspect the workspace",
+                    "prompt": "report what you see",
+                    "agent": "build"
+                }},
+                {"content": "child answer 42"},
+                {"content": "parent done"},
+                {"content": "bob done"}
+            ]}
+        }),
+    );
+    let alice = basic("alice", "alice-password");
+    let bob = basic("bob", "bob-password");
+    let session = create_session(&server, &alice);
+    send(&server, &alice, &session, "job-event-prompt-secret");
+
+    // Real subagent path: the task tool creates the child session and job.
+    let (status, body) = request(
+        &server,
+        "GET",
+        &format!("/api/sessions/{session}/children"),
+        &alice,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let children = json_body(&body)["data"].as_array().unwrap().clone();
+    let child = children[0]["id"].as_str().unwrap().to_string();
+
+    // Real prompt automation run.
+    let (status, body) = request(
+        &server,
+        "POST",
+        "/api/automations",
+        &alice,
+        Some(
+            &json!({
+                "name": "reminder-job",
+                "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
+                "action": {"type": "prompt", "prompt": "automationpromptsecret"},
+                "sessionId": session,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let prompt_automation = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        &server,
+        "POST",
+        &format!("/api/automations/{prompt_automation}/run"),
+        &alice,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Real shell automation run (kind "shell").
+    let (status, body) = request(
+        &server,
+        "POST",
+        "/api/automations",
+        &alice,
+        Some(
+            &json!({
+                "name": "shell-job",
+                "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
+                "action": {"type": "shell", "command": "echo shell-marker"},
+                "sessionId": session,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let shell_automation = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        &server,
+        "POST",
+        &format!("/api/automations/{shell_automation}/run"),
+        &alice,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Actual Bob job for owner isolation.
+    let bob_session = create_session(&server, &bob);
+    send(&server, &bob, &bob_session, "bob-prompt-secret");
+
+    let drain = |owner: &str| {
+        let sub = server.app.events.subscribe(owner, Some(0));
+        let mut out = Vec::new();
+        while let Ok(event) = sub.rx.try_recv() {
+            out.push(event.as_ref().clone());
+        }
+        out
+    };
+    let events = drain("alice");
+    let job_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event["type"]
+                .as_str()
+                .is_some_and(|ty| ty.starts_with("job."))
+        })
+        .collect();
+    let text = serde_json::to_string(&job_events).unwrap();
+    for secret in [
+        "job-event-prompt-secret",
+        "automationpromptsecret",
+        "bob-prompt-secret",
+    ] {
+        assert!(!text.contains(secret), "job events leaked {secret}: {text}");
+    }
+    for event in &job_events {
+        assert!(
+            serde_json::to_vec(event).unwrap().len() <= 8192,
+            "job event exceeds cap: {event}"
+        );
+        let data = &event["data"];
+        for field in [
+            "jobId",
+            "kind",
+            "sessionId",
+            "label",
+            "status",
+            "startedAt",
+            "endedAt",
+        ] {
+            assert!(data.get(field).is_some(), "missing {field}: {event}");
+        }
+    }
+
+    let (status, body) = request(&server, "GET", "/api/jobs", &alice, None);
+    assert_eq!(status, 200, "{body}");
+    let jobs = json_body(&body)["data"].as_array().unwrap().clone();
+    let find_job = |jobs: &[Value], kind: &str, label: &str| {
+        jobs.iter()
+            .find(|job| job["kind"] == kind && job["label"] == label)
+            .unwrap_or_else(|| panic!("missing {kind}/{label} job: {body}"))
+            .clone()
+    };
+    let turn = jobs
+        .iter()
+        .find(|job| job["kind"] == "turn")
+        .unwrap()
+        .clone();
+    let subagent = find_job(&jobs, "subagent", "build");
+    let automation = find_job(&jobs, "automation", "reminder-job");
+    let shell = find_job(&jobs, "shell", "shell-job");
+    assert_eq!(subagent["sessionId"], child.as_str());
+    for job in [&turn, &subagent, &automation, &shell] {
+        let job_id = job["id"].as_str().unwrap();
+        let kind = job["kind"].as_str().unwrap();
+        let session_id = job["sessionId"].as_str().unwrap();
+        assert_eq!(job["status"], "finished", "{job}");
+        assert!(
+            job_events.iter().any(|event| event["type"] == "job.started"
+                && event["data"]["jobId"] == job_id
+                && event["data"]["kind"] == kind
+                && event["data"]["sessionId"] == session_id
+                && event["data"]["status"] == "running"
+                && event["data"]["endedAt"].is_null()),
+            "missing job.started for {job}: {text}"
+        );
+        assert!(
+            job_events.iter().any(|event| event["type"] == "job.updated"
+                && event["data"]["jobId"] == job_id
+                && event["data"]["kind"] == kind
+                && event["data"]["sessionId"] == session_id
+                && event["data"]["status"] == "finished"
+                && event["data"]["endedAt"].is_number()),
+            "missing job.updated for {job}: {text}"
+        );
+        assert!(
+            job_events
+                .iter()
+                .any(|event| event["type"] == "job.finished"
+                    && event["data"]["jobId"] == job_id
+                    && event["data"]["kind"] == kind
+                    && event["data"]["sessionId"] == session_id
+                    && event["data"]["status"] == "finished"
+                    && event["data"]["endedAt"].is_number()),
+            "missing job.finished for {job}: {text}"
+        );
+    }
+
+    // Bob's stream carries only his own job lifecycle, with no Alice ids.
+    let bob_events = drain("bob");
+    let bob_job_events: Vec<&Value> = bob_events
+        .iter()
+        .filter(|event| {
+            event["type"]
+                .as_str()
+                .is_some_and(|ty| ty.starts_with("job."))
+        })
+        .collect();
+    assert_eq!(bob_job_events.len(), 3, "{bob_job_events:?}");
+    let bob_text = serde_json::to_string(&bob_job_events).unwrap();
+    for job in [&turn, &subagent, &automation, &shell] {
+        let alice_job_id = job["id"].as_str().unwrap();
+        assert!(!bob_text.contains(alice_job_id), "{bob_text}");
+    }
+    let (status, body) = request(&server, "GET", "/api/jobs", &bob, None);
+    assert_eq!(status, 200, "{body}");
+    let bob_jobs = json_body(&body)["data"].as_array().unwrap().clone();
+    let bob_job = bob_jobs
+        .iter()
+        .find(|job| job["kind"] == "turn" && job["sessionId"] == bob_session.as_str())
+        .unwrap_or_else(|| panic!("missing bob job: {body}"));
+    let bob_job_id = bob_job["id"].as_str().unwrap();
+    for ty in ["job.started", "job.updated", "job.finished"] {
+        assert!(
+            bob_job_events.iter().any(|event| event["type"] == ty
+                && event["data"]["jobId"] == bob_job_id
+                && event["data"]["sessionId"] == bob_session.as_str()),
+            "missing {ty} for bob job: {bob_job_events:?}"
+        );
+    }
+}

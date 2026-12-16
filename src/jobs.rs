@@ -1,8 +1,11 @@
-//! In-memory registry of background jobs (later waves record turns,
-//! automations and queue deliveries here). No call sites yet.
+//! In-memory registry of background jobs (turns, subagents, automations).
+//! Lifecycle events `job.started|updated|finished` go to the owner-scoped
+//! event bus with metadata only (never prompt/message/output content).
 
+use crate::events::EventBus;
+use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -25,6 +28,19 @@ struct RegistryInner {
 
 pub struct JobRegistry {
     inner: Mutex<RegistryInner>,
+    events: Option<Arc<EventBus>>,
+}
+
+fn job_event_data(job: &Job) -> Value {
+    json!({
+        "jobId": job.id,
+        "kind": job.kind,
+        "sessionId": job.session_id,
+        "label": job.label,
+        "status": job.status,
+        "startedAt": job.started_at,
+        "endedAt": job.ended_at,
+    })
 }
 
 impl JobRegistry {
@@ -34,6 +50,20 @@ impl JobRegistry {
                 jobs: HashMap::new(),
                 next_id: 1,
             }),
+            events: None,
+        }
+    }
+
+    /// Registry wired to the owner-scoped event bus (`GET /api/events`).
+    pub fn with_events(events: Arc<EventBus>) -> Self {
+        let mut registry = Self::new();
+        registry.events = Some(events);
+        registry
+    }
+
+    fn publish(&self, owner: &str, ty: &str, job: &Job) {
+        if let Some(events) = &self.events {
+            events.publish(owner, ty, job_event_data(job));
         }
     }
 
@@ -54,21 +84,26 @@ impl JobRegistry {
     }
 
     pub fn begin(&self, user: &str, kind: &str, session_id: Option<&str>, label: &str) -> String {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let id = format!("job_{}", inner.next_id);
-        inner.next_id += 1;
-        let jobs = inner.jobs.entry(user.to_string()).or_default();
-        Self::prune(jobs, crate::db::now_ms());
-        jobs.push(Job {
-            id: id.clone(),
-            kind: kind.to_string(),
-            session_id: session_id.map(str::to_string),
-            label: label.to_string(),
-            status: "running".to_string(),
-            started_at: crate::db::now_ms(),
-            ended_at: None,
-        });
-        Self::prune(jobs, crate::db::now_ms());
+        let (id, job) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let id = format!("job_{}", inner.next_id);
+            inner.next_id += 1;
+            let jobs = inner.jobs.entry(user.to_string()).or_default();
+            Self::prune(jobs, crate::db::now_ms());
+            let job = Job {
+                id: id.clone(),
+                kind: kind.to_string(),
+                session_id: session_id.map(str::to_string),
+                label: label.to_string(),
+                status: "running".to_string(),
+                started_at: crate::db::now_ms(),
+                ended_at: None,
+            };
+            jobs.push(job.clone());
+            Self::prune(jobs, crate::db::now_ms());
+            (id, job)
+        };
+        self.publish(user, "job.started", &job);
         id
     }
 
@@ -78,15 +113,24 @@ impl JobRegistry {
         } else {
             "finished"
         };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for jobs in inner.jobs.values_mut() {
-            for job in jobs.iter_mut() {
-                if job.id == id {
-                    job.status = status.to_string();
-                    job.ended_at = Some(crate::db::now_ms());
-                    return;
+        let changed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = None;
+            'outer: for (owner, jobs) in inner.jobs.iter_mut() {
+                for job in jobs.iter_mut() {
+                    if job.id == id {
+                        job.status = status.to_string();
+                        job.ended_at = Some(crate::db::now_ms());
+                        changed = Some((owner.clone(), job.clone()));
+                        break 'outer;
+                    }
                 }
             }
+            changed
+        };
+        if let Some((owner, job)) = changed {
+            self.publish(&owner, "job.updated", &job);
+            self.publish(&owner, "job.finished", &job);
         }
     }
 
