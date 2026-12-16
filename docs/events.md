@@ -27,6 +27,7 @@ error bodies, automation payloads or keys.
 
 | type | data | emitted when |
 | --- | --- | --- |
+| `config.reloaded` | `{"generation", "changedKeys": ["mcp"], "outcome": "applied"\|"restart-required"\|"invalid"}` | `POST /api/admin/config/reload` completed (owner = triggering admin); only generation, top-level key names and a fixed outcome — never config values, paths or secrets (#97 Phase 1) |
 | `session.created` | `{"sessionId", "agent"}` | `POST /api/sessions` succeeds (user HTTP create only) |
 | `session.updated` | `{"sessionId", "fields": ["title"]}` | `PATCH /api/sessions/:id` succeeds; changed field names (deterministic order `title`, `model`, `pinned`, `archived`) plus the new values of the changed fields (`title` string capped at 1024 chars, `model` string, `pinned`/`archived` bools; #73, owner-only bus). Pause/resume (`POST .../pause|resume`, #65) publish the same type with `fields: ["paused"]` and `paused` bool — only on an actual state change (idempotent repeats publish nothing) |
 | `session.compacted` | `{"sessionId", "compactionId"}` | a new compaction summary was stored (`POST /api/sessions/:id/compact`); idempotent replays publish nothing |

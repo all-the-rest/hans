@@ -298,6 +298,52 @@ Es werden **12** Tool-Schemata angeboten (plus `task`, wenn die Subagenten-Tiefe
 
 `document` speichert jede Revision als eigene `role: "ui"`-Nachricht mit genau einem `document`-Block (`id`, `title`, `revision`, `content`); IDs sind 1..128, Titel 1..200, `content` maximal 200.000 Zeichen, `revision >= 1`. Es gibt **keinen** Serverzustand für Widgets: Revisionen zählen die Nachrichten der eigenen Session (owner-scoped über `Store.list_messages`), Accept/Reject laufen als normale Nutzer-Nachrichten. `ui_blocks::diff::line_diff` erzeugt deterministisch einen Unified-Style-Textvergleich mit drei Kontextzeilen; Client-Renderer können ihn anzeigen, der Server interpretiert ihn nicht.
 
+### 6.3 Konfigurations-Snapshot und Hot-Reload (#97, Phase 1)
+
+`App` hält einen versionierten `ConfigStore` (`RwLock<Arc<ConfigSnapshot>>`)
+neben dem unveränderlichen Start-`App.config`. Ein Snapshot trägt
+`generation`, `Arc<Config>` und das zuletzt akzeptierte rohe JSON **nur im
+Speicher** (nie geloggt, auditiert oder in einer Antwort). Die hot reloadbaren Felder werden von
+MCP-Manager und `ConfigGate` gelesen; Host/Port/DB/Secret/Users/Rollen/Sandbox/
+SSO/Verschlüsselung bleiben Startwerte.
+
+`POST /api/admin/config/reload` (Admin-only) liest die `0600`-Datei erneut,
+parst sie und lässt `validate_config` **vollständig** laufen, bevor etwas
+ausgetauscht wird. Bei jedem Fehler bleibt der letzte gültige Snapshot aktiv;
+die Antwort ist `400` mit einer festen Reason (kein Dateiinhalt, kein Wert,
+kein Pfad). Geänderte Top-Level-Keys werden aus dem rohen JSON verglichen.
+Nur `mcp` und `toolGates` sind hot (`200`, Generation + Changed-Keys). Jede
+andere Änderung — auch gemischt mit einer Hot-Änderung — führt zu `409
+restart-required` mit **nur** den geänderten Key-Namen und ohne Swap. Es gibt
+keinen Watcher, kein SIGHUP und kein Live-Reload von Rollen/Usern (Lockout-
+Gefahr); der Reload ist immer explizit.
+
+Der MCP-Reconciler difft konfigurierte Server nach Name und vollständiger
+Konfigurationssignatur: unveränderte Server behalten `Arc`, Verbindung, Toggle
+und Backoff; geänderte und neue Server starten **deaktiviert**, ihre #63-
+Policy-Rows werden auf pending/disabled zurückgesetzt (auch beim nächsten
+Connect kein Bootstrap-Auto-Approve); entfernte Server verschwinden aus
+Registry, Allowlist, Tool-Angebot *und* Call-Gate (Policy-Rows werden
+gelöscht). Ein Admin-Schreibpfad (Provider-Key, MCP-Create/-Delete) aktualisiert
+unter demselben Lock die Diff-Baseline, damit der nächste Reload diese
+Änderungen nicht als externe Restart-Only-Änderung meldet. Der
+`ConfigGate` übernimmt ein neues `toolGates` zur Laufzeit über eine
+`RwLock`-Interieurmutation. services werden unter dem Config-Schreiblock
+**vor** der Snapshot-Publikation reconciled, damit ein Step nie neue Config
+mit alter MCP-/Gate-Runtime sieht.
+
+Ein Tool-Call, der unmittelbar vor dem Swap die alte Allowlist passiert hat,
+kann auf dem zurückgezogenen Server-`Arc` noch zu Ende laufen (er war zum
+Zeitpunkt der Autorisierung erlaubt); neue Calls sehen immer den neuen Stand.
+
+`Agent::run_turn_inner` baut Prompt, Tool-Katalog und Berechtigungen nicht
+mehr einmal pro Turn, sondern über `context_for_step` **vor jedem Model-Step**
+aus aktuellem Snapshot + MCP-Manager + Tool-Policy neu; der Call-Gate prüft
+weiterhin live an der Dispatch-Stelle. Das ist bewusst *kein* Delta-/Manifest-
+Protokoll: Phase 2 (#97) behandelt Quellen-Hashes, Deltas und
+Kontext-Updates. Audit `config.reload` und Event `config.reloaded` tragen nur
+Generation, Key-Namen und Outcome.
+
 Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nicht. Die VM erreicht kein Netz direkt; mit `sandbox.allowNetwork` kann nur `shell` HTTP-Werkzeuge nutzen, und auch dann gibt es keinen dedizierten Fetch-Tool und keine Bildgenerierung. Benutzerkonfigurierbare MCP-Server bleiben ausgeschlossen; MCP bleibt eine Admin-Entscheidung außerhalb der per-User-Sandbox. Worktrees und `session.move` bleiben ausgeschlossen, weil die Workspace-Bindung an UID und Inode eine Session an genau ein Verzeichnis koppelt. Ein Browser-Namespace bleibt ausgeschlossen, weil der Server keine Browser-Automatisierung betreibt; #90 liefert nur die Sandbox-/Profilgrundlage (§4.6). Attachments und References bleiben ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 
 ## 7. HTTP und Streaming
@@ -306,6 +352,7 @@ Bewusst ausgeschlossen: `webfetch`, `websearch` und `generate_image` gibt es nic
 - `POST /api/sessions/:id/command` ist der getrennte Slash-Command-Weg (Owner-only, gleiche Auth/Rate-Limit/Audit, gleiches SSE-Framing, kein Session-Lock und kein Modellaufruf). Ereignisse: `note`, `goal`, `done`. Clients erkennen ein getrimmtes führendes `/` selbst; `//text` ist der Escape für einen wörtlichen Schrägstrich. Unbekannte Commands antworten `400` mit der Liste. `/goal` setzt ein Session-Ziel; `verified` schreibt nur der Server nach einem erfolgreichen Sandbox-Lauf des Verifikationsbefehls, ein Fehlschlag pausiert. Nach jedem erfolgreich beendeten Turn prüft der Server ein aktives Goal automatisch (grün oder pausiert); der Agent hat kein Goal-Tool und keine HTTP-Credentials. `GET /api/sessions/:id` liefert den Goal-Zustand mit.
 - Ein schlanker HTTP/1.1-Server auf `std::net::TcpListener` (Thread pro Verbindung, maximal 512 gleichzeitig). Requests sind auf 32 KiB Header und 1 MiB Body begrenzt; chunked Request-Bodies werden mit `411` abgelehnt.
 - `GET /api/audit?limit=` liefert die letzten Audit-Einträge und ist Admins vorbehalten (sonst `403`).
+- `POST /api/admin/config/reload` (Admin-only, #97 Phase 1) lädt die `0600`-Config fail-closed neu: `200` mit `{generation, changedKeys, outcome:"applied"}` bei Hot-Änderungen (`mcp`, `toolGates`), `409` mit `changedKeys` bei Restart-Only-Änderungen, `400` bei ungültiger Datei — nie mit Werten, Pfaden oder Secrets. Audit `config.reload` und Event `config.reloaded` tragen nur Generation, Keys und Outcome. Details in §6.3.
 - `GET /api/models` (authentifiziert) liefert den sanitisierten Modellkatalog `{data:[{id,label,providerId,providerName,contextLimit?,default}], default}` — ohne Schlüssel oder Base-URLs; Einträge mit nicht leerem `allowedUsers` erscheinen nur für die genannten Benutzer.
 - `GET /api/me` enthält zusätzlich `providers: {models:[{id,label,kind,hasApiKey,configured,default,contextLimit?}], decision?, opencode?}` (nach `allowedUsers` gefiltert, OpenCode-Erreichbarkeit aus dem Cache, kein Netzwerk). Kind `opencode` ist ein explizit konfigurierter `opencode serve`-Connector (Server-API, #50; ACP vertagt, CLI ungenutzt — Details und Vertrauensgrenzen in `docs/opencode-connector.md`).
 - Admin-only Provider-Laufzeitkonfiguration (#60): `GET /api/admin/providers/status` (probt OpenCode aktiv, 2 s Cap), `PUT /api/admin/providers/{modelId}/key` (strikt `{"apiKey"}`, ≤4096, ohne Steuerzeichen; 10/min/User; atomares `0600`-Write-through in die Config-Datei + Live-Apply ohne Neustart), `DELETE .../key` (explizit `""` → `configured:false`, Turns liefern die NoProvider-Anleitung). Nicht-Admins erhalten überall `403`; Schlüssel erscheinen nie in Antworten, Logs oder Audit-Zeilen (nur `provider.key_set`/`provider.key_clear` mit Modell-ID). Env-verwaltete Legacy-Schlüssel und fehlender Config-Pfad antworten `409`. Onboarding ist API-Key-only (kein OAuth). Details: `docs/providers.md`.

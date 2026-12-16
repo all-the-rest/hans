@@ -8,9 +8,11 @@
 //! existing allowlist checks run after any approval.
 
 use crate::db::Store;
+#[path = "gates_config.rs"]
+mod config_impl;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub struct GateContext<'a> {
     pub username: &'a str,
@@ -704,23 +706,11 @@ pub fn agent_gate_hook(
 /// tool is gated by the agent allowlist, never by `toolGates`).
 pub struct ConfigGate {
     store: Arc<Store>,
-    config: ToolGatesConfig,
-    timeout_ms: i64,
-}
-
-impl ConfigGate {
-    pub fn new(store: Arc<Store>, config: ToolGatesConfig) -> Self {
-        let timeout_ms = config.timeout_ms();
-        Self {
-            store,
-            config,
-            timeout_ms,
-        }
-    }
-
-    pub fn config(&self) -> &ToolGatesConfig {
-        &self.config
-    }
+    /// Hot-reloadable (#97): swapped atomically from the config snapshot.
+    config: RwLock<ToolGatesConfig>,
+    /// Sub-second override used by timeout tests; production uses the
+    /// validated `toolGates.timeoutSecs`.
+    timeout_override_ms: RwLock<Option<i64>>,
 }
 
 fn bounded_detail(tool: &str, arguments: &Value) -> Value {
@@ -765,7 +755,7 @@ impl ConfigGate {
             detail["server"] = json!(server);
             detail["mcpTool"] = json!(bare);
         }
-        let expires_at = crate::db::now_ms() + self.timeout_ms;
+        let expires_at = crate::db::now_ms() + self.effective_timeout_ms();
         let request_id = match crate::gate_store::create_permission(
             &self.store,
             ctx.username,
@@ -836,11 +826,16 @@ impl TurnGate for ConfigGate {
         if ctx.tool == "question" {
             return GateDecision::Allow;
         }
-        let static_decision = if self.config.enabled {
-            self.config.decision_for(ctx.agent, ctx.tool, ctx.arguments)
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let static_decision = if config.enabled {
+            config.decision_for(ctx.agent, ctx.tool, ctx.arguments)
         } else {
             None
         };
+        drop(config);
         if static_decision == Some(GateRuleDecision::Deny) {
             return GateDecision::Deny("permission denied by policy".to_string());
         }
@@ -974,7 +969,7 @@ impl TurnGate for ConfigGate {
             return Err("plan agent is read-only".to_string());
         }
         let payload = json!({"question": question, "fields": fields});
-        let expires_at = crate::db::now_ms() + self.timeout_ms;
+        let expires_at = crate::db::now_ms() + self.effective_timeout_ms();
         let form_id = crate::gate_store::create_form(
             &self.store,
             ctx.username,
@@ -1291,8 +1286,8 @@ mod tests {
     fn permission_timeout_is_fail_closed_and_expires_the_row() {
         let (store, dir) = temp_store("timeout");
         let config = parse_tool_gates(Some(&json!({"enabled": true, "rules": [{"agent": "*", "tool": "shell", "decision": "ask"}]}))).unwrap();
-        let mut gate = ConfigGate::new(store.clone(), config);
-        gate.timeout_ms = 60;
+        let gate = ConfigGate::new(store.clone(), config);
+        gate.set_timeout_ms(60);
         let cancel = Arc::new(AtomicBool::new(false));
         let args = json!({"command": "echo hi"});
         let mut emit = |_: &Value| true;
@@ -1334,8 +1329,8 @@ mod tests {
     #[test]
     fn question_timeout_fails_closed_and_expires_the_form() {
         let (store, dir) = temp_store("qtimeout");
-        let mut gate = ConfigGate::new(store.clone(), ToolGatesConfig::default());
-        gate.timeout_ms = 60;
+        let gate = ConfigGate::new(store.clone(), ToolGatesConfig::default());
+        gate.set_timeout_ms(60);
         let cancel = Arc::new(AtomicBool::new(false));
         let args = json!({});
         let mut emit = |_: &Value| true;

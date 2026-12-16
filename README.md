@@ -489,6 +489,29 @@ The config file itself must be private: `0600`, never inside a
 on a group/other-readable file and on those path overlaps; no API returns the
 config file (or passwords) either.
 
+### Config reload (operator, admin API)
+
+`POST /api/admin/config/reload` (admin only, `403` otherwise) re-reads that
+`0600` file and fully validates it before anything changes. The reload is
+fail-closed: on a read/parse/validation error the last valid snapshot stays
+active and the endpoint answers `400` with a fixed reason. Only `mcp` (servers,
+allowlists, timeout) and `toolGates` are hot in this phase; any other changed
+top-level key — including `secret`, `db`, `host`, `port`, `users`, `roles`,
+`sandbox`, browser/socket config, `sso` and encryption — yields `409` with
+`changedKeys` and requires a restart. The snapshot is never partially swapped.
+Successful responses are `200 {"generation": N, "changedKeys": [...],
+"outcome": "applied"}`. Responses, audit rows (`config.reload`) and owner
+events (`config.reloaded`) carry only the generation, top-level key names and
+outcome — never config values, file paths or secrets. MCP servers are
+reconciled by name/settings: unchanged connections and runtime toggles are
+kept, changed servers restart disabled, removed servers leave tool offering
+and the call gate. Agent turns re-resolve prompt and tool definitions from the
+current snapshot at every model step, while the #63 tool gate and session
+owner checks keep enforcing live. There is no file watcher, SIGHUP or
+auto-reload of restart-only fields; roles/users are deliberately never live-
+reloaded (lockout risk). See `docs/architecture.md` §6.3 and
+`docs/decisions.md` #97.
+
 ## Code Mode (psychoscript)
 
 The `code` tool runs a confined JavaScript program in the same kernel sandbox as the other tools. It is useful for batching work that would otherwise need several model round-trips:

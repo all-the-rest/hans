@@ -1201,6 +1201,14 @@ fn route(
                 ),
             }
         }
+        "/api/admin/config/reload" => crate::config_http::handle_reload(
+            app,
+            stream,
+            &request.method,
+            &username,
+            cookie.as_deref(),
+            ip_text.as_deref(),
+        ),
         _ if path.starts_with("/api/admin/providers") => crate::admin_providers::handle_request(
             app,
             request,
