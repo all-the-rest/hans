@@ -266,7 +266,11 @@ fn request(
         body.len()
     );
     if let Some(auth) = auth {
-        text.push_str(&format!("Authorization: {auth}\r\n"));
+        if auth.starts_with("Cookie: ") {
+            text.push_str(&format!("{auth}\r\n"));
+        } else {
+            text.push_str(&format!("Authorization: {auth}\r\n"));
+        }
     }
     text.push_str("\r\n");
     text.push_str(body);
@@ -308,6 +312,19 @@ fn alice() -> String {
 }
 fn bob() -> String {
     basic("bob", "bob-password")
+}
+
+/// Signed session cookie for the admin rate-limit tests. Basic auth runs
+/// scrypt on every request, which can outlast the token-bucket refill period
+/// under parallel test load and make the timing-based rate-limit assertions
+/// nondeterministic; cookie auth still exercises the same HTTP route and
+/// limiter key without the per-request hashing cost.
+fn alice_cookie() -> String {
+    let now = hans::db::now_ms();
+    let expires = now / 1000 + 3600;
+    let token = hans::auth::sign_cookie("0123456789abcdef0123456789abcdef9", "alice", expires, now)
+        .unwrap();
+    format!("Cookie: hans_session={token}")
 }
 
 fn assert_no_secret(texts: &[String]) {
@@ -574,15 +591,14 @@ fn env_managed_detection_is_pure_and_legacy_only() {
 #[test]
 fn key_attempts_are_rate_limited() {
     let server = start("ratelimit", true);
-    // 10/min continuous-refill bucket; scrypt auth slows each attempt, so
-    // keep trying until the limit actually trips (well within the window).
+    let cookie = alice_cookie();
     let mut saw_429 = false;
     for _ in 0..40 {
         let (status, _) = request(
             server.port,
             "PUT",
             "/api/admin/providers/m1/key",
-            Some(&alice()),
+            Some(&cookie),
             Some(&json!({"apiKey": MARKER1}).to_string()),
         );
         if status == 429 {
@@ -599,13 +615,14 @@ fn admin_status_probe_is_rate_limited() {
     // #70 F4: status actively probes every OpenCode base URL, so it
     // shares the 10/min provider bucket instead of being exempt.
     let server = start("statusrl", true);
+    let cookie = alice_cookie();
     let mut saw_429 = false;
     for _ in 0..15 {
         let (status, _) = request(
             server.port,
             "GET",
             "/api/admin/providers/status",
-            Some(&alice()),
+            Some(&cookie),
             None,
         );
         if status == 429 {
