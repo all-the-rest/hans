@@ -28,6 +28,7 @@ pub struct App {
     pub automation: Arc<crate::automations::AutomationRuntime>,
     pub events: Arc<crate::events::EventBus>,
     pub attachments: Arc<crate::attachment::AttachmentRegistry>,
+    pub browsers: Arc<crate::browser_sandbox::BrowserProfiles>,
     pub gates: Arc<crate::gates::ConfigGate>,
     pub models: Arc<crate::models::ModelRegistry>,
     pub jobs: Arc<crate::jobs::JobRegistry>,
@@ -72,6 +73,10 @@ impl App {
         let attachments = Arc::new(crate::attachment::AttachmentRegistry::from_config(
             events.clone(),
             &config.attachments,
+        ));
+        let browsers = Arc::new(crate::browser_sandbox::BrowserProfiles::new(
+            config.clone(),
+            sandbox.clone(),
         ));
         let models = Arc::new(crate::models::ModelRegistry::from_config(&config)?);
         // One shared default provider instance: the registry owns it, so
@@ -124,6 +129,7 @@ impl App {
             automation,
             events,
             attachments,
+            browsers,
             gates,
             models,
             jobs,
@@ -132,6 +138,29 @@ impl App {
 
     pub fn sandbox_kind(&self) -> &'static str {
         self.sandbox.kind_str()
+    }
+
+    /// Owner-wipe cleanup hook for future user removal: stop/remove every
+    /// browser process/profile first, then remove the user's workspace/base
+    /// tree. There is no user-removal HTTP surface yet; any future one MUST
+    /// call this instead of deleting only rows or only `sandbox.destroy`.
+    pub fn wipe_user_data(&self, username: &str) -> Result<(), String> {
+        if !crate::config::valid_username(username) {
+            return Err("invalid sandbox username".to_string());
+        }
+        let mut first_error = None;
+        if let Err(error) = self.browsers.remove_user(username) {
+            first_error = Some(error);
+        }
+        if let Err(error) = self.sandbox.destroy(username) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -860,9 +889,47 @@ fn route(
                     if session.username != username {
                         return forbidden(stream, cookie.as_deref());
                     }
-                    app.store
-                        .delete_session(&session_id, &username)
-                        .map_err(|e| HttpError::new(500, e))?;
+                    // Hold the exclusive browser lifecycle guard while
+                    // resolving, cleaning and deleting the tree: profiles are
+                    // credential-equivalent, so cleanup failure must fail
+                    // before any DB delete (retryable), and a concurrent
+                    // profile start or new descendant cannot leave an orphan.
+                    // Compare-and-delete reruns if the tree changed meanwhile.
+                    app.browsers.with_exclusive_lifecycle(
+                        || -> Result<Vec<String>, HttpError> {
+                            for _ in 0..8 {
+                                let tree_ids = app
+                                    .store
+                                    .session_tree_ids(&session_id, &username)
+                                    .map_err(|e| HttpError::new(500, e))?;
+                                for tree_id in &tree_ids {
+                                    app.browsers
+                                        .remove_session_exclusive(&username, tree_id)
+                                        .map_err(|error| {
+                                            HttpError::new(
+                                                500,
+                                                format!("browser profile cleanup failed: {error}"),
+                                            )
+                                        })?;
+                                }
+                                if let Some(deleted_ids) = app
+                                    .store
+                                    .delete_session_tree_if_unchanged(
+                                        &session_id,
+                                        &username,
+                                        &tree_ids,
+                                    )
+                                    .map_err(|e| HttpError::new(500, e))?
+                                {
+                                    return Ok(deleted_ids);
+                                }
+                            }
+                            Err(HttpError::new(
+                                500,
+                                "session tree changed during delete".to_string(),
+                            ))
+                        },
+                    )?;
                     app.store.audit_best_effort(
                         &username,
                         "session.delete",
@@ -1292,6 +1359,7 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
     std::thread::spawn(move || {
         while !reaper_shutdown.load(Ordering::Relaxed) {
             reaper_app.attachments.reap_idle();
+            reaper_app.browsers.reap_idle(now_ms().max(0) as u64);
             std::thread::sleep(Duration::from_millis(200));
         }
     });
@@ -1321,6 +1389,7 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
             }
         }
     }
+    app.browsers.stop_all();
 }
 
 #[cfg(test)]

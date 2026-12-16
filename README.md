@@ -33,13 +33,84 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 
 ### Network access and residual risk
 
-Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser tool. The browser/computer-surface evaluation (takeover and sign-in handoff, issue #66) is a documented deferral for v0.9.0 — see [docs/browser-surface.md](docs/browser-surface.md).
+Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser engine/tool yet: issue #90 adds only the fail-closed browser sandbox profile/configuration foundation (`browser`), and with `sandbox.allowNetwork: false` no browser process is ever started. The browser/computer-surface evaluation (takeover and sign-in handoff, issue #66) remains a documented deferral for v0.9.0 — see [docs/browser-surface.md](docs/browser-surface.md).
 
 Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders.
 
 ### Shared folders and residual risk
 
 `sandbox.sharedFolders` is an **opt-in list of absolute directories** that every sandbox command may read *and write*. There is no per-user mapping and no content policy: **every configured folder is readable and writable by ALL sandbox users**. A user can read, overwrite or delete another user's files in these folders; they are a shared drop zone, not private storage. Never point one at secrets, the database, `hans.json`, `sandbox.dataDir`, a private workspace or another tenant's data. Validation rejects relative, non-canonical, symlinked, missing, world-writable, forbidden-root and overlapping paths and refuses to start on any error; the helper re-validates before adding the Landlock rule. With per-user UID drops, writes by several users require operator-managed POSIX ACLs on the folder — Hans never chowns or creates shared folders. The `local` runtime has no kernel boundary and **refuses to start with non-empty `sharedFolders`**; network isolation from `allowNetwork` is unchanged. File tools (`read_file`, `write_file`, `edit_file`, `glob`, `list_files`) stay workspace-relative; only `shell` (and Code Mode's `shell`) can reach a shared folder. See `docs/privacy.md` for the test-to-property mapping.
+
+### Browser sandbox profile (#90)
+
+The strict `browser` config block is disabled by default and reserves the
+shared schema for future engine work (#91); unknown keys, wrong types and
+out-of-range values fail startup even while disabled. #90 itself ships **no
+browser engine, no CDP client and no browser tool** — only the per-session
+execution profile, helper mode and lifecycle.
+
+- Top-level keys: `enabled` (default `false`), `engine` (`"cdp"` default or
+  `"mcp"`), `server` (required iff `engine` is `"mcp"`, forbidden otherwise),
+  `maxTextBytes` (default 32768, 256..=262144), `idleTTL` (seconds, default
+  300, 1..=86400), `maxConcurrentPerUser` (default 2, 1..=64),
+  `maxConcurrentGlobal` (default 8, 1..=512), `prewarm` (default `false`),
+  and `sandbox`.
+- `sandbox` keys: `enabled` (default `true`), `binary` (canonical pinned
+  executable), `socketDir` (canonical writable directory that must not
+  overlap `sandbox.dataDir`, the database, config, `sharedFolders` or any
+  workspace), `idleTTL` (default 300 s), `maxMemory` (bytes, default 2 GiB),
+  `maxProcesses` (default 64), `envAllowlist` (names; `HANS_*`, secret-like
+  and proxy names are rejected). `enabled: true` requires `sandbox.enabled:
+  true` plus `binary` and `socketDir`. There is no auto-install,
+  auto-download or discovery of a browser binary.
+- Each profile is keyed by `(username, sessionID)`, lives at
+  `<sandbox.dataDir>/<username>/browser/<sessionID>` (session IDs match
+  `^[A-Za-z0-9_-]{1,128}$`) and is owned by the user's dedicated sandbox
+  UID/GID with mode `0700`; the only CDP socket path is
+  `<profile>/cdp.sock` (AF_UNIX, direct child, never TCP loopback and never a
+  caller-supplied path; it is always derived server-side from the validated
+  session ID). In root mode the per-user base is
+  root-owned `0710` (group = user GID) so the sandbox UID cannot rename or
+  replace `browser/`; cleanup uses FD-relative no-follow deletion and removes
+  stale profiles on retention prune too. Profiles are ephemeral and deleted on
+  idle expiry, session delete (including descendant sessions from the same DB
+  transaction), the `App::wipe_user_data` owner-wipe hook, offline retention
+  pruning of archived trees and server shutdown. Per-user/global concurrency
+  caps apply; same-user browser sessions share UID/GID and are therefore not
+  isolated from each other (documented residual).
+- `hans sandbox-exec --browser` requires root plus dedicated non-zero
+  `--uid`/`--gid >= 1000`, scrubs the environment to fixed `PATH`/`HOME`/
+  `TMPDIR`/`USER`/`LANG`/`NO_COLOR` plus only explicitly allowlisted
+  non-secret values, drops UID/GID, applies Landlock ABI ≥ 4 with write access only to
+  the profile (no workspace, shared folders, dataDir, config, database,
+  secrets, `/proc` or `/dev/shm`), seccomp (`AF_UNIX` only unless
+  `--allow-network`, then `AF_INET`/`AF_INET6`), dedicated limits without
+  the short-command `RLIMIT_CPU` kill, optional sibling cgroup
+  `hans-browser-<uid>`, process-group termination on normal stop/reap/delete
+  and `PR_SET_PDEATHSIG` (direct browser process on server death; descendants
+  rely on normal process-group cleanup). Config validation rejects
+  sharedFolders/dataDir/db/config overlapping the read-only system roots
+  (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`, ...) while the CDP
+  browser is enabled. TCP bind is denied even with network enabled, so CDP
+  cannot become a TCP listener. `local` runtime, non-root supervisors, missing helper/UID
+  resolver, Landlock < 4 or `sandbox.allowNetwork: false` all fail closed
+  without spawning; there is no unsandboxed browser fallback.
+- In root deployments the shared `browser/` parent is root-owned mode `0710`
+  with reserved supplementary GID `999` (a pre-existing directory with any
+  other owner/mode is refused, never adopted), granted only to the browser
+  helper;
+  sandboxed `shell` processes have an empty supplementary group list and
+  cannot traverse it to connect to a CDP socket.
+- Network honesty: with `sandbox.allowNetwork: true`, browser processes obey
+  the same family-only seccomp residual risk as `shell` (loopback, RFC1918,
+  link-local and cloud-metadata destinations are reachable; no destination
+  filter/allowlist/proxy/TLS inspection). With `false`, no browser process
+  starts at all. Profiles are credential-equivalent secret material once an
+  engine stores cookies/logins and stay outside workspaces and shared
+  folders. Browser processes of the same user share that user's UID;
+  isolation of the `shell` path relies on the root-owned parent and
+  helper-only traversal group. See [docs/browser-surface.md](docs/browser-surface.md)
+  and [docs/privacy.md](docs/privacy.md).
 
 ### Session sharing and residual risk
 
@@ -554,11 +625,27 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "sessions": { "enabled": false, "archivedDays": 90, "maxPerDay": 10 },
     "auditLog": { "enabled": false, "days": 0 }
   },
-  "attachments": { "idleTtlSeconds": 300 }
+  "attachments": { "idleTtlSeconds": 300 },
+  "browser": {
+    "enabled": false,
+    "engine": "cdp",
+    "maxTextBytes": 32768,
+    "idleTTL": 300,
+    "maxConcurrentPerUser": 2,
+    "maxConcurrentGlobal": 8,
+    "prewarm": false,
+    "sandbox": {
+      "enabled": true,
+      "idleTTL": 300,
+      "maxMemory": 2147483648,
+      "maxProcesses": 64,
+      "envAllowlist": []
+    }
+  }
 }
 ```
 
-The database file and its WAL/SHM files are created `0600`. A newly created state directory is `0711` so dedicated sandbox UIDs can traverse to their `0700` workspaces; if you choose a custom `db`/`dataDir`, keep their parent directories traversable (for example `chmod 0711 /srv/hans`) and do not place the database inside `sandbox.dataDir`.
+The database file and its WAL/SHM files are created `0600`. A newly created state directory is `0711` so dedicated sandbox UIDs can traverse to their `0700` workspaces; if you choose a custom `db`/`dataDir`, keep their parent directories traversable (for example `chmod 0711 /srv/hans`) and do not place the database inside `sandbox.dataDir`. To enable the browser sandbox profile foundation, set `"browser": {"enabled": true, ...}` with `sandbox.binary` (canonical operator-pinned executable) and `sandbox.socketDir` (canonical writable directory outside dataDir/db/config/shared folders/workspaces); enabling with `sandbox.allowNetwork: false` stays fail-closed and starts no browser process. See [docs/browser-surface.md](docs/browser-surface.md) for the full strict schema.
 
 Environment overrides: `HANS_CONFIG`, `HANS_SECRET`, `HANS_HOST`, `HANS_PORT`, `HANS_DB`, `HANS_SANDBOX_RUNTIME`, `HANS_SANDBOX_HELPER` (test/advanced use only), `HANS_ENCRYPTION_KEY`, `HANS_PROVIDER`, `HANS_PROVIDER_BASE_URL`, `HANS_PROVIDER_MODEL`, `HANS_API_KEY`.
 
@@ -615,7 +702,7 @@ Queued prompts (#57): while a run is active, `POST .../messages {"queue":true}` 
 
 Session pause (#65): `POST .../pause` / `POST .../resume` (owner-only; foreign/unknown `404`, readable non-owner `403`; empty body only, unknown fields `400`; idempotent) persist `paused`/`pausedAt` in every session payload across restarts. Pausing interrupts the active main turn (interrupted outcome, never a provider failure) and then gates the session: `POST .../messages` (even `queue:true`) and `POST .../command` answer `409 {"_tag":"Conflict","message":"session is paused"}` without persisting anything, while automation inbox deliveries and already-queued prompts are **held** and delivered exactly once by the next run after resume. Child sessions and automation schedules are unaffected. Audit `session.pause`/`session.resume` and the `session.updated` bus event (`fields:["paused"]`) carry ids only. Full semantics (pause ≠ interrupt ≠ cancel-schedule): `docs/session-pause.md`.
 
-Client attachments (#89, control plane only): session-bound in-memory attachments keyed by `(owner, session, surface)`; one active token per key. `POST /api/sessions/:id/attachments` is owner-only (foreign `404`, readable non-owner `403`) and stores required `surface` (`[A-Za-z0-9._-]{1,64}`), `version` (1..=100) and `capabilities` (strict raw body ≤4 KiB including capabilities, never listed); attachment/request IDs are CSPRNG random (`att_…`/`atr_…`). A repeat attach replaces the old token, fails its pending commands with `attachment.replaced`, and the old token cannot return. `GET .../attachments` lists only `surface`, `id`, `connected`, `lastSeen`. `GET .../attachments/:id/command` long-polls (optional `timeoutMs`, capped at 25 s) one at-most-once `{requestID, tool, args}` or `204`; `POST .../result` accepts one `{requestID, ok, result|error}` raw body ≤64 KiB (checked before parsing) for the active token only; up to 16 undelivered plus delivered-awaiting-result commands are allowed per attachment. Command arguments and result payloads are never stored in SQLite, audit rows or events; the bus emits only IDs/status `attachment.attached|detached|replaced|control` (payload cap 8 KiB). Idle attachments expire after `attachments.idleTtlSeconds` (default 300, strict block, 1..=3600) lazily and via a lightweight server reaper; peer loss detected by a failed long-poll/result response write marks the attachment disconnected, followed by a documented 10 s grace. Tool routing for future surface-bound tools (`browser_*`) requires an active attachment of the same owner and session, otherwise it fails closed with a fixed error and no fallback. There is no browser, CDP, frame stream, persistence or sandbox change here; see `docs/architecture.md` and [docs/browser-surface.md](docs/browser-surface.md).
+Client attachments (#89, control plane only): session-bound in-memory attachments keyed by `(owner, session, surface)`; one active token per key. `POST /api/sessions/:id/attachments` is owner-only (foreign `404`, readable non-owner `403`) and stores required `surface` (`[A-Za-z0-9._-]{1,64}`), `version` (1..=100) and `capabilities` (strict raw body ≤4 KiB including capabilities, never listed); attachment/request IDs are CSPRNG random (`att_…`/`atr_…`). A repeat attach replaces the old token, fails its pending commands with `attachment.replaced`, and the old token cannot return. `GET .../attachments` lists only `surface`, `id`, `connected`, `lastSeen`. `GET .../attachments/:id/command` long-polls (optional `timeoutMs`, capped at 25 s) one at-most-once `{requestID, tool, args}` or `204`; `POST .../result` accepts one `{requestID, ok, result|error}` raw body ≤64 KiB (checked before parsing) for the active token only; up to 16 undelivered plus delivered-awaiting-result commands are allowed per attachment. Command arguments and result payloads are never stored in SQLite, audit rows or events; the bus emits only IDs/status `attachment.attached|detached|replaced|control` (payload cap 8 KiB). Idle attachments expire after `attachments.idleTtlSeconds` (default 300, strict block, 1..=3600) lazily and via a lightweight server reaper; peer loss detected by a failed long-poll/result response write marks the attachment disconnected, followed by a documented 10 s grace. Tool routing for future surface-bound tools (`browser_*`) requires an active attachment of the same owner and session, otherwise it fails closed with a fixed error and no fallback. There is no browser engine, CDP client, frame stream, persistence or sandbox change in #89; #90 adds the separate fail-closed browser sandbox profile foundation. See `docs/architecture.md` and [docs/browser-surface.md](docs/browser-surface.md).
 
 The same API is used by three optional clients:
 
@@ -686,6 +773,7 @@ The integration suite expects Landlock (kernel 5.13+) and `sh`, `python3` and `l
 
 ```sh
 sudo cargo test --test isolation uid_isolation
+sudo cargo test --test isolation browser_profile_isolation
 ```
 
 Build release artifacts (tarball, checksum, Docker image):
@@ -701,6 +789,9 @@ The release workflow runs on a `v*` tag, tests, builds, pushes `ghcr.io/all-the-
 ```
 src/                 Rust implementation (single binary)
   sandbox.rs         Landlock + seccomp + per-user UID helper (same binary)
+  sandbox/browser.rs internal `--browser` helper (browser profile/sandbox)
+  browser_sandbox.rs browser profile registry, lifecycle, idle reaper, caps
+  config_browser.rs  strict shared `browser` configuration parser
   codemode.rs        psychoscript host functions and limits
   http.rs            HTTP/SSE server, auth, rate limits, audit route
   agent.rs           provider loop, tool calls, cancellation

@@ -3,7 +3,7 @@
 //! single-message deletion.
 
 use crate::db::{now_ms, random_id, Message, Store};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 /// `(session_id, stored tool_calls, stored usage, stored model)` for an owned message.
@@ -37,9 +37,22 @@ impl Store {
         mcp_servers: Option<&[String]>,
     ) -> Result<crate::db::Session, String> {
         let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
+        let id = random_id("ses_");
+        let now = now_ms();
+        let title: String = title.chars().take(200).collect();
+        let sealed = self.crypto().encrypt(username, &title)?;
+        let model = model.filter(|value| !value.is_empty());
+        let mcp_servers_text = mcp_servers
+            .map(|servers| serde_json::to_string(servers).unwrap_or_else(|_| "[]".to_string()));
+        let mut conn = self.lock();
+        // Parent validation and INSERT must share one IMMEDIATE transaction so
+        // a concurrent session-tree delete cannot remove the parent between
+        // the check and the child insert (which would orphan a descendant).
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         if let Some(parent) = parent_id {
-            let belongs: bool = self
-                .lock()
+            let belongs: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
                     params![parent, username],
@@ -50,20 +63,14 @@ impl Store {
                 return Err("parent session not found".to_string());
             }
         }
-        let id = random_id("ses_");
-        let now = now_ms();
-        let title: String = title.chars().take(200).collect();
-        let sealed = self.crypto().encrypt(username, &title)?;
-        let model = model.filter(|value| !value.is_empty());
-        let mcp_servers_text = mcp_servers
-            .map(|servers| serde_json::to_string(servers).unwrap_or_else(|_| "[]".to_string()));
-        self.lock()
-            .execute(
-                "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at, mcp_servers)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-                params![id, username, sealed, spec.id, parent_id, model, now, mcp_servers_text],
-            )
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at, mcp_servers)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+            params![id, username, sealed, spec.id, parent_id, model, now, mcp_servers_text],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(conn);
         self.get_session(&id, username)?
             .ok_or_else(|| "session not found after insert".to_string())
     }

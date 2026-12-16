@@ -1,4 +1,5 @@
 use crate::automations::AutomationConfig;
+pub use crate::config_browser::{BrowserConfig, BrowserEngine, BrowserSandboxConfig};
 pub use crate::config_retention::{
     AuditLogRetention, DisposableRetention, RetentionConfig, SessionRetention,
 };
@@ -247,6 +248,8 @@ pub struct Config {
     pub tool_gates: crate::gates::ToolGatesConfig,
     /// Session-bound client attachment control plane (#89); in-memory only.
     pub attachments: crate::config_attachments::AttachmentsConfig,
+    /// Shared browser configuration (#90, extended by #91); disabled by default.
+    pub browser: BrowserConfig,
     pub source: String,
 }
 
@@ -312,14 +315,14 @@ pub fn absolutize(input: &str) -> PathBuf {
 
 /// Two paths overlap when either is the other or an ancestor of the other.
 /// All inputs must already be canonical (or canonicalized as far as possible).
-fn paths_overlap(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
 /// Canonicalize `path` as far as it exists. Missing trailing components are
 /// appended lexically, so a not-yet-created dataDir can still be compared
 /// safely against an existing shared folder.
-fn canonicalize_nearest(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonicalize_nearest(path: &Path) -> Result<PathBuf, String> {
     let mut probe = path;
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -697,7 +700,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     let db_text = env_string("HANS_DB")
         .or_else(|| root.get("db").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| DEFAULT_DB.to_string());
-    let db = absolutize(&db_text);
+    let db = canonicalize_nearest(&absolutize(&db_text))?;
 
     let sandbox_input = root.get("sandbox").and_then(Value::as_object);
     let runtime_text = env_string("HANS_SANDBOX_RUNTIME")
@@ -726,7 +729,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
                 .to_string_lossy()
                 .into_owned()
         });
-    let data_dir = absolutize(&data_dir_text);
+    let data_dir = canonicalize_nearest(&absolutize(&data_dir_text))?;
 
     let uid_base = integer(sandbox_input.and_then(|s| s.get("uidBase"))).unwrap_or(20000);
     if uid_base < 1000 || uid_base > u32::MAX as i64 - 1_000_000 {
@@ -841,6 +844,17 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     if db == data_dir || db.starts_with(&data_dir) {
         return fail("config.db must not be inside sandbox.dataDir — sandboxed commands must not reach the database");
     }
+
+    let browser_user_names: Vec<String> = users.iter().map(|user| user.username.clone()).collect();
+    let browser_context = crate::config_browser::BrowserContext {
+        data_dir: &data_dir,
+        db: &db,
+        config_source: &config_path,
+        users: &browser_user_names,
+        shared_folders: &shared_folders,
+        uid_base: uid_base as u32,
+    };
+    let browser = crate::config_browser::parse_config(root.get("browser"), &browser_context)?;
 
     // Provider/model catalogue. The legacy `"provider"` block (with env
     // overrides) and the `"providers"`/`"models"` shapes are mutually
@@ -1156,6 +1170,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         retention,
         tool_gates,
         attachments,
+        browser,
         source: source.to_string(),
     })
 }

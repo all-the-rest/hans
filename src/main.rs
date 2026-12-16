@@ -460,6 +460,20 @@ fn doctor(config: &Config) -> Value {
     let cgroup_error = config.sandbox.cgroup_root.is_some() && cgroup["ok"] != json!(true);
     let bindings = workspace_bindings(config);
     let binding_error = bindings.iter().any(|entry| entry["ok"] != json!(true));
+    let browser = json!({
+        "enabled": config.browser.enabled,
+        "engine": config.browser.engine.as_str(),
+        "sandbox": config.browser.sandbox.enabled,
+        "binaryConfigured": config.browser.sandbox.binary.is_some(),
+        "socketDirConfigured": config.browser.sandbox.socket_dir.is_some(),
+        "networkAllowed": config.sandbox.allow_network,
+        "maxTextBytes": config.browser.max_text_bytes,
+        "idleTTLSecs": config.browser.idle_ttl_seconds,
+        "sandboxIdleTTLSecs": config.browser.sandbox.idle_ttl_seconds,
+        "maxConcurrentPerUser": config.browser.max_concurrent_per_user,
+        "maxConcurrentGlobal": config.browser.max_concurrent_global,
+        "prewarm": config.browser.prewarm,
+    });
     let report = json!({
         "version": VERSION,
         "implementation": "rust",
@@ -470,6 +484,7 @@ fn doctor(config: &Config) -> Value {
         "retentionHonesty": hans::retention_cli::HONESTY_NOTE,
         "users": config.users.iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
         "sandbox": sandbox_report,
+        "browser": browser,
         "provider": {"type": config.provider.kind, "model": config.provider.model,
             "providers": provider_status_report(config)},
         "codeMode": {"engine": "psychoscript", "hostFunctions": ["shell", "read_file", "write_file", "edit_file", "list_files", "glob", "grep"]},

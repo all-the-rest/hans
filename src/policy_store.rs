@@ -712,7 +712,10 @@ pub fn mark_handoff_handled(
 /// handoffs for one user. (Session deletion also cascades handoffs.)
 ///
 /// No user-removal surface exists yet; any future user-removal MUST call
-/// this so sealed policy rows do not outlive their owner.
+/// `App::wipe_user_data` (which stops/removes browser processes and the
+/// sandbox base tree) as well as this function, so neither sealed policy
+/// rows, credential-equivalent browser profiles nor workspace data outlive
+/// their owner.
 pub fn wipe_user_policy(store: &Store, username: &str) -> Result<(), String> {
     let conn = store.lock();
     conn.execute(

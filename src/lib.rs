@@ -19,6 +19,9 @@ pub mod automation_store;
 #[path = "automation_tests.rs"]
 pub mod automation_tests;
 pub mod automations;
+mod browser_paths;
+mod browser_profile_dirs;
+pub mod browser_sandbox;
 pub mod cgroup;
 pub mod codemode;
 pub mod commands;
@@ -26,6 +29,7 @@ pub mod compact_http;
 pub mod compaction_store;
 pub mod config;
 pub mod config_attachments;
+pub mod config_browser;
 pub mod config_mcp;
 pub mod config_retention;
 pub mod cron;
