@@ -39,6 +39,9 @@ error bodies, automation payloads or keys.
 | `run.finished` | `{"sessionId", "messageId"}` | the turn completed; `messageId` is the final assistant message |
 | `run.failed` | `{"sessionId", "category"}` | the turn failed for another reason; `category` is exactly one of `provider`, `internal` (never error text) |
 | `run.interrupted` | `{"sessionId"}` | the turn was cancelled, aborted or its client disconnected — emitted instead of `run.failed` |
+| `job.started` | `{"jobId", "kind", "sessionId", "label", "status", "startedAt", "endedAt"}` | an in-memory background job started; `kind` is `turn`, `subagent`, `automation` or `shell` (shell-action automations), `jobId` matches the `id` of the corresponding `GET /api/jobs` row; `sessionId` is the job's session (for subagents the child session id), `label` is the agent id/automation name only — never prompt/message/output text; `status` is `running` and `endedAt` is `null` |
+| `job.updated` | `{"jobId", "kind", "sessionId", "label", "status", "startedAt", "endedAt"}` | a job's state changed; currently emitted with the terminal `status`/`endedAt` immediately before `job.finished` |
+| `job.finished` | `{"jobId", "kind", "sessionId", "label", "status", "startedAt", "endedAt"}` | a job settled (`status` = `finished` or `failed`, `endedAt` set); correlates with the matching `GET /api/jobs` row |
 | `automation.delivered` | `{"sessionId", "automationId"}` | an automation prompt (including a `decide` prompt branch and code `send.prompt`) was enqueued into a session inbox |
 | `automation.run.finished` | `{"automationId", "run", "outcome", "trigger", "action", "durationMs"}` | a claimed automation run settled (#61), including lease-expiry `failed` settlements; ids/metadata only — never output/error/preview text (clients fetch `GET /api/automations/:id/runs` for detail) |
 | `permission.asked` | `{"sessionId", "requestId", "tool"}` | the gate opened a permission request (#56) |
@@ -53,6 +56,16 @@ error bodies, automation payloads or keys.
 | `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
 
 Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names and bool values; pause/resume publish it with `paused` name and value (see `docs/session-pause.md`). Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`). Client attachment control-plane events (#89) are ids/status only; command arguments and result payloads never appear on the bus, and the existing 8 KiB payload cap still applies (oversized data is replaced by a truncated placeholder).
+
+## Out of scope: todo/plan checklists and one-shot timers
+
+Hans has no transcript todo/plan checklist state (the `plan` agent is a
+read-only mode, not a persisted todo API) and no per-run one-shot timer with a
+message condition or cancel-on-read semantics (automations are recurring or
+scheduled runs). There are deliberately **no** `todo.*` or `timer.*` events or
+scoped read endpoints; clients should treat those transcript patterns as
+unavailable in Hans instead of inventing events. Job lifecycle events above are
+the supported surface for settling running turn/subagent rows.
 
 ## Owner routing, replay and reconnect
 
