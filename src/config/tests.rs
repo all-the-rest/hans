@@ -296,6 +296,12 @@ fn sandboxed_mcp_config_is_strict_and_defaults_safely() {
             "env": {"A": "1"}, "sandboxEnv": ["A", "A"]}),
         serde_json::json!({"name": "x", "command": "x", "sandbox": true,
             "env": {"A": "1"}, "sandboxEnv": ["MISSING"]}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"A B": "1"}, "sandboxEnv": ["A B"]}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"1A": "1"}, "sandboxEnv": ["1A"]}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"-x": "1"}, "sandboxEnv": ["-x"]}),
     ] {
         value["mcp"] = serde_json::json!({"servers": [bad_server]});
         assert!(
