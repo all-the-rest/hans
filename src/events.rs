@@ -17,6 +17,8 @@
 //! `run.started|finished|failed|interrupted{sessionId,...}`,
 //! `automation.delivered{sessionId,automationId}`, `automation.run.finished{automationId,run,outcome,trigger,action,durationMs}`, `permission.asked|replied`,
 //! `form.asked|replied`, `queue.enqueued|delivered|cancelled`,
+//! `attachment.attached|detached|replaced|control` (ids/status only, never
+//! command arguments, results, capabilities, URLs or credentials),
 //! `resync_required`.
 
 use serde_json::{json, Value};

@@ -39,6 +39,15 @@ bleiben exklusiv dem Owner.
    Empfänger lesbar, während alle Schreibpfade den Owner prüfen. Grants sind
    bei `enabled: false` wirkungslos, aber gespeichert; ein Neustart mit wieder
    aktivierter Konfiguration macht sie erneut wirksam.
+8. Client-Attachments (#89) sind eine reine In-Memory-Control-Plane, strikt
+   an `(Owner, Session, Surface)` gebunden und nur für den Session-Owner
+   erreichbar (fremde Session-ID `404`, lesbare Grantee/Public-Empfänger
+   `403`). Command-Argumente, Result-Payloads und Capabilities werden weder in
+   SQLite noch in Audit-Zeilen, Logs oder Events geschrieben; der Event-Bus
+   trägt nur IDs/Status (`attachment.attached|detached|replaced|control`).
+   Idle-TTL (`attachments.idleTtlSeconds`, Default 300) und Disconnect-Grace
+   entfernen Tokens; Pending-Requests scheitern ohne Replay, alte Tokens nach
+   `replaced` kehren nicht zurück.
 
 ## Test → geschützte Eigenschaft
 
@@ -49,6 +58,8 @@ bleiben exklusiv dem Owner.
 | `tests/sharing_http.rs::public_sharing_is_for_authenticated_users_and_audited` | `allowPublic` gilt nur für authentifizierte Benutzer (401 ohne Auth), Audit enthält Actor/Session-ID/Ziel, nie Inhalte. |
 | `tests/sharing_http.rs::config_gates_fail_closed_on_the_same_database` | Deaktivierte Konfiguration sperrt Freigabe-Endpunkte mit 403 und macht gespeicherte Grants/Public-Flags auf derselben DB wirkungslos; `allowPublic: false` sperrt den Public-Toggle. |
 | `tests/sharing_http.rs::share_endpoints_are_owner_only_and_strict` | Falsche Typen, unbekannte Ziele, Self-Shares und Fremde als Grantee werden abgewiesen. |
+| `tests/attachment_http.rs::owner_only_foreign_404_grantee_403_and_sanitized_list`, `strict_attach_and_result_bodies`, `command_result_roundtrip_is_bounded_and_events_never_leak_payloads`, `replace_invalidates_old_token_and_pending_request`, `detach_fails_pending_and_old_token_cannot_retry`, `ttl_reaps_pending_request_and_emits_detached`, `disconnect_fails_pending_and_detaches_after_grace`, `surface_tool_authorization_hook_fails_closed`, `config_block_is_strict_and_defaulted` | Attachments (#89) sind owner-/session-/surface-gebunden (fremd `404`, Grantee `403`), sanitized gelistet, strikt begrenzt; Replace/Detach/TTL/Disconnect invalidieren Tokens und Pending-Requests ohne Replay; Events/Listen leaken keine Capabilities/Args/Results/URLs/Credentials; `browser_*`-Tools ohne aktives Attachment fail-closed; die Config ist strikt. |
+| `src/attachment.rs::replace_invalidates_old_and_fails_pending`, `command_result_roundtrip_at_most_once_and_caps`, `timeout_detach_disconnect_and_old_token_fail_without_replay`, `idle_ttl_expires_lazily_and_tool_authorization_fails_closed` | Registry-Semantik: genau ein aktives Attachment pro Schlüssel, at-most-once Command/Result, Größen-Caps, Timeout/Disconnect/TTL ohne Replay, feste Tool-Fehler. |
 | `src/config.rs::sharing_defaults_and_gate_fail_closed`, `sharing_rejects_bad_types_and_duplicate_targets` | Default aus; `allowPublic` braucht `enabled`; `allowedUsers` verlangt Strings, existierende und eindeutige Benutzernamen. |
 | `src/db.rs::shared_sessions_are_readable_by_grantees_and_public_viewers` | Lesbare Menge = Owner/Grant/Public (inkl. Kind-Sessions); Entschlüsselung mit Owner-Key; Laufzeit-Flags schalten Rows wirkungslos. |
 | `src/db.rs::deleting_a_session_cascades_its_shares` | FK `ON DELETE CASCADE` entfernt alle Grants einer gelöschten Session. |
@@ -97,6 +108,16 @@ ACLs — der Betreiber muss POSIX-ACLs verwalten, damit mehrere UIDs schreiben
 können. Die Netzwerk-Isolation aus #27 (`allowNetwork`) bleibt unverändert;
 geteilte Ordner öffnen keine Sockets. Das System-Prompt nennt die Freigaben
 ausdrücklich beim Namen, statt weiterhin eine rein private Workspace zu behaupten.
+
+**Restrisiko Client-Attachments (#89):** Die Control-Plane ist absichtlich
+nicht persistent und enthält keine Browser-/Frame-Daten. Ein Prozess-Neustart
+verliert alle Attachments; Idle-TTL/Disconnect-Grace sind In-Memory-Zeitregeln.
+Argumente und Resultate liegen während eines Requests kurz im Speicher des
+Servers (nie in DB/Audit/Events) und können in Backups/Prozessdumps des
+Operators auftauchen. Ein Disconnect, Timeout oder Detach beweist nicht, dass
+eine Client-Aktion nicht ausgeführt wurde; deswegen gibt es kein Replay und
+alte Tokens werden ungültig. `browser_*`-Tools ohne aktives Attachment werden
+mit festem Fehler abgewiesen.
 
 **Restrisiko Session-Sharing (#30):** Eine Freigabe gibt das **vollständige
 Transkript** einer Session inklusive Subagenten-Nachrichten frei; es gibt keine

@@ -139,6 +139,7 @@ pub struct Agent {
     /// set by the HTTP layer, cleared when the turn ends. Helpers in gates.rs.
     pub(crate) turn_explicit: Arc<Mutex<HashMap<String, Vec<String>>>>,
     jobs: Option<Arc<crate::jobs::JobRegistry>>,
+    attachments: Option<Arc<crate::attachment::AttachmentRegistry>>,
 }
 
 /// Collect stream events until the synchronously executing VM returns. Host
@@ -186,6 +187,7 @@ impl Agent {
             events: Arc::new(crate::events::EventBus::new()),
             turn_explicit: Arc::new(Mutex::new(HashMap::new())),
             jobs: None,
+            attachments: None,
         }
     }
 
@@ -203,6 +205,14 @@ impl Agent {
 
     pub fn set_jobs(&mut self, jobs: Option<Arc<crate::jobs::JobRegistry>>) {
         self.jobs = jobs;
+    }
+
+    pub fn set_attachments(&mut self, attachments: Arc<crate::attachment::AttachmentRegistry>) {
+        self.attachments = Some(attachments);
+    }
+
+    pub fn attachments(&self) -> Option<Arc<crate::attachment::AttachmentRegistry>> {
+        self.attachments.clone()
     }
 
     pub fn models(&self) -> Option<Arc<crate::models::ModelRegistry>> {

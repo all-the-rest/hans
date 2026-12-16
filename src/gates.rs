@@ -548,6 +548,9 @@ impl crate::agent::Agent {
         cancel: &Arc<AtomicBool>,
         events: &Arc<std::sync::Mutex<Vec<Value>>>,
     ) -> Result<(), String> {
+        if let Some(message) = self.surface_tool_denied(username, session_id, tool) {
+            return Err(message);
+        }
         let queued = events.clone();
         let mut emit = move |event: &Value| {
             queued
@@ -595,6 +598,25 @@ impl crate::agent::Agent {
             .unwrap_or_default()
     }
 
+    /// Surface-bound tools (`browser_*`) require an active attachment of the
+    /// same owner and session; missing/replaced/foreign attachments fail with
+    /// a fixed error and never fall back to an unattached execution.
+    pub(crate) fn surface_tool_denied(
+        &self,
+        username: &str,
+        session_id: &str,
+        tool: &str,
+    ) -> Option<String> {
+        let registry = self.attachments();
+        crate::attachment::authorize_surface_tool_with(
+            registry.as_ref(),
+            username,
+            session_id,
+            tool,
+        )
+        .err()
+    }
+
     pub(crate) fn gate_denied_for(
         &self,
         session: &crate::db::Session,
@@ -603,6 +625,9 @@ impl crate::agent::Agent {
         cancel: &Arc<AtomicBool>,
         emit: &mut dyn FnMut(&Value) -> bool,
     ) -> Option<String> {
+        if let Some(message) = self.surface_tool_denied(username, &session.id, &call.name) {
+            return Some(message);
+        }
         if call.name == "question" {
             return None;
         }
