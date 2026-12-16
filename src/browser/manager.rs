@@ -5,18 +5,23 @@
 //! caps; the CDP and MCP backends only implement how a validated call reaches
 //! a page. Every call passes the same gates, cap and untrusted-data formatter.
 
+use super::actions::parse_action;
 use super::config::role_can_use_browser;
+use super::control::BrowserControl;
 use super::engine::{
     format_ax_tree, Context, EngineState, ProfileSource, ResolvedProfile, SandboxProfileSource,
     DEFAULT_ENGINE_WAIT,
 };
+use super::frames::SCRUB_SCRIPT;
 use super::tools::{
     finalize_browser_error, finalize_browser_output, is_browser_surface_name, is_browser_tool,
     parse_browser_call, validate_result_url, BrowserCall,
 };
+use crate::attachment::AttachmentRegistry;
 use crate::browser_sandbox::{BrowserProfiles, BROWSER_UNAVAILABLE_PREFIX};
 use crate::config::BrowserEngine;
 use crate::mcp::McpPrincipal;
+use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::atomic::AtomicBool;
@@ -70,6 +75,20 @@ pub struct BrowserManager {
     inner: Mutex<Inner>,
     wait: Duration,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Optional #92 owner-control/attachment guards. Tests using a fake
+    /// profile source deliberately leave these unset so #91 semantics and
+    /// tests stay unchanged; production sets both in `App::create`.
+    control: Option<Arc<BrowserControl>>,
+    surface_attachments: Option<Arc<AttachmentRegistry>>,
+}
+
+/// One bounded, scrubbed JPEG still produced by the engine (#92).
+#[derive(Clone, Debug)]
+pub struct CapturedFrame {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub tab_id: String,
 }
 
 impl BrowserManager {
@@ -101,7 +120,20 @@ impl BrowserManager {
             }),
             wait: DEFAULT_ENGINE_WAIT,
             clock: Arc::new(|| crate::db::now_ms().max(0) as u64),
+            control: None,
+            surface_attachments: None,
         }
+    }
+
+    /// Wire the owner-only #92 guards in production. No test-only source can
+    /// set them, so a fake engine never implies a visible-surface capability.
+    pub fn set_session_guards(
+        &mut self,
+        control: Arc<BrowserControl>,
+        attachments: Arc<AttachmentRegistry>,
+    ) {
+        self.control = Some(control);
+        self.surface_attachments = Some(attachments);
     }
 
     /// Test-only seam: a fake profile source pointing at a fake `AF_UNIX`
@@ -569,6 +601,18 @@ impl BrowserManager {
         if !self.available(username, agent) || !is_browser_tool(tool) {
             return Err(self.gate_error());
         }
+        if let Some(control) = &self.control {
+            if is_browser_surface_name(tool) || tool.starts_with("browser_") {
+                control
+                    .authorize_agent(username, session_id)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        if let Some(attachments) = &self.surface_attachments {
+            if super::super::attachment::surface_for_tool(tool).is_some() {
+                attachments.require_attachment(username, session_id, "browser")?;
+            }
+        }
         let max_bytes = self.config.browser.max_text_bytes;
         let call = parse_browser_call(tool, args)
             .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
@@ -621,6 +665,155 @@ impl BrowserManager {
             }
             Err(error) => Err(finalize_browser_error(&error, &self.secrets, max_bytes)),
         }
+    }
+
+    /// Capture one scrubbed, bounded JPEG still from the active tab. Only
+    /// the configured CDP backend can produce frames; MCP servers never see
+    /// a screenshot request. The scrub script is fixed and server-authored.
+    #[doc(hidden)]
+    pub fn capture_frame(
+        &self,
+        username: &str,
+        session_id: &str,
+        agent: &str,
+    ) -> Result<CapturedFrame, String> {
+        if !self.available(username, agent) || self.config.browser.engine != BrowserEngine::Cdp {
+            return Err(BROWSER_GATE_ERROR.to_string());
+        }
+        let max_bytes = self.config.browser.max_text_bytes;
+        let max_width = self.config.browser.frames.max_width;
+        let max_frame_bytes = self.config.browser.frames.max_bytes;
+        {
+            let mut inner = lock(&self.inner);
+            self.reserve(&mut inner, username)?;
+        }
+        let outcome = self.ensure_context(username, session_id).and_then(|_| {
+            let key = (username.to_string(), session_id.to_string());
+            let shared = {
+                let inner = lock(&self.inner);
+                inner
+                    .contexts
+                    .get(&key)
+                    .cloned()
+                    .ok_or(BROWSER_START_ERROR)?
+            };
+            let context = lock_context(&shared);
+            let tab_id = context
+                .tabs
+                .iter()
+                .find(|(_, tab)| tab.focused)
+                .map(|(id, _)| id.clone())
+                .or_else(|| context.tabs.keys().next().cloned())
+                .ok_or(BROWSER_TAB_ERROR)?;
+            let tab = context.tabs.get(&tab_id).ok_or(BROWSER_TAB_ERROR)?.clone();
+            let client = context
+                .client
+                .clone()
+                .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            client.request(
+                "Runtime.evaluate",
+                json!({"expression": SCRUB_SCRIPT, "returnByValue": true}),
+                Some(&tab.session_id),
+                CDP_TIMEOUT,
+                &cancel,
+            )?;
+            let result = client.request(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "jpeg",
+                    "quality": 70,
+                    "fromSurface": false,
+                    "captureBeyondViewport": false,
+                    "clip": {"x": 0, "y": 0, "width": max_width, "height": max_width, "scale": 1},
+                }),
+                Some(&tab.session_id),
+                CDP_TIMEOUT,
+                &cancel,
+            )?;
+            let encoded = result
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or("screenshot returned no data")?;
+            let jpeg = base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map_err(|_| "malformed screenshot data")?;
+            if jpeg.is_empty() || jpeg.len() > max_frame_bytes {
+                return Err("frame exceeds the byte cap".to_string());
+            }
+            Ok(CapturedFrame {
+                jpeg,
+                width: result
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .map(|value| value.min(max_width as u64) as u32)
+                    .unwrap_or(max_width),
+                height: result
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .map(|value| value.min(max_width as u64) as u32)
+                    .unwrap_or(max_width),
+                tab_id,
+            })
+        });
+        {
+            let mut inner = lock(&self.inner);
+            self.release(&mut inner, username);
+        }
+        outcome.map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))
+    }
+
+    /// Execute one owner-authorized input action through the same engine and
+    /// #90 profile as headless tools. The result contains status and ids only:
+    /// no page text, URL or argument is returned or published.
+    #[doc(hidden)]
+    pub fn owner_action(
+        &self,
+        username: &str,
+        session_id: &str,
+        agent: &str,
+        tab_id: &str,
+        action: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if !self.available(username, agent) || self.config.browser.engine != BrowserEngine::Cdp {
+            return Err(BROWSER_GATE_ERROR.to_string());
+        }
+        let max_bytes = self.config.browser.max_text_bytes;
+        let parsed = parse_action(action, args)
+            .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
+        {
+            let mut inner = lock(&self.inner);
+            self.reserve(&mut inner, username)?;
+        }
+        let outcome = self.ensure_context(username, session_id).and_then(|_| {
+            let key = (username.to_string(), session_id.to_string());
+            let shared = {
+                let inner = lock(&self.inner);
+                inner
+                    .contexts
+                    .get(&key)
+                    .cloned()
+                    .ok_or(BROWSER_START_ERROR)?
+            };
+            let context = lock_context(&shared);
+            let tab = context.tabs.get(tab_id).ok_or(BROWSER_TAB_ERROR)?;
+            let client = context
+                .client
+                .clone()
+                .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            for (method, params) in parsed.to_cdp(tab) {
+                client.request(&method, params, Some(&tab.session_id), CDP_TIMEOUT, &cancel)?;
+            }
+            Ok(())
+        });
+        {
+            let mut inner = lock(&self.inner);
+            self.release(&mut inner, username);
+        }
+        outcome.map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
+        Ok(json!({"ok": true, "tabID": tab_id, "action": parsed.name()}))
     }
 
     /// Best effort: a prewarmed profile only removes first-call latency. It

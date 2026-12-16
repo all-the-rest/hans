@@ -9,9 +9,13 @@
 #![forbid(unsafe_code)]
 
 pub mod apps;
+pub mod browser;
 pub mod diff;
 
 pub use apps::{find_bundle, validate_applet_metadata, validate_document, AppBundle};
+pub use browser::{
+    action_body, control_body, control_path, frame_path, parse_control_view, parse_frame_event,
+};
 pub use diff::line_diff;
 
 use serde::{Deserialize, Serialize};

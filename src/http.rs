@@ -1,13 +1,12 @@
-use crate::agent::Agent;
 use crate::agents;
+pub use crate::app::App;
 use crate::auth::{authenticate, parse_basic, AuthError};
-use crate::config::Config;
-use crate::crypto::Crypto;
-use crate::db::{now_ms, Store};
+use crate::db::now_ms;
 use crate::http_path::decode_segment;
-use crate::ratelimit::RateLimiter;
-use crate::sandbox::{Sandbox, UidResolver};
 use crate::VERSION;
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod http_tests;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -16,161 +15,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const UI: &str = include_str!("../assets/ui.html");
-
-#[derive(Clone)]
-pub struct App {
-    pub config: Arc<Config>,
-    pub store: Arc<Store>,
-    pub sandbox: Arc<Sandbox>,
-    pub agent: Arc<Agent>,
-    pub limiter: Arc<RateLimiter>,
-    pub mcp: Arc<crate::mcp::McpManager>,
-    pub automation: Arc<crate::automations::AutomationRuntime>,
-    pub events: Arc<crate::events::EventBus>,
-    pub attachments: Arc<crate::attachment::AttachmentRegistry>,
-    pub browsers: Arc<crate::browser_sandbox::BrowserProfiles>,
-    pub browser: Arc<crate::browser::BrowserManager>,
-    pub gates: Arc<crate::gates::ConfigGate>,
-    pub models: Arc<crate::models::ModelRegistry>,
-    pub jobs: Arc<crate::jobs::JobRegistry>,
-}
-
-impl App {
-    pub fn create(config: Config, warn: &mut dyn FnMut(&str)) -> Result<Self, String> {
-        let config = Arc::new(config);
-        let crypto = Crypto::from_config(
-            config.encryption.key.as_deref(),
-            &config.secret,
-            config.encryption.required,
-        )?;
-        if crypto.source() == crate::crypto::Source::Secret {
-            warn("hans: encryption.key is not set — deriving the master key from config.secret (set `hans keys generate` output in encryption.key and run `hans keys rotate` to decouple them)");
-        }
-        let store = Arc::new(Store::open_with_crypto(&config.db, crypto)?);
-        let uid_store = store.clone();
-        let uid_base = config.sandbox.uid_base;
-        let uid_for: UidResolver =
-            Arc::new(move |username| uid_store.allocate_uid(username, uid_base));
-        let bind_store = store.clone();
-        let binding: crate::sandbox::BindingResolver = Arc::new(move |username, uid, dev, ino| {
-            bind_store.check_workspace_binding(username, uid, dev, ino)
-        });
-        let mut sandbox = Sandbox::create(config.sandbox.clone(), Some(uid_for), warn)?;
-        sandbox.set_binding_resolver(binding);
-        let sandbox = Arc::new(sandbox);
-        let limiter = Arc::new(RateLimiter::new());
-        let mcp = Arc::new(crate::mcp::McpManager::with_sandbox(
-            &config.mcp,
-            config.automations.enabled,
-            sandbox.clone(),
-        ));
-        // Per-tool MCP policy (#63): server-global state sealed to the
-        // operator (first admin) owner; bootstrap-syncs connected servers.
-        mcp.set_tool_policy(
-            store.clone(),
-            crate::mcp_policy_store::operator_owner(&config),
-        );
-        let events = Arc::new(crate::events::EventBus::new());
-        let attachments = Arc::new(crate::attachment::AttachmentRegistry::from_config(
-            events.clone(),
-            &config.attachments,
-        ));
-        let browsers = Arc::new(crate::browser_sandbox::BrowserProfiles::new(
-            config.clone(),
-            sandbox.clone(),
-        ));
-        let browser = crate::browser::build_manager(config.clone(), mcp.clone(), browsers.clone());
-        let models = Arc::new(crate::models::ModelRegistry::from_config(&config)?);
-        // One shared default provider instance: the registry owns it, so
-        // key rotation and model resolution act on the same provider.
-        let provider = models
-            .resolve(None)
-            .map(|(_, provider)| provider)
-            .unwrap_or_else(|| Arc::new(crate::provider::NoProvider));
-        let jobs = Arc::new(crate::jobs::JobRegistry::with_events(events.clone()));
-        let mut agent = Agent::new(
-            store.clone(),
-            sandbox.clone(),
-            provider,
-            config.agent.clone(),
-            config.clone(),
-            config.limits.clone(),
-            limiter.clone(),
-            mcp.clone(),
-        );
-        agent.set_models(Some(models.clone()));
-        agent.set_events(events.clone());
-        agent.set_jobs(Some(jobs.clone()));
-        agent.set_attachments(attachments.clone());
-        agent.browser = Some(browser.clone());
-        let gates = Arc::new(crate::gates::ConfigGate::new(
-            store.clone(),
-            config.tool_gates.clone(),
-        ));
-        agent.set_gate(gates.clone());
-        let agent = Arc::new(agent);
-        let automation = Arc::new(crate::automations::AutomationRuntime {
-            store: store.clone(),
-            sandbox: sandbox.clone(),
-            agent: agent.clone(),
-            config: config.clone(),
-            limiter: limiter.clone(),
-            doorbell: Arc::new(crate::automations::Doorbell::new()),
-            mcp: mcp.clone(),
-            listeners: crate::automation_events::ListenerRegistry::new(),
-            models: Some(models.clone()),
-            events: events.clone(),
-            jobs: Some(jobs.clone()),
-        });
-        Ok(Self {
-            config,
-            store,
-            sandbox,
-            agent,
-            limiter,
-            mcp,
-            automation,
-            events,
-            attachments,
-            browsers,
-            browser,
-            gates,
-            models,
-            jobs,
-        })
-    }
-
-    pub fn sandbox_kind(&self) -> &'static str {
-        self.sandbox.kind_str()
-    }
-
-    /// Owner-wipe cleanup hook for future user removal: stop/remove every
-    /// browser process/profile first, then remove the user's workspace/base
-    /// tree. There is no user-removal HTTP surface yet; any future one MUST
-    /// call this instead of deleting only rows or only `sandbox.destroy`.
-    pub fn wipe_user_data(&self, username: &str) -> Result<(), String> {
-        if !crate::config::valid_username(username) {
-            return Err("invalid sandbox username".to_string());
-        }
-        let mut first_error = None;
-        if let Err(error) = self
-            .browser
-            .remove_user(username)
-            .and_then(|_| self.browsers.remove_user(username))
-        {
-            first_error = Some(error);
-        }
-        if let Err(error) = self.sandbox.destroy(username) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-}
 
 use crate::http_io::{
     cookie_for, forbidden, origin_allowed, prepare_cors, public_user, read_request,
@@ -903,7 +747,7 @@ fn route(
                     // before any DB delete (retryable), and a concurrent
                     // profile start or new descendant cannot leave an orphan.
                     // Compare-and-delete reruns if the tree changed meanwhile.
-                    app.browsers.with_exclusive_lifecycle(
+                    let deleted_ids = app.browsers.with_exclusive_lifecycle(
                         || -> Result<Vec<String>, HttpError> {
                             for _ in 0..8 {
                                 let tree_ids = app
@@ -939,6 +783,14 @@ fn route(
                             ))
                         },
                     )?;
+                    // The DB tree is gone: drop every in-memory #92 artifact,
+                    // lease and pump entry for the deleted ids. A recreated
+                    // session with the same id starts clean at `agent`.
+                    for tree_id in &deleted_ids {
+                        app.browser_artifacts.remove_session(&username, tree_id);
+                        app.browser_control.remove_session(&username, tree_id);
+                        app.browser_frames.remove_session(&username, tree_id);
+                    }
                     app.store.audit_best_effort(
                         &username,
                         "session.delete",
@@ -1311,6 +1163,20 @@ fn route(
                         grants_allowed,
                     )
                 }
+                (Some(action), _) if action == "browser" || action.starts_with("browser/") => {
+                    crate::browser_http::handle(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        action,
+                        request,
+                        public_allowed,
+                        grants_allowed,
+                    )
+                }
                 (Some(action), _)
                     if action == "attachments" || action.starts_with("attachments/") =>
                 {
@@ -1370,6 +1236,9 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
             reaper_app.attachments.reap_idle();
             reaper_app.browser.reap_idle(now_ms().max(0) as u64);
             reaper_app.browsers.reap_idle(now_ms().max(0) as u64);
+            reaper_app.browser_artifacts.reap_expired();
+            let _ = reaper_app.browser_control.reap();
+            reaper_app.browser_frames.pump();
             std::thread::sleep(Duration::from_millis(200));
         }
     });
@@ -1401,24 +1270,4 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
     }
     app.browser.stop_all();
     app.browsers.stop_all();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::http_io::find_bytes;
-
-    #[test]
-    fn percent_decoding_is_strict() {
-        assert_eq!(decode_segment("ses_abc").as_deref(), Some("ses_abc"));
-        assert_eq!(decode_segment("a%20b").as_deref(), Some("a b"));
-        assert!(decode_segment("a%zz").is_none());
-        assert!(decode_segment("%FF").is_none());
-    }
-
-    #[test]
-    fn header_terminator_is_found() {
-        assert_eq!(find_bytes(b"a\r\n\r\nb", b"\r\n\r\n"), Some(1));
-        assert_eq!(find_bytes(b"abc", b"\r\n\r\n"), None);
-    }
 }

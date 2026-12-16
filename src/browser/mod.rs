@@ -7,9 +7,14 @@
 //! formatting. Tabs and contexts are always keyed by the authenticated
 //! `(username, session_id)` pair; tool arguments never carry identity.
 
+pub mod actions;
+pub mod artifacts;
 pub mod cdp;
 pub mod config;
+pub mod control;
 pub mod engine;
+pub mod frame_config;
+pub mod frames;
 pub mod manager;
 pub mod tools;
 
@@ -95,8 +100,12 @@ pub fn build_manager(
     config: std::sync::Arc<crate::config::Config>,
     mcp: std::sync::Arc<crate::mcp::McpManager>,
     profiles: std::sync::Arc<crate::browser_sandbox::BrowserProfiles>,
+    control: std::sync::Arc<crate::browser::control::BrowserControl>,
+    attachments: std::sync::Arc<crate::attachment::AttachmentRegistry>,
 ) -> std::sync::Arc<BrowserManager> {
-    std::sync::Arc::new(BrowserManager::new(config, mcp, profiles))
+    let mut manager = BrowserManager::new(config, mcp, profiles);
+    manager.set_session_guards(control, attachments);
+    std::sync::Arc::new(manager)
 }
 
 /// Merge the shared browser definitions with the MCP catalogue in one place,

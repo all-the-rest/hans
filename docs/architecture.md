@@ -24,6 +24,7 @@ Die Entscheidungen und verworfenen Alternativen stehen in [decisions.md](decisio
 | `src/attachment.rs`, `src/attachment_http.rs`, `src/config_attachments.rs` | Session-gebundene Client-Attachments (#89), nur im Speicher: `AttachmentRegistry` (Arc in `App`), strikte Config `attachments.idleTtlSeconds` (Default 300, 1..=3600), Owner-only-Routen unter `/api/sessions/:id/attachments`, Long-Poll/Result mit Byte-Caps, Tool-Autorisierung für künftige `browser_*`-Tools (fail-closed). Siehe §12 und `docs/guide/access-security.md` |
 | `src/turn_stream.rs` | Extraktion der Turn-SSE/Command-Stream-Handler aus `http.rs` (Session-Lock, Cancel, Same-Auth-Verhalten). |
 | `src/sandbox.rs`, `src/sandbox/browser.rs` | Workspace-Verwaltung, Landlock-/Seccomp-Setup, UID-Trennung, Prozessgruppen, Timeouts; gleichzeitig der Helper. `browser.rs` enthält den separaten `--browser`-Modus für langlebige Browser-Profile (#90). |
+| `src/browser/artifacts.rs`, `src/browser/control.rs`, `src/browser/actions.rs`, `src/browser/frames.rs`, `src/browser/frame_config.rs`, `src/browser_http.rs` | Owner-visible Browser-Oberfläche (#92): AEAD-verschlüsselte, sessiongebundene Frame-Artefakte mit TTL/Caps/FK-Cascade/Rekey (`browser_artifacts`), exklusiver In-Memory-Takeover mit 30-s-Gnade, strikte Action-Whitelist und FPS-/Scrub-Pump; owner-only HTTP-Routen für Frames/Actions/Control.Alle Aktionen laufen über #91 im #90-Profil. |
 | `src/browser_sandbox.rs`, `src/config_browser.rs` | Fail-closed Browser-Sandbox-Profil-Registry (#90): `BrowserProfiles`/`BrowserSandbox` pro `(username, session_id)`, abgeleiteter AF_UNIX-CDP-Socket, Zustände, Idle-Reaper, Concurrency-Caps, Löschkaskade; strikter geteilter `browser`-Config-Parser (Defaults/Validierung, Env-Secret-Filter), von #91/#88 wiederverwendet. Siehe §4.6. |
 | `src/browser/` | Gemeinsame Headless-Browser-Tool-Oberfläche (#91/#88): `tools.rs` (strikte Schemas, URL-Policy, Cap/Scrub/Untrusted-Formatierung, feste Fehler), `manager.rs` (Gates, Readiness-Barriere, Concurrency-Caps, Idle-Reaper, CDP/MCP-Dispatch, Code-Hook), `engine.rs` (Zustand, `ProfileSource`-Seam, AX-Tree-Formatierung), `cdp.rs` (minimaler RFC-6455/AF_UNIX-Client), `config.rs` (MCP-Server- und Rollenberechtigungs-Validierung). Siehe §4.7. |
 | `src/tools.rs` | `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`, `code`, `rename_session`, `ui`, `app_bundle`, `document`. |
@@ -237,7 +238,28 @@ Principal, nie aus Tool-Argumenten.
 - `webfetch`, `websearch` und `generate_image` sind ausgeschlossen: Die VM hat keinen direkten Netzwerkzugriff. Bei aktiviertem `sandbox.allowNetwork` kann `shell` zwar HTTP-Werkzeuge aufrufen, einen dedizierten Web-Fetch-Tool und Bildgenerierung gibt es weiterhin nicht.
 - Benutzerkonfigurierbare MCP-Tools sind ausgeschlossen, weil MCP eine Admin-Vertrauensgrenze außerhalb der Sandbox bleibt.
 - Worktrees und `session.move` sind ausgeschlossen, weil die Workspace-Bindung an UID und Inode gilt.
-- Ein eigener Browser-Namespace ist ausgeschlossen; die Headless-Tools laufen im `--browser`-Helper mit dem in §4.6 beschriebenen Landlock-/Seccomp-Profil. #90 liefert die fail-closed Sandbox-/Profilgrundlage, #91/#88 die gemeinsame Headless-Tool-Oberfläche (§4.7); ein sichtbarer Browser, Takeover und Sign-in-Handoff (Issues #92/#66) bleiben für v0.9.0 ein dokumentierter Aufschub, bis die Workspace-Modell-Entscheidung auf der OpenChat-Seite und die übrigen dort gelisteten Voraussetzungen vorliegen. Siehe [docs/browser-surface.md](browser-surface.md).
+### Owner-visible frames, actions and takeover (#92)
+
+`src/browser_http.rs` hängt an `App.browser_artifacts`, `App.browser_control`
+und `App.browser_frames`; alle drei werden in `src/app.rs` (aus `http.rs`
+ausgelagert) aus der strikten `browser`-Config gebaut. Frames entstehen nur
+bei aktivem #89-Attachment desselben Owners/Sessions, werden vor der Kaptaufnahme
+mit einem festen Scrub-Script maskiert, auf `frameMaxBytes`/`frameMaxWidth`
+und `frameFps` begrenzt und als owner-gebundene AEAD-Chiffre in
+`browser_artifacts` gespeichert (FK-Cascade, TTL, Count-/Byte-Caps, User-Wipe,
+`keys rotate`). `browser.frame`-Events und die Audit-Zeilen tragen nur IDs,
+Maße, `seq` und Status. `POST .../browser/actions` erlaubt exakt sieben Input-
+Verben mit ≤4 KiB Args und leitet sie als feste CDP-Kommandos durch die #91-
+Engine im #90-Profil; `evaluate`, rohes CDP und beliebige URLs sind vom Client
+nicht erreichbar. `GET/PATCH .../browser/control` verwaltet ein exklusives,
+nur im Prozess existierendes Lease (`agent`/`owner`): Agent/Subagent-Konflikt,
+`plan`- und Grantee-Ablehnung, sofortiges `release`, 30-s-Gnade nach
+Disconnect/Replace (lazy, mit injizierbarer Uhr getestet). Ein Neustart setzt
+alle Leases auf `agent`. Der Rune-Client teilt sich die reinen Wire-Helper in
+`ui-blocks/src/browser.rs`; ein gerendertes Bild-Pane ist noch nicht Teil der
+Auslieferung.
+
+- Ein eigener Browser-Namespace ist ausgeschlossen; die Headless-Tools laufen im `--browser`-Helper mit dem in §4.6 beschriebenen Landlock-/Seccomp-Profil. #90 liefert die fail-closed Sandbox-/Profilgrundlage, #91/#88 die gemeinsame Headless-Tool-Oberfläche (§4.7); der sichtbare Browser mit Takeover und Frames (#92) ist implementiert; Sign-in-Handoff (#66) bleibt ein dokumentierter Aufschub. Siehe [docs/browser-surface.md](browser-surface.md).
 - Attachments und References sind ausgeschlossen, weil Nachrichten nur Text und getippte UI-Blöcke tragen.
 - Persistenter KV-Speicher (#67, Vertrag `docs/storage.md`): acht positionale Globals (`storage_get/set/delete/keys` + explizit `storage_global_*`) aus `storage_host.rs`, Rate-Limit im `tools:<username>`-Bucket. Der Automation-Namespace kommt aus dem Lauf-Kontext (Automation-ID), nie als Parameter; im Chat schlagen die vier Automation-Globals fail-closed fehl, die globalen wirken auf den Session-Owner. `plan` (kein `code`-Tool) und gespeicherte Funktionen (Tiefe 0) erhalten keinen Zugriff. Tabelle `kv_store` (`kv_store.rs`, `Store::open`-Schema + `Store::rekey`), Limits (`storage.*`, Default aus) transaktional im Store erzwungen. HTTP-Aufräumen nur für `global`: `GET/DELETE /api/storage/global[/:key]`, `POST /api/storage/global/purge` (`storage_http.rs`, owner-scoped, keine Werte in Antwort/Audit).
 - Limits: 64 KiB Programm, `codeTimeoutMs` (Default 30 s) CPU-Budget, 5 s zwischen Host-Übergaben (`slice_ms`), 128 MiB Heap, `codeMaxOutputBytes` (Default 256 KiB) Ergebnis/Logs.
@@ -350,6 +372,7 @@ Automatisiert in `src/**` (Unit-Tests) und `tests/`:
 | OpenCode-Parität (#19) | glob/grep-Treffer und Pfad-Escapes, `replaceAll`, `workdir`/Timeout, `plan`-Ablehnung, owner-scoped Suche/Interrupt/Rename | `tests/tools_parity.rs`, `tests/tools_parity_api.rs` |
 | Geteilte Ordner (#29) | Share lesbar/schreibbar per `shell`, Geschwister und Symlink-Escape verweigert, fremder Workspace weiterhin privat, Helper lehnt `dataDir`/Symlink/fehlende Pfade ab, Datei-Tools ohne impliziten Zugriff | `src/config.rs`, `tests/isolation.rs`, `tests/tools_parity.rs` |
 | Browser-Sandbox-Profil (#90) | Strikte `browser`-Config (Keys/Typen/Bereiche, Engine/Server-Paarung, Binary-/SocketDir-Pfade, Secret-/Proxy-Env abgelehnt); Helper `--browser` fail-closed (uid 0/nicht-root/Pfade/Symlinks/Env); `allowNetwork=false`/`local`/Nicht-root/fehlender UID-Resolver ohne Spawn; Profil-Lifecycle, Idle-Reap, Concurrency-Caps, Session-/User-Löschung; Root-Test mit echtem Landlock/seccomp/UID-Drop, Profil `0700`, Elternverzeichnis `0710`/GID `999`, Env-Scrub, kein TCP-Listener, AF_UNIX-Socket | `src/config_browser.rs`, `src/browser_sandbox_tests.rs`, `tests/browser_sandbox.rs`, `tests/isolation.rs::browser_profile_isolation` |
+| Owner-visible Frames/Actions/Takeover (#92) | Owner-exklusive Routen `GET .../browser/frames/:frameID`, `POST .../browser/actions`, `GET/PATCH .../browser/control`; AEAD-Artefakte mit TTL/Caps/Cascade/Rekey, Scrub/FPS-Cap, Action-Whitelist und Konflikt-Lease mit 30-s-Gnade; Fake-CDP-Tests ohne echten Browser/Netz | `src/browser/{artifacts,control,actions,frames,frame_config}.rs`, `src/browser_http.rs`, `tests/browser_streaming.rs`, `ui-blocks/src/browser.rs` |
 | Headless-Browser-Tools (#91/#88) | Gemeinsame strikte Schemas/URL-Policy/Cap/Scrub/Untrusted-Formatierung und feste Fehler; explizites `tabID`, Isolation pro `(user, session)`, Gates (disable/`allowNetwork`/Rolle/`plan`/halluzinierte Namen), Prewarm/Idle-Reap/Concurrency-Caps; CDP-Fake-Server über AF_UNIX, HTTP-MCP-Fake mit signierten Principal-Headers, kein echter Browser/Node/Netz in CI | `src/browser/{tools,config,cdp,manager,engine}.rs`, `tests/browser_engine.rs`, `tests/browser_mcp.rs`, `tests/tear_pbt.rs` |
 
 

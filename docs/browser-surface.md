@@ -1,17 +1,16 @@
 # Browser / computer surface — evaluation, sandbox foundation and deferral
 
-Status: **#90 browser sandbox profile, #88 external HTTP-MCP backend and #91
-shared headless browser tools are implemented; #92/#66 visible takeover and
-sign-in handoff remain deferred for v0.9.0.** This document remains the
+Status: **#90 browser sandbox profile, #88 external HTTP-MCP backend, #91
+shared headless browser tools and #92 visible frame streaming/remote actions
+are implemented; sign-in handoff (#66) remains deferred.** This document remains the
 design-first deliverable for #66: an evaluation of an agent browser/computer
 surface (headless browser tooling, owner takeover, website sign-in handoff)
 and the documented decision not to build the *visible/takeover/sign-in*
 surface yet. #90 adds the **fail-closed sandbox profile and configuration
-foundation**; #91 adds a shared **headless tool surface** with a minimal
+foundation**; #92 adds the owner-visible frame/control surface; #91 adds a shared **headless tool surface** with a minimal
 built-in CDP client speaking `AF_UNIX` to the #90 profile; #88 adds an
-external HTTP-MCP backend behind the same schema. There is still **no
-computer surface, no takeover state or endpoint, no sign-in endpoint
-or form, no screenshot/DOM artifact store**. Issue #89 adds only a generic,
+external HTTP-MCP backend behind the same schema. There is an owner-only **takeover state, frame artifact store and remote-action
+endpoint (#92)**, but still **no sign-in endpoint or form**. Issue #89 adds only a generic,
 in-memory session-bound attachment **control plane** (ids/status, bounded
 JSON command/result routing, owner-only HTTP routes and fail-closed
 `browser_*` tool authorization) with no browser or frame data; see
@@ -247,8 +246,7 @@ error text; failures use fixed errors. Console/network buffers and context
 state are not separately persisted to SQLite — but each tool result is stored
 as an ordinary `role:"tool"` chat message, so returned page text and URLs do
 appear in that transcript (as with every other tool). Headless tools work
-without a #89 attachment, and visible operations (#92) are explicitly out of
-scope.
+without a #89 attachment; the owner-only visible surface is #92 below.
 
 **Tests.** `src/browser/{tools,config,cdp}.rs` unit tests cover strict schemas,
 URL policy, caps/scrubbing/untrusted formatting, MCP server validation, role
@@ -263,7 +261,67 @@ URL policy, caps/scrubbing and no-content-persistence. `tests/tear_pbt.rs`
 adds property tests for the URL policy and frame round-trips. No real browser,
 Node or network is used in CI.
 
-## Why this is deferred: the gating decision
+## Implemented owner surface: frames and remote actions (#92)
+
+#92 is the visible, owner-controlled surface on top of the unchanged #90
+profile and #91 engine. It requires an active #89 attachment for surface
+`browser` with the same authenticated `(owner, session)`; nothing is inferred
+from tool arguments or client headers.
+
+- **Frames.** The engine injects a fixed scrub script that masks inputs,
+  textareas, selects and password fields, then captures a JPEG still with a
+  clip bounded to `browser.frameMaxWidth` (default/maximum 1280 px) and a
+  quality/byte budget (`browser.frameMaxBytes`, default/maximum 256 KiB).
+  `FramePump` reuses the 200 ms server reaper and enforces `browser.frameFps`
+  (default 5). `browser_artifacts` stores the base64 JPEG sealed with
+  `encrypt_ns(username, "browser.frame", …)` (owner/namespace AEAD binding),
+  with `byte_len`, dimensions, `seq`, timestamps and an FK cascade to
+  `sessions`. Per-session caps (`frameMaxPerSession` 32,
+  `frameMaxBytesPerSession` 8 MiB) evict the oldest frames; TTL
+  (`frameTtlSeconds` 60 s) expiry, session deletion, user wipe and
+  `hans keys rotate` all cover the table. `browser.frame` events carry only
+  ids, dimensions and seq (well under the 8 KiB event cap), never bytes,
+  URLs or page content.
+- **Retrieval.** `GET /api/sessions/:id/browser/frames/:frameID` is owner-only
+  (foreign ids and sharing grantees answer `404`), returns `image/jpeg` with
+  `cache-control: no-store` and Basic/cookie auth only — no token in the URL.
+  Missing, expired, foreign, wrong-session and undecryptable rows are one
+  fixed `404`.
+- **Remote actions.** `POST /api/sessions/:id/browser/actions` accepts a strict
+  `{attachmentID, action, tabID, args}` object. The only verbs are `click`,
+  `hover`, `fill`, `scroll`, `press`, `select` and `focus`; `args` is bounded
+  to 4 KiB and checked for the same forbidden fields as the shared Rune client
+  helper. There is no client `evaluate`, raw CDP method or arbitrary URL. The
+  server maps verbs to fixed CDP commands and runs them through the #91 engine
+  inside the #90 profile; audit rows record ids/verb/outcome only.
+- **Takeover.** `GET`/`PATCH /api/sessions/:id/browser/control` exposes
+  `{control: "agent"|"owner", leaseExpiresAt, updatedAt}`. Only the session
+  owner can take over and `plan` sessions cannot; agent/subagent browser
+  calls fail server-side with a fixed conflict while `control=owner`.
+  `release` returns control immediately. A disconnected or replaced
+  attachment starts a 30 s grace, after which the lazy check returns to
+  `agent` and emits `browser.control`. The registry is in-memory only: a
+  restart resets every session to `agent`. Frames/actions still require an
+  active attachment, so no client can drive a headless tab without #89.
+- **Client status.** `hans_rune_ui` ships pure wire helpers
+  (`frame_path`, `action_body`, `control_path`/`control_body`,
+  `parse_control_view`, `parse_frame_event`) with unit tests that both Rune
+  clients can consume. A fully rendered scrollable
+  image pane is **not** implemented yet — clients can fetch the authenticated
+  JPEG and send the strict action/control bodies, but shipping a decoded
+  in-app pane is remaining work and is not claimed as verified.
+
+**Tests.** `tests/browser_streaming.rs` uses a fake `AF_UNIX` CDP peer and no
+real browser/Node/network: scrub-before-capture, bounded dimensions/bytes,
+5 fps rate limiting, owner/session-scoped decryption with wrong-key failure,
+ciphertext-not-plaintext, TTL/caps/FK cascade/user wipe/rekey, event metadata
+cap and marker-secret absence from events/DB/audit/frames; action whitelist,
+conflict, immediate release, 30 s grace with injected clock, `plan`/grantee
+rejection and foreign `404`. `src/browser/{artifacts,control,actions,frame_config}.rs`
+cover the units. No raw TCP/CDP path is exposed to HTTP clients; the root
+isolation test for the #90 profile remains in `tests/isolation.rs`.
+
+## Gating decision and what remains deferred
 
 The issue itself names the gate: the **workspace-model decision on the
 OpenChat side (OpenChat #66)** — per-user Landlock directories versus
@@ -409,9 +467,10 @@ connector: Hans never starts, installs, or discovers a browser.
 - **Verdict:** This is the shipped v0.9.0 reality — headless tools (#88/#91),
   no visible surface (#92/#66 deferred).
 
-## Takeover model (future design, not built)
+## Takeover model (implemented by #92; sign-in design remains)
 
-Specified now so a future implementation cannot improvise it:
+The exclusive-control state below is implemented by #92; the rules keep later
+work from improvising it:
 
 - Exclusive-control state **per session**: `control: "agent" | "owner"`
   (default `agent` when a browser surface exists at all). The state is
@@ -530,12 +589,11 @@ These bind any browser/takeover/sign-in work, whenever it is unblocked:
 
 ## Decision
 
-For v0.9.0 Hans ships option (c) as headless-only: #90 supplies the fail-closed
-browser sandbox profile, #91 the shared headless tool surface with a built-in
-CDP client, and #88 the external HTTP-MCP backend — all disabled by default and
-behind strict gates. There is **no owner takeover, no sign-in handoff and no
-visible/computer surface**; that remains the documented deferral required by
-#66's acceptance ("a documented deferral with the exact future trigger"). The
-trigger is the checklist above, headed by the OpenChat workspace-model decision
-and the visible-surface design (#92). Revisit the visible surface only when
-all eight items hold.
+For v0.9.0 Hans ships the fail-closed browser foundation (#90), the shared
+headless tool surface (#91/#88) and the owner-only visible surface (#92) — all
+disabled by default and behind strict gates. #92 uses the #90 profile and #91
+engine unchanged: frames are bounded, scrubbed, owner-bound encrypted
+artifacts, and remote input verbs are routed through that engine, never raw
+CDP from a client. Sign-in/credential handoff (#66) remains the documented
+deferral: no form, no credential transport, no saved logins. The future
+triggers above are retained for that handoff and any broader computer surface.
