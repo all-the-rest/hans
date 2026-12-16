@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod spawn;
+pub use spawn::{is_sandbox_unavailable_error, SandboxChild, SANDBOX_UNAVAILABLE_PREFIX};
+
 pub const WORKSPACE: &str = "/workspace";
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";

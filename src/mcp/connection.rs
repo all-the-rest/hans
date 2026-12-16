@@ -1,21 +1,58 @@
 //! Stdio/HTTP transport and the live JSON-RPC connection, split out
 //! of `mcp.rs` (ratchet file-size) without behaviour change.
 
-use super::{McpTool, PrincipalHeaders};
+use super::{McpTool, PrincipalHeaders, SandboxUser};
 use crate::config::{McpAuthConfig, McpServerConfig};
 use crate::mcp_errors::map_send_error;
+use crate::sandbox::{SandboxChild, SANDBOX_UNAVAILABLE_PREFIX};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+enum StdioChild {
+    Trusted(Child),
+    Sandboxed(SandboxChild),
+}
+
+impl StdioChild {
+    fn terminate(&mut self) {
+        match self {
+            StdioChild::Trusted(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            StdioChild::Sandboxed(child) => child.terminate(),
+        }
+    }
+}
+
 pub(super) struct StdioProcess {
-    child: Child,
+    child: StdioChild,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
+}
+
+impl StdioProcess {
+    fn terminate(&mut self) {
+        self.child.terminate();
+    }
+}
+
+fn spawn_line_reader(stdout: ChildStdout) -> mpsc::Receiver<String> {
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
 }
 
 pub(super) enum Transport {
@@ -98,9 +135,54 @@ impl Connection {
         config: &McpServerConfig,
         timeout: Duration,
         events_enabled: bool,
+        sandbox_user: Option<&SandboxUser>,
     ) -> Result<(Self, Vec<McpTool>), String> {
         let transport = match (&config.url, &config.command) {
-            (Some(_), None) => http_transport(config, timeout),
+            (Some(_), None) => {
+                if config.sandbox {
+                    return Err(format!(
+                        "{SANDBOX_UNAVAILABLE_PREFIX}MCP server {} cannot sandbox an HTTP transport",
+                        config.name
+                    ));
+                }
+                http_transport(config, timeout)
+            }
+            (None, Some(command)) if config.sandbox => {
+                let Some(user) = sandbox_user else {
+                    return Err(format!(
+                        "{SANDBOX_UNAVAILABLE_PREFIX}MCP server {} needs a user/session sandbox",
+                        config.name
+                    ));
+                };
+                let mut argv = Vec::with_capacity(config.args.len() + 1);
+                argv.push(command.clone());
+                argv.extend(config.args.iter().cloned());
+                let mut spawned = user.sandbox.spawn_sandboxed(
+                    &user.username,
+                    &argv,
+                    &config.env,
+                    &config.sandbox_env,
+                    config.sandbox_allow_network,
+                )?;
+                let stdin = spawned.take_stdin().ok_or_else(|| {
+                    format!(
+                        "{SANDBOX_UNAVAILABLE_PREFIX}MCP server {} has no stdin",
+                        config.name
+                    )
+                })?;
+                let stdout = spawned.take_stdout().ok_or_else(|| {
+                    format!(
+                        "{SANDBOX_UNAVAILABLE_PREFIX}MCP server {} has no stdout",
+                        config.name
+                    )
+                })?;
+                let lines = spawn_line_reader(stdout);
+                Transport::Stdio(StdioProcess {
+                    child: StdioChild::Sandboxed(spawned),
+                    stdin,
+                    lines,
+                })
+            }
             (None, Some(command)) => {
                 let mut cmd = Command::new(command);
                 cmd.args(&config.args)
@@ -122,17 +204,9 @@ impl Connection {
                     .stdout
                     .take()
                     .ok_or_else(|| format!("MCP server {} has no stdout", config.name))?;
-                let (sender, lines) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if sender.send(line).is_err() {
-                            break;
-                        }
-                    }
-                });
+                let lines = spawn_line_reader(stdout);
                 Transport::Stdio(StdioProcess {
-                    child,
+                    child: StdioChild::Trusted(child),
                     stdin,
                     lines,
                 })
@@ -372,8 +446,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         if let Transport::Stdio(stdio) = &mut self.transport {
-            let _ = stdio.child.kill();
-            let _ = stdio.child.wait();
+            stdio.terminate();
         }
     }
 }

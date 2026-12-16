@@ -233,6 +233,84 @@ fn validates_mcp_servers_and_allowlists() {
 }
 
 #[test]
+fn sandboxed_mcp_config_is_strict_and_defaults_safely() {
+    let mut value = base_config();
+    value["mcp"] = serde_json::json!({
+        "servers": [{
+            "name": "sbx",
+            "command": "python3",
+            "env": {"A": "one", "B": "two"},
+            "sandbox": true,
+            "sandboxEnv": ["A"]
+        }]
+    });
+    let config = validate_config(&value, "test").unwrap();
+    let server = &config.mcp.servers[0];
+    assert!(server.sandbox);
+    assert_eq!(server.sandbox_env, vec!["A".to_string()]);
+    assert!(!server.sandbox_allow_network);
+    // D77-5: sandboxed stdio entries default to one hour idle TTL.
+    assert_eq!(server.idle_ttl_seconds, Some(3600));
+
+    // Explicit TTL (including 0 = exempt) overrides the sandboxed default.
+    value["mcp"]["servers"][0]["idleTtlSeconds"] = serde_json::json!(0);
+    assert_eq!(
+        validate_config(&value, "test").unwrap().mcp.servers[0].idle_ttl_seconds,
+        Some(0)
+    );
+    value["mcp"]["servers"][0]["idleTtlSeconds"] = serde_json::json!(120);
+    value["mcp"]["servers"][0]["sandboxAllowNetwork"] = serde_json::json!(true);
+    let config = validate_config(&value, "test").unwrap();
+    assert_eq!(config.mcp.servers[0].idle_ttl_seconds, Some(120));
+    assert!(config.mcp.servers[0].sandbox_allow_network);
+
+    // Trusted servers keep the legacy defaults and cannot carry sandbox keys.
+    value["mcp"] = serde_json::json!({
+        "servers": [{"name": "legacy", "command": "hans", "env": {"A": "1"}}]
+    });
+    let config = validate_config(&value, "test").unwrap();
+    assert!(!config.mcp.servers[0].sandbox);
+    assert!(config.mcp.servers[0].sandbox_env.is_empty());
+    assert!(!config.mcp.servers[0].sandbox_allow_network);
+    assert_eq!(config.mcp.servers[0].idle_ttl_seconds, None);
+    value["mcp"] = serde_json::json!({
+        "servers": [{"name": "explicit", "command": "hans", "sandbox": false}]
+    });
+    assert!(validate_config(&value, "test").is_ok());
+
+    for bad_server in [
+        serde_json::json!({"name": "r", "url": "https://example.test/mcp", "sandbox": true}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": "yes"}),
+        serde_json::json!({"name": "x", "command": "x", "bogus": true}),
+        serde_json::json!({"name": "x", "command": "x", "sandboxEnv": []}),
+        serde_json::json!({"name": "x", "command": "x", "sandboxEnv": ["A"], "env": {"A": "1"}}),
+        serde_json::json!({"name": "x", "command": "x", "sandboxAllowNetwork": false}),
+        serde_json::json!({"name": "x", "command": "x", "sandboxAllowNetwork": true}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "sandboxAllowNetwork": "yes"}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"A": "1"}, "sandboxEnv": "A"}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"A": "1"}, "sandboxEnv": [3]}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"A": "1"}, "sandboxEnv": ["A", "A"]}),
+        serde_json::json!({"name": "x", "command": "x", "sandbox": true,
+            "env": {"A": "1"}, "sandboxEnv": ["MISSING"]}),
+    ] {
+        value["mcp"] = serde_json::json!({"servers": [bad_server]});
+        assert!(
+            validate_config(&value, "test").is_err(),
+            "sandbox config must reject {bad_server}"
+        );
+    }
+    // A plain legacy server without sandbox keys still validates unchanged.
+    value["mcp"] = serde_json::json!({
+        "servers": [{"name": "web", "url": "http://127.0.0.1:9000/mcp"}]
+    });
+    assert!(validate_config(&value, "test").is_ok());
+}
+
+#[test]
 fn validates_web_cors_origins() {
     let mut value = base_config();
     value["web"] = serde_json::json!({"corsOrigins": ["http://localhost:8790"]});

@@ -87,6 +87,8 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
             "eventsCapable": false,
             "disabled": info.disabled,
             "managedBy": info.managed_by,
+            "sandbox": info.sandbox,
+            "sandboxAllowNetwork": info.sandbox_allow_network,
             "tools": [],
             "agents": [],
         });
@@ -139,6 +141,8 @@ fn inventory_entry(app: &App, name: &str, permissions: &[String]) -> Value {
         "eventsCapable": info.events_capable,
         "disabled": info.disabled,
         "managedBy": info.managed_by,
+        "sandbox": info.sandbox,
+        "sandboxAllowNetwork": info.sandbox_allow_network,
         "description": info.description.map(|d| crate::mcp_policy_store::scrub_text(&d, &secrets)),
         "idleTtlSeconds": info.idle_ttl_seconds,
         "lastUsedAt": info.last_used_at,

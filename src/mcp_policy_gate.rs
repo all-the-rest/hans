@@ -157,7 +157,17 @@ impl McpManager {
     /// Explicit refresh (#63): force a fresh handshake + `tools/list`
     /// (like reconnect), then diff against the approved snapshot.
     pub fn refresh_server(&self, name: &str) -> Result<McpServerInfo, String> {
-        let info = self.reconnect_server(name)?;
+        self.refresh_server_with_principal(name, None)
+    }
+
+    /// Refresh with a principal so sandboxed stdio pools reconnect the
+    /// caller's fallback/session entry instead of clearing every session.
+    pub fn refresh_server_with_principal(
+        &self,
+        name: &str,
+        principal: Option<&crate::mcp::McpPrincipal>,
+    ) -> Result<McpServerInfo, String> {
+        let info = self.reconnect_server_with_principal(name, principal)?;
         self.sync_tool_policy(name);
         Ok(info)
     }
@@ -276,14 +286,21 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        server.ensure(self.timeout)?;
+        server.ensure_selected(self.timeout, principal)?;
         self.sync_tool_policy(name);
         self.check_tool_callable(name, tool)?;
         let config = self
             .server_config(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
         let headers = crate::mcp::principal_headers(&config, tool, principal);
-        let result = server.call(tool, arguments, cancel, self.timeout, headers.as_ref());
+        let result = server.call_selected(
+            tool,
+            arguments,
+            cancel,
+            self.timeout,
+            headers.as_ref(),
+            principal,
+        );
         match (result, &headers) {
             (Ok(text), Some(headers)) => Ok(crate::mcp_policy_store::scrub_text(
                 &text,

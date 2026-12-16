@@ -56,9 +56,10 @@ impl App {
         sandbox.set_binding_resolver(binding);
         let sandbox = Arc::new(sandbox);
         let limiter = Arc::new(RateLimiter::new());
-        let mcp = Arc::new(crate::mcp::McpManager::with_events_enabled(
+        let mcp = Arc::new(crate::mcp::McpManager::with_sandbox(
             &config.mcp,
             config.automations.enabled,
+            sandbox.clone(),
         ));
         // Per-tool MCP policy (#63): server-global state sealed to the
         // operator (first admin) owner; bootstrap-syncs connected servers.

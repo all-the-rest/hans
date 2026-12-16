@@ -15,13 +15,16 @@ use crate::config::{McpConfig, McpServerConfig};
 pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
 
 mod connection;
+mod server;
 
-use connection::{flatten_result, Connection, Transport};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+pub use server::McpServerInfo;
+use server::Server;
 
 pub const PREFIX: &str = "mcp__";
 
@@ -42,6 +45,14 @@ pub struct PrincipalHeaders {
     pub session_id: Option<String>,
     pub timestamp: u64,
     pub assertion: String,
+}
+
+/// Per-call sandbox context for a sandboxed stdio MCP spawn (#77):
+/// the sandbox and the authenticated username whose workspace/UID is used.
+#[derive(Clone)]
+pub(crate) struct SandboxUser {
+    pub sandbox: Arc<crate::sandbox::Sandbox>,
+    pub username: String,
 }
 
 fn hmac_sha256_hex(key: &str, message: &str) -> String {
@@ -180,527 +191,6 @@ pub fn parse_full_name(full: &str) -> Option<(String, String)> {
     Some((server.to_string(), tool.to_string()))
 }
 
-#[derive(Default)]
-struct Backoff {
-    attempts: u32,
-    next_retry: Option<Instant>,
-}
-
-impl Backoff {
-    /// Exponential backoff, capped at 30 s, after a failed start or call.
-    fn record_failure(&mut self) {
-        self.attempts = self.attempts.saturating_add(1);
-        let shift = self.attempts.saturating_sub(1).min(6);
-        let delay = Duration::from_millis(500u64 << shift).min(Duration::from_secs(30));
-        self.next_retry = Some(Instant::now() + delay);
-    }
-
-    fn cooling_down(&self) -> bool {
-        self.next_retry.is_some_and(|next| Instant::now() < next)
-    }
-}
-
-pub(crate) struct Server {
-    config: McpServerConfig,
-    events_enabled: bool,
-    /// Runtime-only disconnect (#58): reset on restart, never persisted.
-    /// Checked before `ensure` everywhere so a disabled server never
-    /// resurrects on a tool lookup or call.
-    disabled: AtomicBool,
-    /// Set when the last handshake failed with HTTP 401/403 (#62): the
-    /// inventory reports `needs_auth` until a connect/reconnect succeeds.
-    needs_auth: AtomicBool,
-    connection: Mutex<Option<Connection>>,
-    tools: Mutex<Vec<McpTool>>,
-    /// Cached `events/list` result for the current connection; cleared
-    /// whenever the connection is (re)started or invalidated.
-    events_cache: Mutex<Option<Arc<Vec<crate::mcp_events::EventType>>>>,
-    events_unsupported: Mutex<Vec<String>>,
-    /// Single-flight lock for `events/list` fetches (separate from cache).
-    events_fetch: Mutex<()>,
-    warned: Mutex<bool>,
-    backoff: Mutex<Backoff>,
-    /// Idle lifetime (#79): last interaction (ms) and last deliberate
-    /// stop (ms), surfaced in status; expiry stops the connection
-    /// without recording a failure (no backoff for an idle stop).
-    last_used_at: Mutex<Option<i64>>,
-    stopped_at: Mutex<Option<i64>>,
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpServerInfo {
-    pub name: String,
-    pub protocol_version: Option<String>,
-    pub events_capable: bool,
-    pub permission: Option<String>,
-    pub connected: bool,
-    /// Deterministic runtime status: `disabled`, `ready`, `needs_auth`
-    /// (last handshake failed 401/403, #62), `backing-off`, `failed`
-    /// (a previous start warned) or `starting`.
-    pub status: String,
-    pub disabled: bool,
-    /// Configured description for the sanitized inventory (#62); never a
-    /// command, url or credential.
-    pub description: Option<String>,
-    /// Idle lifetime (#79): configured TTL seconds (None = exempt).
-    pub idle_ttl_seconds: Option<u64>,
-    /// Last interaction timestamp (ms), when known.
-    pub last_used_at: Option<i64>,
-    /// Last deliberate stop timestamp (manual or idle expiry), when known.
-    pub stopped_at: Option<i64>,
-    /// `"api"` for UI/API-created servers (#62/#80), absent for
-    /// operator-file servers — inventory consumers use it to tell
-    /// removable rows from operator-confined ones after reload.
-    #[serde(rename = "managedBy", skip_serializing_if = "Option::is_none")]
-    pub managed_by: Option<String>,
-}
-
-impl Server {
-    fn new(config: McpServerConfig, events_enabled: bool) -> Self {
-        Self {
-            config,
-            events_enabled,
-            disabled: AtomicBool::new(false),
-            needs_auth: AtomicBool::new(false),
-            connection: Mutex::new(None),
-            tools: Mutex::new(Vec::new()),
-            events_cache: Mutex::new(None),
-            events_unsupported: Mutex::new(Vec::new()),
-            events_fetch: Mutex::new(()),
-            warned: Mutex::new(false),
-            backoff: Mutex::new(Backoff::default()),
-            last_used_at: Mutex::new(None),
-            stopped_at: Mutex::new(None),
-        }
-    }
-
-    fn clear_events_cache(&self) {
-        *self.events_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.events_unsupported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-
-    fn cached_events(&self) -> Option<Arc<Vec<crate::mcp_events::EventType>>> {
-        self.events_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn unsupported_events(&self) -> Vec<String> {
-        self.events_unsupported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::Relaxed)
-    }
-
-    /// Snapshot of negotiated state without holding the lock afterwards.
-    fn info(&self) -> McpServerInfo {
-        let disabled = self.is_disabled();
-        let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let (protocol_version, events_capable, connected) = match guard.as_ref() {
-            Some(connection) if !disabled => (
-                Some(connection.protocol_version.clone()),
-                connection.events_capable,
-                true,
-            ),
-            _ => (None, false, false),
-        };
-        let stopped = self
-            .stopped_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        let status = if disabled {
-            "disabled"
-        } else if connected {
-            "ready"
-        } else if self.needs_auth.load(Ordering::Relaxed) {
-            "needs_auth"
-        } else if self
-            .backoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cooling_down()
-        {
-            "backing-off"
-        } else if *self.warned.lock().unwrap_or_else(|e| e.into_inner()) {
-            "failed"
-        } else if stopped {
-            // Below failure states: a failed restart after a stop must
-            // surface as failed/backing-off, never masked as stopped.
-            "stopped"
-        } else {
-            "starting"
-        };
-        McpServerInfo {
-            name: self.config.name.clone(),
-            protocol_version,
-            events_capable,
-            permission: self.config.permission.clone(),
-            connected,
-            status: status.to_string(),
-            disabled,
-            description: self.config.description.clone(),
-            idle_ttl_seconds: self.config.idle_ttl_seconds,
-            last_used_at: *self.last_used_at.lock().unwrap_or_else(|e| e.into_inner()),
-            stopped_at: *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()),
-            managed_by: self.config.managed_by.clone(),
-        }
-    }
-
-    /// Tool (name, description) pairs for the sanitized inventory. Empty
-    /// unless connected, so stale tools of a dead/disabled server never show.
-    fn tool_infos(&self) -> Vec<(String, String)> {
-        if self.is_disabled() || !self.info().connected {
-            return Vec::new();
-        }
-        self.tools
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|tool| (tool.name.clone(), tool.description.clone()))
-            .collect()
-    }
-
-    /// Live tools of the current connection (empty unless connected).
-    pub(crate) fn live_tools(&self) -> Vec<McpTool> {
-        if self.is_disabled() || !self.info().connected {
-            return Vec::new();
-        }
-        self.tools.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Force a fresh handshake + `tools/list` (#63 refresh/reconnect):
-    /// drops the connection (waiting out any in-flight RPC) and re-ensures.
-    fn force_reconnect(&self, timeout: Duration) -> Result<(), String> {
-        self.disabled.store(false, Ordering::Relaxed);
-        self.needs_auth.store(false, Ordering::Relaxed);
-        *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
-        *self.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        let old = {
-            let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        drop(old);
-        *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-        self.clear_events_cache();
-        self.ensure(timeout)
-    }
-
-    /// Runtime connect/disconnect (#58). Disabling sets the flag first, then
-    /// takes the connection: an in-flight RPC holds the connection mutex, so
-    /// taking it waits for that call to finish (documented semantics) and
-    /// dropping the connection kills a stdio child. Backoff is kept on
-    /// disable; enabling resets backoff/warned state and tries to reconnect,
-    /// with any failure reflected in `info().status`, never as an error here.
-    fn set_enabled(&self, enabled: bool, timeout: Duration) -> McpServerInfo {
-        if enabled {
-            self.disabled.store(false, Ordering::Relaxed);
-            self.needs_auth.store(false, Ordering::Relaxed);
-            *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
-            *self.warned.lock().unwrap_or_else(|e| e.into_inner()) = false;
-            let _ = self.ensure(timeout);
-        } else {
-            self.disabled.store(true, Ordering::Relaxed);
-            let old = {
-                let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-                guard.take()
-            };
-            drop(old);
-            *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-            self.clear_events_cache();
-        }
-        self.info()
-    }
-
-    fn invalidate(&self) {
-        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.clear_events_cache();
-        self.record_failure();
-    }
-
-    fn touch(&self) {
-        *self.last_used_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::db::now_ms());
-        *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    fn idle_expired(&self) -> bool {
-        let Some(ttl) = self.config.idle_ttl_seconds.filter(|seconds| *seconds > 0) else {
-            return false;
-        };
-        let last = *self.last_used_at.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(last) = last else {
-            return false;
-        };
-        let connected = self
-            .connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        connected && crate::db::now_ms() - last > (ttl as i64) * 1000
-    }
-
-    /// Stop the live connection deliberately (idle expiry or manual
-    /// admin stop #79): unlike `invalidate`, no failure is recorded,
-    /// so the next call restarts transparently without backoff.
-    fn stop_connection(&self) {
-        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.clear_events_cache();
-        *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::db::now_ms());
-    }
-
-    fn reap_if_idle(&self) -> bool {
-        if self.idle_expired() {
-            self.stop_connection();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// One JSON-RPC request against the live connection. Used for
-    /// `events/list`; a failure invalidates the connection like `call` does.
-    fn request_value(
-        &self,
-        method: &str,
-        params: Value,
-        cancel: &Arc<AtomicBool>,
-        timeout: Duration,
-    ) -> Result<Value, String> {
-        self.ensure(timeout)?;
-        let result = {
-            let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-            let connection = guard
-                .as_mut()
-                .ok_or_else(|| format!("MCP server {} is not running", self.config.name))?;
-            connection.request(method, params, Some(cancel), None)
-        };
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                // Application-level JSON-RPC errors (`events/list` rejected)
-                // must not invalidate the shared tool connection or trigger
-                // backoff for tools; only transport failures do.
-                if error != "MCP call aborted" && !error.starts_with("MCP error:") {
-                    self.invalidate();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Paginated `events/list`, cached per connection until forced refresh.
-    /// Single-flight: concurrent callers share one fetch (fetch lock held
-    /// only across the fetch; cache lock is separate and brief).
-    fn list_events(
-        &self,
-        timeout: Duration,
-        force: bool,
-    ) -> Result<Vec<crate::mcp_events::EventType>, String> {
-        Ok((*self.list_events_arc(timeout, force)?).clone())
-    }
-
-    fn list_events_arc(
-        &self,
-        timeout: Duration,
-        force: bool,
-    ) -> Result<Arc<Vec<crate::mcp_events::EventType>>, String> {
-        if !force {
-            if let Some(cached) = self.cached_events() {
-                return Ok(cached);
-            }
-        }
-        let _fetch = self.events_fetch.lock().unwrap_or_else(|e| e.into_inner());
-        if !force {
-            if let Some(cached) = self.cached_events() {
-                return Ok(cached);
-            }
-        }
-        self.ensure(timeout)?;
-        if !self.info().events_capable {
-            return Err(format!(
-                "MCP server {} offers no push events",
-                self.config.name
-            ));
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut all = Vec::new();
-        let mut unsupported: Vec<String> = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut finished = false;
-        for _ in 0..100 {
-            let mut params = json!({});
-            if let Some(cursor) = &cursor {
-                params["cursor"] = json!(cursor);
-            }
-            let page = self.request_value("events/list", params, &cancel, timeout)?;
-            let (mut types, mut skipped) = crate::mcp_events::parse_event_types_detailed(&page)?;
-            unsupported.append(&mut skipped);
-            all.append(&mut types);
-            let next = page
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .map(str::to_string);
-            match next {
-                None => {
-                    finished = true;
-                    break;
-                }
-                Some(next) if cursor.as_deref() == Some(next.as_str()) => {
-                    return Err(format!(
-                        "MCP server {} repeated an events/list cursor",
-                        self.config.name
-                    ))
-                }
-                Some(next) => cursor = Some(next),
-            }
-        }
-        if !finished {
-            return Err(format!(
-                "MCP server {} exceeded 100 events/list pages",
-                self.config.name
-            ));
-        }
-        let shared = Arc::new(all);
-        *self.events_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
-        *self
-            .events_unsupported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = unsupported;
-        Ok(shared)
-    }
-
-    /// Clone the HTTP endpoint facts a listener thread needs, without holding
-    /// the connection mutex across the long-lived stream.
-    fn stream_endpoint(
-        &self,
-        timeout: Duration,
-    ) -> Result<crate::mcp_events::StreamEndpoint, String> {
-        self.ensure(timeout)?;
-        let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let connection = guard
-            .as_ref()
-            .ok_or_else(|| format!("MCP server {} is not running", self.config.name))?;
-        if !connection.events_capable {
-            return Err(format!(
-                "MCP server {} offers no push events",
-                self.config.name
-            ));
-        }
-        match &connection.transport {
-            Transport::Http { url, .. } => Ok(crate::mcp_events::StreamEndpoint {
-                url: url.clone(),
-                session_id: connection.session_id.clone(),
-                protocol_version: connection.protocol_version.clone(),
-            }),
-            Transport::Stdio(_) => Err(format!(
-                "MCP server {} offers no push events (stdio)",
-                self.config.name
-            )),
-        }
-    }
-
-    fn record_failure(&self) {
-        self.backoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_failure();
-    }
-
-    pub(crate) fn ensure(&self, timeout: Duration) -> Result<(), String> {
-        if self.is_disabled() {
-            return Err(format!("MCP server {} is disconnected", self.config.name));
-        }
-        self.reap_if_idle();
-        if self
-            .backoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cooling_down()
-        {
-            return Err(format!(
-                "MCP server {} is cooling down after a failure",
-                self.config.name
-            ));
-        }
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if connection.is_some() {
-            self.touch();
-            return Ok(());
-        }
-        match Connection::start(&self.config, timeout, self.events_enabled) {
-            Ok((started, tools)) => {
-                *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = tools;
-                *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
-                self.needs_auth.store(false, Ordering::Relaxed);
-                self.clear_events_cache();
-                *connection = Some(started);
-                self.touch();
-                Ok(())
-            }
-            Err(error) => {
-                drop(connection);
-                if error.contains(AUTH_REQUIRED) {
-                    self.needs_auth.store(true, Ordering::Relaxed);
-                }
-                self.record_failure();
-                let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
-                if !*warned {
-                    *warned = true;
-                    eprintln!("hans: MCP server {} unavailable: {error}", self.config.name);
-                }
-                Err(error)
-            }
-        }
-    }
-
-    pub(crate) fn call(
-        &self,
-        tool: &str,
-        arguments: &Value,
-        cancel: &Arc<AtomicBool>,
-        timeout: Duration,
-        principal: Option<&PrincipalHeaders>,
-    ) -> Result<String, String> {
-        self.ensure(timeout)?;
-        self.touch();
-        let result = {
-            let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-            let connection = guard
-                .as_mut()
-                .ok_or_else(|| format!("MCP server {} is not running", self.config.name))?;
-            connection.request(
-                "tools/call",
-                json!({"name": tool, "arguments": arguments}),
-                Some(cancel),
-                principal,
-            )
-        };
-        match result {
-            Ok(value) => Ok(flatten_result(&value)),
-            Err(error) => {
-                // A deliberate client abort is not a server failure: do not
-                // hide its tools behind a backoff for the next agent.
-                if error != "MCP call aborted" {
-                    // A dead child/HTTP error invalidates the cached connection;
-                    // the next call restarts the server after backoff.
-                    self.invalidate();
-                }
-                Err(error)
-            }
-        }
-    }
-}
-
 /// Result of a bounded probe handshake (#62 `…/:name/test`): negotiated
 /// protocol version plus the discovered tool names (raw; callers sanitize).
 #[derive(Clone, Debug)]
@@ -718,6 +208,9 @@ pub struct McpManager {
     allow: RwLock<BTreeMap<String, Vec<String>>>,
     pub(crate) timeout: Duration,
     events_enabled: bool,
+    /// Process sandbox attached by `App::create` for `sandbox: true` stdio
+    /// servers (#77); absent in standalone/tests means fail-closed.
+    sandbox: Option<Arc<crate::sandbox::Sandbox>>,
     /// Per-tool policy store (#63), attached by `App::create`; `None`
     /// keeps the legacy standalone-manager behaviour (no snapshot gate).
     pub(crate) tool_policy: RwLock<Option<crate::mcp_policy_gate::PolicyAttach>>,
@@ -726,31 +219,56 @@ pub struct McpManager {
 impl McpManager {
     /// Legacy-compatible constructor: event negotiation is OFF, so HTTP
     /// servers see the byte-identical legacy handshake as before #48.
+    /// Sandboxed stdio servers fail closed (`sandbox-unavailable`) here
+    /// because no `Sandbox` is attached; use `with_sandbox` for those.
     pub fn new(config: &McpConfig) -> Self {
-        Self::with_events_enabled(config, false)
+        Self::with_options(config, false, None)
     }
 
     /// `events_enabled` must mirror `automations.enabled`: only then do
     /// HTTP servers get the modern offer (with legacy retry on failure).
     pub fn with_events_enabled(config: &McpConfig, events_enabled: bool) -> Self {
+        Self::with_options(config, events_enabled, None)
+    }
+
+    /// Full constructor used by `App::create` (#77): attaches the process
+    /// sandbox so configured `sandbox: true` stdio servers can spawn
+    /// per-session confined children lazily. Trusted servers keep their
+    /// eager singleton startup exactly as before.
+    pub fn with_sandbox(
+        config: &McpConfig,
+        events_enabled: bool,
+        sandbox: Arc<crate::sandbox::Sandbox>,
+    ) -> Self {
+        Self::with_options(config, events_enabled, Some(sandbox))
+    }
+
+    fn with_options(
+        config: &McpConfig,
+        events_enabled: bool,
+        sandbox: Option<Arc<crate::sandbox::Sandbox>>,
+    ) -> Self {
         let timeout = Duration::from_millis(config.timeout_ms.max(1000));
         let servers: Vec<Arc<Server>> = config
             .servers
             .iter()
             .cloned()
-            .map(|server| Arc::new(Server::new(server, events_enabled)))
+            .map(|server| Arc::new(Server::new(server, events_enabled, sandbox.clone())))
             .collect();
-        // Lifecycle per issue #9: start every configured server with the Hans
-        // process. A broken server is logged once and retried later with
-        // backoff; it never prevents Hans from starting.
+        // Lifecycle per issue #9: trusted stdio/HTTP servers start with the
+        // Hans process (a broken server is logged once and retried with
+        // backoff, never preventing startup). Sandboxed stdio servers are
+        // started lazily per `(server, session)` pool entry on first use so
+        // startup never creates an unauthenticated confined process.
         for server in &servers {
-            let _ = server.ensure(timeout);
+            let _ = server.ensure_without_principal(timeout);
         }
         Self {
             servers: RwLock::new(servers),
             allow: RwLock::new(config.agents.clone()),
             timeout,
             events_enabled,
+            sandbox,
             tool_policy: RwLock::new(None),
         }
     }
@@ -765,6 +283,7 @@ impl McpManager {
             allow: RwLock::new(BTreeMap::new()),
             timeout: Duration::from_secs(30),
             events_enabled: false,
+            sandbox: None,
             tool_policy: RwLock::new(None),
         }
     }
@@ -799,11 +318,27 @@ impl McpManager {
 
     /// Tool definitions an agent may use. A server that is starting again
     /// after a failure is skipped until its backoff expires.
+    ///
+    /// Legacy signature preserved for trusted servers/tests: it passes no
+    /// principal, so sandboxed stdio servers offer no tools (fail closed).
     pub fn tool_definitions(
         &self,
         agent: &str,
         permissions: &[String],
         session_servers: Option<&[String]>,
+    ) -> Vec<Value> {
+        self.tool_definitions_with_principal(agent, permissions, session_servers, None)
+    }
+
+    /// Tool definitions for one authenticated principal/session (#77):
+    /// sandboxed stdio servers use the entry keyed by `(server, session_id)`
+    /// and never share a process across sessions.
+    pub fn tool_definitions_with_principal(
+        &self,
+        agent: &str,
+        permissions: &[String],
+        session_servers: Option<&[String]>,
+        principal: Option<&McpPrincipal>,
     ) -> Vec<Value> {
         let Some(names) = self
             .allow
@@ -827,11 +362,14 @@ impl McpManager {
             if !self.may_use(&server, permissions) || server.is_disabled() {
                 continue;
             }
-            if server.ensure(self.timeout).is_err() {
+            if server.is_sandboxed() && principal.is_none() {
+                continue;
+            }
+            if server.ensure_selected(self.timeout, principal).is_err() {
                 continue;
             }
             self.sync_tool_policy(name);
-            let tools = server.tools.lock().unwrap_or_else(|e| e.into_inner());
+            let tools = server.tools_selected(principal);
             for tool in tools.iter() {
                 if !self.tool_offered(name, &tool.name) {
                     continue;
@@ -889,11 +427,20 @@ impl McpManager {
         if server.is_disabled() {
             return Err(format!("MCP server {server_name} is disconnected"));
         }
+        if server.is_sandboxed() {
+            // Start/validate the selected pool entry first so policy sync,
+            // callable checks and plan classification see this entry's tools.
+            server.ensure_selected(self.timeout, principal)?;
+        }
         self.sync_tool_policy(&server_name);
         self.check_tool_callable(&server_name, &tool)?;
         if agent == "plan" {
-            let live = self
-                .live_tools_for_policy(&server_name)
+            let tools = if server.is_sandboxed() {
+                server.tools_selected(principal)
+            } else {
+                self.live_tools_for_policy(&server_name)
+            };
+            let live = tools
                 .iter()
                 .find(|candidate| candidate.name == tool)
                 .map(|candidate| candidate.classification().to_string());
@@ -902,7 +449,14 @@ impl McpManager {
             }
         }
         let headers = principal_headers(&server.config, &tool, principal);
-        let result = server.call(&tool, arguments, cancel, self.timeout, headers.as_ref());
+        let result = server.call_selected(
+            &tool,
+            arguments,
+            cancel,
+            self.timeout,
+            headers.as_ref(),
+            principal,
+        );
         let mut secrets = crate::mcp_policy_gate::server_secrets(&server.config);
         if let Some(headers) = &headers {
             // The per-call assertion is credential material too: scrub
@@ -939,13 +493,41 @@ impl McpManager {
     }
 
     /// Manually stop a server's live connection (#79 admin stop):
-    /// the next call restarts it transparently. `false` = unknown.
+    /// trusted singletons stop their connection; sandboxed servers stop all
+    /// currently pooled entries (legacy context-free API). The next call
+    /// restarts transparently. `false` = unknown.
     pub fn stop_server(&self, name: &str) -> bool {
         let Some(server) = self.server(name) else {
             return false;
         };
-        server.stop_connection();
+        server.stop_all();
         true
+    }
+
+    /// Manual stop of one sandboxed pool entry identified by username and
+    /// optional session id (#77; `None` = deterministic `user:<name>`
+    /// fallback entry). Trusted servers stop their singleton regardless.
+    /// `Err` = invalid identification; `Ok(None)` = unknown server/entry.
+    pub fn stop_server_entry(
+        &self,
+        name: &str,
+        username: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Option<McpServerInfo>, String> {
+        let Some(server) = self.server(name) else {
+            return Ok(None);
+        };
+        if !server.is_sandboxed() {
+            server.stop_all();
+            return Ok(Some(server.info()));
+        }
+        let Some(username) = username.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Err("username is required to stop a sandboxed MCP entry".to_string());
+        };
+        if session_id.is_some_and(|id| id.is_empty() || id.chars().any(char::is_control)) {
+            return Err("invalid session id".to_string());
+        }
+        Ok(server.stop_entry(username, session_id))
     }
 
     /// Reap every idle-expired connection (#79; called lazily from
@@ -986,7 +568,11 @@ impl McpManager {
         agents: &[&str],
     ) -> Result<McpServerInfo, String> {
         let name = config.name.clone();
-        let server = Arc::new(Server::new(config, self.events_enabled));
+        let server = Arc::new(Server::new(
+            config,
+            self.events_enabled,
+            self.sandbox.clone(),
+        ));
         server.set_enabled(false, self.timeout);
         {
             let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
@@ -1030,12 +616,21 @@ impl McpManager {
     /// server on a throwaway connection. Never touches the live
     /// connection, toggle, backoff or `needs_auth` state.
     pub fn probe_server(&self, name: &str) -> Result<McpProbe, String> {
+        self.probe_server_with_principal(name, None)
+    }
+
+    /// Probe with a principal so an admin test of a sandboxed stdio server
+    /// spawns a throwaway confined process under that user's workspace.
+    pub fn probe_server_with_principal(
+        &self,
+        name: &str,
+        principal: Option<&McpPrincipal>,
+    ) -> Result<McpProbe, String> {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
         let timeout = self.timeout.min(Duration::from_secs(30));
-        let (connection, tools) =
-            Connection::start(&server.config, timeout, server.events_enabled)?;
+        let (connection, tools) = server.probe(timeout, principal)?;
         Ok(McpProbe {
             protocol_version: connection.protocol_version.clone(),
             tools: tools.into_iter().map(|tool| tool.name).collect(),
@@ -1047,10 +642,20 @@ impl McpManager {
     /// / `timeout` / `unavailable`) is returned and `needs_auth` reflects
     /// an auth failure in the inventory.
     pub fn reconnect_server(&self, name: &str) -> Result<McpServerInfo, String> {
+        self.reconnect_server_with_principal(name, None)
+    }
+
+    /// Reconnect with a principal: for sandboxed servers this targets the
+    /// selected pool entry (admin fallback is username-scoped).
+    pub fn reconnect_server_with_principal(
+        &self,
+        name: &str,
+        principal: Option<&McpPrincipal>,
+    ) -> Result<McpServerInfo, String> {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        match server.force_reconnect(self.timeout) {
+        match server.force_reconnect(self.timeout, principal) {
             Ok(()) => {
                 self.sync_tool_policy(name);
                 Ok(server.info())
@@ -1064,7 +669,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
-        server.ensure(self.timeout)?;
+        server.ensure_without_principal(self.timeout)?;
         self.sync_tool_policy(name);
         Ok(server.info())
     }
@@ -1164,7 +769,7 @@ impl McpManager {
         let server = self
             .server(server_name)
             .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
-        server.ensure(self.timeout)?;
+        server.ensure_without_principal(self.timeout)?;
         if !server.info().events_capable {
             return Err(format!("MCP server {server_name} offers no push events"));
         }
@@ -1216,7 +821,7 @@ impl McpManager {
                 "MCP server {server_name} requires permission {required}"
             ));
         }
-        server.ensure(self.timeout)?;
+        server.ensure_without_principal(self.timeout)?;
         if !server.info().events_capable {
             return Err(format!("MCP server {server_name} offers no push events"));
         }
