@@ -1,27 +1,203 @@
-# Browser / computer surface — evaluation and deferral (issue #66)
+# Browser / computer surface — evaluation, sandbox foundation and deferral
 
-Status: **deferred for v0.9.0.** This document is the design-first
-deliverable for #66: an evaluation of an agent browser/computer surface
-(headless browser tooling, owner takeover, website sign-in handoff) and a
-documented decision not to build it yet. **Nothing described here as a
-future design exists in code**: there is no browser tool, no computer
-surface, no takeover state or endpoint, no sign-in endpoint or form, no
-screenshot/DOM artifact store, no CDP client, and no browser
-configuration block. Issue #89 adds only a generic, in-memory
-session-bound attachment **control plane** (ids/status, bounded JSON
-command/result routing, owner-only HTTP routes and fail-closed `browser_*`
-tool authorization) with no browser or frame data; see
-`guide/access-security.md`. (The Playwright setup under `e2e/` drives the Hans
-UI in tests only; it is not an agent surface and is not shipped in the
-server image.)
+Status: **#90 browser sandbox profile implemented; #66 browser engine/tools,
+takeover and sign-in remain deferred for v0.9.0.** This document remains the
+design-first deliverable for #66: an evaluation of an agent browser/computer
+surface (headless browser tooling, owner takeover, website sign-in handoff)
+and a documented decision not to build the engine/takeover/sign-in surface
+yet. #90 adds only the **fail-closed sandbox profile and configuration
+foundation** described below. There is still **no browser engine, no browser
+tool, no computer surface, no takeover state or endpoint, no sign-in endpoint
+or form, no screenshot/DOM artifact store and no CDP client/WebSocket
+implementation**. Issue #89 adds only a generic, in-memory session-bound
+attachment **control plane** (ids/status, bounded JSON command/result routing,
+owner-only HTTP routes and fail-closed `browser_*` tool authorization) with no
+browser or frame data; see `guide/access-security.md`. (The Playwright setup
+under `e2e/` drives the Hans UI in tests only; it is not an agent surface and
+is not shipped in the server image.)
 
-Hans today deliberately has no browser or web-fetch tool (README:
-"There is no new web-fetch or browser tool"). An owner can put files —
-including downloaded HTML — into the session workspace and the agent can
-inspect them with the existing workspace tools; with
-`sandbox.allowNetwork` enabled, `shell` can use HTTP command-line tools.
-Neither is a browser surface: no live rendering, DOM, screenshots,
-takeover, or sign-in handling.
+Hans deliberately has no browser or web-fetch tool today (README: "There is
+no new web-fetch or browser tool"). An owner can put files — including
+downloaded HTML — into the session workspace and the agent can inspect them
+with the existing workspace tools; with `sandbox.allowNetwork` enabled,
+`shell` can use HTTP command-line tools. Neither is a browser surface: no
+live rendering, DOM, screenshots, takeover, or sign-in handling.
+
+## Implemented foundation: fail-closed browser sandbox profile (#90)
+
+#90 delivers the execution profile and profile/socket lifecycle only; the
+engine/tools/GUI/streaming come in #91/#92. It is disabled by default and
+fails closed.
+
+**Configuration (`browser`, shared strict schema reused by #91).** The
+top-level object accepts exactly `enabled` (bool, default `false`), `engine`
+(`"cdp"` default or `"mcp"`), `server` (required iff `engine` is `"mcp"` and
+forbidden for `"cdp"`), `maxTextBytes` (default 32768, range 256..=262144),
+`idleTTL` (seconds, default 300, range 1..=86400), `maxConcurrentPerUser`
+(default 2, range 1..=64), `maxConcurrentGlobal` (default 8, range
+1..=512), `prewarm` (bool, default `false`) and `sandbox` (defaults below).
+Unknown keys, wrong types and out-of-range values are startup errors, even
+with `enabled: false`. `browser.enabled: true` requires `sandbox.enabled:
+true` (there is no unsandboxed browser mode), a pinned canonical executable
+`sandbox.binary` and a canonical writable `sandbox.socketDir`;
+`sandbox.binary` and `sandbox.socketDir` are validated whenever specified,
+even while the feature is disabled. `binary` must be absolute, canonical
+(no symlink), exist, be executable, must not be writable by the sandbox
+UID/GID class (group-, world- or sandbox-eligible-UID-owned paths, including
+the reserved GID 999; sticky root directories such as `/tmp` are exempt), and
+must not overlap `sandbox.dataDir`, `sandbox.sharedFolders`, a configured
+user workspace or `sandbox.socketDir`; no auto-install, auto-download or
+discovery exists. `socketDir` must be absolute, canonical, an existing
+writable non-world-writable directory and must not overlap `sandbox.dataDir`,
+the database, the config file, `sandbox.sharedFolders` or a configured user
+workspace. `sandbox` accepts exactly `enabled` (default `true`), `binary`,
+`socketDir`, `idleTTL` (seconds, default 300, 1..=86400), `maxMemory` (bytes,
+default 2 GiB, >0), `maxProcesses` (default 64, >0) and `envAllowlist`
+(array of unique POSIX env names; secret-like names — `HANS_*`, `*_KEY`,
+`*_SECRET`, `*_TOKEN`, `*_PASSWORD`/`*_PASSWD`/`*_PASS`, `*_CREDENTIAL*`,
+secret/auth/session/agent/netrc words — and any `PROXY` variable are rejected
+at startup and again in the helper). `browser.sandbox.socketDir` is
+operator-validated config; the actual CDP socket is always derived inside the
+profile directory from the validated server-side session ID and is never
+accepted as a caller-supplied path. `hans doctor`
+reports a sanitized `browser` summary (no paths or env values).
+
+**Profile and socket path binding.** A profile is keyed by `(username,
+session_id)` and lives at `<sandbox.dataDir>/<username>/browser/<sessionID>`
+with `<sessionID>` matching `^[A-Za-z0-9_-]{1,128}$` (path separators,
+`..`, dots and overlong IDs are rejected). The CDP socket is always
+`<profile>/cdp.sock`, a direct child of the profile and at most 107 bytes for
+`AF_UNIX`; it is never TCP loopback, never discovered and never a caller-supplied
+path: the path is always derived server-side from the validated session ID. The profile is ephemeral, owned by the user's dedicated sandbox
+UID/GID, mode `0700`, with `tmp/` inside. In root/supervisor deployments the
+per-user sandbox base is root-owned `0710` (group = user GID) before root
+recursively hands workspace/tmp to the user UID (FD-relative, never following
+symlinks), so a same-UID process cannot rename or replace its `browser/` entry;
+the shared `browser/` parent directory is root-owned with mode `0710` and the
+reserved supplementary GID `999`. A pre-existing `browser/` directory is only
+accepted when it matches exactly root:999/mode `0710` (a planted or legacy
+user-owned directory is refused, never adopted), and the profile path is
+verified against the opened directory's device/inode and canonical path.
+Only the browser helper adds that group (shell
+commands run with an empty supplementary group list), so a same-UID `shell`
+process cannot traverse the parent or connect to another session's CDP
+socket. Cleanup uses directory-FD-relative `*at`/`O_NOFOLLOW` deletion (a
+planted symlink is unlinked as a link, never followed). Profile directories
+are deleted (and processes terminated on normal stop/reap/delete) on
+idle TTL expiry, session stop, `DELETE /api/sessions/:id` including all
+descendant sessions, `App::wipe_user_data` (the owner-wipe hook that calls
+`remove_user` before removing the sandbox base tree; no user-removal HTTP
+route exists yet) and server shutdown. `DELETE /api/sessions/:id` holds the
+exclusive browser lifecycle guard, resolves the session tree, removes each
+browser profile and deletes the tree only if its exact ID set is unchanged
+inside one `IMMEDIATE` transaction (retrying cleanup if a descendant
+appeared meanwhile): profiles are credential-equivalent secret material, so
+a cleanup failure returns `500` before any DB row is deleted and the delete
+remains retryable instead of reporting `204` with an orphaned profile. Child
+session creation validates the parent and inserts the child in one
+`IMMEDIATE` transaction, so a concurrent parent-tree delete cannot leave an
+orphan descendant after the loop.
+Per-user base setup (`Sandbox::ensure`) and profile-directory
+creation are serialized so concurrent first starts for the same user cannot
+observe a half-secured root-owned base/parent. Offline retention pruning of
+archived session trees also removes stale profile directories for every
+deleted session ID. The
+in-process registry exposes `starting`/`ready`/`failed`/`unsupported` states,
+a deterministic idle reaper (`browser.sandbox.idleTTL`, default 300 s,
+which also ages out failed/unsupported entries) and per-user/global
+concurrency caps.
+
+**Helper mode `hans sandbox-exec --browser`.** Accepts `--uid`, `--gid`,
+`--profile`, `--socket`, `--allow-network`, `--parent-pid`, `--cgroup-root`,
+`--memory-max`, `--pids-max`, repeatable `--env NAME` and `-- <binary>
+args...`. The helper refuses to run unless euid is root and `--uid`/`--gid`
+are dedicated IDs `>= 1000` (no local fallback, no UID 0, no system IDs and no reserved `999`); it validates the
+profile, direct-child socket (no existing path/symlink, AF_UNIX length),
+canonical executable and env names before dropping, chowns/chmods the profile
+and `tmp/` to the dedicated UID/GID `0700`, scrubs the environment to fixed
+`PATH`/`HOME=<profile>`/`TMPDIR=<profile>/tmp`/`USER=hans-<username>`/
+`LANG=C.UTF-8`/`NO_COLOR=1` plus only explicitly allowlisted non-secret
+values plus `HANS_BROWSER_SOCKET=<profile>/cdp.sock`, drops supplementary
+groups to the reserved `999` traversal group then `setgid`/`setuid`,
+re-checks executable access after the drop, `chdir`s into the profile and
+`exec`s the binary. The server additionally refuses to spawn if the pinned
+binary or any ancestor directory is not executable/traversable by the
+target UID/GID, or is writable by that UID/GID (or the reserved traversal
+GID) or world-writable outside a root-owned sticky directory. It uses
+dedicated limits — `RLIMIT_CORE=0`, `RLIMIT_NOFILE=4096`, `RLIMIT_FSIZE=512
+MiB`, `RLIMIT_AS=maxMemory`, `RLIMIT_NPROC=maxProcesses` after the drop and
+**no `RLIMIT_CPU`** (no short-command 300 s CPU kill; long-lived browsers are
+stopped by the server idle TTL). With `sandbox.cgroupRoot`, browser limits go
+to a sibling group `<root>/hans-browser-<uid>` so they never overwrite the
+shell-command group `<root>/hans-<uid>`; missing controller files fail closed.
+Landlock ABI >= 4 is required: writable access is only the profile hierarchy
+(including `tmp/`), read-only system runtime plus the exact binary path, and deliberately
+**no** workspace, `sandbox.sharedFolders`, `dataDir`, config, database,
+secrets, `/proc`, `/dev/shm` or `/opt` (the binary itself is still allowed by
+exact path if placed elsewhere). Because Landlock cannot subtract from the
+read-only system roots (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`,
+`/etc/hosts`, ...), startup validation rejects `sandbox.sharedFolders`,
+`dataDir`, db and config file paths overlapping those roots whenever the
+built-in CDP browser is enabled. `LANDLOCK_ACCESS_NET_BIND_TCP` is
+denied even with network enabled, so the CDP socket cannot be a TCP listener;
+`CONNECT_TCP` is allowed only with `--allow-network`. Seccomp allows only
+`AF_UNIX` by default and adds `AF_INET`/`AF_INET6` only with
+`--allow-network`, while continuing to deny `mount`, `unshare`, `ptrace`,
+`bpf`, `io_uring` and the other helper-blocked syscalls. `PR_SET_DUMPABLE=0`,
+`PR_SET_PDEATHSIG=SIGKILL` (kills the direct browser process if the server
+dies; a dedicated process-lifetime spawner thread creates browser helpers, so
+a short-lived request thread cannot trigger the thread-scoped parent-death
+signal while the server lives; grandchildren are not guaranteed on abrupt
+server death) and process
+groups terminated on normal stop/reap/session/user cleanup ensure the
+browser process tree is cleaned up on normal stop.
+
+**Fail-closed gates.** `sandbox.allowNetwork: false` means no browser process
+is started and no page traffic occurs. Start also refuses without creating a
+profile or spawning when the browser is disabled, `browser.sandbox` is
+disabled/missing its paths, the runtime is `local` (no `local` fallback even
+with `allowNetwork: true`), Landlock is unavailable or ABI < 4, the helper is
+missing, or the supervisor is not root / lacks a per-user UID resolver. Status
+then reports `unsupported` with a fixed sanitized reason and no process or
+`browser/` directory is left behind.
+
+**Residual risk and honesty.** `sandbox.allowNetwork` remains a family-only
+seccomp decision: with it enabled, a browser process could reach loopback,
+RFC1918, link-local and cloud-metadata endpoints and upload data; there is no
+destination/port/URL allowlist, proxy, TLS inspection or per-user network
+namespace. With it disabled, no browser process starts at all. The `local`
+runtime is never used for browsers. Once #91 stores cookies/logins, the
+profile is credential-equivalent secret material and must stay ephemeral and
+outside workspaces/shared folders; #90 already enforces `0700`, dedicated
+UID, ephemeral deletion and Landlock/secret-env isolation, but there is no
+saved-login feature. Browser processes of the same user share that user's
+dedicated UID: Landlock does not mediate `AF_UNIX` connect and DAC owner
+rights remain, so isolation against the sandboxed `shell` path relies on the
+root-owned `browser/` parent plus the helper-only supplementary traversal
+group, while same-user sibling browser processes remain within that user's
+trust boundary: they can traverse `browser/` and connect to a sibling
+session's `cdp.sock` (Landlock does not mediate `AF_UNIX` connect). This
+sibling-session residual is covered explicitly by the root test. No browser binary is shipped, installed or downloaded by Hans;
+SHA-256/Ed25519 verification and CVE ownership for any future shipped sidecar
+are not implemented and must be documented when such a sidecar exists.
+
+**Tests.** `src/config_browser.rs` unit tests cover strict keys/types/bounds,
+engine/server pairing, binary/socketDir path and overlap validation and
+secret/proxy env rejection; `tests/browser_sandbox.rs` covers config wiring,
+production fail-closed gates (`allowNetwork=false`, local/non-root/no-root
+resolver), helper argument/path/env fail-closed behavior and HTTP session
+delete cascade cleanup; `src/browser_sandbox_tests.rs` uses an injected fake
+spawner for lazy start, state transitions, idle reaping, caps, process-group
+kill/profile deletion, stale symlink refusal and user/session cleanup; the
+root-guarded `tests/isolation.rs::browser_profile_isolation` runs a fake
+Python browser under real Landlock/seccomp/UID drops to check dedicated
+UIDs/GIDs, `0700` profiles, parent `0710`/reserved-group shell denial,
+workspace/shared/config/db/secret/other-profile/`/proc` denials, env scrubbing,
+no TCP listener, AF_UNIX CDP socket, network-family gating and process-group
+cleanup. Root-guarded
+`tests/isolation.rs::concurrent_sandbox_ensure_first_start_is_serialized_per_user`
+exercises concurrent production `Sandbox::ensure` first starts. These root
+tests are skipped on unprivileged runs like `uid_isolation`.
 
 ## Why this is deferred: the gating decision
 
@@ -103,7 +279,9 @@ egress for that user/session).
   helper under a tailored profile) or honestly documented as a trusted
   external process like MCP servers — which inherit the server
   environment and are outside the per-user sandbox. That trade-off is
-  the accepted-threat-model prerequisite below.
+  the accepted-threat-model prerequisite below. **#90 now supplies this
+  tailored helper/profile foundation (`--browser`), but the engine and
+  tools remain unbuilt.**
 - **Profile scope:** Per-user profiles preserve logins across sessions
   but let any session (including a prompt-injected one) of that user
   drive already-authenticated sites. Per-session ephemeral profiles
@@ -248,7 +426,9 @@ These bind any browser/takeover/sign-in work, whenever it is unblocked:
 
 1. **Workspace-model decision made** on the OpenChat side (OpenChat
    #66): per-user directories vs shared folders settled, fixing where
-   profiles may and may not live in Hans.
+   profiles may and may not live in Hans. (#90 already pins the profile
+   under the per-user sandbox base outside workspaces/shared folders, but
+   the product decision for any browser engine remains.)
 2. **Accepted sidecar threat model:** a written decision on browser
    placement — inside the helper under a tailored seccomp/Landlock
    profile, or outside as a fully trusted operator process (MCP-grade
@@ -260,7 +440,10 @@ These bind any browser/takeover/sign-in work, whenever it is unblocked:
    is accepted in writing next to `sandbox.allowNetwork`.
 4. **Profile isolation & lifecycle design:** per-user vs per-session
    scope, dedicated UID/filesystem placement, concurrency and idle
-   caps, disk/resource limits, deletion and backup guidance.
+   caps, disk/resource limits, deletion and backup guidance. (#90
+   implements the per-session ephemeral profile, dedicated UID/GID,
+   Landlock/seccomp/limits, idle reaper and deletion hooks; backup
+   guidance and engine-side cookie/login behavior remain for #91/#66.)
 5. **Artifact store design:** caps, encryption/key-rotation coverage,
    retention/TTL, session-deletion cascade, form-value scrubbing.
 6. **Takeover state design:** state machine, lease/return/disconnect
@@ -278,8 +461,9 @@ These bind any browser/takeover/sign-in work, whenever it is unblocked:
 
 ## Decision
 
-For v0.9.0 Hans ships option (c): no browser tool, no takeover, no
-sign-in handoff. This evaluation is the documented deferral required by
-#66's acceptance ("a documented deferral with the exact future
+For v0.9.0 Hans ships option (c): no browser engine/tool, no takeover, no
+sign-in handoff; #90 ships only the fail-closed browser sandbox profile
+foundation described above. This evaluation remains the documented deferral
+required by #66's acceptance ("a documented deferral with the exact future
 trigger"); the trigger is the checklist above, headed by the OpenChat
 workspace-model decision. Revisit only when all eight items hold.

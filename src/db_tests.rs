@@ -542,3 +542,81 @@ fn v03_sessions_are_migrated_to_general() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn delete_session_tree_if_unchanged_rejects_changed_tree() {
+    let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("treecmp")));
+    let store = Store::open(&path).unwrap();
+    let parent = store.create_session("alice", "parent").unwrap();
+    let child = store
+        .create_agent_session("alice", "child", "general", Some(&parent.id))
+        .unwrap();
+    let first = store.session_tree_ids(&parent.id, "alice").unwrap();
+    assert_eq!(first.len(), 2);
+    let grandchild = store
+        .create_agent_session("alice", "grandchild", "general", Some(&child.id))
+        .unwrap();
+    assert!(store
+        .delete_session_tree_if_unchanged(&parent.id, "alice", &first)
+        .unwrap()
+        .is_none());
+    assert!(store.get_session(&parent.id, "alice").unwrap().is_some());
+    assert!(store.get_session(&child.id, "alice").unwrap().is_some());
+    assert!(store
+        .get_session(&grandchild.id, "alice")
+        .unwrap()
+        .is_some());
+    let second = store.session_tree_ids(&parent.id, "alice").unwrap();
+    assert_eq!(second.len(), 3);
+    let deleted = store
+        .delete_session_tree_if_unchanged(&parent.id, "alice", &second)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deleted, second);
+    assert!(store.get_session(&parent.id, "alice").unwrap().is_none());
+    assert!(store
+        .get_session(&grandchild.id, "alice")
+        .unwrap()
+        .is_none());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn child_creation_cannot_race_parent_tree_delete_into_orphan() {
+    let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("parentrace")));
+    let store = std::sync::Arc::new(Store::open(&path).unwrap());
+    for _ in 0..12 {
+        let parent = store.create_session("alice", "root").unwrap();
+        let parent_id = parent.id.clone();
+        let creator = store.clone();
+        let deleter = store.clone();
+        let create_parent = parent_id.clone();
+        let create_handle = std::thread::spawn(move || {
+            creator.create_agent_session("alice", "child", "general", Some(&create_parent))
+        });
+        let delete_parent = parent_id.clone();
+        let delete_handle =
+            std::thread::spawn(move || deleter.delete_session_tree(&delete_parent, "alice"));
+        let created = create_handle.join().unwrap();
+        delete_handle.join().unwrap().unwrap();
+        if let Ok(child) = created {
+            // If creation won the race, the delete must have removed the child
+            // too (both rows gone), never leaving a child without its parent.
+            if store.get_session(&child.id, "alice").unwrap().is_some() {
+                assert!(
+                    store.get_session(&parent_id, "alice").unwrap().is_some(),
+                    "child survived without its parent"
+                );
+            }
+        }
+        for session in store.list_sessions("alice").unwrap() {
+            if let Some(parent_id) = session.parent_id {
+                assert!(
+                    store.get_session(&parent_id, "alice").unwrap().is_some(),
+                    "orphan child row left behind"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}

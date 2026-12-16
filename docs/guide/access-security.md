@@ -125,7 +125,105 @@ not a browser or sandbox feature. Endpoints live under
 - Future surface-bound tools (`browser_*`) require an active attachment of
   the same owner and session; otherwise the call fails closed with a fixed
   error and no fallback. See [docs/browser-surface.md](../../browser-surface.md)
-  for the deferred browser design.
+  for the #90 sandbox foundation and the still-deferred browser/takeover/sign-in
+  design.
+
+## Browser sandbox profile (#90)
+
+Issue #90 adds the fail-closed execution profile for future browser processes;
+it does **not** add a browser engine, `browser_*` tools, GUI or streaming
+(#91/#92) and it does not lift the #66 deferral for sign-in/takeover.
+
+The strict `browser` config block is disabled by default; unknown keys, wrong
+types and out-of-range values fail startup even while disabled. Key fields:
+`enabled` (bool, default `false`), `engine` (`"cdp"` default | `"mcp"`),
+`server` (required iff `engine: "mcp"`), `maxTextBytes` (default 32768,
+256..=262144), `idleTTL` (seconds, default 300, 1..=86400),
+`maxConcurrentPerUser` (default 2, 1..=64), `maxConcurrentGlobal` (default 8,
+1..=512), `prewarm` (default `false`), and `sandbox`:
+
+```json
+"browser": {
+  "enabled": false,
+  "engine": "cdp",
+  "sandbox": {
+    "enabled": true,
+    "binary": "/opt/browser/chrome-headless",
+    "socketDir": "/run/hans-browser",
+    "idleTTL": 300,
+    "maxMemory": 2147483648,
+    "maxProcesses": 64,
+    "envAllowlist": []
+  }
+}
+```
+
+With `enabled: true`, `sandbox.enabled` must stay `true`, and both
+`sandbox.binary` (absolute canonical existing executable, operator-pinned — no
+auto-install/download/discovery) and `sandbox.socketDir` (absolute canonical
+writable non-world-writable directory that must not overlap `dataDir`, DB,
+config, `sharedFolders` or workspaces) are required. Specified paths are
+validated even when the feature is disabled. `envAllowlist` accepts only
+POSIX names and rejects `HANS_*`, secret-like (`*_KEY`, `*_SECRET`, `*_TOKEN`,
+password/credential words), auth/session/agent/netrc names and `PROXY`
+variables plus dynamic-loader/interpreter hook names (`LD_*`, `PYTHON*`,
+`NODE_*`, `BASH_ENV`, ...); fixed `PATH`, `HOME=<profile>`,
+`TMPDIR=<profile>/tmp`, `USER=hans-<username>`, `LANG=C.UTF-8`,
+`NO_COLOR=1` and `HANS_BROWSER_SOCKET=<profile>/cdp.sock` are set by the
+helper.
+
+Each profile is keyed by `(username, sessionID)` at
+`<sandbox.dataDir>/<username>/browser/<sessionID>` (sessionID
+`^[A-Za-z0-9_-]{1,128}$`); in root mode the per-user base is locked down
+and made root-owned `0710` (group = user GID) before any recursive chown, so
+the sandbox UID cannot rename `browser/` or swap entries during migration; the
+recursive handover is FD-relative (`*at`/`O_NOFOLLOW`) and never follows
+symlinks. An existing `browser/` directory is only accepted when it is exactly
+root:999/mode `0710` (otherwise browser startup refuses it), the profile
+itself is owned by the user's dedicated sandbox UID/GID and mode `0700`, its
+path is verified against the opened directory device/inode and canonical path,
+and cleanup uses FD-relative `O_NOFOLLOW` deletion; the only CDP socket is
+`<profile>/cdp.sock` (AF_UNIX, never TCP loopback or a tool-supplied path). Profiles are ephemeral: idle TTL, session
+delete (including descendant sessions atomically from the same DB
+transaction), the owner-wipe hook `App::wipe_user_data`, offline retention
+pruning of archived trees and server shutdown stop the process group and
+delete the directory. Per-user/global concurrency caps apply; same-user
+browser sessions share UID/GID and can reach each other's CDP socket
+(documented #90 residual). `hans doctor` shows a sanitized `browser` summary (no paths/secrets).
+
+The `hans sandbox-exec --browser` helper refuses to run without root and
+dedicated `--uid`/`--gid >= 1000`; it applies Landlock (ABI ≥ 4, writable only
+the profile, read-only system runtime plus exact binary, and no workspace,
+shared folders, dataDir, DB, config, secrets, `/proc`, `/dev/shm` or `/opt`
+— config validation rejects those paths overlapping the read-only system
+roots `/usr`, `/bin`, `/lib*`, `/etc/ssl` etc. while the CDP browser is
+enabled), re-checks executable access after UID drop, seccomp
+(`AF_UNIX` only unless `--allow-network`; then `AF_INET`/`AF_INET6`),
+dedicated limits without the short-command `RLIMIT_CPU` kill, optional sibling
+cgroup `hans-browser-<uid>`, `PR_SET_PDEATHSIG` (direct browser process on
+server death; descendants rely on process-group cleanup), and a process
+group killed on normal stop/reap/delete. TCP bind
+is denied even with network access, so CDP cannot listen on TCP. In root
+deployments the shared `browser/` parent is root-owned mode `0710` with
+reserved GID `999` granted only to the browser helper; sandboxed `shell`
+processes have no supplementary groups and cannot traverse it to attach to a
+CDP socket. Same-user sibling browser processes also receive GID `999` and
+remain within that user's trust boundary; the root isolation test records
+that documented residual (`AF_UNIX` connect is not mediated by Landlock).
+
+Fail-closed gates: `sandbox.allowNetwork: false` starts **no browser process**
+and causes no page traffic; `local` runtime, non-root supervisors, missing
+helper/UID resolver, Landlock < 4 or a disabled/missing sandbox block report
+`unsupported` with a fixed error and no fallback/no profile creation. With
+`allowNetwork: true`, the browser keeps the same family-only network residual
+risk as `shell`: loopback, RFC1918, link-local and cloud-metadata endpoints are
+reachable; there is no destination, port or URL allowlist/proxy/TLS inspection.
+Profiles are secret material once an engine stores cookies/logins (never in a
+workspace or `sharedFolders`, deleted with the session/user). Same-user
+browser sessions share the user's dedicated UID; the shell isolation relies on
+the root-owned parent and helper-only traversal group. Details and test map:
+[docs/browser-surface.md](../../browser-surface.md),
+[docs/privacy.md](../../privacy.md), [docs/architecture.md](../../architecture.md).
 
 ## Encryption at rest
 

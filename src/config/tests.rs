@@ -575,6 +575,52 @@ fn shared_folders_reject_unsafe_entries() {
 }
 
 #[test]
+fn data_dir_canonicalizes_symlinked_ancestors() {
+    let dir = shared_tmp("data-dir-canonical");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut value = base_config();
+    value["sandbox"]["dataDir"] = serde_json::json!(link.join("sandboxes").to_string_lossy());
+    let config = validate_config(&value, "test").unwrap();
+    assert_eq!(config.sandbox.data_dir, real.join("sandboxes"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn db_inside_symlinked_data_dir_is_rejected() {
+    let dir = shared_tmp("db-in-data-symlink");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut value = base_config();
+    value["sandbox"]["dataDir"] = serde_json::json!(link.join("sandboxes").to_string_lossy());
+    value["db"] = serde_json::json!(link.join("sandboxes/hans.db").to_string_lossy());
+    let error = validate_config(&value, "test").unwrap_err();
+    assert!(
+        error.contains("must not be inside sandbox.dataDir"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn db_canonicalizes_symlinked_ancestors() {
+    let dir = shared_tmp("db-canonical");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut value = base_config();
+    value["db"] = serde_json::json!(link.join("hans.db").to_string_lossy());
+    let config = validate_config(&value, "test").unwrap();
+    assert_eq!(config.db, real.join("hans.db"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn shared_folders_reject_overlaps_and_duplicates() {
     use std::os::unix::fs::PermissionsExt;
     let dir = shared_tmp("overlap");

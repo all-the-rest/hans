@@ -223,6 +223,25 @@ pub struct Store {
     crypto: Crypto,
 }
 
+fn session_tree_ids_on(conn: &Connection, id: &str, username: &str) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare(
+            "WITH RECURSIVE tree(id) AS (
+               SELECT id FROM sessions WHERE id = ?1 AND username = ?2
+               UNION ALL
+               SELECT child.id FROM sessions child JOIN tree ON child.parent_id = tree.id
+                WHERE child.username = ?2
+             )
+             SELECT id FROM tree ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(params![id, username], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
 impl Store {
     /// Compatibility/test constructor: reads plaintext rows and writes
     /// plaintext. Production uses `open_with_crypto`.
@@ -680,13 +699,19 @@ impl Store {
         Ok(())
     }
 
-    /// Delete a session and every subagent session below it. Child sessions
-    /// exist only on behalf of their parent, so leaving them behind would
-    /// orphan work the user never started directly.
-    pub fn delete_session(&self, id: &str, username: &str) -> Result<bool, String> {
-        let changes = self
-            .lock()
-            .execute(
+    /// Delete a session and every subagent session below it atomically,
+    /// returning the exact deleted session IDs (including descendants that
+    /// existed at commit time). Child sessions exist only on behalf of their
+    /// parent, so leaving them behind would orphan work the user never started
+    /// directly.
+    pub fn delete_session_tree(&self, id: &str, username: &str) -> Result<Vec<String>, String> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ids = session_tree_ids_on(&tx, id, username)?;
+        if !ids.is_empty() {
+            tx.execute(
                 "WITH RECURSIVE tree(id) AS (
                    SELECT id FROM sessions WHERE id = ?1 AND username = ?2
                    UNION ALL
@@ -697,7 +722,59 @@ impl Store {
                 params![id, username],
             )
             .map_err(|e| e.to_string())?;
-        Ok(changes > 0)
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+
+    /// Preview the exact session-tree IDs that `delete_session_tree` would
+    /// delete for this owner (used to clean up browser profiles before the
+    /// irreversible database delete).
+    pub fn session_tree_ids(&self, id: &str, username: &str) -> Result<Vec<String>, String> {
+        let conn = self.lock();
+        session_tree_ids_on(&conn, id, username)
+    }
+
+    /// Delete the session tree only if its exact ID set still equals
+    /// `expected` inside one IMMEDIATE transaction. Returns `None` when the
+    /// tree changed (for example a new descendant appeared) and the caller
+    /// must clean up the new tree and retry before any row is deleted.
+    pub fn delete_session_tree_if_unchanged(
+        &self,
+        id: &str,
+        username: &str,
+        expected: &[String],
+    ) -> Result<Option<Vec<String>>, String> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ids = session_tree_ids_on(&tx, id, username)?;
+        if ids != expected {
+            return Ok(None);
+        }
+        if !ids.is_empty() {
+            tx.execute(
+                "WITH RECURSIVE tree(id) AS (
+                   SELECT id FROM sessions WHERE id = ?1 AND username = ?2
+                   UNION ALL
+                   SELECT child.id FROM sessions child JOIN tree ON child.parent_id = tree.id
+                    WHERE child.username = ?2
+                 )
+                 DELETE FROM sessions WHERE id IN (SELECT id FROM tree) AND username = ?2",
+                params![id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(ids))
+    }
+
+    /// Delete a session and every subagent session below it. Child sessions
+    /// exist only on behalf of their parent, so leaving them behind would
+    /// orphan work the user never started directly.
+    pub fn delete_session(&self, id: &str, username: &str) -> Result<bool, String> {
+        Ok(!self.delete_session_tree(id, username)?.is_empty())
     }
 
     /// Owner-only share state, or `None` when the caller is not the owner.

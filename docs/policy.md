@@ -199,7 +199,8 @@ removes instructions, rules and handoffs (`policy_store::wipe_user_policy`),
 and deleting a session cascades its handoffs. There is no separate
 wipe endpoint today; session deletion is the user-facing path. No
 user-removal surface exists yet; any future user removal MUST call
-`wipe_user_policy` for that user.
+`wipe_user_policy` for that user **and** `App::wipe_user_data` (browser
+profiles/processes first, then the sandbox base tree).
 
 ## Residual risk
 

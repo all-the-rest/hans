@@ -417,6 +417,17 @@ pub fn prune_archived_sessions(
         );
         tx.execute(&inbox_sql, params![root, owner])
             .map_err(|error| error.to_string())?;
+        let tree_ids_sql = format!("{TREE_CTE} SELECT id FROM tree ORDER BY id");
+        let tree_ids: Vec<String> = {
+            let mut statement = tx
+                .prepare(&tree_ids_sql)
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map(params![root, owner], |row| row.get::<_, String>(0))
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?
+        };
         let delete_sql = format!(
             "{TREE_CTE}
              DELETE FROM sessions WHERE id IN (SELECT id FROM tree) AND username = ?2"
@@ -435,6 +446,21 @@ pub fn prune_archived_sessions(
             ],
         )
         .map_err(|error| error.to_string())?;
+        if deleted > 0 {
+            // Archived trees may still have stale browser profile directories
+            // (for example after a crash or offline prune); remove them before
+            // committing with the same validated session-key/symlink-safe rules
+            // as the live registry. A cleanup error rolls the DB deletion back
+            // so the prune can be retried instead of reporting failure after
+            // irreversible deletion.
+            for session_id in &tree_ids {
+                crate::browser_sandbox::remove_stale_session_profile(
+                    &config.sandbox.data_dir,
+                    &owner,
+                    session_id,
+                )?;
+            }
+        }
         tx.commit().map_err(|error| error.to_string())?;
         drop(conn);
         if deleted > 0 {
@@ -535,6 +561,11 @@ mod tests {
 
         let root = archived_session(&store, "eligible-root", None, old, true);
         let child = archived_session(&store, "eligible-child", Some(&root), old, true);
+        let root_profile = config.sandbox.data_dir.join("alice/browser").join(&root);
+        let child_profile = config.sandbox.data_dir.join("alice/browser").join(&child);
+        std::fs::create_dir_all(&root_profile).unwrap();
+        std::fs::create_dir_all(&child_profile).unwrap();
+        std::fs::write(root_profile.join("Cookies"), "secret").unwrap();
         // Delivered inbox (allowed by blocker scan) and a terminal automation
         // in the tree must be cleaned in the same E2 transaction.
         store
@@ -696,6 +727,14 @@ mod tests {
         };
         assert_eq!(exists(&root), 0);
         assert_eq!(exists(&child), 0);
+        assert!(
+            !root_profile.exists(),
+            "pruned tree removes stale browser profile"
+        );
+        assert!(
+            !child_profile.exists(),
+            "pruned tree removes descendant profile"
+        );
         assert_eq!(exists(&recent_activity), 1);
         assert_eq!(exists(&active_goal), 1);
         assert_eq!(exists("bob-session"), 1);

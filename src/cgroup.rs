@@ -3,8 +3,10 @@
 //! The server passes `--cgroup-root/--memory-max/--pids-max` to the sandbox
 //! helper. The helper (still root, before it drops to the user UID) creates
 //! `<root>/hans-<uid>`, writes the limits and moves itself into the group.
-//! Without a configured root nothing changes; the existing RLIMITs remain the
-//! per-process backstop.
+//! Browser profiles use a sibling `<root>/hans-browser-<uid>` group so their
+//! `maxMemory`/`maxProcesses` values never overwrite the shell command limits
+//! configured for the same UID. Without a configured root nothing changes; the
+//! existing RLIMITs remain the per-process backstop.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,18 @@ fn write_control(path: &Path, value: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+fn apply_dir(dir: &Path, memory_max: Option<u64>, pids_max: Option<u32>) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create cgroup {}: {e}", dir.display()))?;
+    if let Some(bytes) = memory_max {
+        write_control(&dir.join("memory.max"), &bytes.to_string())?;
+    }
+    if let Some(pids) = pids_max {
+        write_control(&dir.join("pids.max"), &pids.to_string())?;
+    }
+    Ok(())
+}
+
 /// Create the per-user group and write its limits. Safe to call repeatedly:
 /// an existing group is reused and its limits are updated.
 pub fn apply(
@@ -34,14 +48,20 @@ pub fn apply(
     pids_max: Option<u32>,
 ) -> Result<PathBuf, String> {
     let dir = group_path(root, uid);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("cannot create cgroup {}: {e}", dir.display()))?;
-    if let Some(bytes) = memory_max {
-        write_control(&dir.join("memory.max"), &bytes.to_string())?;
-    }
-    if let Some(pids) = pids_max {
-        write_control(&dir.join("pids.max"), &pids.to_string())?;
-    }
+    apply_dir(&dir, memory_max, pids_max)?;
+    Ok(dir)
+}
+
+/// Create the browser profile group for `uid` without touching the regular
+/// shell-command group for that UID.
+pub fn apply_browser(
+    root: &Path,
+    uid: u32,
+    memory_max: Option<u64>,
+    pids_max: Option<u32>,
+) -> Result<PathBuf, String> {
+    let dir = root.join(format!("hans-browser-{uid}"));
+    apply_dir(&dir, memory_max, pids_max)?;
     Ok(dir)
 }
 
@@ -127,6 +147,38 @@ mod tests {
         let root = temp("missing");
         let dir = apply(&root, 20001, None, None).unwrap();
         assert!(join(&dir).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn browser_group_does_not_overwrite_shell_limits() {
+        let root = temp("browser");
+        let shell = group_path(&root, 20000);
+        std::fs::create_dir_all(&shell).unwrap();
+        std::fs::write(shell.join("memory.max"), "111").unwrap();
+        std::fs::write(shell.join("pids.max"), "11").unwrap();
+        let browser_dir = root.join("hans-browser-20000");
+        std::fs::create_dir_all(&browser_dir).unwrap();
+        std::fs::write(browser_dir.join("memory.max"), "").unwrap();
+        std::fs::write(browser_dir.join("pids.max"), "").unwrap();
+        let browser = apply_browser(&root, 20000, Some(222), Some(22)).unwrap();
+        assert_eq!(browser, root.join("hans-browser-20000"));
+        assert_eq!(
+            std::fs::read_to_string(browser.join("memory.max")).unwrap(),
+            "222"
+        );
+        assert_eq!(
+            std::fs::read_to_string(browser.join("pids.max")).unwrap(),
+            "22"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shell.join("memory.max")).unwrap(),
+            "111"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shell.join("pids.max")).unwrap(),
+            "11"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

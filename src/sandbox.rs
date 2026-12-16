@@ -18,7 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod base;
+mod browser;
+mod ensure;
 mod spawn;
+use base::{chown_tree, make_secure_base_dir};
+pub use browser::{
+    browser_exec_main, BrowserLaunch, BROWSER_SOCKET_NAME, BROWSER_TRAVERSAL_GID,
+    MAX_UNIX_SOCKET_PATH_BYTES,
+};
 pub use spawn::{is_sandbox_unavailable_error, SandboxChild, SANDBOX_UNAVAILABLE_PREFIX};
 
 pub const WORKSPACE: &str = "/workspace";
@@ -431,6 +439,9 @@ fn parse_number(text: &str, name: &str) -> Result<u32, String> {
 /// The helper process: apply the sandbox in a fresh address space, then exec.
 /// Returns an exit code only on failure; success replaces the process.
 pub fn sandbox_exec_main(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("--browser") {
+        return browser_exec_main(&args[1..]);
+    }
     let mut workspace: Option<PathBuf> = None;
     let mut tmp: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
@@ -694,6 +705,7 @@ pub struct Sandbox {
     helper: PathBuf,
     uid_for: Option<UidResolver>,
     binding: Option<BindingResolver>,
+    ensure_locks: ensure::EnsureLocks,
 }
 
 impl Sandbox {
@@ -712,6 +724,7 @@ impl Sandbox {
             helper,
             uid_for,
             binding: None,
+            ensure_locks: ensure::EnsureLocks::new(),
         };
         if sandbox.config.runtime == SandboxRuntime::Local {
             if unsafe { libc::geteuid() } == 0 {
@@ -864,62 +877,6 @@ impl Sandbox {
             let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o711));
         }
         Ok(())
-    }
-
-    /// Prepare the user's private workspace. When running as root with UID
-    /// isolation, the tree is handed to the sandbox UID children-first, never
-    /// following symlinks.
-    pub fn ensure(&self, username: &str) -> Result<Dirs, String> {
-        self.ensure_root()?;
-        let mut dirs = self.paths(username);
-        if self.kind == SandboxKind::Landlock && unsafe { libc::geteuid() } == 0 {
-            if let Some(uid_for) = &self.uid_for {
-                let uid = uid_for(username)?;
-                dirs.uid = uid;
-                dirs.gid = uid;
-            }
-        }
-        let target = if dirs.uid > 0 {
-            Some((dirs.uid, dirs.gid))
-        } else {
-            None
-        };
-        if let Some((uid, gid)) = target {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(metadata) = std::fs::symlink_metadata(&dirs.base) {
-                // Only take over a workspace that already belongs to this
-                // user's UID. A different owner means a restored database or a
-                // reused username; chowning it here would hand one user's files
-                // to another, so refuse and let the operator decide.
-                if metadata.uid() != uid {
-                    return Err(format!(
-                        "sandbox workspace {} is owned by UID {}, but {username} is bound to UID {uid}; refusing to take it over (check the data directory, or run `hans sandbox rebind {username}` only after verifying it belongs to this user)",
-                        dirs.base.display(),
-                        metadata.uid()
-                    ));
-                }
-                // Check the inode binding *before* the recursive chown: a
-                // replaced directory can already carry the right owner, and
-                // chowning its contents first would hand over foreign files.
-                if let Some(resolver) = &self.binding {
-                    resolver(username, uid, metadata.dev(), metadata.ino())?;
-                }
-                chown_tree(&dirs.base, uid, gid);
-            }
-        }
-        for dir in [&dirs.base, &dirs.workspace, &dirs.tmp] {
-            make_private_dir(dir, target.map(|_| dirs.uid), target.map(|_| dirs.gid))?;
-        }
-        if let Some((uid, _)) = target {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::symlink_metadata(&dirs.base)
-                .map_err(|e| format!("cannot stat {}: {e}", dirs.base.display()))?;
-            if let Some(resolver) = &self.binding {
-                // First use records the binding; later calls verify it.
-                resolver(username, uid, metadata.dev(), metadata.ino())?;
-            }
-        }
-        Ok(dirs)
     }
 
     pub fn host_path(&self, username: &str, input: &str) -> Result<PathBuf, String> {
@@ -1176,8 +1133,15 @@ impl Sandbox {
     }
 
     pub fn destroy(&self, username: &str) -> Result<(), String> {
+        if !crate::config::valid_username(username) {
+            return Err("invalid sandbox username".into());
+        }
         let base = self.paths(username).base;
-        std::fs::remove_dir_all(base).map_err(|e| e.to_string())
+        match std::fs::remove_dir_all(&base) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     pub fn stop_all(&self) {}
@@ -1380,31 +1344,6 @@ fn make_private_dir(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<(
         ));
     }
     Ok(())
-}
-
-/// Recursively hand a workspace to its sandbox UID without following symlinks.
-/// Children go first so a partially migrated tree never looks finished at the
-/// top; `ensure` re-walks whenever the root does not yet belong to the UID.
-fn chown_tree(path: &Path, uid: u32, gid: u32) {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(_) => return,
-    };
-    if metadata.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                chown_tree(&entry.path(), uid, gid);
-            }
-        }
-    }
-    use std::os::unix::fs::MetadataExt;
-    if metadata.uid() != uid || metadata.gid() != gid {
-        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
-            unsafe {
-                libc::lchown(c_path.as_ptr(), uid, gid);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
