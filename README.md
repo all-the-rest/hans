@@ -33,7 +33,7 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 
 ### Network access and residual risk
 
-Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. There is no new web-fetch or browser engine/tool yet: issue #90 adds only the fail-closed browser sandbox profile/configuration foundation (`browser`), and with `sandbox.allowNetwork: false` no browser process is ever started. The browser/computer-surface evaluation (takeover and sign-in handoff, issue #66) remains a documented deferral for v0.9.0 — see [docs/browser-surface.md](docs/browser-surface.md).
+Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. Issue #90 adds the fail-closed browser sandbox profile/configuration foundation (`browser`); issues #88/#91 add a **headless browser tool surface** on top of it (built-in CDP engine or an external HTTP-MCP backend). With `sandbox.allowNetwork: false` no browser process is ever started and no browser tool is exposed. There is still no web-fetch tool and no visible/computer surface: owner takeover and sign-in handoff (issues #92/#66) remain documented deferrals for v0.9.0 — see [docs/browser-surface.md](docs/browser-surface.md).
 
 Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders.
 
@@ -41,13 +41,15 @@ Enabling it is a deliberate trust decision: the seccomp filter checks only the s
 
 `sandbox.sharedFolders` is an **opt-in list of absolute directories** that every sandbox command may read *and write*. There is no per-user mapping and no content policy: **every configured folder is readable and writable by ALL sandbox users**. A user can read, overwrite or delete another user's files in these folders; they are a shared drop zone, not private storage. Never point one at secrets, the database, `hans.json`, `sandbox.dataDir`, a private workspace or another tenant's data. Validation rejects relative, non-canonical, symlinked, missing, world-writable, forbidden-root and overlapping paths and refuses to start on any error; the helper re-validates before adding the Landlock rule. With per-user UID drops, writes by several users require operator-managed POSIX ACLs on the folder — Hans never chowns or creates shared folders. The `local` runtime has no kernel boundary and **refuses to start with non-empty `sharedFolders`**; network isolation from `allowNetwork` is unchanged. File tools (`read_file`, `write_file`, `edit_file`, `glob`, `list_files`) stay workspace-relative; only `shell` (and Code Mode's `shell`) can reach a shared folder. See `docs/privacy.md` for the test-to-property mapping.
 
-### Browser sandbox profile (#90)
+### Browser sandbox profile (#90) and headless tools (#88/#91)
 
-The strict `browser` config block is disabled by default and reserves the
-shared schema for future engine work (#91); unknown keys, wrong types and
-out-of-range values fail startup even while disabled. #90 itself ships **no
-browser engine, no CDP client and no browser tool** — only the per-session
-execution profile, helper mode and lifecycle.
+The strict `browser` config block is disabled by default and is shared by the
+sandbox profile (#90) and both headless tool backends (#88/#91); unknown keys,
+wrong types and out-of-range values fail startup even while disabled. #90
+supplies the per-session execution profile, helper mode and lifecycle; #91 adds
+a small built-in CDP client speaking `AF_UNIX` to that profile, and #88 adds an
+external HTTP-MCP backend. There is **no browser binary, no Playwright/Node
+runtime, no visible surface and no takeover/sign-in** in the shipped image.
 
 - Top-level keys: `enabled` (default `false`), `engine` (`"cdp"` default or
   `"mcp"`), `server` (required iff `engine` is `"mcp"`, forbidden otherwise),
@@ -111,6 +113,40 @@ execution profile, helper mode and lifecycle.
   isolation of the `shell` path relies on the root-owned parent and
   helper-only traversal group. See [docs/browser-surface.md](docs/browser-surface.md)
   and [docs/privacy.md](docs/privacy.md).
+
+### Headless browser tools (#88/#91)
+
+With `browser.enabled: true`, `sandbox.allowNetwork: true`, a `browser`
+permission (or `mcp:*` for the MCP backend) and a non-`plan` agent, the agent
+gets exactly ten strict `browser_*` tools: `browser_tabs`, `browser_open`,
+`browser_navigate`, `browser_focus`, `browser_close`, `browser_snapshot`,
+`browser_find`, `browser_evaluate`, `browser_console` and
+`browser_network_list`. The same tools and schemas are exposed to chat tool
+calls and Code Mode globals; both backends validate arguments strictly and
+share one result formatter.
+
+- `browser.engine: "cdp"` (default) uses the #90 profile registry: lazy start
+  through `hans sandbox-exec --browser`, `starting→ready→failed|unsupported`
+  with a bounded wait, idle TTL, prewarm and per-user/global concurrency caps.
+  The CDP socket is always the registry's `AF_UNIX` path; there is no TCP
+  listener, browser discovery or download.
+- `browser.engine: "mcp"` forwards to a configured HTTP MCP server named by
+  `browser.server`. That server must have a `principalSecret` and a `permission`;
+  every call carries signed per-call `(user, session, tool)` assertion headers,
+  and no local browser profile is started. The shared schema is the only source
+  of tool definitions — a server's own `browser_*` definitions are filtered out.
+- Every page operation requires an explicit `tabID`; there is no implicit
+  active tab. Tabs are scoped to the authenticated `(username, sessionID)`, so
+  a foreign or stale `tabID` is rejected and one user cannot see another's
+  tabs. URLs are restricted to `http`, `https` and `about:blank` (no userinfo,
+  `file:`, `javascript:` or `data:`), including final URLs after redirects.
+- Tool results are capped (`browser.maxTextBytes`), scrubbed of configured
+  secrets and URL credentials, and prefixed as **untrusted page data** (prompt-
+  injection boundary) before reaching the model. Page content is never written
+  to the database, audit log, events or error messages; failures use fixed
+  errors. The tools work without a #89 attachment and `plan` sessions get no
+  browser tools. Owner takeover/visible operations (#92) are a separate,
+  still-deferred surface.
 
 ### Session sharing and residual risk
 

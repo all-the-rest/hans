@@ -208,6 +208,7 @@ fn dummy_hooks(storage: Option<hans::codemode::StorageHook>) -> CodeHooks {
         save_function: inert,
         storage,
         gate: None,
+        browser: None,
     }
 }
 

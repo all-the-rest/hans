@@ -390,8 +390,40 @@ impl McpManager {
         definitions
     }
 
+    /// Model-facing call path. The shared browser surface owns every
+    /// `browser_*` name, including when a server publishes one under an MCP
+    /// full name: such a call is refused here with the fixed browser gate
+    /// error before any permission or policy check can let it through.
     #[allow(clippy::too_many_arguments)]
     pub fn call(
+        &self,
+        agent: &str,
+        full_name: &str,
+        arguments: &Value,
+        cancel: &Arc<AtomicBool>,
+        permissions: &[String],
+        principal: Option<&McpPrincipal>,
+        session_servers: Option<&[String]>,
+    ) -> Result<String, String> {
+        if crate::browser::is_browser_mcp_call_name(full_name) {
+            return Err(crate::browser::BROWSER_GATE_ERROR.to_string());
+        }
+        self.call_internal(
+            agent,
+            full_name,
+            arguments,
+            cancel,
+            permissions,
+            principal,
+            session_servers,
+        )
+    }
+
+    /// Internal path used only by [`crate::browser::BrowserManager`] for the
+    /// `engine: "mcp"` backend. No agent tool maps to this method: a model can
+    /// only reach `call`, so the browser surface stays behind its own gates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_internal(
         &self,
         agent: &str,
         full_name: &str,

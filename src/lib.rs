@@ -19,6 +19,7 @@ pub mod automation_store;
 #[path = "automation_tests.rs"]
 pub mod automation_tests;
 pub mod automations;
+pub mod browser;
 mod browser_paths;
 mod browser_profile_dirs;
 pub mod browser_sandbox;

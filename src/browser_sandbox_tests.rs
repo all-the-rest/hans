@@ -4,6 +4,7 @@
 /// helper, UID drop or browser is needed. The real Landlock/UID/seccomp path
 /// is covered by the root-guarded `tests/isolation.rs::browser_profile_isolation`.
 use super::*;
+use crate::browser::engine::ProfileSource;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -845,4 +846,68 @@ fn cross_key_dead_cleanup_completes_before_restart_spawns() {
     );
     profiles.stop_all();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn production_profile_source_observes_a_concurrent_first_start() {
+    let (_dir, config, sandbox) = fixture("source-race", 2, 4, 300, true);
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let spawn_gate = gate.clone();
+    let spawn_entered = entered.clone();
+    let spawner: TestSpawner = Arc::new(move |launch: &TestLaunch| {
+        let (lock, condvar) = &*spawn_gate;
+        let mut released = lock.lock().unwrap();
+        spawn_entered.store(true, Ordering::SeqCst);
+        while !*released {
+            released = condvar.wait(released).unwrap();
+        }
+        drop(released);
+        spawn_fake_browser(launch)
+    });
+    let profiles = Arc::new(BrowserProfiles::new_for_test(
+        config,
+        sandbox,
+        Arc::new(|| 10),
+        spawner,
+    ));
+    let source = Arc::new(crate::browser::engine::SandboxProfileSource {
+        profiles: profiles.clone(),
+    });
+
+    let first_source = source.clone();
+    let first = std::thread::spawn(move || first_source.ensure_ready("alice", "ses_race", &[]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.load(Ordering::SeqCst));
+    assert_eq!(
+        profiles.profile("alice", "ses_race").unwrap().state,
+        BrowserProfileState::Starting
+    );
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let second_source = source.clone();
+    let second = std::thread::spawn(move || {
+        let result = second_source.ensure_ready("alice", "ses_race", &[]);
+        let _ = sender.send(result);
+    });
+    let observed = receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("a concurrent first call must not block on the other start's key lock");
+    assert!(observed.is_ok(), "{observed:?}");
+    assert!(matches!(
+        observed.unwrap().state,
+        BrowserProfileState::Starting | BrowserProfileState::Ready
+    ));
+
+    {
+        let (lock, condvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
+    }
+    assert!(first.join().unwrap().is_ok());
+    let _ = second.join();
+    profiles.stop_all();
 }

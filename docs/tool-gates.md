@@ -24,7 +24,8 @@ mid-turn. Both are **off the critical path by default**: with no
   action string derived from the tool arguments — `shell.command`,
   `path` for file tools, `pattern` for `glob`/`grep`, the first 200
   characters of `code.source`, `task.agent`, the full name for `mcp__*`,
-  otherwise the tool name.
+  `<tool> <argKey> <value>` for browser tools (so `expression`, `url`,
+  `query` and `tabID` can be matched), otherwise the tool name.
 - `decision` is required per rule: `"ask"`, `"allow"` or `"deny"`.
   The first matching rule wins; no match means allow.
 - Parsing is strict and fail-closed like the rest of `config`: unknown
