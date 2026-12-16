@@ -33,7 +33,7 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 
 ### Network access and residual risk
 
-Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. Issue #90 adds the fail-closed browser sandbox profile/configuration foundation (`browser`); issues #88/#91 add a **headless browser tool surface** on top of it (built-in CDP engine or an external HTTP-MCP backend). With `sandbox.allowNetwork: false` no browser process is ever started and no browser tool is exposed. There is still no web-fetch tool and no visible/computer surface: owner takeover and sign-in handoff (issues #92/#66) remain documented deferrals for v0.9.0 — see [docs/browser-surface.md](docs/browser-surface.md).
+Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. Issue #90 adds the fail-closed browser sandbox profile/configuration foundation (`browser`); issues #88/#91 add a **headless browser tool surface** on top of it (built-in CDP engine or an external HTTP-MCP backend). With `sandbox.allowNetwork: false` no browser process is ever started and no browser tool is exposed. Issue #92 adds the **owner-only visible surface**: bounded encrypted frame artifacts, remote input actions and an exclusive takeover lease over the same headless engine. Sign-in/credential handoff (#66) remains deferred — see [docs/browser-surface.md](docs/browser-surface.md).
 
 Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders.
 
@@ -48,15 +48,18 @@ sandbox profile (#90) and both headless tool backends (#88/#91); unknown keys,
 wrong types and out-of-range values fail startup even while disabled. #90
 supplies the per-session execution profile, helper mode and lifecycle; #91 adds
 a small built-in CDP client speaking `AF_UNIX` to that profile, and #88 adds an
-external HTTP-MCP backend. There is **no browser binary, no Playwright/Node
-runtime, no visible surface and no takeover/sign-in** in the shipped image.
+external HTTP-MCP backend. There is **no browser binary and no Playwright/Node
+runtime** in the shipped image; the #92 visible surface (frames/takeover) is
+implemented, sign-in handoff is not.
 
 - Top-level keys: `enabled` (default `false`), `engine` (`"cdp"` default or
   `"mcp"`), `server` (required iff `engine` is `"mcp"`, forbidden otherwise),
   `maxTextBytes` (default 32768, 256..=262144), `idleTTL` (seconds, default
   300, 1..=86400), `maxConcurrentPerUser` (default 2, 1..=64),
   `maxConcurrentGlobal` (default 8, 1..=512), `prewarm` (default `false`),
-  and `sandbox`.
+  frame keys `frameTtlSeconds` (60 s), `frameMaxBytes` (262144),
+  `frameMaxWidth` (1280), `frameFps` (5), `frameMaxPerSession` (32),
+  `frameMaxBytesPerSession` (8 MiB), and `sandbox`.
 - `sandbox` keys: `enabled` (default `true`), `binary` (canonical pinned
   executable), `socketDir` (canonical writable directory that must not
   overlap `sandbox.dataDir`, the database, config, `sharedFolders` or any
@@ -145,8 +148,40 @@ share one result formatter.
   injection boundary) before reaching the model. Page content is never written
   to the database, audit log, events or error messages; failures use fixed
   errors. The tools work without a #89 attachment and `plan` sessions get no
-  browser tools. Owner takeover/visible operations (#92) are a separate,
-  still-deferred surface.
+  browser tools. The #92 owner-only visible surface is documented below.
+
+### Owner-only browser frames and remote actions (#92)
+
+With `browser.enabled: true` and an active `browser` attachment of the same
+owner/session (#89), the server captures scrubbed JPEG stills from the #91
+engine at most `frameFps` times per second. Frames are capped at
+`frameMaxBytes` (default/maximum 262144) and `frameMaxWidth`
+(default/maximum 1280), sealed with the owner key into `browser_artifacts`,
+and evicted by TTL (`frameTtlSeconds`, default 60) and per-session caps
+(`frameMaxPerSession` 32, `frameMaxBytesPerSession` 8 MiB). All six `frame*`
+keys are strict and rejected on unknown names/types/out-of-range values even
+when the browser is disabled. Session deletion cascades; user wipe and key
+rotation cover the rows. `browser.frame` events carry only IDs/dimensions/seq.
+
+Owner-only routes (Basic auth or cookie, foreign ids and sharing grantees
+answer `404`):
+
+- `GET /api/sessions/:id/browser/frames/:frameID` → `image/jpeg`,
+  `cache-control: no-store`; no token in the URL. Expired/ciphertext that
+  fails AEAD also answers `404`.
+- `POST /api/sessions/:id/browser/actions` with
+  `{attachmentID, action, tabID, args}`; `action` is one of `click`, `hover`,
+  `fill`, `scroll`, `press`, `select`, `focus`, `args` ≤4 KiB. No client
+  `evaluate`, raw CDP or arbitrary URL is reachable; actions run through the
+  #91 engine in the #90 profile.
+- `GET`/`PATCH /api/sessions/:id/browser/control` →
+  `{control: "agent"|"owner", leaseExpiresAt, updatedAt}`. PATCH accepts
+  strict `{control, release?}`; only the session owner may take over, and
+  `plan` sessions cannot. While `control=owner`, agent/subagent browser calls
+  fail with a fixed conflict. `release` returns control immediately; a
+  disconnected or replaced attachment starts a 30 s grace, after which the
+  lazy check returns control to `agent`. The lease is in-memory only — a
+  restart resets it to `agent`. Events (`browser.control`) carry ids/status.
 
 ### Session sharing and residual risk
 

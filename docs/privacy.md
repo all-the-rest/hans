@@ -94,9 +94,24 @@ bleiben exklusiv dem Owner.
     dem authentifizierten Principal und der Session-ID abgeleitet wird —
     fremde oder veraltete Tab-IDs werden abgewiesen, `plan` und Rollen ohne
     `browser`-Recht erhalten gar keine Tools. Die Werkzeuge funktionieren ohne
-    Attachment (#89); Takeover/Sign-in (#92) gibt es nicht. Das MCP-Backend
+    Attachment (#89); der Owner-Takeover (#92) nutzt dieselbe Engine. Das MCP-Backend
     signiert jeden Call mit `(Benutzer, Session, Tool)` und unterliegt derselben
     Oberfläche und denselben Grenzen.
+
+ 11. Der sichtbare Browser (#92) speichert Frames als **owner-gebundene
+     AEAD-Chiffre** in `browser_artifacts` (Namespace `browser.frame`, wie
+     KV-Werte); Session-FK-Cascade, User-Wipe, TTL und `keys rotate` entfernen
+     bzw. rotieren die Zeilen. Vor jeder Kaptaufnahme maskiert ein fester,
+     serverseitiger Script Formular-, Select- und Passwortfelder; das Marker-
+     Secret erscheint nicht im Bild, in Events, Audit, Logs oder DB-Metadaten.
+     `browser.frame`/`browser.control`-Events und Action-Audit enthalten nur
+     IDs, Status, Maße und `seq` (≤8 KiB Event-Cap), nie Bytes, URLs oder
+     Seitentext. Der Takeover-Lease lebt nur im Prozess, ist exklusive (Agent/
+     Subagent-Konflikt), `plan` und Grantee können ihn nicht übernehmen, und
+     nach Disconnect/Replace gilt eine 30-s-Gnade statt sofortiger stiller
+     Rückgabe. Alle Frames/Aktionen laufen im #90-Profil über die #91-Engine;
+     der HTTP-Client erhält keine Roh-CDP-, `evaluate`- oder URL-Operation und
+     keinen Token in der Frame-URL (fremd/abgelaufen → einheitlich `404`).
 
 ## Test → geschützte Eigenschaft
 
@@ -113,6 +128,8 @@ bleiben exklusiv dem Owner.
 | `src/browser_sandbox_tests.rs::session_id_and_socket_path_are_strictly_derived`, `symlink_profile_is_refused_without_touching_target`, `symlink_swapped_browser_parent_is_never_followed`, `stop_kills_whole_browser_process_group_including_children`, `binary_must_be_executable_by_sandbox_uid_and_gid`, `lifecycle_idle_reap_and_delete_cascade`, `concurrency_caps_release_after_stop_and_mark_failed`, `spawn_failure_cleans_profile_and_marks_failed`, `failed_and_unsupported_entries_age_out_after_ttl`, `local_runtime_with_allow_network_false_refuses_without_spawning`, `src/cgroup.rs::browser_group_does_not_overwrite_shell_limits`, `tests/browser_sandbox.rs::http_delete_session_removes_browser_profile_tree`, `browser_profile_gates_fail_closed_without_spawning`, `src/retention_sessions.rs::archived_only_blockers_and_tree_delete`, `src/config_browser.rs::cdp_rejects_shared_and_operator_paths_under_readonly_system_roots` | Session-/Socketpfad nur serverseitig aus validierter Session-ID abgeleitet, Symlink-Profil/-Eltern abgewiesen bzw. nie gefolgt, Idle-Reap/Caps/Stop/Owner-Wipe-Hook/HTTP-Session-Delete/Retention-Prune löschen Profile und ganze Prozessgruppen (inkl. Enkel); Binary-Zugriff für Ziel-UID geprüft; `allowNetwork=false`/`local`/Nicht-root ohne Spawn; Read-only-System-Root-Überlappungen bei aktiviertem CDP-Browser abgewiesen; Browser-cgroup überschreibt Shell-Limits nicht. |
 | `tests/isolation.rs::browser_profile_isolation` (nur root) | Echte Landlock/seccomp/UID-Drop-Isolation: getrennte UID/GID pro User, root-owned `0710`-Basis (Rename-Versuch abgewiesen), `0700`-Profile, `browser/`-Elternverzeichnis root-owned `0710`/GID `999` (same-UID-Shell ohne Gruppe abgewiesen), kein Zugriff auf existierende Workspace-/Shared-/Config-/DB-/Secret-/fremde-Profil-Dateien (Status `denied`, nicht ENOENT) oder `/proc`, Env-Scrub inkl. Wert-Prüfung ohne Secret-Marker, `HANS_BROWSER_SOCKET` exportiert, kein TCP-Listener, AF_UNIX-CDP-Socket funktioniert, `allowNetwork=false` sperrt `AF_INET`; same-user sibling `AF_UNIX`-Connect als dokumentiertes Restrisiko nachgewiesen; Prozessgruppe beendet und Profile gelöscht. |
 | `src/browser/tools.rs::*`, `src/browser/config.rs::*`, `tests/browser_engine.rs::*`, `tests/browser_mcp.rs::*`, `tests/tear_pbt.rs::browser_url_policy_is_stable_under_generated_hosts_and_paths`, `websocket_frames_roundtrip_for_generated_payloads`, `src/gates.rs::browser_action_string_exposes_tool_and_target` | Headless-Tools (#91/#88): strikte Schemas/URL-Policy (nur `http`/`https`/`about:blank`, keine Userinfo/`file:`/`javascript:`/`data:`, Final-URL geprüft), Cap/Scrub/Untrusted-Prefix und feste Fehler; explizites `tabID` mit Isolation pro `(user, session)`, fremd/veraltet abgewiesen; Gates (disable/`allowNetwork`/Rolle/`plan`/halluzinierte Namen) und MCP-Server-Validierung; kein Seiteninhalt in DB/Audit/Events/Fehlern; CDP- und HTTP-MCP-Fake-Server ohne echten Browser/Node/Netz. |
+| `tests/browser_streaming.rs::frames_are_scrubbed_bounded_and_metadata_only`, `rate_limit_caps_capture_frequency_per_session`, `frame_route_is_owner_only_expiring_and_no_store`, `action_route_is_strict_whitelisted_and_owner_scoped`, `control_route_is_owner_only_and_plan_cannot_take_over`, `takeover_blocks_agents_and_allows_owner_actions`, `takeover_grace_and_stale_attachment_are_enforced`, `src/browser/{artifacts,control,actions,frame_config}::tests::*` | #92: Scrub vor Capture, Byte-/Dimensions-/FPS-Caps, TTL/Caps/FK-Cascade/User-Wipe/Rekey, Chiffre statt Klartext und Wrong-Key-Fehler, einheitliche `404` für fremde/abgelaufene/Grantee-Frames, Action-Whitelist ohne `evaluate`/CDP/URL, exklusiver Lease mit Konflikt, `release`, 30-s-Gnade mit injizierter Uhr, `plan`-Ablehnung und Marker-Secret-Freiheit in Events/Audit/DB/Frames; Fake-CDP über AF_UNIX ohne echten Browser oder TCP. |
+| `ui-blocks/src/browser.rs::tests::*` | Geteilte Rune-API-Helper bauen nur tokenfreie Frame-Pfade und strikte Action-/Control-Bodies und parsen metadaten-only Events; keine Image-Bytes oder Secrets im Wire-Helper. |
 | `src/config.rs::sharing_defaults_and_gate_fail_closed`, `sharing_rejects_bad_types_and_duplicate_targets` | Default aus; `allowPublic` braucht `enabled`; `allowedUsers` verlangt Strings, existierende und eindeutige Benutzernamen. |
 | `src/db.rs::shared_sessions_are_readable_by_grantees_and_public_viewers` | Lesbare Menge = Owner/Grant/Public (inkl. Kind-Sessions); Entschlüsselung mit Owner-Key; Laufzeit-Flags schalten Rows wirkungslos. |
 | `src/db.rs::deleting_a_session_cascades_its_shares` | FK `ON DELETE CASCADE` entfernt alle Grants einer gelöschten Session. |

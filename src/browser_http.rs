@@ -1,0 +1,350 @@
+//! Owner-only HTTP surface for browser frames, remote actions and control (#92).
+//!
+//! Every route first requires the authenticated session owner: foreign ids
+//! and readable grantee/public recipients both answer `404` (existence must
+//! not leak and the visible browser is owner-exclusive). Frame bytes come
+//! only from the encrypted artifact store via Basic/cookie auth; no token is
+//! accepted in a URL or header. Events, audit rows and errors carry ids and
+//! statuses only — never page content, form values, URLs or credentials.
+
+use crate::browser::actions::{parse_action, MAX_ACTION_ARGS_BYTES};
+use crate::db::now_ms;
+use crate::http::{json_response, send_rate_limited, App, HttpError};
+use crate::http_io::{response_headers, Request};
+use crate::http_path::decode_segment;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::TcpStream;
+
+type HandlerResult = Result<(), HttpError>;
+
+const ERR_ATTACHMENT: &str = "browser attachment unavailable";
+const ERR_ACTION: &str = "browser action failed";
+const ERR_CONTROL: &str = "browser control is owner-only";
+const ERR_PLAN: &str = "plan sessions cannot drive the browser";
+
+fn not_found(stream: &mut TcpStream, cookie: Option<&str>) -> HandlerResult {
+    json_response(
+        stream,
+        404,
+        &json!({"_tag": "NotFoundError", "message": "Not found"}),
+        cookie,
+    )
+}
+
+fn bad_request(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> HandlerResult {
+    json_response(
+        stream,
+        400,
+        &json!({"_tag": "BadRequest", "message": message}),
+        cookie,
+    )
+}
+
+fn conflict(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> HandlerResult {
+    json_response(
+        stream,
+        409,
+        &json!({"_tag": "ConflictError", "message": message}),
+        cookie,
+    )
+}
+
+fn method_not_allowed(stream: &mut TcpStream, cookie: Option<&str>) -> HandlerResult {
+    json_response(stream, 405, &json!({"_tag": "MethodNotAllowed"}), cookie)
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+/// All browser routes are owner-only and deliberately answer `404` for any
+/// non-owner, including a readable grantee/public recipient.
+fn owner_only(app: &App, session_id: &str, username: &str, public: bool, grants: bool) -> bool {
+    app.store
+        .get_readable_session(session_id, username, public, grants)
+        .ok()
+        .flatten()
+        .is_some_and(|session| session.username == username)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    ip: Option<&str>,
+    action: &str,
+    request: &Request,
+    public_allowed: bool,
+    grants_allowed: bool,
+) -> HandlerResult {
+    if !owner_only(app, session_id, username, public_allowed, grants_allowed) {
+        return not_found(stream, cookie);
+    }
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("browser:{username}"),
+        600,
+        60_000,
+        now_ms().max(0) as u64,
+    ) {
+        app.store
+            .audit_best_effort(username, "browser", "rate-limited", ip);
+        return send_rate_limited(stream, retry_after_ms, cookie);
+    }
+    if action == "browser/control" {
+        return match request.method.as_str() {
+            "GET" => json_response(
+                stream,
+                200,
+                &app.browser_control.view(username, session_id).to_json(),
+                cookie,
+            ),
+            "PATCH" => control_patch(app, stream, cookie, session_id, username, ip, request),
+            _ => method_not_allowed(stream, cookie),
+        };
+    }
+    if action == "browser/actions" {
+        return match request.method.as_str() {
+            "POST" => actions_post(app, stream, cookie, session_id, username, ip, request),
+            _ => method_not_allowed(stream, cookie),
+        };
+    }
+    let Some(raw_frame) = action.strip_prefix("browser/frames/") else {
+        return not_found(stream, cookie);
+    };
+    if raw_frame.contains('/') || request.method != "GET" {
+        return not_found(stream, cookie);
+    }
+    let Some(frame_id) = decode_segment(raw_frame).filter(|id| valid_id(id)) else {
+        return not_found(stream, cookie);
+    };
+    frame_get(app, stream, cookie, session_id, username, &frame_id)
+}
+
+fn frame_get(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    frame_id: &str,
+) -> HandlerResult {
+    let frame = app
+        .browser_artifacts
+        .get_frame(username, session_id, frame_id);
+    // Missing, foreign, wrong-session, expired and undecryptable rows are
+    // indistinguishable to the caller: one fixed 404.
+    let Ok(Some((_, bytes))) = frame else {
+        return not_found(stream, cookie);
+    };
+    let headers = response_headers(200, "image/jpeg", bytes.len(), cookie);
+    stream
+        .write_all(headers.as_bytes())
+        .and_then(|_| stream.write_all(&bytes))
+        .map_err(|error| HttpError::new(500, error.to_string()))
+}
+
+fn actions_post(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    ip: Option<&str>,
+    request: &Request,
+) -> HandlerResult {
+    // A `plan` session owner must not drive the visible browser. The agent
+    // comes from the stored session, never from the request or a hardcoded
+    // value, so the engine's `available()` plan gate cannot be bypassed.
+    let session = app
+        .store
+        .get_session(session_id, username)
+        .ok()
+        .flatten()
+        .ok_or_else(|| HttpError::new(404, "Not found"))?;
+    if session.agent == "plan" {
+        return json_response(
+            stream,
+            403,
+            &json!({"_tag": "ForbiddenError", "message": ERR_PLAN}),
+            cookie,
+        );
+    }
+    if request.body_len() > 2 * MAX_ACTION_ARGS_BYTES {
+        return json_response(
+            stream,
+            413,
+            &json!({"_tag": "PayloadTooLarge", "message": "action body exceeds 8 KiB"}),
+            cookie,
+        );
+    }
+    let body = request.json()?;
+    let Some(object) = body.as_object() else {
+        return bad_request(stream, cookie, "body must be a JSON object");
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "attachmentID" | "action" | "tabID" | "args"))
+    {
+        return bad_request(stream, cookie, &format!("unknown field: {key}"));
+    }
+    let Some(attachment_id) = object.get("attachmentID").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "attachmentID must be a string");
+    };
+    let Some(action) = object.get("action").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "action must be a string");
+    };
+    let Some(tab_id) = object.get("tabID").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "tabID must be a string");
+    };
+    let Some(args) = object.get("args") else {
+        return bad_request(stream, cookie, "args is required");
+    };
+    if !valid_id(attachment_id) || !valid_id(tab_id) {
+        return not_found(stream, cookie);
+    }
+    // Reject the verb/args before any engine/profile is touched. There is no
+    // client path to `evaluate`, raw CDP, a URL or an oversized payload.
+    if let Err(message) = parse_action(action, args) {
+        return bad_request(stream, cookie, &message);
+    }
+    let active = match app
+        .attachments
+        .require_attachment(username, session_id, "browser")
+    {
+        Ok(active) if active.id == attachment_id => active,
+        _ => return conflict(stream, cookie, ERR_ATTACHMENT),
+    };
+    if active.owner != username || active.session_id != session_id {
+        return not_found(stream, cookie);
+    }
+    if app
+        .browser_control
+        .authorize_owner(username, session_id, &active.id)
+        .is_err()
+    {
+        return conflict(stream, cookie, ERR_ATTACHMENT);
+    }
+    if app
+        .browser
+        .owner_action(username, session_id, &session.agent, tab_id, action, args)
+        .is_err()
+    {
+        app.store.audit_best_effort(
+            username,
+            "browser.action",
+            &format!("{session_id}:{attachment_id}:{action}:failed"),
+            ip,
+        );
+        return conflict(stream, cookie, ERR_ACTION);
+    }
+    app.store.audit_best_effort(
+        username,
+        "browser.action",
+        &format!("{session_id}:{attachment_id}:{action}:ok"),
+        ip,
+    );
+    json_response(
+        stream,
+        200,
+        &json!({"ok": true, "attachmentID": attachment_id, "tabID": tab_id, "action": action}),
+        cookie,
+    )
+}
+
+fn control_patch(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    ip: Option<&str>,
+    request: &Request,
+) -> HandlerResult {
+    if request.body_len() > MAX_ACTION_ARGS_BYTES {
+        return json_response(
+            stream,
+            413,
+            &json!({"_tag": "PayloadTooLarge", "message": "control body exceeds 4 KiB"}),
+            cookie,
+        );
+    }
+    let body = request.json()?;
+    let Some(object) = body.as_object() else {
+        return bad_request(stream, cookie, "body must be a JSON object");
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "control" | "release"))
+    {
+        return bad_request(stream, cookie, &format!("unknown field: {key}"));
+    }
+    if let Some(release) = object.get("release") {
+        if !release.is_boolean() {
+            return bad_request(stream, cookie, "release must be a boolean");
+        }
+    }
+    let Some(control) = object.get("control").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "control must be agent or owner");
+    };
+    let release = object
+        .get("release")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !matches!(control, "agent" | "owner") {
+        return bad_request(stream, cookie, "control must be agent or owner");
+    }
+    let session = app
+        .store
+        .get_session(session_id, username)
+        .ok()
+        .flatten()
+        .ok_or_else(|| HttpError::new(404, "Not found"))?;
+    if session.agent == "plan" {
+        return json_response(
+            stream,
+            403,
+            &json!({"_tag": "ForbiddenError", "message": ERR_CONTROL}),
+            cookie,
+        );
+    }
+    let view = if control == "agent" || release {
+        app.browser_control.release(username, session_id)
+    } else {
+        let active = match app
+            .attachments
+            .require_attachment(username, session_id, "browser")
+        {
+            Ok(active) => active,
+            Err(_) => return conflict(stream, cookie, ERR_ATTACHMENT),
+        };
+        match app
+            .browser_control
+            .takeover(username, session_id, &active.id, &session.agent)
+        {
+            Ok(view) => view,
+            Err(_) => {
+                return json_response(
+                    stream,
+                    403,
+                    &json!({"_tag": "ForbiddenError", "message": ERR_CONTROL}),
+                    cookie,
+                )
+            }
+        }
+    };
+    app.store.audit_best_effort(
+        username,
+        "browser.control",
+        &format!("{session_id}:{control}"),
+        ip,
+    );
+    json_response(stream, 200, &view.to_json(), cookie)
+}

@@ -454,6 +454,35 @@ impl AttachmentRegistry {
         self.list(owner, session_id)
     }
 
+    /// All active, connected `browser` attachments as `(owner, session, id)`.
+    /// Used by the frame pump; the attachment registry remains the only
+    /// source of truth for which surface may produce frames (#92).
+    pub fn active_browser(&self) -> Vec<(String, String, String)> {
+        let mut inner = lock(&self.inner);
+        self.sweep_locked(&mut inner, now_ms());
+        let mut out: Vec<(String, String, String)> = inner
+            .attachments
+            .values()
+            .filter(|record| record.surface == "browser" && record.connected)
+            .filter(|record| {
+                inner.active.get(&(
+                    record.owner.clone(),
+                    record.session_id.clone(),
+                    record.surface.clone(),
+                )) == Some(&record.id)
+            })
+            .map(|record| {
+                (
+                    record.owner.clone(),
+                    record.session_id.clone(),
+                    record.id.clone(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Long-poll for the next queued command for an active attachment token.
     /// Returns `Ok(None)` when `wait` elapses without a command. A command is
     /// popped exactly once (at-most-once delivery, no replay).

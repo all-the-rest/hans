@@ -134,6 +134,8 @@ pub struct BrowserConfig {
     pub max_concurrent_per_user: usize,
     pub max_concurrent_global: usize,
     pub prewarm: bool,
+    /// Strict frame artifact retention/limits (#92).
+    pub frames: crate::browser::frame_config::FrameConfig,
     pub sandbox: BrowserSandboxConfig,
 }
 
@@ -148,6 +150,7 @@ impl Default for BrowserConfig {
             max_concurrent_per_user: DEFAULT_MAX_CONCURRENT_PER_USER,
             max_concurrent_global: DEFAULT_MAX_CONCURRENT_GLOBAL,
             prewarm: false,
+            frames: crate::browser::frame_config::FrameConfig::default(),
             sandbox: BrowserSandboxConfig::default(),
         }
     }
@@ -718,6 +721,12 @@ pub fn parse_config(
             "maxConcurrentPerUser",
             "maxConcurrentGlobal",
             "prewarm",
+            "frameTtlSeconds",
+            "frameMaxBytes",
+            "frameMaxWidth",
+            "frameFps",
+            "frameMaxPerSession",
+            "frameMaxBytesPerSession",
             "sandbox",
         ],
         "browser",
@@ -788,6 +797,7 @@ pub fn parse_config(
         MAX_MAX_CONCURRENT_GLOBAL as u64,
     )? as usize;
     config.prewarm = parse_bool(object, "prewarm", "browser", false)?;
+    config.frames = crate::browser::frame_config::parse(object)?;
     let needs_local_sandbox = config.enabled && config.engine == BrowserEngine::Cdp;
     config.sandbox = parse_sandbox(object.get("sandbox"), needs_local_sandbox, context)?;
     if let Some(binary) = &config.sandbox.binary {
@@ -971,6 +981,15 @@ mod tests {
             json!({"maxConcurrentGlobal": 0}),
             json!({"maxConcurrentGlobal": 513}),
             json!({"prewarm": "yes"}),
+            json!({"frameTtlSeconds": 0}),
+            json!({"frameTtlSeconds": 86401}),
+            json!({"frameMaxBytes": 0}),
+            json!({"frameMaxBytes": 262145}),
+            json!({"frameMaxWidth": 1281}),
+            json!({"frameFps": 0}),
+            json!({"frameFps": 31}),
+            json!({"frameMaxPerSession": 0}),
+            json!({"frameMaxBytesPerSession": 1}),
             json!({"sandbox": []}),
             json!({"sandbox": {"bogus": true}}),
             json!({"sandbox": {"enabled": "yes"}}),
@@ -993,6 +1012,26 @@ mod tests {
                 "must reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn frame_limits_are_strict_and_bounded() {
+        let fixture = Fixture::new("frame-limits");
+        let value = json!({
+            "frameTtlSeconds": 120,
+            "frameMaxBytes": 65536,
+            "frameMaxWidth": 640,
+            "frameFps": 2,
+            "frameMaxPerSession": 8,
+            "frameMaxBytesPerSession": 1048576
+        });
+        let config = parse_config(Some(&value), &fixture.context()).unwrap();
+        assert_eq!(config.frames.ttl_seconds, 120);
+        assert_eq!(config.frames.max_bytes, 65536);
+        assert_eq!(config.frames.max_width, 640);
+        assert_eq!(config.frames.fps, 2);
+        assert_eq!(config.frames.max_per_session, 8);
+        assert_eq!(config.frames.max_bytes_per_session, 1_048_576);
     }
 
     #[test]
