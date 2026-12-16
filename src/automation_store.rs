@@ -761,7 +761,10 @@ impl Store {
             .execute(
                 "DELETE FROM automations
                   WHERE id=?1 AND username=?2
-                    AND status IN ('paused','done')
+                    AND (status = 'done'
+                         OR (status = 'paused'
+                             AND COALESCE(last_outcome, '') != 'paused'
+                             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = automations.session_id)))
                     AND retry_at IS NULL AND claim IS NULL AND lease_until IS NULL
                     AND updated_at < ?3",
                 params![id, username, cutoff_ms],

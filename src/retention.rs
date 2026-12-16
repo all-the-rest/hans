@@ -99,8 +99,16 @@ const ORPHAN_AUTOMATION_WHERE: &str =
           OR lease_until IS NOT NULL
           OR (status = 'paused' AND retry_at IS NOT NULL))";
 
-const TERMINAL_AUTOMATION_WHERE: &str =
-    "status IN ('paused','done') AND retry_at IS NULL AND claim IS NULL AND lease_until IS NULL
+/// #76 review: terminal cleanup must never delete a durable user-initiated
+/// pause (`last_outcome='paused'`). Only finished `done` automations and
+/// system-terminal-paused orphans (session gone, outcome not `paused`) are
+/// freed after the disposable period; user pauses stay until the user
+/// explicitly deletes/resumes them.
+const TERMINAL_AUTOMATION_WHERE: &str = "(status = 'done'
+      OR (status = 'paused'
+          AND COALESCE(last_outcome, '') != 'paused'
+          AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = automations.session_id)))
+     AND retry_at IS NULL AND claim IS NULL AND lease_until IS NULL
      AND updated_at < ?1";
 
 /// Dry-run enumeration of Ebene-1 candidates; performs no writes at all.
@@ -267,9 +275,9 @@ pub fn sweep_disposable(
                     WHERE EXISTS (
                       SELECT 1 FROM session_compactions n
                        WHERE n.session_id = c.session_id
-                         AND (n.created_at > c.created_at
-                              OR (n.created_at = c.created_at AND n.id > c.id)))
-                    ORDER BY c.created_at, c.id LIMIT ?1)",
+                         AND (n.created_at, n.upto_message_id, n.id)
+                             > (c.created_at, c.upto_message_id, c.id))
+                    ORDER BY c.created_at, c.upto_message_id, c.id LIMIT ?1)",
                 params![batch],
             )
             .map_err(|error| error.to_string())? as u64;
@@ -304,8 +312,11 @@ pub fn sweep_disposable(
             let mut statement = conn
                 .prepare(
                     "SELECT id, username FROM automations
-                      WHERE status IN ('paused','done') AND retry_at IS NULL
-                        AND claim IS NULL AND lease_until IS NULL
+                      WHERE (status = 'done'
+                        OR (status = 'paused'
+                            AND COALESCE(last_outcome, '') != 'paused'
+                            AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = automations.session_id)))
+                        AND retry_at IS NULL AND claim IS NULL AND lease_until IS NULL
                         AND updated_at < ?1
                       ORDER BY updated_at, id LIMIT ?2",
                 )
@@ -516,6 +527,12 @@ mod tests {
                 params![session.id, old],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO automations (id, username, session_id, name, trigger, action, tz, status, next_due_at, last_outcome, created_at, updated_at)
+                 VALUES ('a_user_paused', 'alice', ?1, '', '{}', '{}', 'UTC', 'paused', ?2, 'paused', ?2, ?2)",
+                params![session.id, old],
+            )
+            .unwrap();
         }
         // Drafts old + recent via the normal message path, then age them.
         for (content, age) in [("old draft", old), ("recent draft", now - 1000)] {
@@ -622,6 +639,7 @@ mod tests {
                 0
             );
             assert_eq!(count("SELECT COUNT(*) FROM automations WHERE id = 'a_active_live' AND status = 'active'"), 1);
+            assert_eq!(count("SELECT COUNT(*) FROM automations WHERE id = 'a_user_paused' AND status = 'paused' AND last_outcome = 'paused'"), 1);
             assert_eq!(
                 count("SELECT COUNT(*) FROM messages WHERE role = 'assistant_draft'"),
                 2
@@ -640,6 +658,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(drafts, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compaction_tie_keeps_row_returned_by_latest_reader() {
+        let (dir, config, store) = fixture("compaction-tie");
+        let session = store.create_session("alice", "s").unwrap();
+        let now = now_ms();
+        let old = now - 40 * 24 * 60 * 60 * 1000;
+        {
+            let conn = store.lock();
+            let seal = |text: &str| store.crypto().encrypt("alice", text).unwrap();
+            for (id, upto, created) in [("cmp_a", 1, old), ("cmp_b", 5, old), ("cmp_c", 5, old)] {
+                conn.execute(
+                    "INSERT INTO session_compactions (id, session_id, username, summary, upto_message_id, idempotency_key, created_at)
+                     VALUES (?1, ?2, 'alice', ?3, ?4, ?1, ?5)",
+                    params![id, session.id, seal(id), upto, created],
+                )
+                .unwrap();
+            }
+        }
+        let latest = store
+            .latest_compaction(&session.id, "alice")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            latest.id, "cmp_c",
+            "reader order is created_at, upto, id DESC"
+        );
+        let applied = sweep_disposable(&store, &config.retention, now, false).unwrap();
+        assert_eq!(applied.compactions, 2);
+        let conn = store.lock();
+        let remaining: Vec<String> = conn
+            .prepare("SELECT id FROM session_compactions")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["cmp_c".to_string()]);
+        drop(conn);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
