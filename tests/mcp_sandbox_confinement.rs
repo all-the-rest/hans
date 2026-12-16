@@ -173,7 +173,27 @@ fn dynamic_confinement_loss_is_fail_closed_for_every_entry_point() {
     assert_eq!(info.status, "sandbox-unavailable", "{info:?}");
     assert!(!info.connected);
     wait_until_dead(pid);
+    let stopped_at = info.stopped_at;
+    assert!(
+        stopped_at.is_some(),
+        "dynamic loss stop must stamp stoppedAt"
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    let again = manager.server_info("sand").unwrap();
+    assert_eq!(
+        again.stopped_at, stopped_at,
+        "repeated inventory reads must not re-stamp stoppedAt"
+    );
     set_helper_mode(&helper, true);
+    assert_eq!(
+        manager.server_info("sand").unwrap().status,
+        "sandbox-unavailable",
+        "unavailability must persist after helper returns"
+    );
+    assert_eq!(
+        call_probe(&manager, "alice").unwrap_err(),
+        "MCP server sand is sandbox-unavailable"
+    );
 
     // 2. ensure_selected (tool call) observes dynamic loss.
     let manager = manager_for(sandbox.clone());
@@ -236,6 +256,31 @@ fn dynamic_confinement_loss_is_fail_closed_for_every_entry_point() {
     let info = manager.server_info("sand").unwrap();
     assert_eq!(info.status, "sandbox-unavailable", "{info:?}");
     assert!(!info.connected);
+
+    // 7. entry_info()/admin-stop path observes dynamic loss and persists it.
+    // Use a fresh sandbox dir because scenario 6 sabotaged alice's base path.
+    let sandbox2 = make_sandbox(dir.join("sandboxes-stop"));
+    prepare_script(&sandbox2, "alice");
+    let manager = manager_for(sandbox2);
+    let pid = start_live(&manager);
+    set_helper_mode(&helper, false);
+    let stopped = manager
+        .stop_server_entry("sand", Some("alice"), Some("s1"))
+        .expect("stop result")
+        .expect("sandboxed entry");
+    assert_eq!(stopped.status, "sandbox-unavailable", "{stopped:?}");
+    assert!(!stopped.connected);
+    wait_until_dead(pid);
+    set_helper_mode(&helper, true);
+    assert_eq!(
+        manager.server_info("sand").unwrap().status,
+        "sandbox-unavailable",
+        "admin-stop enforcement must persist unavailability"
+    );
+    assert_eq!(
+        call_probe(&manager, "alice").unwrap_err(),
+        "MCP server sand is sandbox-unavailable"
+    );
 
     std::env::remove_var("HANS_SANDBOX_HELPER");
     let _ = std::fs::remove_dir_all(&dir);

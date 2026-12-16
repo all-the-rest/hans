@@ -154,9 +154,17 @@ impl Entry {
     /// admin stop #79): unlike `invalidate`, no failure is recorded,
     /// so the next call restarts transparently without backoff.
     fn stop_connection(&self) {
-        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let had_connection = {
+            let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+            connection.take().is_some()
+        };
         self.clear_events_cache();
-        *self.stopped_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::db::now_ms());
+        let mut stopped_at = self.stopped_at.lock().unwrap_or_else(|e| e.into_inner());
+        // Idempotent stop: repeated enforcement/inventory reads after a stop
+        // must not keep moving `stoppedAt` forward.
+        if had_connection || stopped_at.is_none() {
+            *stopped_at = Some(crate::db::now_ms());
+        }
     }
 
     /// Legacy #58 disconnect: drop the connection and caches without
