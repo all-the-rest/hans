@@ -459,6 +459,10 @@ pub(crate) fn handle(
             cookie,
         );
     }
+    // Keep the reload diff baseline in sync with our own write (guard held).
+    // Otherwise the next admin reload would see this key as an external
+    // provider change and block hot reloads with a spurious restart-required.
+    app.config_store.record_written(root.clone());
     // Live apply after the durable write succeeded: the next turn resolves
     // the model from the registry and uses the new provider immediately.
     match &new_key {

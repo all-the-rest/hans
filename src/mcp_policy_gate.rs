@@ -286,7 +286,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        server.ensure_selected(self.timeout, principal)?;
+        server.ensure_selected(self.timeout(), principal)?;
         self.sync_tool_policy(name);
         self.check_tool_callable(name, tool)?;
         let config = self
@@ -297,7 +297,7 @@ impl McpManager {
             tool,
             arguments,
             cancel,
-            self.timeout,
+            self.timeout(),
             headers.as_ref(),
             principal,
         );

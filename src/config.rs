@@ -251,6 +251,9 @@ pub struct Config {
     /// Shared browser configuration (#90, extended by #91); disabled by default.
     pub browser: BrowserConfig,
     pub source: String,
+    /// Raw JSON of the file that produced this config (`load_config` only).
+    /// Used as the ConfigStore diff baseline; never logged or returned.
+    pub(crate) raw_json: Option<Value>,
 }
 
 impl Config {
@@ -1176,32 +1179,55 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         attachments,
         browser,
         source: source.to_string(),
+        raw_json: None,
     })
 }
 
-pub fn load_config(path: &Path) -> Result<Config, String> {
+/// Typed, path-free result of reading and parsing the operator config. Used by
+/// the hot-reload path so its responses/audits can name a fixed reason without
+/// echoing file contents, paths or values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigReadError {
+    Stat,
+    Private,
+    Read,
+    Json,
+}
+
+/// Read the 0600 operator config and parse its JSON without validating it.
+/// The same private-mode check as `load_config` runs first, so callers that
+/// only need the raw document (diffing top-level keys on reload) cannot bypass
+/// it.
+pub fn read_config_value(path: &Path) -> Result<Value, ConfigReadError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(path)
-            .map_err(|error| format!("cannot stat config {}: {error}", path.display()))?
+            .map_err(|_| ConfigReadError::Stat)?
             .permissions()
             .mode();
         if mode & 0o077 != 0 {
             // Fail closed: never silently chmod an operator's existing file,
             // because a wider mode may have been deliberate (and too late).
-            return fail(format!(
-                "config file must be private: chmod 600 {}",
-                path.display()
-            ));
+            return Err(ConfigReadError::Private);
         }
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))?;
+    let raw = std::fs::read_to_string(path).map_err(|_| ConfigReadError::Read)?;
+    serde_json::from_str(&raw).map_err(|_| ConfigReadError::Json)
+}
+
+pub fn load_config(path: &Path) -> Result<Config, String> {
+    let parsed = read_config_value(path).map_err(|error| match error {
+        ConfigReadError::Stat => format!("cannot stat config {}", path.display()),
+        ConfigReadError::Private => {
+            format!("config file must be private: chmod 600 {}", path.display())
+        }
+        ConfigReadError::Read => format!("cannot read config {}", path.display()),
+        ConfigReadError::Json => format!("invalid JSON in {}", path.display()),
+    })?;
     let mut config = validate_config(&parsed, &path.display().to_string())?;
     config.config_path = Some(path.to_path_buf());
+    config.raw_json = Some(parsed);
     Ok(config)
 }
 

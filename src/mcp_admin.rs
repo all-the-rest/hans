@@ -356,6 +356,9 @@ fn write_root(
         )?;
         return Ok(false);
     }
+    // This path holds CONFIG_WRITE_LOCK; record our own write as the new
+    // diff baseline so a later reload does not re-apply/restart our change.
+    app.config_store.record_written(root.clone());
     Ok(true)
 }
 

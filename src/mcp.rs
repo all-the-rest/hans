@@ -15,6 +15,7 @@ use crate::config::{McpConfig, McpServerConfig};
 pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
 
 mod connection;
+mod reconcile;
 mod server;
 
 use serde_json::Value;
@@ -206,7 +207,9 @@ pub struct McpManager {
     /// per-server concurrency semantics.
     servers: RwLock<Vec<Arc<Server>>>,
     allow: RwLock<BTreeMap<String, Vec<String>>>,
-    pub(crate) timeout: Duration,
+    /// Hot-reloadable (#97); read through `timeout()` so a reload can update
+    /// it without touching the other runtime state.
+    timeout: RwLock<Duration>,
     events_enabled: bool,
     /// Process sandbox attached by `App::create` for `sandbox: true` stdio
     /// servers (#77); absent in standalone/tests means fail-closed.
@@ -266,11 +269,18 @@ impl McpManager {
         Self {
             servers: RwLock::new(servers),
             allow: RwLock::new(config.agents.clone()),
-            timeout,
+            timeout: RwLock::new(timeout),
             events_enabled,
             sandbox,
             tool_policy: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        *self
+            .timeout
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn events_enabled(&self) -> bool {
@@ -281,7 +291,7 @@ impl McpManager {
         Self {
             servers: RwLock::new(Vec::new()),
             allow: RwLock::new(BTreeMap::new()),
-            timeout: Duration::from_secs(30),
+            timeout: RwLock::new(Duration::from_secs(30)),
             events_enabled: false,
             sandbox: None,
             tool_policy: RwLock::new(None),
@@ -365,7 +375,7 @@ impl McpManager {
             if server.is_sandboxed() && principal.is_none() {
                 continue;
             }
-            if server.ensure_selected(self.timeout, principal).is_err() {
+            if server.ensure_selected(self.timeout(), principal).is_err() {
                 continue;
             }
             self.sync_tool_policy(name);
@@ -462,7 +472,7 @@ impl McpManager {
         if server.is_sandboxed() {
             // Start/validate the selected pool entry first so policy sync,
             // callable checks and plan classification see this entry's tools.
-            server.ensure_selected(self.timeout, principal)?;
+            server.ensure_selected(self.timeout(), principal)?;
         }
         self.sync_tool_policy(&server_name);
         self.check_tool_callable(&server_name, &tool)?;
@@ -485,7 +495,7 @@ impl McpManager {
             &tool,
             arguments,
             cancel,
-            self.timeout,
+            self.timeout(),
             headers.as_ref(),
             principal,
         );
@@ -605,7 +615,7 @@ impl McpManager {
             self.events_enabled,
             self.sandbox.clone(),
         ));
-        server.set_enabled(false, self.timeout);
+        server.set_enabled(false, self.timeout());
         {
             let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
             if servers.iter().any(|entry| entry.config.name == name) {
@@ -661,7 +671,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        let timeout = self.timeout.min(Duration::from_secs(30));
+        let timeout = self.timeout().min(Duration::from_secs(30));
         let (connection, tools) = server.probe(timeout, principal)?;
         Ok(McpProbe {
             protocol_version: connection.protocol_version.clone(),
@@ -687,7 +697,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        match server.force_reconnect(self.timeout, principal) {
+        match server.force_reconnect(self.timeout(), principal) {
             Ok(()) => {
                 self.sync_tool_policy(name);
                 Ok(server.info())
@@ -701,7 +711,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
-        server.ensure_without_principal(self.timeout)?;
+        server.ensure_without_principal(self.timeout())?;
         self.sync_tool_policy(name);
         Ok(server.info())
     }
@@ -712,7 +722,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| "MCP server not found".to_string())?;
-        let info = server.set_enabled(enabled, self.timeout);
+        let info = server.set_enabled(enabled, self.timeout());
         if enabled {
             self.sync_tool_policy(name);
         }
@@ -775,7 +785,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
-        server.list_events(self.timeout, force)
+        server.list_events(self.timeout(), force)
     }
 
     pub fn list_events_arc(
@@ -786,7 +796,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
-        server.list_events_arc(self.timeout, force)
+        server.list_events_arc(self.timeout(), force)
     }
 
     /// Current payload schema for one event, freshly listed (`force`).
@@ -801,11 +811,11 @@ impl McpManager {
         let server = self
             .server(server_name)
             .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
-        server.ensure_without_principal(self.timeout)?;
+        server.ensure_without_principal(self.timeout())?;
         if !server.info().events_capable {
             return Err(format!("MCP server {server_name} offers no push events"));
         }
-        let types = server.list_events_arc(self.timeout, true)?;
+        let types = server.list_events_arc(self.timeout(), true)?;
         if let Some(found) = types.iter().find(|candidate| candidate.name == event) {
             return Ok(found.payload_schema.clone());
         }
@@ -824,7 +834,7 @@ impl McpManager {
         let server = self
             .server(name)
             .ok_or_else(|| format!("unknown MCP server: {name}"))?;
-        server.stream_endpoint(self.timeout)
+        server.stream_endpoint(self.timeout())
     }
 
     /// Fail-closed validation for an `event` automation trigger: the server
@@ -853,7 +863,7 @@ impl McpManager {
                 "MCP server {server_name} requires permission {required}"
             ));
         }
-        server.ensure_without_principal(self.timeout)?;
+        server.ensure_without_principal(self.timeout())?;
         if !server.info().events_capable {
             return Err(format!("MCP server {server_name} offers no push events"));
         }
@@ -862,7 +872,7 @@ impl McpManager {
                 "MCP server {server_name} offers no push events (events disabled)"
             ));
         }
-        let types = server.list_events(self.timeout, false)?;
+        let types = server.list_events(self.timeout(), false)?;
         let found = match types.into_iter().find(|candidate| candidate.name == event) {
             Some(found) => found,
             None => {

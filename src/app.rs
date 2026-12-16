@@ -3,6 +3,7 @@
 
 use crate::agent::Agent;
 use crate::config::Config;
+use crate::config_store::{ConfigSnapshot, ConfigStore, ReloadOutcome};
 use crate::crypto::Crypto;
 use crate::db::Store;
 use crate::ratelimit::RateLimiter;
@@ -10,7 +11,10 @@ use crate::sandbox::{Sandbox, UidResolver};
 use std::sync::Arc;
 #[derive(Clone)]
 pub struct App {
+    /// Startup-only values: host/port/db/secret/users/roles/sandbox/SSO and
+    /// encryption. Hot values (MCP, tool gates) live in `config_store`.
     pub config: Arc<Config>,
+    pub config_store: Arc<ConfigStore>,
     pub store: Arc<Store>,
     pub sandbox: Arc<Sandbox>,
     pub agent: Arc<Agent>,
@@ -33,6 +37,7 @@ pub struct App {
 impl App {
     pub fn create(config: Config, warn: &mut dyn FnMut(&str)) -> Result<Self, String> {
         let config = Arc::new(config);
+        let config_store = Arc::new(ConfigStore::new(config.clone()));
         let crypto = Crypto::from_config(
             config.encryption.key.as_deref(),
             &config.secret,
@@ -135,6 +140,7 @@ impl App {
             config.tool_gates.clone(),
         ));
         agent.set_gate(gates.clone());
+        agent.set_config_store(config_store.clone());
         let agent = Arc::new(agent);
         let automation = Arc::new(crate::automations::AutomationRuntime {
             store: store.clone(),
@@ -151,6 +157,7 @@ impl App {
         });
         Ok(Self {
             config,
+            config_store,
             store,
             sandbox,
             agent,
@@ -172,6 +179,27 @@ impl App {
 
     pub fn sandbox_kind(&self) -> &'static str {
         self.sandbox.kind_str()
+    }
+
+    pub fn config_snapshot(&self) -> Arc<ConfigSnapshot> {
+        self.config_store.current()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.config_store.generation()
+    }
+
+    /// Explicit reload (admin endpoint). Fail-closed: the store validates and
+    /// classifies first; only `mcp` and `toolGates` can be applied. Runtime
+    /// services are reconciled under the store's write lock *before* the new
+    /// snapshot is published, so steps see a consistent pair.
+    pub fn reload_config(&self) -> ReloadOutcome {
+        let mcp = self.mcp.clone();
+        let gates = self.gates.clone();
+        self.config_store.reload_with(|config| {
+            mcp.reconcile(&config.mcp);
+            gates.set_config(config.tool_gates.clone());
+        })
     }
 
     /// Owner-wipe cleanup hook for future user removal: stop/remove every

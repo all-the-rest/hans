@@ -305,4 +305,17 @@ and MCP env values, so it must be private:
   to change a password — edit `users[]` with a fresh `hans hash` output
   and restart.
 
+### Reloading config without a restart (admins)
+
+After editing `hans.json`, an admin can call
+`POST /api/admin/config/reload` (other roles: `403`). It re-reads and fully
+validates the file first; a bad file leaves the running server untouched
+(`400`). Only `mcp` (servers, agent allowlists, timeout) and `toolGates`
+are hot. Changes to users, roles, permissions, secret, db, host/port,
+sandbox, browser binary/socket settings, SSO or encryption are rejected with
+`409` and a list of changed key names — restart the server instead. There
+is deliberately no file watcher and no live user/role reload (a typo could
+lock everyone out). Responses, audit rows and events contain only a
+generation number, key names and an outcome, never config values.
+
 Architecture and threat model: [docs/architecture.md](../architecture.md).
