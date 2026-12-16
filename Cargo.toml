@@ -32,6 +32,8 @@ hkdf = "0.12"
 ed25519-dalek = "2"
 flate2 = "1"
 tar = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
 
 [dev-dependencies]
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15" }

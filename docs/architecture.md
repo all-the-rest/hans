@@ -326,7 +326,8 @@ Weiterhin offen:
 
 **Komponenten.** `src/config.rs` parst den fail-closed Block `automations`
 (Default `enabled: false`); `src/cron.rs` enthält den Fünf-Feld-Cron-Parser,
-Fixed-Offset-Zeitzonen und den RFC3339-Zeitstempel-Parser;
+UTC-/Fixed-Offset- und IANA-Zeitzonen (DST-aware über `chrono-tz`, #81) sowie
+den RFC3339-Zeitstempel-Parser;
 `src/automation_store.rs` besitzt Schema, owner-scoped Queries, CAS-Reservierung
 mit Claim-Token, Settlement und Inbox; `src/automations.rs` enthält Validierung, Scheduler,
 Actions und Slash-Kommando; `src/automation_http.rs` die Routen; Trigger schließen jetzt zusätzlich
@@ -409,8 +410,9 @@ nur IDs und Metadaten, nie Output-/Error-Text.
 
 **Grenzen.** MCP-Push-Events sind auf aktivierte Automations, HTTP-Server,
 64 gleichzeitige Listener und 256 pending Events je Automation begrenzt
-(siehe `docs/mcp-events.md`); keine
-IANA-Timezones/DST, kein Leader-Lease (der Claim-Token pro Lauf genügt), keine Automation-Tools in
+(siehe `docs/mcp-events.md`); Cron-Slots in IANA-Zeitzonen werden lokal
+aufgelöst (DST-Lücken übersprungen, mehrdeutige Zeiten deterministisch) und
+erst dann nach UTC umgerechnet, kein Leader-Lease (der Claim-Token pro Lauf genügt), keine Automation-Tools in
 der VM, kein interaktives Permission-Ask zur Laufzeit, keine sichtbaren
 Transkript-Badges in den Clients. Downgrade/Rollback (Code vor #48 auf einer
 DB mit Event-Tabellen): die Tabellen bleiben ungenutzt liegen; beim nächsten

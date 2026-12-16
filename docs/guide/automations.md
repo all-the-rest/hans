@@ -46,8 +46,14 @@ that session's agent, and re-checked on every run.
 | cron | `{"type": "cron", "expr": "30 7 * * 1-5"}` | five fields `minute hour day month weekday`; `*`, lists, ranges, steps; Sunday = 0 or 7 |
 
 - `event` is **rejected**: Hans' MCP layer has no push subscriptions.
-- `tz` (optional, create-level) is `UTC` (default) or a fixed offset such
-  as `+02:00` / `-05:30`. There are no IANA timezones and no DST rules.
+- `tz` (optional, create-level) is `UTC` (default), a fixed offset such as
+  `+02:00` / `-05:30`, or an IANA timezone name such as `Europe/Berlin`.
+  Cron slots are evaluated in local wall-clock time and converted to UTC on
+  every run, so schedules stay at the same local time across DST transitions.
+  Nonexistent local times (spring-forward gaps) are skipped to the next valid
+  matching slot; ambiguous fall-back times resolve deterministically to the
+  earliest matching UTC instant after the current time and are not replayed in
+  a burst.
 - `expires` (optional RFC3339) must be in the future and after the first
   due time; after expiry the automation ends instead of running.
 - `runNow: true` runs the action once immediately at creation without

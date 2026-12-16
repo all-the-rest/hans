@@ -1,6 +1,7 @@
 //! Automation runtime integration: no hidden model loop, inbox delivery and
 //! silent subagent escalation. Local fixtures only.
 
+use chrono::{TimeZone, Timelike, Utc};
 use hans::agent::Agent;
 use hans::automation_store::NewAutomation;
 use hans::automations::AutomationRuntime;
@@ -683,4 +684,172 @@ fn an_expired_retry_runs_the_slot_and_advances_next_due() {
         "next_due_at advanced past the old slot"
     );
     assert!(after.retry_at.is_none());
+}
+
+#[test]
+fn create_accepts_iana_tz_and_aligns_due_to_local_wall_clock() {
+    let fixture = fixture(true);
+    let session = fixture
+        .store
+        .create_session("alice", "iana-create")
+        .unwrap();
+    let before = now_ms();
+    let body = json!({
+        "name": "berlin morning",
+        "trigger": {"type": "cron", "expr": "0 9 * * *"},
+        "action": {"type": "prompt", "prompt": "hello"},
+        "sessionId": session.id,
+        "tz": "Europe/Berlin",
+    });
+    let created = fixture
+        .runtime
+        .create("alice", &session, &body, None)
+        .unwrap();
+    assert_eq!(created.tz, "Europe/Berlin");
+    assert!(created.next_due_at > before);
+    let local = Utc
+        .timestamp_millis_opt(created.next_due_at)
+        .single()
+        .unwrap()
+        .with_timezone(&chrono_tz::Europe::Berlin);
+    assert_eq!(
+        (local.hour(), local.minute(), local.second()),
+        (9, 0, 0),
+        "cron slot stays 09:00 local in Europe/Berlin (#81)"
+    );
+
+    let mut bad = body;
+    bad["name"] = json!("bad tz");
+    bad["tz"] = json!("Mars/Olympus");
+    let error = fixture
+        .runtime
+        .create("alice", &session, &bad, None)
+        .unwrap_err();
+    assert!(error.contains("IANA timezone"), "{error}");
+}
+
+#[test]
+fn tick_reschedules_cron_in_iana_zone_at_local_time() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "iana-tick").unwrap();
+    let now = now_ms();
+    fixture
+        .store
+        .insert_automation(NewAutomation {
+            id: "aut_tick_iana".to_string(),
+            username: "alice",
+            session_id: &session.id,
+            name: "berlin tick",
+            trigger: &json!({"type": "cron", "expr": "0 9 * * *"}),
+            action: &json!({"type": "prompt", "prompt": "hello"}),
+            tz: "Europe/Berlin",
+            next_due_at: now - 1000,
+            expires_at: None,
+            args: &json!({}),
+        })
+        .unwrap();
+    fixture.runtime.tick().unwrap();
+    let after = fixture
+        .store
+        .get_automation("aut_tick_iana", "alice")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.run_count, 1);
+    assert_eq!(after.last_outcome.as_deref(), Some("ok"));
+    assert!(after.next_due_at > now);
+    let local = Utc
+        .timestamp_millis_opt(after.next_due_at)
+        .single()
+        .unwrap()
+        .with_timezone(&chrono_tz::Europe::Berlin);
+    assert_eq!((local.hour(), local.minute(), local.second()), (9, 0, 0));
+}
+
+#[test]
+fn runtime_next_due_honors_iana_dst_expiry_and_invalid_fallback() {
+    let fixture = fixture(true);
+    let session = fixture
+        .store
+        .create_session("alice", "iana-runtime")
+        .unwrap();
+    let insert = |id: &str, tz: &str, next_due_at: i64, expires_at: Option<i64>| {
+        fixture
+            .store
+            .insert_automation(NewAutomation {
+                id: id.to_string(),
+                username: "alice",
+                session_id: &session.id,
+                name: "cron",
+                trigger: &json!({"type": "cron", "expr": "0 9 * * *"}),
+                action: &json!({"type": "prompt", "prompt": "hello"}),
+                tz,
+                next_due_at,
+                expires_at,
+                args: &json!({}),
+            })
+            .unwrap()
+    };
+    let spring = insert(
+        "aut_iana_spring",
+        "Europe/Berlin",
+        hans::cron::parse_at("2026-03-28T08:00:00Z").unwrap(),
+        None,
+    );
+    assert_eq!(
+        hans::automations::next_due(
+            &spring,
+            hans::cron::parse_at("2026-03-28T08:00:00Z").unwrap()
+        ),
+        Some(hans::cron::parse_at("2026-03-29T07:00:00Z").unwrap()),
+        "spring-forward keeps 09:00 local (07:00 UTC, #81)"
+    );
+    assert_eq!(
+        hans::automations::next_due(
+            &spring,
+            hans::cron::parse_at("2026-10-24T07:00:00Z").unwrap()
+        ),
+        Some(hans::cron::parse_at("2026-10-25T08:00:00Z").unwrap()),
+        "fall-back keeps 09:00 local (08:00 UTC, #81)"
+    );
+
+    let mut expired = spring.clone();
+    expired.expires_at = Some(hans::cron::parse_at("2026-03-29T06:59:59Z").unwrap());
+    assert_eq!(
+        hans::automations::next_due(
+            &expired,
+            hans::cron::parse_at("2026-03-28T08:00:00Z").unwrap()
+        ),
+        None,
+        "next slot past expires_at ends the schedule"
+    );
+
+    let fixed = insert(
+        "aut_fixed_tz",
+        "+02:00",
+        hans::cron::parse_at("2026-12-07T07:00:00Z").unwrap(),
+        None,
+    );
+    assert_eq!(
+        hans::automations::next_due(
+            &fixed,
+            hans::cron::parse_at("2026-12-07T06:59:00Z").unwrap()
+        ),
+        Some(hans::cron::parse_at("2026-12-07T07:00:00Z").unwrap()),
+        "stored fixed offsets stay compatible"
+    );
+
+    let invalid = insert(
+        "aut_invalid_tz",
+        "Not/AZone",
+        hans::cron::parse_at("2026-12-07T09:00:00Z").unwrap(),
+        None,
+    );
+    assert_eq!(
+        hans::automations::next_due(
+            &invalid,
+            hans::cron::parse_at("2026-12-07T08:59:00Z").unwrap()
+        ),
+        Some(hans::cron::parse_at("2026-12-07T09:00:00Z").unwrap()),
+        "invalid stored tz falls back to UTC"
+    );
 }
