@@ -38,7 +38,7 @@ pub const MAX_CAPABILITIES_BYTES: usize = 4096;
 pub const MAX_ARGS_BYTES: usize = 16 * 1024;
 pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_TOOL_LEN: usize = 128;
-/// Maximum queued + pending commands per active attachment.
+/// Maximum undelivered + delivered-awaiting-result commands per attachment.
 pub const MAX_QUEUE_DEPTH: usize = 16;
 /// Grace after `disconnect` before the attachment is removed and
 /// `attachment.detached` (reason `disconnected`) is emitted.
@@ -147,8 +147,6 @@ struct AttachmentRecord {
 struct Inner {
     attachments: BTreeMap<String, AttachmentRecord>,
     active: BTreeMap<(String, String, String), String>,
-    next_attachment: u64,
-    next_request: u64,
     next_seq: BTreeMap<String, u64>,
 }
 
@@ -176,8 +174,6 @@ impl AttachmentRegistry {
             inner: Mutex::new(Inner {
                 attachments: BTreeMap::new(),
                 active: BTreeMap::new(),
-                next_attachment: 0,
-                next_request: 0,
                 next_seq: BTreeMap::new(),
             }),
             cv: Condvar::new(),
@@ -290,8 +286,12 @@ impl AttachmentRegistry {
         );
         let mut inner = lock(&self.inner);
         self.sweep_locked(&mut inner, now);
-        inner.next_attachment += 1;
-        let attachment_id = format!("att_{}", inner.next_attachment);
+        let attachment_id = loop {
+            let candidate = crate::db::random_id("att_");
+            if !inner.attachments.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         let seq = {
             let entry = inner.next_seq.entry(owner.to_string()).or_insert(0);
             *entry += 1;
@@ -606,12 +606,20 @@ impl AttachmentRegistry {
                 if !record.connected {
                     return Err(ERR_ATTACHMENT_UNAVAILABLE.to_string());
                 }
-                if record.pending.len() + record.commands.len() >= MAX_QUEUE_DEPTH {
+                if record.pending.len() >= MAX_QUEUE_DEPTH {
                     return Err("attachment command queue is full".to_string());
                 }
             }
-            inner.next_request += 1;
-            let request_id = format!("atr_{}", inner.next_request);
+            let request_id = loop {
+                let candidate = crate::db::random_id("atr_");
+                if inner
+                    .attachments
+                    .values()
+                    .all(|record| !record.pending.contains_key(&candidate))
+                {
+                    break candidate;
+                }
+            };
             let (tx, rx) = mpsc::sync_channel(1);
             let Some(record) = inner.attachments.get_mut(&attachment_id) else {
                 return Err(ERR_ATTACHMENT_UNAVAILABLE.to_string());
@@ -1186,5 +1194,70 @@ mod tests {
             detached["data"]["attachmentId"],
             attach.attachment_id.as_str()
         );
+    }
+
+    #[test]
+    fn csprng_identifiers_and_full_queue_depth() {
+        let (registry, _bus) = setup(300);
+        let first = registry
+            .attach("alice", "ses_1", "browser", 4, json!({}))
+            .unwrap();
+        let second = registry
+            .attach("alice", "ses_2", "browser", 4, json!({}))
+            .unwrap();
+        for id in [&first.attachment_id, &second.attachment_id] {
+            assert!(id.starts_with("att_"));
+            assert_eq!(id.len(), 4 + 24, "att ids use 96-bit random hex: {id}");
+            assert!(id[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert_ne!(first.attachment_id, second.attachment_id);
+
+        let (registry, bus) = setup(300);
+        let attach = registry
+            .attach("alice", "ses_1", "browser", 4, json!({}))
+            .unwrap();
+        let id = attach.attachment_id.clone();
+        let sub = bus.subscribe("alice", None);
+        let mut threads = Vec::new();
+        for _ in 0..MAX_QUEUE_DEPTH {
+            let registry = registry.clone();
+            threads.push(std::thread::spawn(move || {
+                registry.request(
+                    "alice",
+                    "ses_1",
+                    "browser",
+                    "browser_open",
+                    &json!({}),
+                    Duration::from_secs(5),
+                )
+            }));
+        }
+        let mut request_ids = std::collections::HashSet::new();
+        for _ in 0..MAX_QUEUE_DEPTH {
+            let control = next_control(&sub);
+            let request_id = control["data"]["requestId"].as_str().unwrap().to_string();
+            assert!(request_id.starts_with("atr_"));
+            assert_eq!(request_id.len(), 4 + 24);
+            assert!(request_id[4..].chars().all(|c| c.is_ascii_hexdigit()));
+            request_ids.insert(request_id);
+        }
+        assert_eq!(request_ids.len(), MAX_QUEUE_DEPTH);
+        assert_eq!(
+            registry
+                .request(
+                    "alice",
+                    "ses_1",
+                    "browser",
+                    "browser_open",
+                    &json!({}),
+                    Duration::from_millis(50),
+                )
+                .unwrap_err(),
+            "attachment command queue is full"
+        );
+        registry.detach("alice", "ses_1", &id).unwrap();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().unwrap_err(), ERR_ATTACHMENT_DETACHED);
+        }
     }
 }

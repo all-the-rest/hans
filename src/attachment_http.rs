@@ -8,7 +8,8 @@
 //! audit rows or the database.
 
 use crate::attachment::{
-    AttachmentError, COMMAND_POLL_DEFAULT_MS, COMMAND_POLL_MAX_MS, MAX_RESULT_BYTES,
+    AttachmentError, COMMAND_POLL_DEFAULT_MS, COMMAND_POLL_MAX_MS, MAX_CAPABILITIES_BYTES,
+    MAX_RESULT_BYTES,
 };
 use crate::db::now_ms;
 use crate::http::{json_response, send_rate_limited, App, HttpError};
@@ -170,6 +171,13 @@ fn attach(
     ip: Option<&str>,
     request: &Request,
 ) -> HandlerResult {
+    if request.body_len() > MAX_CAPABILITIES_BYTES {
+        return too_large(
+            stream,
+            cookie,
+            "attach body must not exceed 4 KiB (including capabilities)",
+        );
+    }
     let body = request.json()?;
     let Some(object) = body.as_object() else {
         return bad_request(stream, cookie, "body must be a JSON object");
@@ -186,9 +194,8 @@ fn attach(
     let Some(version) = object.get("version").and_then(Value::as_i64) else {
         return bad_request(stream, cookie, "version must be an integer");
     };
-    let capabilities = match object.get("capabilities") {
-        None => json!({}),
-        Some(value) => value.clone(),
+    let Some(capabilities) = object.get("capabilities").cloned() else {
+        return bad_request(stream, cookie, "capabilities is required");
     };
     match app
         .attachments
@@ -271,8 +278,24 @@ fn command(
         attachment_id,
         Duration::from_millis(wait_ms),
     ) {
-        Ok(Some(command)) => json_response(stream, 200, &command, cookie),
-        Ok(None) => no_content(stream, cookie),
+        Ok(Some(command)) => {
+            let result = json_response(stream, 200, &command, cookie);
+            if result.is_err() {
+                let _ = app
+                    .attachments
+                    .disconnect(username, session_id, attachment_id);
+            }
+            result
+        }
+        Ok(None) => {
+            let result = no_content(stream, cookie);
+            if result.is_err() {
+                let _ = app
+                    .attachments
+                    .disconnect(username, session_id, attachment_id);
+            }
+            result
+        }
         Err(AttachmentError::NotFound) => not_found(stream, cookie),
         Err(AttachmentError::BadRequest(message)) => bad_request(stream, cookie, &message),
         Err(AttachmentError::PayloadTooLarge) => too_large(stream, cookie, "payload too large"),
@@ -288,6 +311,9 @@ fn result(
     request: &Request,
     attachment_id: &str,
 ) -> HandlerResult {
+    if request.body_len() > MAX_RESULT_BYTES {
+        return too_large(stream, cookie, "result body must not exceed 64 KiB");
+    }
     let body = request.json()?;
     let serialized = serde_json::to_vec(&body).unwrap_or_else(|_| Vec::new());
     if serialized.len() > MAX_RESULT_BYTES {
@@ -339,7 +365,15 @@ fn result(
         .attachments
         .submit_result(username, session_id, attachment_id, request_id, outcome)
     {
-        Ok(()) => json_response(stream, 200, &json!({"accepted": true}), cookie),
+        Ok(()) => {
+            let result = json_response(stream, 200, &json!({"accepted": true}), cookie);
+            if result.is_err() {
+                let _ = app
+                    .attachments
+                    .disconnect(username, session_id, attachment_id);
+            }
+            result
+        }
         Err(AttachmentError::NotFound) => not_found(stream, cookie),
         Err(AttachmentError::BadRequest(message)) => bad_request(stream, cookie, &message),
         Err(AttachmentError::PayloadTooLarge) => {

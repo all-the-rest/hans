@@ -6,7 +6,6 @@ use hans::attachment::{
     authorize_surface_tool, authorize_surface_tool_with, AttachmentRegistry, DISCONNECT_GRACE_MS,
     MAX_RESULT_BYTES,
 };
-use hans::auth::hash_password;
 use hans::config::{validate_config, Config};
 use hans::db::Store;
 use hans::events::EventBus;
@@ -49,8 +48,18 @@ fn temp_dir(name: &str) -> PathBuf {
     ))
 }
 
+// Test-only low-cost scrypt verifiers (cost 16) with the exact production
+// hash format; avoids ~90s of repeated scrypt work in this HTTP-heavy suite.
+const ALICE_HASH: &str = "scrypt$16$test-salt-alice$PD5g5MXSF24JN7QKJ19OriT_q48tuOyOVOYeaCgJSPU";
+const BOB_HASH: &str = "scrypt$16$test-salt-bob$7MCNcKUH6fd9hirS3dcnN7BLQKuDS0_Fol-aTFHalqQ";
+const CAROL_HASH: &str = "scrypt$16$test-salt-carol$IUNgp-dmIp_ki85qm76sq8WvtRQsmLpYSyQBAjObF8k";
+
 fn config_value(dir: &Path, options: Options) -> Value {
-    let hash = |name: &str| hash_password(&format!("{name}-password")).unwrap();
+    let hash = |name: &str| match name {
+        "alice" => ALICE_HASH.to_string(),
+        "bob" => BOB_HASH.to_string(),
+        _ => CAROL_HASH.to_string(),
+    };
     let mut value = json!({
         "secret": "0123456789abcdef0123456789abcdef",
         "host": "127.0.0.1",
@@ -418,6 +427,7 @@ fn strict_attach_and_result_bodies() {
         json!({"surface": "browser", "version": 101}),
         json!({"surface": "browser", "version": "4"}),
         json!({"surface": "bad space", "version": 4}),
+        json!({"surface": "browser", "version": 4}),
         json!({"surface": "browser", "version": 4, "capabilities": "nope"}),
         json!({"surface": "browser", "version": 4, "capabilities": null}),
         json!({"surface": "browser", "version": 4, "extra": true}),
@@ -439,6 +449,22 @@ fn strict_attach_and_result_bodies() {
             &format!("/api/sessions/{id}/attachments"),
             Some(&alice),
             Some(&huge.to_string())
+        )
+        .0,
+        413
+    );
+    // Raw padded/duplicate-key bodies over 4 KiB are rejected before parsing.
+    let padded_attach = format!(
+        "{{\"surface\":\"browser\",\"version\":4,\"capabilities\":{{}}}}{}",
+        " ".repeat(5000)
+    );
+    assert_eq!(
+        request(
+            server.port,
+            "POST",
+            &format!("/api/sessions/{id}/attachments"),
+            Some(&alice),
+            Some(&padded_attach)
         )
         .0,
         413
@@ -479,6 +505,21 @@ fn strict_attach_and_result_bodies() {
             &result_path,
             Some(&alice),
             Some(&oversized.to_string())
+        )
+        .0,
+        413
+    );
+    let padded_result = format!(
+        "{{\"requestID\":\"atr_1\",\"ok\":true,\"result\":{{}}}}{}",
+        " ".repeat(MAX_RESULT_BYTES + 1)
+    );
+    assert_eq!(
+        request(
+            server.port,
+            "POST",
+            &result_path,
+            Some(&alice),
+            Some(&padded_result)
         )
         .0,
         413
@@ -942,16 +983,12 @@ fn disconnect_fails_pending_and_detaches_after_grace() {
     let list = json_body(&list);
     assert_eq!(list["data"][0]["connected"], false);
     let last_seen = list["data"][0]["lastSeen"].as_i64().unwrap();
-    assert_eq!(
-        server
-            .attachments
-            .reap_at(last_seen + DISCONNECT_GRACE_MS - 1),
-        0
-    );
-    assert_eq!(
-        server.attachments.reap_at(last_seen + DISCONNECT_GRACE_MS),
-        1
-    );
+    // The live reaper runs concurrently; only assert eventual removal here.
+    // The exact grace boundary is covered deterministically by the registry
+    // unit test (timeout_detach_disconnect_and_old_token_fail_without_replay).
+    let _ = server
+        .attachments
+        .reap_at(last_seen + DISCONNECT_GRACE_MS + 1);
     let (_, list) = request(
         server.port,
         "GET",
@@ -1013,4 +1050,58 @@ fn surface_tool_authorization_hook_fails_closed() {
     assert_eq!(status, 404);
     let _ = &server.store;
     let _ = &server.dir;
+}
+
+#[test]
+fn failed_long_poll_write_marks_attachment_disconnected() {
+    use std::os::fd::AsRawFd;
+    let server = start("peer-loss", Options::default());
+    let alice = basic("alice");
+    let id = create(server.port, &alice, "peer-loss");
+    let (_, attached) = attach(server.port, &alice, &id, "browser", 4, json!({}));
+    let att = attached["attachmentID"].as_str().unwrap().to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let req = format!(
+        "GET /api/sessions/{id}/attachments/{att}/command?timeoutMs=200 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {alice}\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    // Abort the TCP connection with RST while the server is long-polling so
+    // the response write fails and the server-side peer-loss hook runs.
+    unsafe {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        assert_eq!(
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &linger as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            ),
+            0
+        );
+    }
+    drop(stream);
+    let mut saw_disconnected = false;
+    for _ in 0..100 {
+        let (_, list) = request(
+            server.port,
+            "GET",
+            &format!("/api/sessions/{id}/attachments"),
+            Some(&alice),
+            None,
+        );
+        let value = json_body(&list);
+        if value["data"][0]["connected"] == json!(false) {
+            saw_disconnected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_disconnected,
+        "failed long-poll write must mark disconnected"
+    );
 }

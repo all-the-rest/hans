@@ -36,6 +36,10 @@ impl Request {
         })
     }
 
+    pub(crate) fn body_len(&self) -> usize {
+        self.body.len()
+    }
+
     pub(crate) fn json(&self) -> Result<Value, HttpError> {
         if self.body.is_empty() {
             return Ok(json!({}));

@@ -121,3 +121,111 @@ fn plan_hooks_deny_save_and_invoke_function() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agent_gate_enforces_surface_attachments_and_allows_non_browser_tools() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-agent-attach-gate-{}-{}",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
+    let input = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "db": dir.join("hans.db"),
+        "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 33000, "commandTimeoutMs": 5000, "codeTimeoutMs": 5000, "codeMaxOutputBytes": 65536, "codeMaxHeapBytes": 33554432},
+        "provider": {"type": "fake", "script": []},
+        "agent": {"maxSteps": 2, "historyMessages": 10},
+        "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000}
+    });
+    let config = crate::config::validate_config(&input, "agent-attach-gate-test").unwrap();
+    let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
+    let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
+    let sandbox = Arc::new(
+        crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
+    );
+    let mut agent = Agent::new(
+        store.clone(),
+        sandbox.clone(),
+        Arc::new(crate::provider::FakeProvider::new(&config.provider)),
+        config.agent.clone(),
+        Arc::new(config.clone()),
+        config.limits.clone(),
+        Arc::new(crate::ratelimit::RateLimiter::new()),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+    );
+    let registry = Arc::new(crate::attachment::AttachmentRegistry::new(
+        Arc::new(crate::events::EventBus::new()),
+        300,
+    ));
+    agent.set_attachments(registry.clone());
+    let session = store.create_session("alice", "attachment gate").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut emit = |_: &Value| true;
+    let browser = ToolCall {
+        id: "call_browser".to_string(),
+        name: "browser_open".to_string(),
+        arguments: json!({"url": "https://example.invalid"}),
+    };
+    let shell = ToolCall {
+        id: "call_shell".to_string(),
+        name: "shell".to_string(),
+        arguments: json!({"command": "pwd"}),
+    };
+
+    // Missing attachment: surface tool is denied, non-browser tool still allowed.
+    assert!(agent
+        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
+        .is_some());
+    assert!(agent
+        .gate_denied_for(&session, "alice", &shell, &cancel, &mut emit)
+        .is_none());
+
+    // Active attachment authorizes through the agent gate.
+    let first = registry
+        .attach("alice", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    assert!(agent
+        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
+        .is_none());
+
+    // Replacement keeps the new active attachment authorized while the old id
+    // is rejected by the registry.
+    let second = registry
+        .attach("alice", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    assert_eq!(
+        second.replaced.as_deref(),
+        Some(first.attachment_id.as_str())
+    );
+    assert!(agent
+        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
+        .is_none());
+    assert!(registry
+        .require_attachment("alice", &session.id, "browser")
+        .is_ok());
+
+    // Detach revokes; foreign owners cannot borrow alice's session.
+    registry
+        .detach("alice", &session.id, &second.attachment_id)
+        .unwrap();
+    assert!(agent
+        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
+        .is_some());
+    registry
+        .attach("bob", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    assert!(agent
+        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
+        .is_some());
+    assert!(agent
+        .gate_denied_for(&session, "bob", &browser, &cancel, &mut emit)
+        .is_none());
+    assert!(agent
+        .gate_denied_for(&session, "alice", &shell, &cancel, &mut emit)
+        .is_none());
+
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
