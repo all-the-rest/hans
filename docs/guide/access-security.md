@@ -116,8 +116,9 @@ not a browser or sandbox feature. Endpoints live under
   replaces it, invalidates the old token and emits `attachment.replaced`;
   the old client never auto-returns.
 - `attachments.idleTtlSeconds` (strict block, default 300, 1..=3600) expires
-  idle attachments; `disconnect` has a documented 10 s grace. Expiry/detach/
-  disconnect fail pending requests and never replay commands or results.
+  idle attachments; a peer loss detected when a command/result write fails
+  marks the attachment disconnected with a documented 10 s grace. Expiry/
+  detach/disconnect fail pending requests and never replay commands/results.
 - Payloads are capped (capabilities ≤4 KiB, args ≤16 KiB, result body ≤64 KiB)
   and stay in memory only: never in SQLite, audit rows, logs or events. The
   event bus emits only ids/status (`attachment.attached|detached|replaced|control`).
