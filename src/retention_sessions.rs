@@ -371,6 +371,52 @@ pub fn prune_archived_sessions(
             // Blocker appeared between the scan and the transaction: leave it.
             continue;
         };
+        // #76 review: session_inbox has no FK cascade, and terminal
+        // automations may still reference a session in the tree. Clean both
+        // (including run history, event rows and automation KV namespaces)
+        // inside the same immediate transaction so a whole-tree delete leaves
+        // no sealed inbox/automation rows behind even when Ebene 1 is off.
+        let automation_ids: Vec<(String, String)> = {
+            let sql = format!(
+                "{TREE_CTE}
+                 SELECT a.id, a.username FROM automations a
+                  WHERE a.session_id IN (SELECT id FROM tree)"
+            );
+            let mut statement = tx.prepare(&sql).map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map(params![root, owner], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?
+        };
+        for (automation_id, automation_owner) in automation_ids {
+            tx.execute(
+                "DELETE FROM session_inbox WHERE automation_id = ?1 AND username = ?2",
+                params![automation_id, automation_owner],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM automation_runs WHERE automation_id = ?1 AND username = ?2",
+                params![automation_id, automation_owner],
+            )
+            .map_err(|error| error.to_string())?;
+            crate::mcp_event_store::delete_automation_event_rows_tx(&tx, &automation_id)?;
+            crate::kv_store::delete_namespace_tx(&tx, &automation_owner, &automation_id)?;
+            tx.execute(
+                "DELETE FROM automations WHERE id = ?1 AND username = ?2",
+                params![automation_id, automation_owner],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let inbox_sql = format!(
+            "{TREE_CTE}
+             DELETE FROM session_inbox
+              WHERE session_id IN (SELECT id FROM tree) AND username = ?2"
+        );
+        tx.execute(&inbox_sql, params![root, owner])
+            .map_err(|error| error.to_string())?;
         let delete_sql = format!(
             "{TREE_CTE}
              DELETE FROM sessions WHERE id IN (SELECT id FROM tree) AND username = ?2"
@@ -489,6 +535,32 @@ mod tests {
 
         let root = archived_session(&store, "eligible-root", None, old, true);
         let child = archived_session(&store, "eligible-child", Some(&root), old, true);
+        // Delivered inbox (allowed by blocker scan) and a terminal automation
+        // in the tree must be cleaned in the same E2 transaction.
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_inbox (id, username, session_id, automation_id, text, metadata, status, created_at)
+                 VALUES ('i_delivered', 'alice', ?1, 'a_tree', ?2, NULL, 'delivered', ?3)",
+                params![root, store.crypto().encrypt("alice", "sealed prompt").unwrap(), old],
+            )
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO automations (id, username, session_id, name, trigger, action, tz, status, next_due_at, last_outcome, created_at, updated_at)
+                 VALUES ('a_tree', 'alice', ?1, '', '{}', '{}', 'UTC', 'paused', ?2, 'paused', ?2, ?2)",
+                params![child, old],
+            )
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO automation_runs (username, automation_id, run_index, trigger_kind, action_type, started_at, finished_at, outcome, created_at)
+                 VALUES ('alice', 'a_tree', 1, 'cron', 'prompt', ?1, ?1, 'done', ?1)",
+                params![old],
+            )
+            .unwrap();
         archived_session(&store, "not-archived", None, old, true);
         store
             .lock()
@@ -627,6 +699,33 @@ mod tests {
         assert_eq!(exists(&recent_activity), 1);
         assert_eq!(exists(&active_goal), 1);
         assert_eq!(exists("bob-session"), 1);
+        let inbox_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_inbox WHERE session_id IN (?1, ?2)",
+                params![root, child],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            inbox_left, 0,
+            "whole-tree delete cleans delivered inbox rows"
+        );
+        let automation_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automations WHERE id = 'a_tree'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(automation_left, 0);
+        let runs_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_runs WHERE automation_id = 'a_tree'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runs_left, 0);
         let audit_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM audit_log WHERE action = 'retention.sessions'",

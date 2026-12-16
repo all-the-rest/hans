@@ -200,8 +200,10 @@ Retention (#76, umgesetzt 2026-12-16): Drei Ebenen, Defaults nach
 Entscheidung D5 — Ebene 1 (wegwerfbare Folgerows: alte delivered/
 cancelled Queue-Einträge, delivered/orphaned Inbox, beantwortete/
 abgelaufene Gates, handled Handoffs, überschüssige Compactions) läuft
-standardmäßig alle 14 Tage im Server-Tick, unabhängig von
-`automations.enabled`; pending Zeilen werden nie gelöscht. Stale
+standardmäßig stündlich im Server-Tick mit 14-Tage-Frist, unabhängig
+von `automations.enabled`; pending Zeilen werden nie nach Frist
+gelöscht (nur orphaned Inbox-Zeilen ohne zugehörige Session werden
+entfernt). Stale
 `assistant_draft` (>24 h) löscht nur der In-Server-Tick, offline/CLI
 nie. Ebene 2 (komplette archivierte Session-Bäume) ist Operator-Opt-in
 (`retention.sessions.enabled`, Default aus, strikt archived-only mit

@@ -186,7 +186,7 @@ impl Store {
                 &format!(
                     "SELECT {COLUMNS} FROM session_compactions
                       WHERE session_id = ?1 AND username = ?2
-                      ORDER BY created_at DESC, upto_message_id DESC LIMIT 1"
+                      ORDER BY created_at DESC, upto_message_id DESC, id DESC LIMIT 1"
                 ),
                 params![session_id, username],
                 row_from,

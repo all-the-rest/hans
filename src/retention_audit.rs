@@ -146,6 +146,18 @@ pub fn prune_audit_log(
     }
     let cutoff = cutoff_for(retention, now);
     report.cutoff_ms = Some(cutoff);
+    if !apply {
+        let count: i64 = store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE created_at < ?1",
+                params![cutoff],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        report.candidates = count.max(0) as u64;
+        return Ok(report);
+    }
     let rows: Vec<AuditRow> = {
         let conn = store.lock();
         let mut statement = conn
@@ -171,9 +183,6 @@ pub fn prune_audit_log(
             .map_err(|error| error.to_string())?
     };
     report.candidates = rows.len() as u64;
-    if !apply {
-        return Ok(report);
-    }
     if rows.is_empty() {
         return Ok(report);
     }
