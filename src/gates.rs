@@ -139,15 +139,33 @@ pub fn action_string(tool: &str, args: &Value) -> String {
             "glob" | "grep" => "pattern",
             "code" => "source",
             "task" => "agent",
+            // Browser action patterns must see both the tool name and the
+            // value they target (url/expression/query/tabID).
+            "browser_open" | "browser_navigate" => "url",
+            "browser_evaluate" => "expression",
+            "browser_find" => "query",
+            "browser_snapshot"
+            | "browser_focus"
+            | "browser_close"
+            | "browser_console"
+            | "browser_network_list" => "tabID",
             _ => "",
         };
         let value = if key.is_empty() {
             tool.to_string()
         } else {
-            args.get(key)
+            let argument = args
+                .get(key)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .to_string()
+                .to_string();
+            if crate::browser::is_browser_call_name(tool) && tool != "browser" {
+                // Include the target kind so actionPattern "expression" can
+                // match evaluate calls (and url/query/tabID the others).
+                format!("{tool} {key} {argument}")
+            } else {
+                argument
+            }
         };
         if tool == "code" {
             value.chars().take(200).collect()
@@ -1090,6 +1108,68 @@ mod tests {
         assert_eq!(
             action_string("glob", &json!({"pattern": "**/*.rs"})),
             "**/*.rs"
+        );
+    }
+
+    #[test]
+    fn browser_action_string_exposes_tool_and_target() {
+        assert_eq!(
+            action_string(
+                "browser_navigate",
+                &json!({"tabID": "t", "url": "https://example.com"})
+            ),
+            "browser_navigate url https://example.com"
+        );
+        assert_eq!(
+            action_string(
+                "browser_evaluate",
+                &json!({"tabID": "t", "expression": "1+1"})
+            ),
+            "browser_evaluate expression 1+1"
+        );
+        assert_eq!(
+            action_string("browser_find", &json!({"tabID": "t", "query": "needle"})),
+            "browser_find query needle"
+        );
+        assert_eq!(
+            action_string("browser_snapshot", &json!({"tabID": "tab-1"})),
+            "browser_snapshot tabID tab-1"
+        );
+        assert_eq!(action_string("browser_tabs", &json!({})), "browser_tabs");
+        let evaluate_gate = serde_json::json!({
+            "rules": [{
+                "agent": "general", "tool": "browser_evaluate",
+                "actionPattern": "expression", "decision": "deny"
+            }]
+        });
+        let config = parse_tool_gates(Some(&evaluate_gate)).unwrap();
+        assert_eq!(
+            config.decision_for(
+                "general",
+                "browser_evaluate",
+                &json!({"tabID": "t", "expression": "1+1"})
+            ),
+            Some(GateRuleDecision::Deny)
+        );
+        let value = serde_json::json!({
+            "enabled": true,
+            "rules": [{
+                "agent": "general", "tool": "browser_navigate",
+                "actionPattern": "navigate", "decision": "deny"
+            }]
+        });
+        let config = parse_tool_gates(Some(&value)).unwrap();
+        assert_eq!(
+            config.decision_for(
+                "general",
+                "browser_navigate",
+                &json!({"tabID": "t", "url": "https://example.com"})
+            ),
+            Some(GateRuleDecision::Deny)
+        );
+        assert_eq!(
+            config.decision_for("general", "browser_open", &json!({"url": "https://x"})),
+            None
         );
     }
 

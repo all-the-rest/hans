@@ -10,6 +10,34 @@ fn base_config() -> Value {
 }
 
 #[test]
+fn shared_browser_config_defaults_and_mcp_backend_validation() {
+    let config = validate_config(&base_config(), "test").unwrap();
+    assert!(!config.browser.enabled);
+    assert_eq!(config.browser.engine, crate::config::BrowserEngine::Cdp);
+    assert_eq!(config.browser.max_text_bytes, 32_768);
+    assert_eq!(config.browser.idle_ttl_seconds, 300);
+    assert_eq!(config.browser.max_concurrent_per_user, 2);
+    assert_eq!(config.browser.max_concurrent_global, 8);
+    assert!(!config.browser.prewarm);
+    assert!(config.browser.server.is_none());
+
+    let mut value = base_config();
+    value["browser"] = serde_json::json!({"enabled": true, "engine": "mcp", "server": "browser"});
+    value["mcp"] = serde_json::json!({
+        "servers": [{"name": "browser", "url": "http://127.0.0.1:1/mcp",
+                     "principalSecret": "secret", "permission": "browser"}],
+        "agents": {"general": ["browser"]}
+    });
+    assert!(validate_config(&value, "test").is_ok());
+    value["mcp"]["servers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("principalSecret");
+    let error = validate_config(&value, "test").unwrap_err();
+    assert!(error.contains("principalSecret"), "{error}");
+}
+
+#[test]
 fn new_sections_have_safe_defaults() {
     let config = validate_config(&base_config(), "test").unwrap();
     assert_eq!(config.encryption.key, None);

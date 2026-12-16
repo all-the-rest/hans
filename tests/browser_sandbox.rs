@@ -162,6 +162,18 @@ fn browser_config_is_strict_and_wired_into_config() {
     mcp["engine"] = json!("mcp");
     mcp["server"] = json!("browser-mcp");
     value["browser"] = mcp;
+    // #88: the referenced backend must be a configured HTTP MCP server with a
+    // principal secret and permission; the shared #91 schema validates this at
+    // startup. Keep the fixture valid instead of weakening the assertion.
+    value["mcp"] = json!({
+        "servers": [{
+            "name": "browser-mcp",
+            "url": "http://127.0.0.1:1/mcp",
+            "principalSecret": "browser-principal-secret",
+            "permission": "browser"
+        }],
+        "agents": {}
+    });
     let config = fixture.validate(&value).unwrap();
     assert_eq!(config.browser.engine, BrowserEngine::Mcp);
     assert_eq!(config.browser.server.as_deref(), Some("browser-mcp"));

@@ -29,6 +29,7 @@ pub struct App {
     pub events: Arc<crate::events::EventBus>,
     pub attachments: Arc<crate::attachment::AttachmentRegistry>,
     pub browsers: Arc<crate::browser_sandbox::BrowserProfiles>,
+    pub browser: Arc<crate::browser::BrowserManager>,
     pub gates: Arc<crate::gates::ConfigGate>,
     pub models: Arc<crate::models::ModelRegistry>,
     pub jobs: Arc<crate::jobs::JobRegistry>,
@@ -78,6 +79,7 @@ impl App {
             config.clone(),
             sandbox.clone(),
         ));
+        let browser = crate::browser::build_manager(config.clone(), mcp.clone(), browsers.clone());
         let models = Arc::new(crate::models::ModelRegistry::from_config(&config)?);
         // One shared default provider instance: the registry owns it, so
         // key rotation and model resolution act on the same provider.
@@ -100,6 +102,7 @@ impl App {
         agent.set_events(events.clone());
         agent.set_jobs(Some(jobs.clone()));
         agent.set_attachments(attachments.clone());
+        agent.browser = Some(browser.clone());
         let gates = Arc::new(crate::gates::ConfigGate::new(
             store.clone(),
             config.tool_gates.clone(),
@@ -130,6 +133,7 @@ impl App {
             events,
             attachments,
             browsers,
+            browser,
             gates,
             models,
             jobs,
@@ -149,7 +153,11 @@ impl App {
             return Err("invalid sandbox username".to_string());
         }
         let mut first_error = None;
-        if let Err(error) = self.browsers.remove_user(username) {
+        if let Err(error) = self
+            .browser
+            .remove_user(username)
+            .and_then(|_| self.browsers.remove_user(username))
+        {
             first_error = Some(error);
         }
         if let Err(error) = self.sandbox.destroy(username) {
@@ -903,6 +911,7 @@ fn route(
                                     .session_tree_ids(&session_id, &username)
                                     .map_err(|e| HttpError::new(500, e))?;
                                 for tree_id in &tree_ids {
+                                    app.browser.forget_session(&username, tree_id);
                                     app.browsers
                                         .remove_session_exclusive(&username, tree_id)
                                         .map_err(|error| {
@@ -1359,6 +1368,7 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
     std::thread::spawn(move || {
         while !reaper_shutdown.load(Ordering::Relaxed) {
             reaper_app.attachments.reap_idle();
+            reaper_app.browser.reap_idle(now_ms().max(0) as u64);
             reaper_app.browsers.reap_idle(now_ms().max(0) as u64);
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -1389,6 +1399,7 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
             }
         }
     }
+    app.browser.stop_all();
     app.browsers.stop_all();
 }
 

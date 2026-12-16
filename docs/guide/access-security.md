@@ -122,17 +122,19 @@ not a browser or sandbox feature. Endpoints live under
 - Payloads are capped (capabilities ≤4 KiB, args ≤16 KiB, result body ≤64 KiB)
   and stay in memory only: never in SQLite, audit rows, logs or events. The
   event bus emits only ids/status (`attachment.attached|detached|replaced|control`).
-- Future surface-bound tools (`browser_*`) require an active attachment of
-  the same owner and session; otherwise the call fails closed with a fixed
-  error and no fallback. See [docs/browser-surface.md](../../browser-surface.md)
-  for the #90 sandbox foundation and the still-deferred browser/takeover/sign-in
-  design.
+- The headless `browser_*` tools (#91/#88) work **without** an attachment; an
+  attachment is only a future prerequisite for *visible* surface-bound actions
+  (#92). Such actions will require an active attachment of the same owner and
+  session; otherwise the call fails closed with a fixed error and no fallback.
+  See [docs/browser-surface.md](../../browser-surface.md) for the #90 sandbox
+  foundation, the implemented headless surface and the still-deferred
+  takeover/sign-in design.
 
 ## Browser sandbox profile (#90)
 
-Issue #90 adds the fail-closed execution profile for future browser processes;
-it does **not** add a browser engine, `browser_*` tools, GUI or streaming
-(#91/#92) and it does not lift the #66 deferral for sign-in/takeover.
+Issue #90 adds the fail-closed execution profile for browser processes;
+#91/#88 add the shared **headless** tool surface on top of it. There is still
+no GUI, takeover, streaming or sign-in (#92/#66 remains deferred).
 
 The strict `browser` config block is disabled by default; unknown keys, wrong
 types and out-of-range values fail startup even while disabled. Key fields:
@@ -224,6 +226,36 @@ browser sessions share the user's dedicated UID; the shell isolation relies on
 the root-owned parent and helper-only traversal group. Details and test map:
 [docs/browser-surface.md](../../browser-surface.md),
 [docs/privacy.md](../../privacy.md), [docs/architecture.md](../../architecture.md).
+
+## Headless browser tools (#91/#88)
+
+With `browser.enabled: true`, `sandbox.allowNetwork: true` and a `browser`
+permission (or the configured MCP server's permission for `engine: "mcp"`),
+non-`plan` agents get ten strict tools: `browser_tabs`, `browser_open`,
+`browser_navigate`, `browser_focus`, `browser_close`, `browser_snapshot`,
+`browser_find`, `browser_evaluate`, `browser_console` and
+`browser_network_list`. The same tools and schemas are available as Code Mode
+globals. Both backends use one `BrowserManager`; MCP servers cannot publish a
+second, looser `browser_*` schema.
+
+- `engine: "cdp"` lazily starts the #90 profile (`starting→ready→failed|unsupported`
+  with a bounded wait), reaps idle contexts, prewarms when configured and caps
+  concurrency per user and globally. All traffic goes to the profile's `AF_UNIX`
+  socket; there is no TCP listener or browser discovery.
+- `engine: "mcp"` needs no local profile. `browser.server` must name an
+  HTTP MCP server with `principalSecret` and `permission`; each `tools/call`
+  carries a signed `(user, session, tool)` assertion and MCP policy still
+  applies.
+- Every page tool requires an explicit `tabID` (no implicit active tab). Tabs
+  are scoped to the authenticated `(username, sessionID)`; foreign or stale
+  IDs are rejected. URLs are limited to `http`/`https`/`about:blank` (no
+  userinfo, `file:`, `javascript:` or `data:`), and the final URL after a
+  redirect is revalidated.
+- Results are capped at `browser.maxTextBytes`, scrubbed of configured secrets
+  and URL credentials, and marked as **untrusted page data** before the model
+  sees them. No page content reaches audit, events, the database or error
+  messages; failures use fixed errors. Every gate failure and any hallucinated
+  `browser_*` name is hard-rejected before a backend or profile is touched.
 
 ## Encryption at rest
 

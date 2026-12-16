@@ -1,33 +1,36 @@
 # Browser / computer surface — evaluation, sandbox foundation and deferral
 
-Status: **#90 browser sandbox profile implemented; #66 browser engine/tools,
-takeover and sign-in remain deferred for v0.9.0.** This document remains the
+Status: **#90 browser sandbox profile, #88 external HTTP-MCP backend and #91
+shared headless browser tools are implemented; #92/#66 visible takeover and
+sign-in handoff remain deferred for v0.9.0.** This document remains the
 design-first deliverable for #66: an evaluation of an agent browser/computer
 surface (headless browser tooling, owner takeover, website sign-in handoff)
-and a documented decision not to build the engine/takeover/sign-in surface
-yet. #90 adds only the **fail-closed sandbox profile and configuration
-foundation** described below. There is still **no browser engine, no browser
-tool, no computer surface, no takeover state or endpoint, no sign-in endpoint
-or form, no screenshot/DOM artifact store and no CDP client/WebSocket
-implementation**. Issue #89 adds only a generic, in-memory session-bound
-attachment **control plane** (ids/status, bounded JSON command/result routing,
-owner-only HTTP routes and fail-closed `browser_*` tool authorization) with no
-browser or frame data; see `guide/access-security.md`. (The Playwright setup
-under `e2e/` drives the Hans UI in tests only; it is not an agent surface and
-is not shipped in the server image.)
+and the documented decision not to build the *visible/takeover/sign-in*
+surface yet. #90 adds the **fail-closed sandbox profile and configuration
+foundation**; #91 adds a shared **headless tool surface** with a minimal
+built-in CDP client speaking `AF_UNIX` to the #90 profile; #88 adds an
+external HTTP-MCP backend behind the same schema. There is still **no
+computer surface, no takeover state or endpoint, no sign-in endpoint
+or form, no screenshot/DOM artifact store**. Issue #89 adds only a generic,
+in-memory session-bound attachment **control plane** (ids/status, bounded
+JSON command/result routing, owner-only HTTP routes and fail-closed
+`browser_*` tool authorization) with no browser or frame data; see
+`guide/access-security.md`. (The Playwright setup under `e2e/` drives the Hans
+UI in tests only; it is not an agent surface and is not shipped in the server
+image.)
 
-Hans deliberately has no browser or web-fetch tool today (README: "There is
-no new web-fetch or browser tool"). An owner can put files — including
-downloaded HTML — into the session workspace and the agent can inspect them
-with the existing workspace tools; with `sandbox.allowNetwork` enabled,
-`shell` can use HTTP command-line tools. Neither is a browser surface: no
-live rendering, DOM, screenshots, takeover, or sign-in handling.
+Hans now has a **headless browser tool surface** but no web-fetch tool and no
+visible/computer surface. An owner can still put files — including downloaded
+HTML — into the session workspace and the agent can inspect them with the
+existing workspace tools; with `sandbox.allowNetwork` enabled, `shell` can
+use HTTP command-line tools. The headless tools render pages through a browser
+but deliberately expose no takeover, sign-in form or screenshot artifact.
 
 ## Implemented foundation: fail-closed browser sandbox profile (#90)
 
-#90 delivers the execution profile and profile/socket lifecycle only; the
-engine/tools/GUI/streaming come in #91/#92. It is disabled by default and
-fails closed.
+#90 delivers the execution profile and profile/socket lifecycle; the shared
+headless engine/tools come in #91/#88 and the visible GUI/takeover in #92
+(deferred). It is disabled by default and fails closed.
 
 **Configuration (`browser`, shared strict schema reused by #91).** The
 top-level object accepts exactly `enabled` (bool, default `false`), `engine`
@@ -199,16 +202,78 @@ cleanup. Root-guarded
 exercises concurrent production `Sandbox::ensure` first starts. These root
 tests are skipped on unprivileged runs like `uid_isolation`.
 
+## Implemented headless tool surface (#88/#91)
+
+Both backends expose one strict, identical tool surface to chat tool calls and
+Code Mode globals. There is no second, looser schema: a configured MCP server's
+own `browser_*` definitions are filtered out and the shared schema is
+authoritative. The ten tools are `browser_tabs`, `browser_open`,
+`browser_navigate`, `browser_focus`, `browser_close`, `browser_snapshot`,
+`browser_find`, `browser_evaluate`, `browser_console` and
+`browser_network_list`.
+
+**Gates.** Tools exist only when `browser.enabled`, `sandbox.allowNetwork` and
+a `browser` role permission (or the MCP server's `permission`) all hold, and
+the agent is not `plan`. Every gate failure and every hallucinated `browser_*`
+name is rejected with a fixed error before any backend or profile is touched.
+Identity comes from the authenticated principal, never from tool arguments.
+
+**Both backends, one surface.**
+
+- `engine: "cdp"` (built-in): lazily resolves a #90 `BrowserProfiles` profile
+  through `SandboxProfileSource`, waits `starting→ready→failed|unsupported`
+  with a bounded barrier, and connects a minimal RFC 6455 client to the
+  registry's `AF_UNIX` `cdp.sock`. Idle TTL, prewarm and per-user/global
+  concurrency caps live in the shared manager; the slow start never holds the
+  context lock, so caps are visible to concurrent calls. No profile is started
+  when any gate fails.
+- `engine: "mcp"` (external): validates that `browser.server` names a
+  configured **HTTP** MCP server with `principalSecret` and `permission`
+  (stdio servers are rejected), and forwards `mcp__<server>__<tool>` with
+  signed per-call `(username, session_id, tool)` assertion headers via
+  `McpManager::call`. No local browser profile or socket is required, and
+  MCP policy/permissions apply to every call.
+
+**Tabs, URLs, output.** There is no implicit active tab: every page tool
+requires an explicit `tabID`. Tab state is keyed by `(username, session_id)`,
+so foreign or stale tab IDs are rejected and sessions of different users
+(or the same user) are isolated. Input URLs are restricted to `http`, `https`
+and `about:blank` (no userinfo, `file:`, `javascript:` or `data:`); the final
+URL after a redirect is revalidated before a result is released. Results are
+capped at `browser.maxTextBytes`, scrubbed of configured secrets and URL
+credentials, and prefixed with an **untrusted page data** notice as a
+prompt-injection boundary. No page content reaches the audit log, events or
+error text; failures use fixed errors. Console/network buffers and context
+state are not separately persisted to SQLite — but each tool result is stored
+as an ordinary `role:"tool"` chat message, so returned page text and URLs do
+appear in that transcript (as with every other tool). Headless tools work
+without a #89 attachment, and visible operations (#92) are explicitly out of
+scope.
+
+**Tests.** `src/browser/{tools,config,cdp}.rs` unit tests cover strict schemas,
+URL policy, caps/scrubbing/untrusted formatting, MCP server validation, role
+permissions and RFC 6455 framing. `tests/browser_engine.rs` runs a fake
+`AF_UNIX` CDP server behind the injected `ProfileSource` seam and checks
+tabs/explicit `tabID`, all ten tools, isolation, caps, prewarm/reap,
+`starting`/failed/unsupported states, URL policy and gate rejection.
+`tests/browser_mcp.rs` runs a fake HTTP MCP server that verifies signed
+principal headers and keeps tabs per principal, covering shared semantics,
+principal/session separation, gate/permission/plan/`allowNetwork` rejection,
+URL policy, caps/scrubbing and no-content-persistence. `tests/tear_pbt.rs`
+adds property tests for the URL policy and frame round-trips. No real browser,
+Node or network is used in CI.
+
 ## Why this is deferred: the gating decision
 
 The issue itself names the gate: the **workspace-model decision on the
 OpenChat side (OpenChat #66)** — per-user Landlock directories versus
 shared folders — decides where a browser profile could live, which UID
 owns it, and whether any folder an agent can reach may hold logged-in
-browser state. Until that decision exists, every placement choice below
-is provisional, and building on a provisional placement risks baking in
-a profile location that the decision then invalidates. The remaining
-triggers are listed under [Future triggers](#future-triggers-all-must-hold-before-implementation).
+browser state. #90 already pins the ephemeral profile under the per-user
+sandbox base outside workspaces/shared folders, so the headless tools inherit
+that conservative placement; the product decision for any *visible* surface
+is still outstanding. The remaining triggers are listed under
+[Future triggers](#future-triggers-all-must-hold-before-implementation).
 
 Recommendation rationale, tied to Hans' stated guarantees:
 
@@ -329,16 +394,20 @@ connector: Hans never starts, installs, or discovers a browser.
   any) do not capture credential fields. Hans-side promises would be
   unverifiable.
 
-### (c) No browser tool — workspace-file inspection only (today)
+### (c) Headless tools only — no visible/computer surface (today)
 
-- **Isolation:** Unchanged; the existing per-user Landlock/UID model
-  covers everything the agent can reach.
-- **Resource cost:** None.
-- **Credential handling:** No credential surface exists. The honest
-  limits: no live sites, no rendering/DOM/screenshots, no takeover, no
-  sign-in handoff. `shell` + `allowNetwork` can fetch bytes, but that
-  is the documented `shell` trust decision, not a browser.
-- **Verdict:** This is the shipped reality and the v0.9.0 recommendation.
+- **Isolation:** Per-session profiles, dedicated UID and a root-owned parent
+  keep the built-in engine inside the existing per-user Landlock/UID model;
+  the headless tools add explicit `tabID` scoping and fixed fail-closed gates.
+- **Resource cost:** One short-lived browser tree per active session, bounded
+  by per-user/global concurrency caps and idle TTL; no browser binary is
+  shipped (the operator pins it and #90 validates it).
+- **Credential handling:** No sign-in handoff and no saved-login path: profiles
+  are ephemeral. Page text is untrusted, capped and scrubbed before the model
+  sees it, and never persisted in transcript/audit/events/errors. The honest
+  limits: no owner takeover, no sign-in form and no screenshot artifacts.
+- **Verdict:** This is the shipped v0.9.0 reality — headless tools (#88/#91),
+  no visible surface (#92/#66 deferred).
 
 ## Takeover model (future design, not built)
 
@@ -461,9 +530,12 @@ These bind any browser/takeover/sign-in work, whenever it is unblocked:
 
 ## Decision
 
-For v0.9.0 Hans ships option (c): no browser engine/tool, no takeover, no
-sign-in handoff; #90 ships only the fail-closed browser sandbox profile
-foundation described above. This evaluation remains the documented deferral
-required by #66's acceptance ("a documented deferral with the exact future
-trigger"); the trigger is the checklist above, headed by the OpenChat
-workspace-model decision. Revisit only when all eight items hold.
+For v0.9.0 Hans ships option (c) as headless-only: #90 supplies the fail-closed
+browser sandbox profile, #91 the shared headless tool surface with a built-in
+CDP client, and #88 the external HTTP-MCP backend — all disabled by default and
+behind strict gates. There is **no owner takeover, no sign-in handoff and no
+visible/computer surface**; that remains the documented deferral required by
+#66's acceptance ("a documented deferral with the exact future trigger"). The
+trigger is the checklist above, headed by the OpenChat workspace-model decision
+and the visible-surface design (#92). Revisit the visible surface only when
+all eight items hold.

@@ -29,6 +29,10 @@ pub type FunctionHook = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Syn
 /// positional, not single-object). Returns a structured JSON value.
 pub type StorageHook = Arc<dyn Fn(&str, Vec<Value>) -> Result<Value, String> + Send + Sync>;
 
+/// One callback for all ten headless browser globals. Its first argument is
+/// the browser tool name; the second is that tool's strict argument object.
+pub type BrowserHook = Arc<dyn Fn(&str, &Value) -> Result<String, String> + Send + Sync>;
+
 /// Turn-gate check run before every host call (global name + arguments).
 /// `Err` becomes a `ToolError`, so a denied/asked-out call fails closed
 /// inside the program exactly like a direct tool denial.
@@ -52,6 +56,9 @@ pub struct CodeHooks {
     pub storage: Option<StorageHook>,
     /// Turn gate applied to every host call in this context.
     pub gate: Option<GateHook>,
+    /// Headless browser globals. `None` omits all of them (disabled, plan,
+    /// missing permission or no network); present hooks repeat all gates.
+    pub browser: Option<BrowserHook>,
 }
 
 struct Context {
@@ -148,6 +155,23 @@ fn invoke_hook(context: &Context, name: &str, args: Vec<HostValue>) -> HostResul
     }
 }
 
+fn invoke_browser(context: &Context, name: &'static str, args: Vec<HostValue>) -> HostResult {
+    check_cancel(&context.cancel)?;
+    let arguments = object_argument(args, name)?;
+    gate_check(context, name, &arguments)?;
+    let hook = context
+        .hooks
+        .as_ref()
+        .and_then(|hooks| hooks.browser.as_ref())
+        .ok_or_else(|| {
+            HostValue::from(Failure::new("ToolError", "browser tools are unavailable"))
+        })?;
+    match hook(name, &arguments) {
+        Ok(text) => Ok(HostValue::from_json(&Value::String(text))),
+        Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
+    }
+}
+
 fn invoke_storage(context: &Context, name: &'static str, args: Vec<HostValue>) -> HostResult {
     check_cancel(&context.cancel)?;
     let values: Vec<Value> = args
@@ -191,6 +215,14 @@ fn global(
                 invoke(&context, name, args)
             }
         }),
+    )
+}
+
+fn browser_global(context: &Arc<Context>, name: &'static str) -> (&'static str, HostFunction) {
+    let context = context.clone();
+    (
+        name,
+        HostFunction::new(move |args, _call| invoke_browser(&context, name, args)),
     )
 }
 
@@ -291,6 +323,15 @@ pub fn run(
                     .is_some_and(|hooks| hooks.invoke_function.is_some())
                 {
                     globals.push(global(&context, "invoke_function", true));
+                }
+                if context
+                    .hooks
+                    .as_ref()
+                    .is_some_and(|hooks| hooks.browser.is_some())
+                {
+                    for name in crate::browser::TOOL_NAMES {
+                        globals.push(browser_global(&context, name));
+                    }
                 }
             }
             // Storage globals are always installed; without a storage

@@ -234,6 +234,8 @@ pub(crate) fn create_session(
         .map_err(|e| HttpError::new(500, e))?;
     app.store
         .audit_best_effort(username, "session.create", &session.id, ip);
+    // Best-effort only: lazy first call remains canonical (#91).
+    app.browser.prewarm(username, &session.id);
     app.events.publish(
         username,
         "session.created",

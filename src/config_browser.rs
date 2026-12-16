@@ -553,14 +553,17 @@ pub fn validate_socket_dir(
     Ok(canonical)
 }
 
+/// `needs_local_sandbox` is true only for the built-in `cdp` engine: the
+/// external `mcp` backend runs in an operator process and needs no local
+/// browser binary or socket directory (#88 inside the shared schema).
 fn parse_sandbox(
     value: Option<&Value>,
-    browser_enabled: bool,
+    needs_local_sandbox: bool,
     context: &BrowserContext<'_>,
 ) -> Result<BrowserSandboxConfig, String> {
     let mut sandbox = BrowserSandboxConfig::default();
     let Some(value) = value else {
-        if browser_enabled {
+        if needs_local_sandbox {
             return fail(
                 "browser.sandbox is required when browser.enabled is true (fail closed: no unsandboxed browser mode)",
             );
@@ -584,7 +587,7 @@ fn parse_sandbox(
         "browser.sandbox",
     )?;
     sandbox.enabled = parse_bool(object, "enabled", "browser.sandbox", true)?;
-    if browser_enabled && !sandbox.enabled {
+    if needs_local_sandbox && !sandbox.enabled {
         return fail(
             "browser.enabled requires browser.sandbox.enabled=true: an unsandboxed browser process is never allowed",
         );
@@ -612,10 +615,10 @@ fn parse_sandbox(
             )
         }
     };
-    if browser_enabled && binary.is_none() {
+    if needs_local_sandbox && binary.is_none() {
         return fail("browser.sandbox.binary is required when browser.enabled is true");
     }
-    if browser_enabled && socket_dir.is_none() {
+    if needs_local_sandbox && socket_dir.is_none() {
         return fail("browser.sandbox.socketDir is required when browser.enabled is true");
     }
     sandbox.binary = match binary {
@@ -785,7 +788,8 @@ pub fn parse_config(
         MAX_MAX_CONCURRENT_GLOBAL as u64,
     )? as usize;
     config.prewarm = parse_bool(object, "prewarm", "browser", false)?;
-    config.sandbox = parse_sandbox(object.get("sandbox"), config.enabled, context)?;
+    let needs_local_sandbox = config.enabled && config.engine == BrowserEngine::Cdp;
+    config.sandbox = parse_sandbox(object.get("sandbox"), needs_local_sandbox, context)?;
     if let Some(binary) = &config.sandbox.binary {
         reject_binary_overlap(binary, config.sandbox.socket_dir.as_deref(), context)?;
     }

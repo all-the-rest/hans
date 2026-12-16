@@ -131,7 +131,7 @@ pub struct Agent {
     next_token: Arc<AtomicU64>,
     limits: LimitsConfig,
     limiter: Arc<RateLimiter>,
-    mcp: Arc<crate::mcp::McpManager>,
+    pub(crate) mcp: Arc<crate::mcp::McpManager>,
     models: Option<Arc<crate::models::ModelRegistry>>,
     events: Arc<crate::events::EventBus>,
     gate: Arc<dyn crate::gates::TurnGate>,
@@ -140,6 +140,8 @@ pub struct Agent {
     pub(crate) turn_explicit: Arc<Mutex<HashMap<String, Vec<String>>>>,
     jobs: Option<Arc<crate::jobs::JobRegistry>>,
     attachments: Option<Arc<crate::attachment::AttachmentRegistry>>,
+    /// Shared headless browser manager (#88/#91); `None` means no browser.
+    pub(crate) browser: Option<Arc<crate::browser::BrowserManager>>,
 }
 
 /// Collect stream events until the synchronously executing VM returns. Host
@@ -188,6 +190,7 @@ impl Agent {
             turn_explicit: Arc::new(Mutex::new(HashMap::new())),
             jobs: None,
             attachments: None,
+            browser: None,
         }
     }
 
@@ -748,6 +751,9 @@ impl Agent {
             save_function,
             storage,
             gate: Some(gate_hook),
+            browser: crate::browser::agent_code_hook(
+                self, session, &username, spec, cancel, rate_limit,
+            ),
         }
     }
 
@@ -945,14 +951,13 @@ impl Agent {
         // the session owner's role permissions without a new parameter.
         let permissions = self.app_config.permissions_for_user(username);
         let mut tools = tool_definitions_for_agent(spec, can_spawn);
-        tools.extend(self.mcp.tool_definitions_with_principal(
-            spec.id,
+        tools.extend(crate::browser::turn_tool_definitions(
+            self,
+            spec,
+            username,
+            &session.id,
             &permissions,
             session.mcp_servers.as_deref(),
-            Some(&crate::mcp::McpPrincipal {
-                username: username.to_string(),
-                session_id: Some(session.id.clone()),
-            }),
         ));
         let (provider, effective_model) =
             self.resolve_model(session, username, model_override.as_deref())?;
@@ -1178,6 +1183,18 @@ impl Agent {
                                 .map(|_| format!("Session renamed to \"{title}\"."))
                         }
                     }
+                } else if crate::browser::is_browser_call_name(&call.name) {
+                    crate::browser::agent_call(
+                        self,
+                        &call.name,
+                        &call.arguments,
+                        username,
+                        &session.id,
+                        spec.id,
+                        &permissions,
+                        session.mcp_servers.as_deref(),
+                        cancel,
+                    )
                 } else if call.name.starts_with(crate::mcp::PREFIX) {
                     // MCP tools are admin-configured helpers outside the sandbox.
                     // The manager enforces the per-agent allowlist and the

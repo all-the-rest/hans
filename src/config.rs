@@ -1032,6 +1032,10 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     }
 
     let mcp = crate::config_mcp::parse_mcp(root.get("mcp").and_then(Value::as_object))?;
+    // #88: the external MCP backend must reference a configured HTTP server
+    // with a signed-principal secret and an explicit role permission. One
+    // shared strict browser schema; no duplicate `browser.server` parser.
+    crate::browser::validate_browser_config(&browser, &mcp)?;
 
     let web_input = root.get("web").and_then(Value::as_object);
     let app_bundles: Vec<AppBundle> = match web_input.and_then(|web| web.get("appBundles")) {

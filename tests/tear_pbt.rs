@@ -5,6 +5,7 @@
 //! rules (round-trips, boundaries, rejection) over the real code.
 
 use hans::auth::{parse_basic, sign_cookie, verify_cookie};
+use hans::browser::cdp::{encode_ws_frame, parse_ws_frame, WsFrame};
 use hans::cron::{parse, parse_at, parse_tz};
 use hans::crypto::{decode_key, encode_key, Crypto};
 use hans::http_path::decode_segment;
@@ -692,5 +693,50 @@ fn rate_limiter_refills_one_token_per_window_over_capacity() {
         }
         prop_assert!(limiter.check("k", max, window, 2 * window).is_err());
     })
+    .check();
+}
+
+// ---------- headless browser (#91): URL policy + RFC 6455 framing ----------
+
+#[tear_pbt::test]
+fn browser_url_policy_is_stable_under_generated_hosts_and_paths() {
+    property(
+        (
+            gens::string_of(gens::constant_from(['a', 'b', '0', '-', '.']), 1..=12),
+            gens::string_of(gens::constant_from(['a', 'b', '0', '/', '?', '=']), 0..=12),
+        ),
+        |cx, (host, path)| {
+            cx.collect("browser-url");
+            let url = format!("https://{host}/{path}");
+            if !host.starts_with('.') && !host.ends_with('.') && !host.contains("..") {
+                prop_assert!(hans::browser::validate_browser_url(&url).is_ok(), "{url}");
+            }
+            let credentials = format!("https://user:pass@{host}/");
+            prop_assert!(hans::browser::validate_browser_url(&credentials).is_err());
+            prop_assert!(hans::browser::validate_browser_url("about:blank").is_ok());
+        },
+    )
+    .check();
+}
+
+#[tear_pbt::test]
+fn websocket_frames_roundtrip_for_generated_payloads() {
+    property(
+        gens::vec(gens::u8_range(0..=255), 0..=300),
+        |cx, payload| {
+            cx.collect("ws-frame");
+            let frame = WsFrame {
+                fin: true,
+                opcode: 0x1,
+                payload: payload.clone(),
+            };
+            let encoded = encode_ws_frame(&frame, Some([1, 2, 3, 4])).unwrap();
+            let (parsed, used) = parse_ws_frame(&encoded, false).unwrap().unwrap();
+            prop_assert_eq!(used, encoded.len());
+            prop_assert_eq!(parsed.payload, payload);
+            // Server->client frames must be unmasked.
+            prop_assert!(parse_ws_frame(&encoded, true).is_err());
+        },
+    )
     .check();
 }
