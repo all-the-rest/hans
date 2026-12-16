@@ -272,12 +272,8 @@ pub fn next_due(automation: &Automation, now: i64) -> Option<i64> {
                 .map_or(Some(next), |expires| (next <= expires).then_some(next))
         }
         Trigger::Cron(expression) => {
-            let offset = tz.offset_secs() as i64 * 1000;
-            let local = now + offset;
-            expression
-                .next_after(local / 1000)
-                .map(|due| due * 1000 - offset)
-                .filter(|due| *due > now)
+            // HNS #81: shared DST-aware helper; IANA offsets are not constant.
+            cron::next_due_ms(&expression, tz, now)
                 .filter(|due| automation.expires_at.is_none_or(|expires| *due <= expires))
         }
         Trigger::Event { .. } => None,

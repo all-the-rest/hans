@@ -485,13 +485,11 @@ pub(crate) fn prepare_with_models(
         }
         Trigger::Cron(expression) => {
             let tz = parse_tz_field(body)?;
-            let local = now + tz.offset_secs() as i64 * 1000;
-            expression
-                .next_after(local / 1000)
-                .map(|due| due * 1000 - tz.offset_secs() as i64 * 1000)
-                .ok_or_else(|| {
-                    "cron expression has no matching slot in the next four years".to_string()
-                })?
+            // HNS #81: resolve local wall-clock slots in UTC, fixed-offset or
+            // DST-aware IANA timezones via the shared scheduler helper.
+            cron::next_due_ms(expression, tz, now).ok_or_else(|| {
+                "cron expression has no matching slot in the next four years".to_string()
+            })?
         }
         // Event automations are never time-due; the sentinel keeps them out
         // of due-selection by construction.

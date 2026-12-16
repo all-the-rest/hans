@@ -228,8 +228,10 @@ Zustellung läuft über `session_inbox` mit deterministischer ID
 Transkript der erzeugenden Session übernommen. Dort landet sie als
 `role: "user"` mit `metadata.automation` — nicht als Assistant- oder
 System-Injektion. `event`-Trigger bleiben aus, weil Hans' MCP-Schicht keine
-Push-Events kennt; IANA-Zeitzonen bleiben aus, weil sie ohne neue Abhängigkeit
-und ohne DST-Regeln nicht korrekt zu implementieren wären. Die
+Push-Events kennt; UTC- und Fixed-Offset-Zeiten bleiben als Fallback erhalten,
+IANA-Zeitzonen (z. B. `Europe/Berlin`) werden seit #81 über `chrono-tz`
+DST-aware auf lokale Wanduhr-Slots abgebildet (Lücken übersprungen,
+mehrdeutige Fall-Back-Zeiten deterministisch). Die
 Einmal-Autorisierung bei der Erzeugung nutzt vorhandene Agent-/Rollen-Gates
 und speichert keine „always“-Regel; zur Laufzeit gibt es keinen interaktiven
 Ask-Pfad, sondern fail-closed Deny.

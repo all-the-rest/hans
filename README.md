@@ -177,8 +177,10 @@ answers `403`, `/automation` is inactive and no scheduler thread starts.
   `{"type":"cron","expr":"30 7 * * 1-5"}` and
   `{"type":"event","server":"web","event":"ping","args":{...}}` for MCP push
   events from HTTP servers (beta, protocol `2026-07-28`; see
-  `docs/mcp-events.md`). `tz` is `UTC` (default) or a fixed offset
-  such as `+02:00`; there are no IANA timezones or DST rules in v1.
+  `docs/mcp-events.md`). `tz` is `UTC` (default), a fixed offset such as
+  `+02:00`, or an IANA timezone such as `Europe/Berlin`; cron slots are
+  converted from local wall-clock time on every run, so DST transitions are
+  followed (fixed offsets remain the fallback).
 - Actions: `prompt` queues text for a session (same owner only), `decide` makes
   exactly one classification call (own `decisionPrompt`, no tools/history) and
   deterministically runs the branch action for the returned label (see

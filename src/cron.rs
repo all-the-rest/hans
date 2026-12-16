@@ -1,11 +1,13 @@
-//! Minimal five-field cron expressions and fixed-offset timezones for
-//! automations. No external date crate: all arithmetic uses whole UTC seconds
-//! and the proleptic Gregorian calendar.
+//! Minimal five-field cron expressions and timezone handling for automations.
+//! Cron calendar arithmetic uses whole UTC seconds and the proleptic Gregorian
+//! calendar; IANA zones resolve local wall-clock slots through `chrono-tz`
+//! including DST transitions (#81).
 //!
 //! Supported: `*`, lists (`1,3`), ranges (`1-5`) and steps (`*/5`, `1-10/2`).
-//! There is no IANA timezone database and no DST: v1 offers `UTC` and
-//! `±HH:MM` offsets only.
+//! Timezones are `UTC`, fixed `±HH:MM` offsets, and valid IANA names.
 
+use chrono::{LocalResult, TimeZone, Utc};
+use chrono_tz::Tz as IanaTz;
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
@@ -19,19 +21,25 @@ pub struct Cron {
     dow_any: bool,
 }
 
-/// A fixed offset from UTC, in seconds. `UTC` is `Fixed(0)` in arithmetic but
-/// stays distinct for display and validation.
+/// A timezone used for cron scheduling. `UTC` and `Fixed` offsets are
+/// constant; `Iana` resolves local wall-clock slots through the IANA database
+/// including DST rules (#81). `UTC` stays distinct from `Fixed(0)` for display
+/// and validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tz {
     Utc,
     Fixed(i32),
+    Iana(IanaTz),
 }
 
 impl Tz {
+    /// Constant offset in seconds for `UTC`/`Fixed`. For `Iana` there is no
+    /// constant offset: scheduling must use [`next_due_ms`], never this value.
     pub fn offset_secs(self) -> i32 {
         match self {
             Tz::Utc => 0,
             Tz::Fixed(offset) => offset,
+            Tz::Iana(_) => 0,
         }
     }
 
@@ -44,6 +52,7 @@ impl Tz {
                 let abs = offset.unsigned_abs();
                 format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
             }
+            Tz::Iana(zone) => zone.name().to_string(),
         }
     }
 }
@@ -81,26 +90,38 @@ fn parse_field_usize(text: &str) -> Option<usize> {
     Some(value)
 }
 
-/// Fail closed on anything but `UTC`/`Z` and `±HH:MM`. A typo must never fall
-/// back to the server's local timezone.
+fn tz_hint() -> String {
+    "tz must be \"UTC\", a fixed offset like \"+02:00\", or an IANA timezone like \"Europe/Berlin\""
+        .to_string()
+}
+
+/// Fail closed on anything but `UTC`/`Z`, fixed `±HH:MM` offsets and known
+/// IANA timezone names (#81). A typo must never fall back to the server's
+/// local timezone.
 pub fn parse_tz(text: &str) -> Result<Tz, String> {
     let value = text.trim();
     if matches!(value, "UTC" | "utc" | "Z" | "z" | "+00:00" | "-00:00") {
         return Ok(Tz::Utc);
     }
     let bytes = value.as_bytes();
-    if bytes.len() != 6 || !matches!(bytes[0], b'+' | b'-') || bytes[3] != b':' {
-        return Err("tz must be \"UTC\" or a fixed offset like \"+02:00\" (IANA timezones are not supported)".to_string());
+    if bytes.len() == 6 && matches!(bytes[0], b'+' | b'-') && bytes[3] == b':' {
+        let hours = parse_ascii_digits(&bytes[1..3])
+            .ok_or_else(|| format!("tz offset must be ±HH:MM; {}", tz_hint()))?;
+        let minutes = parse_ascii_digits(&bytes[4..6])
+            .ok_or_else(|| format!("tz offset must be ±HH:MM; {}", tz_hint()))?;
+        if hours > 23 || minutes > 59 {
+            return Err(format!(
+                "tz offset must be between -23:59 and +23:59; {}",
+                tz_hint()
+            ));
+        }
+        let offset = (hours * 3600 + minutes * 60) as i32;
+        return Ok(Tz::Fixed(if bytes[0] == b'-' { -offset } else { offset }));
     }
-    let hours =
-        parse_ascii_digits(&bytes[1..3]).ok_or_else(|| "tz offset must be ±HH:MM".to_string())?;
-    let minutes =
-        parse_ascii_digits(&bytes[4..6]).ok_or_else(|| "tz offset must be ±HH:MM".to_string())?;
-    if hours > 23 || minutes > 59 {
-        return Err("tz offset must be between -23:59 and +23:59".to_string());
+    if let Ok(zone) = value.parse::<IanaTz>() {
+        return Ok(Tz::Iana(zone));
     }
-    let offset = (hours * 3600 + minutes * 60) as i32;
-    Ok(Tz::Fixed(if bytes[0] == b'-' { -offset } else { offset }))
+    Err(tz_hint())
 }
 
 fn parse_field(input: &str, min: usize, max: usize) -> Result<(Vec<bool>, bool), String> {
@@ -350,6 +371,74 @@ impl Cron {
     }
 }
 
+/// Fixed-offset/UTC schedule arithmetic kept identical to the pre-IANA paths.
+fn fixed_next_due_ms(cron: &Cron, offset: i64, after_ms: i64) -> Option<i64> {
+    let local = after_ms.checked_add(offset)?;
+    let due = cron.next_after(local / 1000)?;
+    let due_ms = due.checked_mul(1000)?.checked_sub(offset)?;
+    (due_ms > after_ms).then_some(due_ms)
+}
+
+/// Resolve local wall-clock slots in an IANA zone back to UTC millis (#81).
+/// Nonexistent local times (DST gaps) are skipped to the next matching slot;
+/// ambiguous local times choose the earliest valid UTC instant after
+/// `after_ms`, and a slot already passed in local wall time is not replayed.
+fn iana_next_due_ms(cron: &Cron, zone: IanaTz, after_ms: i64) -> Option<i64> {
+    let utc = Utc.timestamp_millis_opt(after_ms).single()?;
+    let local = utc.with_timezone(&zone);
+    // Shift local wall-clock fields into the same epoch-second domain that
+    // `Cron::next_after` expects (as if the local calendar were UTC).
+    let local_secs = local.naive_local().and_utc().timestamp();
+    let horizon = local_secs.checked_add(4 * 366 * 24 * 60 * 60)?;
+    let mut cursor = local_secs;
+    loop {
+        let slot = cron.next_after(cursor)?;
+        if slot > horizon {
+            return None;
+        }
+        let naive_local = chrono::DateTime::<Utc>::from_timestamp(slot, 0)?.naive_utc();
+        let candidate = match zone.from_local_datetime(&naive_local) {
+            LocalResult::Single(datetime) => {
+                let millis = datetime.timestamp_millis();
+                (millis > after_ms).then_some(millis)
+            }
+            LocalResult::Ambiguous(first, second) => {
+                let a = first.timestamp_millis();
+                let b = second.timestamp_millis();
+                let (earliest, latest) = (a.min(b), a.max(b));
+                if earliest > after_ms {
+                    Some(earliest)
+                } else if latest > after_ms {
+                    Some(latest)
+                } else {
+                    None
+                }
+            }
+            // DST gap: this local wall-clock time does not exist; try the next
+            // matching local slot.
+            LocalResult::None => None,
+        };
+        if candidate.is_some() {
+            return candidate;
+        }
+        cursor = slot;
+    }
+}
+
+/// Next UTC due time (epoch milliseconds) strictly after `after_ms` for a cron
+/// expression in `tz` (#81). `UTC`/fixed offsets use constant arithmetic;
+/// IANA zones scan local wall-clock slots and convert them back to UTC with
+/// full DST support.
+pub fn next_due_ms(cron: &Cron, tz: Tz, after_ms: i64) -> Option<i64> {
+    match tz {
+        Tz::Utc | Tz::Fixed(_) => {
+            let offset = i64::from(tz.offset_secs()) * 1000;
+            fixed_next_due_ms(cron, offset, after_ms)
+        }
+        Tz::Iana(zone) => iana_next_due_ms(cron, zone, after_ms),
+    }
+}
+
 /// Trigger shape accepted by the API and the slash command. `Event` subscribes
 /// to one push event type on one HTTP MCP server; it is never time-due.
 #[derive(Clone, Debug)]
@@ -482,6 +571,14 @@ mod tests {
             local_due - tz.offset_secs() as i64,
             parse_at("2026-12-07T07:00:00Z").unwrap() / 1000
         );
+        assert_eq!(
+            next_due_ms(&cron, tz, from * 1000),
+            Some(parse_at("2026-12-07T07:00:00Z").unwrap())
+        );
+        assert_eq!(
+            next_due_ms(&cron, Tz::Utc, parse_at("2026-12-07T08:59:00Z").unwrap()),
+            Some(parse_at("2026-12-07T09:00:00Z").unwrap())
+        );
     }
 
     #[test]
@@ -494,10 +591,118 @@ mod tests {
         assert!(parse_at("2026-12-07T00:-1:00Z").is_err());
         assert!(parse_at("2026-12-07T01:00:0éZ").is_err());
         assert_eq!(parse_tz("UTC").unwrap(), Tz::Utc);
+        assert_eq!(parse_tz("Z").unwrap(), Tz::Utc);
+        assert_eq!(parse_tz("+00:00").unwrap(), Tz::Utc);
         assert_eq!(parse_tz("-05:30").unwrap(), Tz::Fixed(-19_800));
-        assert!(parse_tz("Europe/Berlin").is_err());
+        assert_eq!(parse_tz("+02:00").unwrap().as_str(), "+02:00");
+        for name in ["Europe/Berlin", "America/New_York", "Asia/Kolkata"] {
+            let parsed = parse_tz(name).unwrap();
+            let expected: IanaTz = name.parse().unwrap();
+            assert_eq!(parsed, Tz::Iana(expected));
+            assert_eq!(parsed.as_str(), name);
+            assert_eq!(parse_tz(&parsed.as_str()).unwrap(), parsed);
+        }
+        for junk in [
+            "Europe/Berlinn",
+            "Mars/Olympus",
+            "not a timezone",
+            "",
+            "../../etc/passwd",
+            "europe/berlin",
+        ] {
+            let error = parse_tz(junk).unwrap_err();
+            assert!(
+                error.contains("UTC")
+                    && error.contains("fixed offset")
+                    && error.contains("IANA timezone"),
+                "{junk}: {error}"
+            );
+        }
         assert!(parse_tz("+24:00").is_err());
         assert!(parse_tz("+-1:00").is_err());
+    }
+
+    #[test]
+    fn iana_cron_follows_europe_berlin_dst_transitions() {
+        let cron = parse("0 9 * * *").unwrap();
+        let tz = parse_tz("Europe/Berlin").unwrap();
+        let due_after = |from: &str| next_due_ms(&cron, tz, parse_at(from).unwrap());
+        // 2026 spring-forward (2026-03-29): 09:00 CET = 08:00 UTC before,
+        // 09:00 CEST = 07:00 UTC after the transition.
+        assert_eq!(
+            due_after("2026-03-28T06:00:00Z"),
+            Some(parse_at("2026-03-28T08:00:00Z").unwrap())
+        );
+        assert_eq!(
+            due_after("2026-03-28T08:00:00Z"),
+            Some(parse_at("2026-03-29T07:00:00Z").unwrap())
+        );
+        assert_eq!(
+            due_after("2026-03-29T07:00:00Z"),
+            Some(parse_at("2026-03-30T07:00:00Z").unwrap())
+        );
+        // 2026 fall-back (2026-10-25): 09:00 CEST = 07:00 UTC before,
+        // 09:00 CET = 08:00 UTC after the transition.
+        assert_eq!(
+            due_after("2026-10-24T07:00:00Z"),
+            Some(parse_at("2026-10-25T08:00:00Z").unwrap())
+        );
+        assert_eq!(
+            due_after("2026-10-25T08:00:00Z"),
+            Some(parse_at("2026-10-26T08:00:00Z").unwrap())
+        );
+        // 2027 spring-forward (2027-03-28) and fall-back (2027-10-31).
+        assert_eq!(
+            due_after("2027-03-27T08:00:00Z"),
+            Some(parse_at("2027-03-28T07:00:00Z").unwrap())
+        );
+        assert_eq!(
+            due_after("2027-10-30T07:00:00Z"),
+            Some(parse_at("2027-10-31T08:00:00Z").unwrap())
+        );
+    }
+
+    #[test]
+    fn iana_cron_skips_nonexistent_dst_gap_slots() {
+        let tz = parse_tz("Europe/Berlin").unwrap();
+        // 2026-03-29 02:30 local does not exist (02:00 CET -> 03:00 CEST).
+        let cron = parse("30 2 * * *").unwrap();
+        assert_eq!(
+            next_due_ms(&cron, tz, parse_at("2026-03-29T00:00:00Z").unwrap()),
+            Some(parse_at("2026-03-30T00:30:00Z").unwrap())
+        );
+        // A matching slot later the same day after the gap is kept.
+        let next_match = parse("0 2,3 * * *").unwrap();
+        assert_eq!(
+            next_due_ms(&next_match, tz, parse_at("2026-03-28T23:00:00Z").unwrap()),
+            Some(parse_at("2026-03-29T01:00:00Z").unwrap())
+        );
+    }
+
+    #[test]
+    fn iana_cron_resolves_ambiguous_fall_back_times_deterministically() {
+        let tz = parse_tz("Europe/Berlin").unwrap();
+        let cron = parse("30 2 * * *").unwrap();
+        // 2026-10-25 02:30 occurs twice: 00:30 UTC (CEST) and 01:30 UTC (CET).
+        let first = parse_at("2026-10-25T00:30:00Z").unwrap();
+        // Before the slot: choose the earliest valid UTC instant.
+        assert_eq!(
+            next_due_ms(&cron, tz, parse_at("2026-10-25T00:00:00Z").unwrap()),
+            Some(first)
+        );
+        // At the first due slot advance to the next day instead of replaying
+        // the repeated local hour.
+        assert_eq!(
+            next_due_ms(&cron, tz, first),
+            Some(parse_at("2026-10-26T01:30:00Z").unwrap())
+        );
+        // During the second fold before 02:30 local, its earliest future
+        // mapping is the second occurrence (01:30 UTC), not the past first.
+        assert_eq!(
+            next_due_ms(&cron, tz, parse_at("2026-10-25T01:15:00Z").unwrap()),
+            Some(parse_at("2026-10-25T01:30:00Z").unwrap())
+        );
+        assert!(next_due_ms(&cron, tz, first + 1).unwrap() > first);
     }
 
     #[test]
