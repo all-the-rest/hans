@@ -20,12 +20,30 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            text TEXT NOT NULL,
            model TEXT,
            status TEXT NOT NULL DEFAULT 'pending',
-           created_at INTEGER NOT NULL
+           created_at INTEGER NOT NULL,
+           delivered_at INTEGER
          );
          CREATE INDEX IF NOT EXISTS session_queue_idx
            ON session_queue(username, session_id, status, created_at);",
     )
-    .map_err(|error| format!("cannot initialise queue schema: {error}"))
+    .map_err(|error| format!("cannot initialise queue schema: {error}"))?;
+    // #76: terminal timestamp for retention eligibility. Existing rows stay
+    // NULL and retention falls back to `created_at`.
+    let delivered_at_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_queue') WHERE name = 'delivered_at')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("cannot inspect session_queue schema: {error}"))?;
+    if !delivered_at_exists {
+        conn.execute(
+            "ALTER TABLE session_queue ADD COLUMN delivered_at INTEGER",
+            [],
+        )
+        .map_err(|error| format!("cannot migrate session_queue.delivered_at: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Re-encrypt every queued text with the new key, inside the caller's
@@ -215,9 +233,9 @@ impl Store {
         let changes = self
             .lock()
             .execute(
-                "UPDATE session_queue SET status = 'cancelled'
+                "UPDATE session_queue SET status = 'cancelled', delivered_at = ?4
                   WHERE id = ?1 AND username = ?2 AND session_id = ?3 AND status = 'pending'",
-                params![entry_id, username, session_id],
+                params![entry_id, username, session_id, now_ms()],
             )
             .map_err(|error| error.to_string())?;
         Ok(changes == 1)
@@ -279,9 +297,9 @@ impl Store {
             let message_id = transaction.last_insert_rowid();
             let changes = transaction
                 .execute(
-                    "UPDATE session_queue SET status = 'delivered'
+                    "UPDATE session_queue SET status = 'delivered', delivered_at = ?4
                       WHERE id = ?1 AND username = ?2 AND session_id = ?3 AND status = 'pending'",
-                    params![entry_id, username, session_id],
+                    params![entry_id, username, session_id, now],
                 )
                 .map_err(|error| error.to_string())?;
             if changes != 1 {

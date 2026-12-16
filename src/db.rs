@@ -1,5 +1,5 @@
 use crate::crypto::Crypto;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -231,6 +231,32 @@ impl Store {
     }
 
     pub fn open_with_crypto(file: &Path, crypto: Crypto) -> Result<Self, String> {
+        Self::open_with_options(file, crypto, true)
+    }
+
+    /// Offline maintenance open for `hans prune` (#76): runs the same schema
+    /// migrations but never sweeps `assistant_draft` rows. A draft can belong
+    /// to a live turn of a running server, and the offline path must not
+    /// delete drafts at all (they are only swept by the in-server tick).
+    pub fn open_for_prune(file: &Path, crypto: Crypto) -> Result<Self, String> {
+        Self::open_with_options(file, crypto, false)
+    }
+
+    /// Read-only open for `hans prune --dry-run` (#76): never creates or
+    /// migrates the schema and never writes. The caller must exist-check the
+    /// file and handle missing newer columns via `table_has_column`.
+    pub fn open_read_only(file: &Path, crypto: Crypto) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("cannot open database {}: {e}", file.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| format!("cannot configure database {}: {e}", file.display()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            crypto,
+        })
+    }
+
+    fn open_with_options(file: &Path, crypto: Crypto, sweep_drafts: bool) -> Result<Self, String> {
         if let Some(parent) = file.parent() {
             // A new state directory is traversable (0711) but not listable, so
             // sandbox UIDs can reach their workspaces under it while the
@@ -256,6 +282,7 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;
              CREATE TABLE IF NOT EXISTS sessions (
                id TEXT PRIMARY KEY,
                username TEXT NOT NULL,
@@ -264,7 +291,8 @@ impl Store {
                parent_id TEXT,
                shared_public INTEGER NOT NULL DEFAULT 0,
                created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL
+               updated_at INTEGER NOT NULL,
+               archived_at INTEGER
              );
              CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(username, updated_at DESC);
              CREATE TABLE IF NOT EXISTS session_shares (
@@ -364,6 +392,10 @@ impl Store {
                 "mcp_servers",
                 "ALTER TABLE sessions ADD COLUMN mcp_servers TEXT",
             ),
+            (
+                "archived_at",
+                "ALTER TABLE sessions ADD COLUMN archived_at INTEGER",
+            ),
         ] {
             let exists: bool = conn
                 .query_row(
@@ -419,14 +451,25 @@ impl Store {
                     .map_err(|e| format!("cannot migrate messages.tool_ok: {e}"))?;
             }
         }
+        // #76: existing archived sessions get their archive grace clock from
+        // `updated_at`; archive/unarchive PATCH paths keep it current.
+        conn.execute(
+            "UPDATE sessions SET archived_at = updated_at
+              WHERE archived != 0 AND archived_at IS NULL",
+            [],
+        )
+        .map_err(|e| format!("cannot backfill sessions.archived_at: {e}"))?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sessions_parent_idx ON sessions(username, parent_id);
              CREATE INDEX IF NOT EXISTS sessions_public_idx ON sessions(shared_public, updated_at DESC);",
         )
         .map_err(|e| format!("cannot index sessions.parent_id: {e}"))?;
         // Orphan streaming placeholders from a crashed turn never surface.
-        conn.execute("DELETE FROM messages WHERE role = 'assistant_draft'", [])
-            .map_err(|e| format!("cannot sweep draft messages: {e}"))?;
+        // Offline prune (`open_for_prune`) must never delete drafts (#76).
+        if sweep_drafts {
+            conn.execute("DELETE FROM messages WHERE role = 'assistant_draft'", [])
+                .map_err(|e| format!("cannot sweep draft messages: {e}"))?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             crypto,

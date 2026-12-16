@@ -1,13 +1,14 @@
-# Retention: research, decision proposals, contract draft (#76)
+# Retention: contract and implementation (#76)
 
-Status: **refinement delivered, implementation pending maintainer
-decision.** This document is the Vertiefungs-Artefakt: verified
-current state, measured baseline, evidence for the open questions,
-a strict config-parser specification, per-level eligibility
-matrices, and a concrete recommendation per decision. No deletion
-behaviour ships with it — Ebene 1–3 below are proposals until the
-maintainer answers D1–D7. The one piece of working code is the
-measurement tool (`hans doctor` storage report, read-only).
+Status: **implemented (2026-12-16, D1–D7 accepted as recommended).**
+This document is the research artefact, decision record and contract:
+verified current state, measured baseline, evidence for the open
+questions, the strict config-parser specification, per-level
+eligibility matrices, and the implementation mapping (see
+"Implementation status" below). The read-only measurement tool is
+`hans doctor`'s storage report; deletion runs in the server tick
+(Ebene 1, default ON) and in the offline CLI `hans prune` (Ebene 1,
+opt-in Ebene 2/3).
 
 ## Verified current state
 
@@ -81,7 +82,55 @@ the report prints exactly the numbers to calibrate by.
 - **D7:** this file is the Ablauf contract draft; privacy entries
   added alongside (see `docs/privacy.md`, retention paragraph).
 
-## Proposed strict config spec (not yet parsed — proposal)
+## Implementation status (2026-12-16)
+
+- **Strict config:** `src/config_retention.rs`, wired into
+  `validate_config`; absent `retention` uses D5 defaults
+  (`disposable {enabled:true, days:14}`, `sessions {enabled:false,
+  archivedDays:90, maxPerDay:10}`, `auditLog {enabled:false, days:0}`).
+  Unknown keys, wrong types and `*Days: 0` with `enabled:true` are
+  startup errors.
+- **Data model:** `sessions.archived_at` (migration + backfill from
+  `updated_at` for already archived sessions; archive/unarchive PATCH
+  stamps/clears it), `session_queue.delivered_at` (set on deliver and
+  cancel; old rows fall back to `created_at`), and
+  `PRAGMA secure_delete=ON` in `Store::open`.
+- **Ebene 1:** `src/retention.rs` (`sweep_disposable`,
+  `disposable_candidates`, `run_server_sweep`), capped batches of
+  1000 per table, server tick every hour independent of
+  `automations.enabled`. Drafts older than 24 h are deleted only by
+  the in-server tick; `hans prune` never deletes drafts. Orphaned
+  automations are terminal-paused once (`retry_at = NULL`) and old
+  terminal automations are deleted transactionally. Audit summary
+  `retention.prune` is payload-free (counts only).
+- **Ebene 2:** `src/retention_sessions.rs` (`prune_archived_sessions`),
+  opt-in (`retention.sessions.enabled=false` default), archived-only
+  whole-tree deletion with full blocker recheck inside one
+  `BEGIN IMMEDIATE` transaction per tree, payload-free
+  `retention.sessions` audit row, daily cap counted by those rows.
+  D2 is still open: clients should surface archived sessions and
+  unarchive (the operator opts in explicitly knowing the API-only
+  client gap).
+- **Ebene 3:** `src/retention_audit.rs` (`prune_audit_log`), CLI-only,
+  default OFF. Apply requires a `0600` JSON export path (CLI flag
+  `--audit-export`, default `<db>.audit-export-<now>.json`); export
+  is written before deletion (fail-closed); one transaction drops the
+  append-only triggers, deletes in batches, restores the exact
+  triggers and inserts one `retention.audit_tombstone` row (cutoff,
+  count).
+- **CLI:** `hans prune [--dry-run|--apply] [--audit-export <path>]`
+  (`src/retention_cli.rs`); default is dry-run. Dry-run opens the DB
+  read-only and never writes. Apply runs Ebene 1 (no drafts), opt-in
+  Ebene 2 and opt-in Ebene 3. Stop the server before `--apply`
+  (offline maintenance; recommend checkpoint/VACUUM afterwards).
+- **Honesty (D6):** `hans doctor` includes `retention` config summary
+  and `retentionHonesty`; the same boundary is in `docs/privacy.md`
+  and CLI output: retention is disk hygiene, not guaranteed erasure
+  (backups/restore, WAL pre-checkpoint pages, client caches, share
+  recipients' copies, provider-side prompts persist). `sandbox_uids`
+  and workspace files are never touched by retention.
+
+## Strict config spec
 
 ```json
 "retention": {

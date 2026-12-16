@@ -143,7 +143,9 @@ impl Store {
 
     /// Set (or clear) `pinned`/`archived` for an owned session (#55).
     /// `None` leaves that flag untouched. Returns `false` for
-    /// foreign/unknown sessions.
+    /// foreign/unknown sessions. #76: archiving stamps `archived_at`
+    /// (preserving an existing archive time on repeated PATCH), unarchiving
+    /// clears it so the grace clock restarts on a later archive.
     pub fn set_session_flags(
         &self,
         id: &str,
@@ -151,18 +153,24 @@ impl Store {
         pinned: Option<bool>,
         archived: Option<bool>,
     ) -> Result<bool, String> {
+        let now = now_ms();
         let changes = self
             .lock()
             .execute(
                 "UPDATE sessions SET
                    pinned = COALESCE(?1, pinned),
                    archived = COALESCE(?2, archived),
+                   archived_at = CASE
+                       WHEN ?2 IS NULL THEN archived_at
+                       WHEN ?2 = 1 THEN COALESCE(archived_at, ?3)
+                       ELSE NULL
+                     END,
                    updated_at = ?3
                  WHERE id = ?4 AND username = ?5",
                 params![
                     pinned.map(|value| value as i32),
                     archived.map(|value| value as i32),
-                    now_ms(),
+                    now,
                     id,
                     username
                 ],

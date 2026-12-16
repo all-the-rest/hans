@@ -1,4 +1,7 @@
 use crate::automations::AutomationConfig;
+pub use crate::config_retention::{
+    AuditLogRetention, DisposableRetention, RetentionConfig, SessionRetention,
+};
 use crate::functions::FunctionsConfig;
 use crate::kv_store::StorageConfig;
 use crate::sso::IpNet;
@@ -226,6 +229,9 @@ pub struct Config {
     pub functions: FunctionsConfig,
     /// Persistent KV storage (`storage` block); disabled by default.
     pub storage: StorageConfig,
+    /// Retention contract (#76): Ebene 1 disposable sweep (default on),
+    /// Ebene 2 archived sessions and Ebene 3 audit truncation (opt-in).
+    pub retention: RetentionConfig,
     /// Optional interactive turn gates (`toolGates`); disabled by default.
     pub tool_gates: crate::gates::ToolGatesConfig,
     pub source: String,
@@ -1245,6 +1251,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     let automations = crate::automations::parse_config(&Value::Object(root.clone()))?;
     let functions = crate::functions::parse_config(&Value::Object(root.clone()))?;
     let storage = crate::kv_store::parse_config(&Value::Object(root.clone()))?;
+    let retention = crate::config_retention::parse_config(input)?;
     let tool_gates = crate::gates::parse_tool_gates(root.get("toolGates"))?;
 
     // Queue depth: strict object/integer shape, default 10, range 1..=100.
@@ -1333,6 +1340,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         automations,
         functions,
         storage,
+        retention,
         tool_gates,
         source: source.to_string(),
     })

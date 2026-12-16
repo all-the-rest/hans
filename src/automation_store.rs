@@ -742,6 +742,51 @@ impl Store {
         Ok(changes == 1)
     }
 
+    /// #76 retention: delete one automation only when a fresh recheck in the
+    /// same immediate transaction still sees it terminal (paused/done, no
+    /// retry/claim/lease) and older than `cutoff_ms`. Cleans inbox, history,
+    /// event rows and the automation KV namespace exactly like
+    /// `delete_automation`, so a raced resume/claim is never deleted.
+    pub fn delete_terminal_automation(
+        &self,
+        id: &str,
+        username: &str,
+        cutoff_ms: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.lock();
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let changes = transaction
+            .execute(
+                "DELETE FROM automations
+                  WHERE id=?1 AND username=?2
+                    AND status IN ('paused','done')
+                    AND retry_at IS NULL AND claim IS NULL AND lease_until IS NULL
+                    AND updated_at < ?3",
+                params![id, username, cutoff_ms],
+            )
+            .map_err(|error| error.to_string())?;
+        if changes == 1 {
+            transaction
+                .execute(
+                    "DELETE FROM session_inbox WHERE automation_id=?1 AND username=?2",
+                    params![id, username],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "DELETE FROM automation_runs WHERE automation_id=?1 AND username=?2",
+                    params![id, username],
+                )
+                .map_err(|error| error.to_string())?;
+            crate::mcp_event_store::delete_automation_event_rows_tx(&transaction, id)?;
+            crate::kv_store::delete_namespace_tx(&transaction, username, id)?;
+        }
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(changes == 1)
+    }
+
     /// Deterministic id means a repeated enqueue is a no-op.
     pub fn enqueue_inbox(
         &self,
