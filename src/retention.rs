@@ -169,8 +169,8 @@ pub fn disposable_candidates(
               WHERE EXISTS (
                 SELECT 1 FROM session_compactions n
                  WHERE n.session_id = c.session_id
-                   AND (n.created_at > c.created_at
-                        OR (n.created_at = c.created_at AND n.id > c.id)))",
+                   AND (n.created_at, n.upto_message_id, n.id)
+                       > (c.created_at, c.upto_message_id, c.id))",
         )?,
         drafts: scalar(
             &conn,
@@ -687,6 +687,8 @@ mod tests {
             latest.id, "cmp_c",
             "reader order is created_at, upto, id DESC"
         );
+        let candidates = disposable_candidates(&store, &config.retention, now).unwrap();
+        assert_eq!(candidates.compactions, 2, "dry-run uses reader ordering");
         let applied = sweep_disposable(&store, &config.retention, now, false).unwrap();
         assert_eq!(applied.compactions, 2);
         let conn = store.lock();
