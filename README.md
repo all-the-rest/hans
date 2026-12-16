@@ -553,7 +553,8 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "disposable": { "enabled": true, "days": 14 },
     "sessions": { "enabled": false, "archivedDays": 90, "maxPerDay": 10 },
     "auditLog": { "enabled": false, "days": 0 }
-  }
+  },
+  "attachments": { "idleTtlSeconds": 300 }
 }
 ```
 
@@ -597,6 +598,11 @@ POST   /api/sessions/:id/compact         { "reason"?, "idempotencyKey"? } -> com
 POST   /api/sessions/:id/messages        { "content": "...", "model"?, "queue"? }  -> SSE stream, or 202 when queued
 GET    /api/sessions/:id/inbox           pending queued prompts, oldest first (owner only)
 DELETE /api/sessions/:id/inbox/:entryId  cancel one pending prompt
+POST   /api/sessions/:id/attachments     { "surface", "version", "capabilities" } -> { attachmentID, seq }
+GET    /api/sessions/:id/attachments     sanitized list { surface, id, connected, lastSeen }
+DELETE /api/sessions/:id/attachments/:id explicit detach
+GET    /api/sessions/:id/attachments/:id/command  long-poll { requestID, tool, args } or 204
+POST   /api/sessions/:id/attachments/:id/result   { requestID, ok, result|error }
 ```
 
 The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `subagent`, `ui`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
@@ -608,6 +614,8 @@ Fork/pin/archive (#55): `POST .../fork {"beforeMessageId":N}` (integer or string
 Queued prompts (#57): while a run is active, `POST .../messages {"queue":true}` (or `"delivery":"queue"`) answers `202 {"id","status":"queued","position"}` instead of `409` (without the flag the busy error is unchanged; the flag is ignored when idle and the turn runs normally). Depth is bounded by `queue.maxDepthPerSession` (default 10) — overflow answers `409 queue is full`. Entries are sealed at rest, listed owner-only via `GET .../inbox` oldest-first and cancellable via `DELETE .../inbox/:entryId` (404 for unknown/cancelled/already-delivered). Delivery merges with the automation inbox in one order — `created_at` ascending, automation before user queue on ties, then entry id — each entry exactly once: at run/step boundaries and on the success path before `done`. Interrupt **retains** queued entries (documented choice); they drain at the next run.
 
 Session pause (#65): `POST .../pause` / `POST .../resume` (owner-only; foreign/unknown `404`, readable non-owner `403`; empty body only, unknown fields `400`; idempotent) persist `paused`/`pausedAt` in every session payload across restarts. Pausing interrupts the active main turn (interrupted outcome, never a provider failure) and then gates the session: `POST .../messages` (even `queue:true`) and `POST .../command` answer `409 {"_tag":"Conflict","message":"session is paused"}` without persisting anything, while automation inbox deliveries and already-queued prompts are **held** and delivered exactly once by the next run after resume. Child sessions and automation schedules are unaffected. Audit `session.pause`/`session.resume` and the `session.updated` bus event (`fields:["paused"]`) carry ids only. Full semantics (pause ≠ interrupt ≠ cancel-schedule): `docs/session-pause.md`.
+
+Client attachments (#89, control plane only): session-bound in-memory attachments keyed by `(owner, session, surface)`; one active token per key. `POST /api/sessions/:id/attachments` is owner-only (foreign `404`, readable non-owner `403`) and stores `surface` (`[A-Za-z0-9._-]{1,64}`), `version` (1..=100) and bounded capabilities (≤4 KiB, never listed); a repeat attach replaces the old token, fails its pending commands with `attachment.replaced`, and the old token cannot return. `GET .../attachments` lists only `surface`, `id`, `connected`, `lastSeen`. `GET .../attachments/:id/command` long-polls (optional `timeoutMs`, capped at 25 s) one at-most-once `{requestID, tool, args}` or `204`; `POST .../result` accepts one `{requestID, ok, result|error}` body ≤64 KiB for the active token only. Command arguments and result payloads are never stored in SQLite, audit rows or events; the bus emits only IDs/status `attachment.attached|detached|replaced|control` (payload cap 8 KiB). Idle attachments expire after `attachments.idleTtlSeconds` (default 300, strict block, 1..=3600) lazily and via a lightweight server reaper; a documented 10 s disconnect grace applies after `disconnect`. Tool routing for future surface-bound tools (`browser_*`) requires an active attachment of the same owner and session, otherwise it fails closed with a fixed error and no fallback. There is no browser, CDP, frame stream, persistence or sandbox change here; see `docs/architecture.md` and [docs/browser-surface.md](docs/browser-surface.md).
 
 The same API is used by three optional clients:
 

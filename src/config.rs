@@ -245,6 +245,8 @@ pub struct Config {
     pub retention: RetentionConfig,
     /// Optional interactive turn gates (`toolGates`); disabled by default.
     pub tool_gates: crate::gates::ToolGatesConfig,
+    /// Session-bound client attachment control plane (#89); in-memory only.
+    pub attachments: crate::config_attachments::AttachmentsConfig,
     pub source: String,
 }
 
@@ -1062,6 +1064,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     let functions = crate::functions::parse_config(&Value::Object(root.clone()))?;
     let storage = crate::kv_store::parse_config(&Value::Object(root.clone()))?;
     let retention = crate::config_retention::parse_config(input)?;
+    let attachments = crate::config_attachments::parse_config(root.get("attachments"))?;
     let tool_gates = crate::gates::parse_tool_gates(root.get("toolGates"))?;
 
     // Queue depth: strict object/integer shape, default 10, range 1..=100.
@@ -1152,6 +1155,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         storage,
         retention,
         tool_gates,
+        attachments,
         source: source.to_string(),
     })
 }

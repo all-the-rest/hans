@@ -100,6 +100,32 @@ client-supplied copies of these headers.
 Residual risks and the tests behind them:
 [docs/privacy.md](../privacy.md).
 
+## Client attachments (control plane)
+
+Session-bound client attachments (`attachments` config block, #89) are an
+owner-only, in-memory control plane for future browser panes/remote actions —
+not a browser or sandbox feature. Endpoints live under
+`/api/sessions/:id/attachments`: `POST` attach with
+`{"surface","version","capabilities"}`, `GET` sanitized list
+(`surface,id,connected,lastSeen`), `DELETE /:attId`, long-poll
+`GET /:attId/command`, and `POST /:attId/result`.
+
+- Only the session owner may use them; foreign/invisible ids answer `404`
+  and readable sharing recipients answer `403`.
+- One active attachment per `(owner, session, surface)`. A second attach
+  replaces it, invalidates the old token and emits `attachment.replaced`;
+  the old client never auto-returns.
+- `attachments.idleTtlSeconds` (strict block, default 300, 1..=3600) expires
+  idle attachments; `disconnect` has a documented 10 s grace. Expiry/detach/
+  disconnect fail pending requests and never replay commands or results.
+- Payloads are capped (capabilities ≤4 KiB, args ≤16 KiB, result body ≤64 KiB)
+  and stay in memory only: never in SQLite, audit rows, logs or events. The
+  event bus emits only ids/status (`attachment.attached|detached|replaced|control`).
+- Future surface-bound tools (`browser_*`) require an active attachment of
+  the same owner and session; otherwise the call fails closed with a fixed
+  error and no fallback. See [docs/browser-surface.md](../../browser-surface.md)
+  for the deferred browser design.
+
 ## Encryption at rest
 
 Session titles, message content, tool-call payloads, goals, automation

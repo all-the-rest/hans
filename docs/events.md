@@ -46,9 +46,13 @@ error bodies, automation payloads or keys.
 | `form.asked` | `{"sessionId", "formId"}` | the question tool opened a form (#56); never the question body |
 | `form.replied` | `{"sessionId", "formId", "decision"}` | a question form was answered/expired/cancelled; never the answer text |
 | `handoff.requested` | `{"sessionId", "handoffId", "ruleId"}` | a custom `handoff` rule (#64) stopped a tool call and persisted a handoff item for the owner; ids only, never tool arguments |
+| `attachment.attached` | `{"sessionId", "attachmentId", "surface", "seq"}` | an owner attached a client surface on a session (#89); no capabilities/URLs/credentials |
+| `attachment.replaced` | `{"sessionId", "attachmentId", "replacedAttachmentId", "surface"}` | a new attach replaced the active token for the same `(owner, session, surface)`; the old token cannot return |
+| `attachment.detached` | `{"sessionId", "attachmentId", "surface", "reason"}` | explicit detach, idle TTL expiry or disconnect grace expired (`reason`: `requested`/`idle`/`disconnected`) |
+| `attachment.control` | `{"sessionId", "attachmentId", "requestId", "status"}` | a server-side command was queued for an active attachment; announces the request id only, **never** tool arguments, tool names, results, URLs or credentials |
 | `resync_required` | `{}` | replay was requested from a `since` older than the retained ring |
 
-Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names and bool values; pause/resume publish it with `paused` name and value (see `docs/session-pause.md`). Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`).
+Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names and bool values; pause/resume publish it with `paused` name and value (see `docs/session-pause.md`). Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`). Client attachment control-plane events (#89) are ids/status only; command arguments and result payloads never appear on the bus, and the existing 8 KiB payload cap still applies (oversized data is replaced by a truncated placeholder).
 
 ## Owner routing, replay and reconnect
 

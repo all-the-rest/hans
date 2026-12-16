@@ -22,7 +22,7 @@ fn bad_request(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> H
 
 /// Owner scope for write routes: invisible ids answer 404, readable
 /// non-owners 403. Returns the session on success.
-fn owned_session(
+pub(crate) fn owned_session(
     app: &App,
     session_id: &str,
     username: &str,
@@ -42,7 +42,7 @@ fn owned_session(
     }
 }
 
-fn send_scope_error(
+pub(crate) fn send_scope_error(
     stream: &mut TcpStream,
     cookie: Option<&str>,
     error: (u16, &'static str),

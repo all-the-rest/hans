@@ -7,7 +7,11 @@ documented decision not to build it yet. **Nothing described here as a
 future design exists in code**: there is no browser tool, no computer
 surface, no takeover state or endpoint, no sign-in endpoint or form, no
 screenshot/DOM artifact store, no CDP client, and no browser
-configuration block. (The Playwright setup under `e2e/` drives the Hans
+configuration block. Issue #89 adds only a generic, in-memory
+session-bound attachment **control plane** (ids/status, bounded JSON
+command/result routing, owner-only HTTP routes and fail-closed `browser_*`
+tool authorization) with no browser or frame data; see
+`guide/access-security.md`. (The Playwright setup under `e2e/` drives the Hans
 UI in tests only; it is not an agent surface and is not shipped in the
 server image.)
 

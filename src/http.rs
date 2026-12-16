@@ -27,6 +27,7 @@ pub struct App {
     pub mcp: Arc<crate::mcp::McpManager>,
     pub automation: Arc<crate::automations::AutomationRuntime>,
     pub events: Arc<crate::events::EventBus>,
+    pub attachments: Arc<crate::attachment::AttachmentRegistry>,
     pub gates: Arc<crate::gates::ConfigGate>,
     pub models: Arc<crate::models::ModelRegistry>,
     pub jobs: Arc<crate::jobs::JobRegistry>,
@@ -68,6 +69,10 @@ impl App {
             crate::mcp_policy_store::operator_owner(&config),
         );
         let events = Arc::new(crate::events::EventBus::new());
+        let attachments = Arc::new(crate::attachment::AttachmentRegistry::from_config(
+            events.clone(),
+            &config.attachments,
+        ));
         let models = Arc::new(crate::models::ModelRegistry::from_config(&config)?);
         // One shared default provider instance: the registry owns it, so
         // key rotation and model resolution act on the same provider.
@@ -89,6 +94,7 @@ impl App {
         agent.set_models(Some(models.clone()));
         agent.set_events(events.clone());
         agent.set_jobs(Some(jobs.clone()));
+        agent.set_attachments(attachments.clone());
         let gates = Arc::new(crate::gates::ConfigGate::new(
             store.clone(),
             config.tool_gates.clone(),
@@ -117,6 +123,7 @@ impl App {
             mcp,
             automation,
             events,
+            attachments,
             gates,
             models,
             jobs,
@@ -1228,6 +1235,22 @@ fn route(
                         grants_allowed,
                     )
                 }
+                (Some(action), _)
+                    if action == "attachments" || action.starts_with("attachments/") =>
+                {
+                    crate::attachment_http::handle(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        ip_text.as_deref(),
+                        action,
+                        request,
+                        public_allowed,
+                        grants_allowed,
+                    )
+                }
                 (Some(_), _) | (None, _) => json_response(
                     stream,
                     405,
@@ -1262,6 +1285,16 @@ pub fn bind(host: &str, port: u16) -> Result<(TcpListener, u16), String> {
 /// shared store, sandbox and agent are behind `Arc`.
 pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>) {
     let _ = listener.set_nonblocking(true);
+    // Attachments expire lazily on every operation; this lightweight reaper
+    // also emits `attachment.detached` promptly when no request arrives.
+    let reaper_app = app.clone();
+    let reaper_shutdown = shutdown.clone();
+    std::thread::spawn(move || {
+        while !reaper_shutdown.load(Ordering::Relaxed) {
+            reaper_app.attachments.reap_idle();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
     let active = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
