@@ -190,14 +190,19 @@ impl App {
     }
 
     /// Explicit reload (admin endpoint). Fail-closed: the store validates and
-    /// classifies first; only `mcp` and `toolGates` can be applied. Runtime
-    /// services are reconciled under the store's write lock *before* the new
-    /// snapshot is published, so steps see a consistent pair.
+    /// classifies first; only `mcp`, `models` and `toolGates` can be applied.
+    /// Runtime services are reconciled under the store's write lock *before*
+    /// the new snapshot is published, so steps see a consistent pair.
     pub fn reload_config(&self) -> ReloadOutcome {
         let mcp = self.mcp.clone();
+        let models = self.models.clone();
         let gates = self.gates.clone();
         self.config_store.reload_with(|config| {
             mcp.reconcile(&config.mcp);
+            // Validation already parsed the model catalogue; a registry
+            // failure here keeps the old entries but never swaps partial MCP
+            // state (the snapshot still advances once validation passed).
+            let _ = models.apply_config(config);
             gates.set_config(config.tool_gates.clone());
         })
     }

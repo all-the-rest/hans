@@ -875,7 +875,13 @@ impl Agent {
             // #97: a reload between steps is visible on this step. Hans has
             // no in-turn retry path; every new step resolves again from the
             // same snapshot+manager policy.
-            let context = self.context_for_step(session, username, depth, goal.as_ref());
+            let context = self.context_for_step(
+                session,
+                username,
+                depth,
+                goal.as_ref(),
+                effective_model.as_deref(),
+            );
             let mut messages = vec![context.system_message.clone()];
             messages.extend(self.build_history(session, username)?);
 

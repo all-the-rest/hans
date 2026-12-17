@@ -34,6 +34,10 @@ Highest first; lower layers can never widen higher ones:
 allowlist still applies after any approval, so neither layer can give
 an agent a tool it does not already have.
 
+Model-family prompt guidance (#104, `docs/providers.md`) is prompt text
+appended below the built-in system prompt and agent addendum; like custom
+instructions it never widens tools, permissions, network or sandbox access.
+
 ## Custom instructions
 
 `GET/PUT /api/agents/:agentId/instructions` (owner only; `:agentId` is a

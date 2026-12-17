@@ -39,6 +39,18 @@ pub struct ModelEntry {
     config: ProviderConfig,
     key_present: bool,
     allowed_users: Vec<String>,
+    /// Operator prompt-guidance override (`models[i].promptGuidance`).
+    pub prompt_guidance: Option<String>,
+}
+
+/// Lightweight model identity for per-step prompt selection (#104): no
+/// secrets and no base URL.
+#[derive(Clone, Debug)]
+pub struct ModelIdentity {
+    pub kind: String,
+    pub model_id: String,
+    pub alias: String,
+    pub prompt_guidance: Option<String>,
 }
 
 struct RegistryInner {
@@ -125,6 +137,7 @@ impl ModelRegistry {
                 key_present,
                 allowed_users: provider_config.allowed_users.clone(),
                 config: provider_config,
+                prompt_guidance: spec.prompt_guidance.clone(),
             });
         }
         if !entries.iter().any(|entry| entry.is_default) {
@@ -288,6 +301,20 @@ impl ModelRegistry {
         self.resolve_as(id, Some(user))
     }
 
+    /// Lightweight identity for prompt selection (#104): the configured
+    /// upstream model (may be empty), catalogue alias, provider kind and the
+    /// operator guidance override. No key material or base URL.
+    pub fn identity(&self, id: &str) -> Option<ModelIdentity> {
+        let inner = self.read();
+        let entry = inner.entries.iter().find(|entry| entry.id == id)?;
+        Some(ModelIdentity {
+            kind: entry.kind.clone(),
+            model_id: entry.config.model.clone().unwrap_or_default(),
+            alias: entry.id.clone(),
+            prompt_guidance: entry.prompt_guidance.clone(),
+        })
+    }
+
     /// Configured `contextLimit` for a catalogue entry, when it has one.
     pub fn context_limit(&self, id: &str) -> Option<u64> {
         self.read()
@@ -299,6 +326,23 @@ impl ModelRegistry {
 
     pub fn decision_provider(&self) -> Option<Arc<dyn Provider>> {
         self.read().decision.clone()
+    }
+
+    /// Rebuild the catalogue from a freshly validated config snapshot (#104
+    /// hot reload of `models`). Entries are swapped in place under the write
+    /// lock so existing `Arc<ModelRegistry>` handles observe the new prompt
+    /// guidance, labels, defaults or provider routing on the next step.
+    pub fn apply_config(&self, config: &Config) -> Result<(), String> {
+        let next = Self::from_config(config)?;
+        let next = next
+            .inner
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner());
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = next;
+        Ok(())
     }
 
     /// Build a registry directly from provider handles (embedding/tests).
@@ -321,6 +365,7 @@ impl ModelRegistry {
                 config: none_provider(),
                 key_present: false,
                 allowed_users: Vec::new(),
+                prompt_guidance: None,
             })
             .collect();
         Self {

@@ -74,6 +74,41 @@ Rules:
   id only. The key never appears in responses, logs, audit rows, or bus
   events — this is covered by marker-secret tests.
 
+## Model-specific prompt guidance
+
+The base system prompt and every sandbox/network/shared-folder/subagent
+sentence stay shared across models. On top of the per-agent addendum, Hans
+appends one short **family guidance** paragraph selected from the effective
+model of the step (resolved again on every step, so a session model switch
+applies on the next step and subagents use their own resolved model):
+
+- Matching is a case-insensitive **substring** on the configured upstream
+  model id (`providers.*.model` / `models[i].model`); longest matching
+  pattern wins, table order breaks ties. Built-in patterns in v1:
+  `gpt-` (GPT family), `claude` (Claude family), `kimi` (Kimi family).
+- If the upstream id does not match, the model entry's catalogue `id`
+  (alias) is matched with the same rules.
+- An unknown model / `None` gets no guidance: the prompt is byte-identical
+  to the pre-guidance prompt.
+- `models[i].promptGuidance` (optional string, at most 4000 characters,
+  no control characters other than newline/tab; trimmed; empty means no
+  override) replaces the built-in guidance for that model entry. It is
+  server-side prompt text and is **not** returned by `/api/models`,
+  `/api/me` or provider status. Changing `models[i].promptGuidance` (or
+  another `models` entry) via `POST /api/admin/config/reload` is hot and
+  applies to the next step.
+
+```jsonc
+"models": [
+  {"id": "my-gpt", "provider": "remote", "model": "gpt-6.3-astra",
+   "promptGuidance": "Custom collaboration guidance for this model."}
+]
+```
+
+Family guidance is appended below the base prompt and agent addendum and
+above the sandbox block; it is guidance only and can never widen tools,
+permissions or sandbox policy.
+
 ## Threat note
 
 - The caller must hold the **admin role**, which is operator-equivalent.

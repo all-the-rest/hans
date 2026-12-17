@@ -30,10 +30,21 @@ impl Agent {
         username: &str,
         depth: u32,
         goal: Option<&Goal>,
+        model_id: Option<&str>,
     ) -> StepContext {
         let snapshot = self.config_store.current();
         let config = snapshot.config.as_ref();
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
+        let model_guidance = model_id
+            .and_then(|id| self.models.as_ref()?.identity(id))
+            .map(|identity| {
+                crate::prompt_variants::guidance(
+                    &identity.model_id,
+                    &identity.alias,
+                    identity.prompt_guidance.as_deref(),
+                )
+            })
+            .unwrap_or_default();
         let mut prompt = prompt_impl::system_prompt(
             spec,
             username,
@@ -41,6 +52,7 @@ impl Agent {
             config.agent.max_subagent_depth,
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
+            &model_guidance,
         );
         let custom =
             crate::policy_store::effective_instructions(&self.store, username, &session.agent);

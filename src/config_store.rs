@@ -6,9 +6,9 @@
 //! validates the whole file before it swaps anything; on any error the last
 //! valid snapshot stays active and the outcome carries a fixed reason only.
 //!
-//! Classification is intentionally conservative: only `mcp` and `toolGates`
-//! are hot in this phase. Any other changed top-level key means
-//! `RestartRequired`, and the snapshot is not swapped.
+//! Classification is intentionally conservative: only `mcp`, `models` (#104)
+//! and `toolGates` are hot in this phase. Any other changed top-level key
+//! means `RestartRequired`, and the snapshot is not swapped.
 
 use crate::config::{read_config_value, validate_config, Config, ConfigReadError};
 use serde_json::Value;
@@ -225,7 +225,7 @@ impl ConfigStore {
         let changed_keys = changed_top_level_keys(current.raw.as_ref(), &raw);
         if changed_keys
             .iter()
-            .any(|key| !matches!(key.as_str(), "mcp" | "toolGates"))
+            .any(|key| !matches!(key.as_str(), "mcp" | "models" | "toolGates"))
         {
             return ReloadOutcome::RestartRequired { keys: changed_keys };
         }

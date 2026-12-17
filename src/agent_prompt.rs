@@ -25,6 +25,7 @@ pub(super) fn system_prompt(
     max_depth: u32,
     allow_network: bool,
     shared_folders: &[PathBuf],
+    model_guidance: &str,
 ) -> String {
     let base = if shared_folders.is_empty() {
         SYSTEM_PROMPT.to_string()
@@ -34,10 +35,14 @@ pub(super) fn system_prompt(
             "Other users' private workspaces stay unreachable, but the configured shared folders are shared with all sandbox users;",
         )
     };
-    let mut prompt = format!(
-        "{base}\n\n{}\n\nSandbox user: {username}\nWorkspace: the current working directory",
-        spec.prompt
-    );
+    let mut prompt = format!("{base}\n\n{}", spec.prompt);
+    if !model_guidance.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(model_guidance);
+    }
+    prompt.push_str(&format!(
+        "\n\nSandbox user: {username}\nWorkspace: the current working directory"
+    ));
     if shared_folders.is_empty() {
         prompt.push_str(
             "\n\nNo shared folders are configured: the workspace is private to this user.",
@@ -84,5 +89,54 @@ pub(super) fn goal_prompt(goal: &Goal) -> String {
         GoalStatus::Verified => {
             "\n\nThe session goal has been verified as complete; do not continue it.".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents;
+
+    #[test]
+    fn model_guidance_lands_between_agent_prompt_and_sandbox_block() {
+        let spec = agents::find("general").unwrap();
+        let guidance = crate::prompt_variants::builtin_guidance("gpt-6.3-astra");
+        let prompt = system_prompt(spec, "alice", 0, 2, false, &[], guidance);
+        let agent_at = prompt.find(spec.prompt).unwrap();
+        let guidance_at = prompt.find(guidance).unwrap();
+        let sandbox_at = prompt.find("Sandbox user: alice").unwrap();
+        assert!(agent_at < guidance_at && guidance_at < sandbox_at);
+        assert!(prompt.contains("Model guidance (GPT family):"));
+    }
+
+    #[test]
+    fn every_variant_keeps_the_shared_safety_sentences() {
+        let spec = agents::find("general").unwrap();
+        for model in ["gpt-6.3-astra", "claude-sonnet-4-5", "kimi-k2.6"] {
+            let guidance = crate::prompt_variants::builtin_guidance(model);
+            assert!(!guidance.is_empty());
+            for allow_network in [false, true] {
+                let prompt = system_prompt(spec, "bob", 1, 2, allow_network, &[], guidance);
+                assert!(
+                    prompt.contains("Rules:\n- Address files with paths relative to the workspace")
+                );
+                assert!(prompt.contains("Never claim that a command ran or a file changed unless a tool result proves it."));
+                assert!(prompt.contains("Credentials are never injected into the sandbox."));
+                assert!(prompt.contains(
+                    "No shared folders are configured: the workspace is private to this user."
+                ));
+                assert!(prompt.contains("You are a subagent working for a parent agent."));
+                if allow_network {
+                    assert!(prompt.contains("Network access is enabled for sandboxed commands"));
+                } else {
+                    assert!(prompt.contains("Network access is disabled for sandboxed commands."));
+                }
+            }
+        }
+        let plan = agents::find("plan").unwrap();
+        let prompt = system_prompt(plan, "alice", 0, 2, false, &[], "");
+        assert!(prompt.contains("You cannot delegate to further subagents."));
+        assert!(!prompt.contains("Model guidance ("));
+        assert!(prompt.contains(&format!("{}\n\nSandbox user: alice", plan.prompt)));
     }
 }
