@@ -47,6 +47,7 @@ error bodies, automation payloads or keys.
 | `automation.run.finished` | `{"automationId", "run", "outcome", "trigger", "action", "durationMs"}` | a claimed automation run settled (#61), including lease-expiry `failed` settlements; ids/metadata only — never output/error/preview text (clients fetch `GET /api/automations/:id/runs` for detail) |
 | `permission.asked` | `{"sessionId", "requestId", "tool"}` | the gate opened a permission request (#56) |
 | `permission.replied` | `{"sessionId", "requestId", "decision"}` | a permission request was allowed/denied/expired/cancelled (decision only) |
+| `permission.rule_allowed` | `{"sessionId", "tool", "ruleId", "server"?}` | a standing rule (#64) allowed a tool without a prompt; ids only, never arguments or output (the audit row `rule.outcome` carries the same rule id) |
 | `form.asked` | `{"sessionId", "formId"}` | the question tool opened a form (#56); never the question body |
 | `form.replied` | `{"sessionId", "formId", "decision"}` | a question form was answered/expired/cancelled; never the answer text |
 | `handoff.requested` | `{"sessionId", "handoffId", "ruleId"}` | a custom `handoff` rule (#64) stopped a tool call and persisted a handoff item for the owner; ids only, never tool arguments |

@@ -114,7 +114,10 @@ rules the winner is deterministic:
 
 - **`auto`** — the call proceeds without asking, audited as
   `rule.outcome` with `<ruleId>:auto:allowed:<tool>`. It proceeds only
-  to the existing allowlist/sandbox checks; it grants nothing.
+  to the existing allowlist/sandbox checks; it grants nothing. The owner
+  event stream publishes `permission.rule_allowed` (`sessionId`, `tool`,
+  `ruleId`, optional `server`; ids only — never arguments or output) so
+  clients can distinguish a rule-allowed call from a manual approval.
 - **`explicit-only`** — proceeds only when the current turn carried the
   client marker (below). Without a marker it behaves exactly like
   `ask`: the owner gets a #56 permission request and can approve.

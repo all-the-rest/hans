@@ -735,6 +735,21 @@ impl ConfigGate {
             &format!("{}:{}:{}:{}", rule.id, rule.mode, outcome, ctx.tool),
             None,
         );
+        // #99: a standing rule that allowed the call without a prompt is
+        // visible to the owner as an event, so clients can distinguish it
+        // from a manual approval. Ids only - never arguments or output.
+        if outcome == "allowed" {
+            let mut data = json!({
+                "sessionId": ctx.session_id,
+                "tool": ctx.tool,
+                "ruleId": rule.id,
+            });
+            if let Some((server, _)) = crate::mcp::parse_full_name(ctx.tool) {
+                data["server"] = json!(server);
+            }
+            ctx.events
+                .publish(ctx.username, "permission.rule_allowed", data);
+        }
     }
 
     /// The #56 permission-request flow, optionally tagged with the custom
