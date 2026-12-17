@@ -14,6 +14,7 @@ pub mod automation_code;
 pub mod automation_events;
 pub mod automation_history;
 pub mod automation_http;
+mod automation_notify;
 pub mod automation_slash;
 pub mod automation_store;
 #[cfg(test)]

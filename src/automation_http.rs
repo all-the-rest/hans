@@ -1,5 +1,8 @@
 //! HTTP surface for automations. `http.rs` only dispatches here; all auth,
-//! rate-limit and audit behavior follows the session handlers.
+//! rate-limit and audit behavior follows the session handlers. One exception:
+//! `handle_notification_read` (`POST /api/notifications/read`) is a
+//! metadata-only receipt endpoint outside `automations.enabled` — it has no
+//! rate limit and no audit row, only an owner-routed event.
 
 use crate::automation_store::Automation;
 use crate::http::App;
@@ -108,6 +111,64 @@ pub(crate) fn respond_http(
             &json!({"_tag": crate::http_io::tag_for_status(s), "message": m}),
             cookie,
         ),
+    }
+}
+
+/// `POST /api/notifications/read` (#100): the owner acknowledges delivered
+/// notification ids so every client of that user stays in sync. Hans stores
+/// no notification content; the receipt is an owner-routed metadata event.
+/// Available independent of `automations.enabled`: it publishes metadata
+/// only and touches no automation state.
+pub fn handle_notification_read(
+    events: &crate::events::EventBus,
+    method: &str,
+    body: &Value,
+    username: &str,
+) -> Response {
+    if method != "POST" {
+        return error(405, "method not allowed");
+    }
+    let Some(object) = body.as_object() else {
+        return error(400, "body must be a JSON object");
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "notificationIds"))
+    {
+        return error(400, &format!("unknown field: {key}"));
+    }
+    let Some(list) = object.get("notificationIds").and_then(Value::as_array) else {
+        return error(400, "notificationIds must be an array");
+    };
+    if list.is_empty() || list.len() > 50 {
+        return error(400, "notificationIds must contain 1..=50 ids");
+    }
+    let mut ids = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(id) = item.as_str() else {
+            return error(400, "notificationIds entries must be strings");
+        };
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return error(
+                400,
+                "notificationIds entries must match [A-Za-z0-9_-]{1,128}",
+            );
+        }
+        ids.push(id.to_string());
+    }
+    events.publish(
+        username,
+        "notification.read",
+        json!({"notificationIds": ids}),
+    );
+    Response {
+        status: 200,
+        body: json!({"read": ids.len()}),
     }
 }
 
@@ -259,5 +320,44 @@ pub fn handle(
             Err(message) => Ok(error(400, &message)),
         },
         _ => Ok(not_found()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_receipt_publishes_an_owner_routed_metadata_event() {
+        let events = crate::events::EventBus::new();
+        let alice = events.subscribe("alice", None);
+        let bob = events.subscribe("bob", None);
+        let response = handle_notification_read(
+            &events,
+            "POST",
+            &json!({"notificationIds": ["ntf_aut_1_1", "ntf_aut_1_2"]}),
+            "alice",
+        );
+        assert_eq!(response.status, 200);
+        let event = alice.rx.recv().unwrap();
+        assert_eq!(event["type"], "notification.read");
+        assert_eq!(
+            event["data"]["notificationIds"],
+            json!(["ntf_aut_1_1", "ntf_aut_1_2"])
+        );
+        assert!(bob
+            .rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
+        // Rejections publish nothing.
+        assert_eq!(
+            handle_notification_read(&events, "POST", &json!({"notificationIds": []}), "alice")
+                .status,
+            400
+        );
+        assert!(alice
+            .rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
     }
 }

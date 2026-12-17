@@ -204,6 +204,9 @@ pub(crate) struct ActionResult {
     /// Deterministic inbox message id when this run delivered a prompt
     /// into a session (`msg_aut_<id>_<run>`), for the run-history row.
     pub(crate) message_id: Option<String>,
+    /// Session a prompt was delivered into (the automation thread for
+    /// `destination: same`, the freshly created thread for `new-thread`).
+    pub(crate) destination: Option<String>,
 }
 
 impl ActionResult {
@@ -215,6 +218,7 @@ impl ActionResult {
             done: false,
             paused: false,
             message_id: None,
+            destination: None,
         }
     }
 
@@ -226,6 +230,7 @@ impl ActionResult {
             done: false,
             paused: true,
             message_id: None,
+            destination: None,
         }
     }
 }

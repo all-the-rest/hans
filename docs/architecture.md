@@ -451,13 +451,16 @@ UTC-/Fixed-Offset- und IANA-Zeitzonen (DST-aware über `chrono-tz`, #81) sowie
 den RFC3339-Zeitstempel-Parser;
 `src/automation_store.rs` besitzt Schema, owner-scoped Queries, CAS-Reservierung
 mit Claim-Token, Settlement und Inbox; `src/automations.rs` enthält Validierung, Scheduler,
-Actions und Slash-Kommando; `src/automation_http.rs` die Routen; Trigger schließen jetzt zusätzlich
+Actions und Slash-Kommando (Prompt-Zustellung in `src/automations_prompt.rs`, die
+Notify-Regel als Leaf in `src/automation_notify.rs`); `src/automation_http.rs` die
+Routen (inkl. metadata-only Notification-Receipt); Trigger schließen jetzt zusätzlich
 `event` ein (`src/cron.rs`: MCP-Push-Events von HTTP-Servern, siehe
 `docs/mcp-events.md`; `src/mcp_event_store.rs`, `src/automation_events.rs`,
-`src/mcp_http.rs`), Actions bleiben `prompt`/`code`/`shell` (`shell` nie für
-Event-Trigger, auch nicht per `runNow` auf gespeicherte Zeilen). `src/db.rs`
+`src/mcp_http.rs`), Actions bleiben `prompt`/`code`/`shell`/`decide` (`shell` nie für
+Event-Trigger, auch nicht per `runNow` auf gespeicherte Zeilen; bei `decide`
+übersteuert die `notify`-Regel des laufenden Branches die der Action). `src/db.rs`
 bekommt nur einen Schema-Aufruf und die nullable Spalte `messages.metadata`;
-`src/http.rs` nur einen Dispatch-Arm. Die Testlast liegt in
+`src/http.rs` nur Dispatch-Arme (Automationen und der metadata-only Notification-Receipt). Die Testlast liegt in
 `src/automation_tests.rs`, `tests/automations_runtime.rs` und
 `tests/automations_http.rs`.
 
@@ -485,7 +488,7 @@ bestehenden `tools:<user>`-Bucket und läuft als Owner-UID durch
 `tools::execute_tool_value`. Das Ergebnis `send:{prompt}` stellt eine Nachricht
 in die Inbox der erzeugenden Session, `send:{prompt,to:{subagent}}` startet
 genau ein stummes Kind über `Agent::automation_subagent` (mit `can_spawn` und
-Tiefenlimit). `prompt` tut nichts als die Inbox-Zustellung; `shell` führt den
+Tiefenlimit). `prompt` stellt nur in die Inbox zu (die optionale `notify`-Regel kann für `new-thread` pro Lauf eine frische Owner-Session als Ziel anlegen); `shell` führt den
 einmal autorisierten Fixbefehl aus und speichert die gekürzte Ausgabe
 verschlüsselt in `last_output`.
 

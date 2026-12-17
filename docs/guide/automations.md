@@ -63,9 +63,14 @@ that session's agent, and re-checked on every run.
 
 | Action | Shape | What happens |
 |---|---|---|
-| `prompt` | `{"type": "prompt", "prompt": "…"}` | queues text for a session (same owner only; defaults to the producing session, or `sessionId` in the create body). Pure delivery — no model call at run time. |
-| `code` | `{"type": "code", "source": "…"}` | runs a confined psychoscript program (see contract below). Creates **no session and no model call**; it only escalates when its `send` says so. |
-| `shell` | `{"type": "shell", "command": "…"}` | runs one operator-authorized fixed command in the sandbox; truncated combined output is stored as the run output. Single line, ≤ 8 KiB, no `sudo`/`chown`/`mount`/`setuid`. |
+| `prompt` | `{"type": "prompt", "prompt": "…", "notify"?: {"on": "finished"\|"failed"\|"always", "destination": "same"\|"new-thread"}}` | queues text for a session (same owner only; defaults to the producing session, or `sessionId` in the create body). Pure delivery — no model call at run time. `new-thread` delivers the result into a fresh owner session per run; matching runs publish a metadata-only `automation.notify` event. |
+| `code` | `{"type": "code", "source": "…", "notify"?: {…}}` | runs a confined psychoscript program (see contract below). Creates **no session and no model call**; it only escalates when its `send` says so. |
+| `shell` | `{"type": "shell", "command": "…", "notify"?: {…}}` | runs one operator-authorized fixed command in the sandbox; truncated combined output is stored as the run output. Single line, ≤ 8 KiB, no `sudo`/`chown`/`mount`/`setuid`. |
+
+For a `decide` action, a branch's own `notify` rule takes precedence for that
+run; otherwise the decide action's rule applies. `notify` never changes what
+is delivered, only where a prompt result goes (`new-thread`) and which
+metadata event is published.
 
 Authorization notes: `code` and `shell` actions require the producing
 session's agent to have the `shell` tool — a `plan` session cannot create
