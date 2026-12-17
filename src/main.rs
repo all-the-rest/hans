@@ -101,7 +101,7 @@ fn default_sandbox_config() -> SandboxConfig {
         cgroup_root: None,
         cgroup_memory_max_bytes: None,
         cgroup_pids_max: None,
-        allow_network: false,
+        allow_network: true,
         shared_folders: Vec::new(),
     }
 }
@@ -134,7 +134,7 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "codeTimeoutMs": 30000,
             "codeMaxOutputBytes": 262144,
             "codeMaxHeapBytes": 134217728,
-            "allowNetwork": false,
+            "allowNetwork": true,
             "sharedFolders": []
         },
         "provider": {"type": "none"},
@@ -158,6 +158,7 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
         },
         "mcp": {
             "timeoutMs": 30000,
+            "userServers": {"enabled": true},
             "servers": [],
             "agents": {}
         },

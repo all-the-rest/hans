@@ -17,6 +17,10 @@ pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
 mod connection;
 mod reconcile;
 mod server;
+// Ephemeral registry mutators are exercised by the second unit's routes; the
+// persisted rows remain the source of truth and reconcile wins.
+#[allow(dead_code)]
+pub(crate) mod user_servers;
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -207,6 +211,11 @@ pub struct McpManager {
     /// per-server concurrency semantics.
     servers: RwLock<Vec<Arc<Server>>>,
     allow: RwLock<BTreeMap<String, Vec<String>>>,
+    /// User-owned servers (#103), keyed by `(owner, name)`. Same names for
+    /// different owners are allowed; ownership is the implicit allowlist.
+    user_servers: RwLock<BTreeMap<user_servers::UserKey, user_servers::UserServerEntry>>,
+    /// `mcp.userServers.enabled` global kill switch; hot-reloadable (#97).
+    user_servers_enabled: RwLock<bool>,
     /// Hot-reloadable (#97); read through `timeout()` so a reload can update
     /// it without touching the other runtime state.
     timeout: RwLock<Duration>,
@@ -269,6 +278,8 @@ impl McpManager {
         Self {
             servers: RwLock::new(servers),
             allow: RwLock::new(config.agents.clone()),
+            user_servers: RwLock::new(BTreeMap::new()),
+            user_servers_enabled: RwLock::new(config.user_servers_enabled),
             timeout: RwLock::new(timeout),
             events_enabled,
             sandbox,
@@ -291,6 +302,8 @@ impl McpManager {
         Self {
             servers: RwLock::new(Vec::new()),
             allow: RwLock::new(BTreeMap::new()),
+            user_servers: RwLock::new(BTreeMap::new()),
+            user_servers_enabled: RwLock::new(true),
             timeout: RwLock::new(Duration::from_secs(30)),
             events_enabled: false,
             sandbox: None,
@@ -350,15 +363,15 @@ impl McpManager {
         session_servers: Option<&[String]>,
         principal: Option<&McpPrincipal>,
     ) -> Vec<Value> {
-        let Some(names) = self
+        // An agent without an operator allowlist entry gets no operator
+        // servers, but may still see its own user servers (#103).
+        let names = self
             .allow
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(agent)
             .cloned()
-        else {
-            return Vec::new();
-        };
+            .unwrap_or_default();
         let mut definitions = Vec::new();
         for name in &names {
             if let Some(selected) = session_servers {
@@ -396,6 +409,17 @@ impl McpManager {
                     &tool.schema,
                 ));
             }
+        }
+        // User-owned servers (#103) are owner-implicit: their tools appear for
+        // the authenticated owner only, never for `plan`, with no approval.
+        if let Some(principal) = principal {
+            definitions.extend(user_servers::definitions(
+                self,
+                agent,
+                permissions,
+                session_servers,
+                principal,
+            ));
         }
         definitions
     }
@@ -445,6 +469,22 @@ impl McpManager {
     ) -> Result<String, String> {
         let (server_name, tool) = parse_full_name(full_name)
             .ok_or_else(|| format!("invalid MCP tool name: {full_name}"))?;
+        // User servers are owner-encoded; a foreign owner's id is answered
+        // like an unknown server so existence never leaks.
+        if let Some((owner, name)) = user_servers::parse_tool_id(&server_name) {
+            return user_servers::call(
+                self,
+                agent,
+                &owner,
+                &name,
+                &tool,
+                arguments,
+                cancel,
+                permissions,
+                principal,
+                session_servers,
+            );
+        }
         if !self.allowed(agent, &server_name) {
             return Err(format!(
                 "MCP server {server_name} is not available to the {agent} agent"

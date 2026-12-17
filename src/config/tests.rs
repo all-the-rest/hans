@@ -49,9 +49,12 @@ fn new_sections_have_safe_defaults() {
     assert_eq!(config.update.repository, "all-the-rest/hans");
     assert!(config.update.enabled);
     assert!(config.sandbox.cgroup_root.is_none());
-    assert!(!config.sandbox.allow_network);
+    // Owner decision 2026-12-17: network is enabled by code default; both it
+    // and per-user MCP self-service are explicit-opt-out switches now.
+    assert!(config.sandbox.allow_network);
     assert!(config.mcp.servers.is_empty());
     assert!(config.mcp.agents.is_empty());
+    assert!(config.mcp.user_servers_enabled);
     assert_eq!(config.mcp.timeout_ms, 30_000);
     assert_eq!(config.permissions["user"], Vec::<String>::new());
     assert_eq!(config.permissions["admin"], vec!["*".to_string()]);
@@ -183,8 +186,22 @@ fn sharing_rejects_bad_types_and_duplicate_targets() {
 }
 
 #[test]
-fn sandbox_allow_network_is_opt_in_and_strict() {
+fn sandbox_allow_network_defaults_on_and_is_strict_opt_out() {
     let mut value = base_config();
+    // Absent key = enabled (deliberate 2026-12-17 departure from fail-closed).
+    assert!(
+        validate_config(&value, "test")
+            .unwrap()
+            .sandbox
+            .allow_network
+    );
+    value["sandbox"]["allowNetwork"] = serde_json::json!(false);
+    assert!(
+        !validate_config(&value, "test")
+            .unwrap()
+            .sandbox
+            .allow_network
+    );
     value["sandbox"]["allowNetwork"] = serde_json::json!(true);
     let config = validate_config(&value, "test").unwrap();
     assert!(config.sandbox.allow_network);
@@ -258,6 +275,26 @@ fn validates_mcp_servers_and_allowlists() {
         "agents": {"root": []}
     });
     assert!(validate_config(&value, "test").is_err(), "unknown agent");
+}
+
+#[test]
+fn mcp_user_servers_switch_defaults_on_and_is_strict() {
+    let config = validate_config(&base_config(), "test").unwrap();
+    assert!(config.mcp.user_servers_enabled);
+
+    let mut value = base_config();
+    value["mcp"]["userServers"] = serde_json::json!({"enabled": false});
+    let config = validate_config(&value, "test").unwrap();
+    assert!(!config.mcp.user_servers_enabled);
+
+    for bad in [
+        serde_json::json!(true),
+        serde_json::json!({"enabled": "no"}),
+        serde_json::json!({"url": "https://example.com"}),
+    ] {
+        value["mcp"]["userServers"] = bad;
+        assert!(validate_config(&value, "test").is_err());
+    }
 }
 
 #[test]

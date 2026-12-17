@@ -189,9 +189,11 @@ fn sandboxed_config(outside: &Path, idle_ttl_seconds: Option<u64>) -> McpConfig 
             sandbox: true,
             sandbox_env: vec!["ALLOWED".to_string(), "PATH".to_string()],
             sandbox_allow_network: false,
+            hardened_egress: false,
         }],
         agents,
         timeout_ms: 10_000,
+        user_servers_enabled: true,
     }
 }
 
@@ -536,9 +538,11 @@ fn trusted_stdio_with_sandbox_attached_keeps_eager_trusted_behaviour() {
             sandbox: false,
             sandbox_env: Vec::new(),
             sandbox_allow_network: false,
+            hardened_egress: false,
         }],
         agents,
         timeout_ms: 10_000,
+        user_servers_enabled: true,
     };
     let manager = McpManager::with_sandbox(&config, false, sandbox);
     let info = manager.server_info("echo").unwrap();

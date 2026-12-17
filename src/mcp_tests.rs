@@ -262,9 +262,11 @@ fn http_config(url: &str) -> McpConfig {
             sandbox: false,
             sandbox_env: Vec::new(),
             sandbox_allow_network: false,
+            hardened_egress: false,
         }],
         agents,
         timeout_ms: 2000,
+        user_servers_enabled: true,
     }
 }
 

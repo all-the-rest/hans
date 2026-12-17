@@ -68,6 +68,10 @@ pub mod mcp;
 pub mod mcp_admin;
 pub mod mcp_config_write;
 pub mod mcp_echo;
+// Foundation APIs for issue #103's second (HTTP) unit. Several helpers are
+// intentionally unused until those routes land; keep them without noise.
+#[allow(dead_code)]
+pub(crate) mod mcp_egress;
 pub mod mcp_errors;
 pub mod mcp_event_store;
 pub mod mcp_events;
@@ -104,6 +108,8 @@ pub mod storage_http;
 pub mod tools;
 pub mod turn_stream;
 pub mod update;
+#[allow(dead_code)]
+pub(crate) mod user_mcp_store;
 pub mod workspaces_http;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -3,7 +3,7 @@
 
 use super::{McpTool, PrincipalHeaders, SandboxUser};
 use crate::config::{McpAuthConfig, McpServerConfig};
-use crate::mcp_errors::map_send_error;
+use crate::mcp_errors::{map_send_error, sanitized_wire_error};
 use crate::sandbox::{SandboxChild, SANDBOX_UNAVAILABLE_PREFIX};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -64,15 +64,28 @@ pub(super) enum Transport {
         /// `Authorization` value, or a custom header) from the operator
         /// config (#62); sent on every request, never logged or returned.
         auth: Option<(String, String)>,
+        /// User-owned server (#103): SSRF-hardened resolver, no redirects,
+        /// no proxy env and a bounded response body.
+        hardened: bool,
     },
 }
 
-fn http_transport(config: &McpServerConfig, timeout: Duration) -> Transport {
-    Transport::Http {
-        url: config.url.clone().unwrap_or_default(),
-        agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+fn http_transport(config: &McpServerConfig, timeout: Duration) -> Result<Transport, String> {
+    let hardened = config.hardened_egress;
+    let url = config.url.clone().unwrap_or_default();
+    let agent = if hardened {
+        // Revalidate at connect time. The fixed error never contains the URL.
+        let target = crate::mcp_egress::validate_url(&url)?;
+        crate::mcp_egress::agent_for(&target, timeout)
+    } else {
+        ureq::AgentBuilder::new().timeout(timeout).build()
+    };
+    Ok(Transport::Http {
+        url,
+        agent,
         auth: config.auth.as_ref().and_then(McpAuthConfig::header),
-    }
+        hardened,
+    })
 }
 
 pub(super) struct Connection {
@@ -145,7 +158,7 @@ impl Connection {
                         config.name
                     ));
                 }
-                http_transport(config, timeout)
+                http_transport(config, timeout)?
             }
             (None, Some(command)) if config.sandbox => {
                 let Some(user) = sandbox_user else {
@@ -240,7 +253,7 @@ impl Connection {
             let fresh = match transport_opt.take() {
                 Some(existing) => existing,
                 None => match &config.url {
-                    Some(_) => http_transport(config, timeout),
+                    Some(_) => http_transport(config, timeout)?,
                     None => {
                         return Err(format!(
                             "MCP {} initialize failed: no transport",
@@ -270,7 +283,11 @@ impl Connection {
                 Ok(value) => value,
                 Err(_) if index < last => continue,
                 Err(error) => {
-                    return Err(format!("MCP {} initialize failed: {error}", config.name))
+                    return Err(format!(
+                        "MCP {} initialize failed: {}",
+                        config.name,
+                        sanitized_wire_error(&error)
+                    ))
                 }
             };
             connection.protocol_version = initialized
@@ -291,13 +308,20 @@ impl Connection {
                 .notify("notifications/initialized", json!({}))
                 .map_err(|error| {
                     format!(
-                        "MCP {} initialized notification failed: {error}",
-                        config.name
+                        "MCP {} initialized notification failed: {}",
+                        config.name,
+                        sanitized_wire_error(&error)
                     )
                 })?;
             let listed = connection
                 .request("tools/list", json!({}), None, None)
-                .map_err(|error| format!("MCP {} tools/list failed: {error}", config.name))?;
+                .map_err(|error| {
+                    format!(
+                        "MCP {} tools/list failed: {}",
+                        config.name,
+                        sanitized_wire_error(&error)
+                    )
+                })?;
             let tools = parse_tools(&config.name, &listed);
             return Ok((connection, tools));
         }
@@ -318,7 +342,12 @@ impl Connection {
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         let payload = json!({"jsonrpc": "2.0", "method": method, "params": params});
         match &self.transport {
-            Transport::Http { url, agent, auth } => {
+            Transport::Http {
+                url,
+                agent,
+                auth,
+                hardened: _,
+            } => {
                 let mut request = agent
                     .post(url.as_str())
                     .set("content-type", "application/json")
@@ -359,7 +388,12 @@ impl Connection {
             "params": params
         });
         match &self.transport {
-            Transport::Http { url, agent, auth } => {
+            Transport::Http {
+                url,
+                agent,
+                auth,
+                hardened,
+            } => {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     return Err("MCP call aborted".to_string());
                 }
@@ -404,9 +438,16 @@ impl Connection {
                 if method == "initialize" {
                     self.session_id = response.header("Mcp-Session-Id").map(str::to_string);
                 }
-                let text = response
-                    .into_string()
-                    .map_err(|error| format!("MCP {method} body failed: {error}"))?;
+                let text = if *hardened {
+                    crate::mcp_egress::read_capped(response)?
+                } else {
+                    response.into_string().map_err(|error| {
+                        format!(
+                            "MCP {method} body failed: {}",
+                            sanitized_wire_error(&error.to_string())
+                        )
+                    })?
+                };
                 result_from(&text, id)
             }
             Transport::Stdio(_) => {

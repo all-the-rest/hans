@@ -167,9 +167,11 @@ fn manager_statuses_are_deterministic() {
             sandbox: false,
             sandbox_env: Vec::new(),
             sandbox_allow_network: false,
+            hardened_egress: false,
         }],
         agents: BTreeMap::from([("general".to_string(), vec!["echo".to_string()])]),
         timeout_ms: 10_000,
+        user_servers_enabled: true,
     };
     let manager = hans::mcp::McpManager::new(&echo);
     assert_eq!(manager.server_info("echo").unwrap().status, "ready");
@@ -231,9 +233,11 @@ fn manager_statuses_are_deterministic() {
             sandbox: false,
             sandbox_env: Vec::new(),
             sandbox_allow_network: false,
+            hardened_egress: false,
         }],
         agents: BTreeMap::new(),
         timeout_ms: 10_000,
+        user_servers_enabled: true,
     };
     let manager = hans::mcp::McpManager::new(&dead);
     let info = manager.server_info("dead").unwrap();

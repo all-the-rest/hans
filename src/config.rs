@@ -57,8 +57,12 @@ pub struct SandboxConfig {
     pub cgroup_root: Option<PathBuf>,
     pub cgroup_memory_max_bytes: Option<u64>,
     pub cgroup_pids_max: Option<u32>,
-    /// Allow outbound TCP from sandboxed commands. Default off; see the
-    /// residual-risk notes in docs/architecture.md before enabling.
+    /// Allow outbound TCP from sandboxed commands. Code default ON as of
+    /// 2026-12-17 (owner decision): an absent `sandbox.allowNetwork` enables
+    /// the family-only network policy. Set it explicitly to `false` to deny
+    /// all outbound TCP. See the residual-risk notes in docs/architecture.md
+    /// before relying on it: seccomp checks only the socket family, never the
+    /// destination.
     pub allow_network: bool,
     /// Explicit folders shared by *all* sandbox users. Empty by default.
     /// Every folder here is readable AND writable by every user; there is no
@@ -178,14 +182,35 @@ pub struct McpServerConfig {
     /// (default false = AF_UNIX only), independent of
     /// `sandbox.allowNetwork`.
     pub sandbox_allow_network: bool,
+    /// Internal marker (#103): this config was loaded from a user-owned row,
+    /// so HTTP egress must use the SSRF-hardened, IP-pinned transport. Never
+    /// accepted from `hans.json` (it is not in `MCP_SERVER_KEYS`).
+    pub hardened_egress: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct McpConfig {
     pub servers: Vec<McpServerConfig>,
-    /// Agent id -> MCP server names. No entry means no MCP tools for that agent.
+    /// Agent id -> MCP server names. No entry means no MCP tools for that
+    /// agent. Controls OPERATOR servers only; a user's own servers are
+    /// owner-implicit (issue #103) and never appear here.
     pub agents: BTreeMap<String, Vec<String>>,
     pub timeout_ms: u64,
+    /// `mcp.userServers.enabled` (issue #103). Code default ON: an absent
+    /// block enables per-user self-service. Set to `false` for a global kill
+    /// switch that stops connecting and offering every user-owned server.
+    pub user_servers_enabled: bool,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            agents: BTreeMap::new(),
+            timeout_ms: 30_000,
+            user_servers_enabled: true,
+        }
+    }
 }
 
 /// Per-session sharing gate. Both booleans default to false, and `allowed_users`
@@ -784,7 +809,9 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     let allow_network = match sandbox_input.and_then(|s| s.get("allowNetwork")) {
         Some(Value::Bool(value)) => *value,
         Some(_) => return fail("sandbox.allowNetwork must be a boolean"),
-        None => false,
+        // Owner decision 2026-12-17: network-enabled is the code default;
+        // operators opt out explicitly with `false`.
+        None => true,
     };
 
     // Strict shape: a missing key means "no shared folders", but a present key

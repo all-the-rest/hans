@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn signature(config: &McpServerConfig) -> String {
+pub(super) fn signature(config: &McpServerConfig) -> String {
     // Debug includes every field (including credentials) but never leaves
     // this function: it is only compared in memory, never logged or returned.
     format!("{config:?}")
@@ -28,6 +28,22 @@ impl McpManager {
             .write()
             .unwrap_or_else(|error| error.into_inner()) =
             Duration::from_millis(config.timeout_ms.max(1000));
+        // `mcp.userServers.enabled` is hot-reloadable like the timeout; the
+        // persisted per-user rows are reconciled separately from the store.
+        *self
+            .user_servers_enabled
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = config.user_servers_enabled;
+        if !config.user_servers_enabled {
+            for entry in self
+                .user_servers
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .values()
+            {
+                entry.server.stop_all();
+            }
+        }
 
         let previous = self
             .servers
