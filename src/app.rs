@@ -95,7 +95,6 @@ impl App {
             mcp.clone(),
             browsers.clone(),
             browser_control.clone(),
-            attachments.clone(),
         );
         let agent_store = store.clone();
         let browser_frames = Arc::new(crate::browser::frames::FramePump::new(
@@ -133,7 +132,6 @@ impl App {
         agent.set_models(Some(models.clone()));
         agent.set_events(events.clone());
         agent.set_jobs(Some(jobs.clone()));
-        agent.set_attachments(attachments.clone());
         agent.browser = Some(browser.clone());
         let gates = Arc::new(crate::gates::ConfigGate::new(
             store.clone(),

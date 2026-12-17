@@ -123,7 +123,7 @@ fn plan_hooks_deny_save_and_invoke_function() {
 }
 
 #[test]
-fn agent_gate_enforces_surface_attachments_and_allows_non_browser_tools() {
+fn agent_gate_allows_headless_browser_tools_without_attachment() {
     let dir = std::env::temp_dir().join(format!(
         "hans-agent-attach-gate-{}-{}",
         std::process::id(),
@@ -144,7 +144,7 @@ fn agent_gate_enforces_surface_attachments_and_allows_non_browser_tools() {
     let sandbox = Arc::new(
         crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
     );
-    let mut agent = Agent::new(
+    let agent = Agent::new(
         store.clone(),
         sandbox.clone(),
         Arc::new(crate::provider::FakeProvider::new(&config.provider)),
@@ -158,7 +158,6 @@ fn agent_gate_enforces_surface_attachments_and_allows_non_browser_tools() {
         Arc::new(crate::events::EventBus::new()),
         300,
     ));
-    agent.set_attachments(registry.clone());
     let session = store.create_session("alice", "attachment gate").unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut emit = |_: &Value| true;
@@ -173,53 +172,14 @@ fn agent_gate_enforces_surface_attachments_and_allows_non_browser_tools() {
         arguments: json!({"command": "pwd"}),
     };
 
-    // Missing attachment: surface tool is denied, non-browser tool still allowed.
-    assert!(agent
-        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
-        .is_some());
-    assert!(agent
-        .gate_denied_for(&session, "alice", &shell, &cancel, &mut emit)
-        .is_none());
-
-    // Active attachment authorizes through the agent gate.
-    let first = registry
-        .attach("alice", &session.id, "browser", 4, json!({}))
-        .unwrap();
-    assert!(agent
-        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
-        .is_none());
-
-    // Replacement keeps the new active attachment authorized while the old id
-    // is rejected by the registry.
-    let second = registry
-        .attach("alice", &session.id, "browser", 4, json!({}))
-        .unwrap();
-    assert_eq!(
-        second.replaced.as_deref(),
-        Some(first.attachment_id.as_str())
-    );
-    assert!(agent
-        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
-        .is_none());
+    // Headless browser tools and non-browser tools pass the agent gate
+    // without any client attachment; only the visible-surface HTTP routes
+    // require one.
     assert!(registry
         .require_attachment("alice", &session.id, "browser")
-        .is_ok());
-
-    // Detach revokes; foreign owners cannot borrow alice's session.
-    registry
-        .detach("alice", &session.id, &second.attachment_id)
-        .unwrap();
+        .is_err());
     assert!(agent
         .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
-        .is_some());
-    registry
-        .attach("bob", &session.id, "browser", 4, json!({}))
-        .unwrap();
-    assert!(agent
-        .gate_denied_for(&session, "alice", &browser, &cancel, &mut emit)
-        .is_some());
-    assert!(agent
-        .gate_denied_for(&session, "bob", &browser, &cancel, &mut emit)
         .is_none());
     assert!(agent
         .gate_denied_for(&session, "alice", &shell, &cancel, &mut emit)

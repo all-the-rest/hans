@@ -123,12 +123,12 @@ not a browser or sandbox feature. Endpoints live under
   and stay in memory only: never in SQLite, audit rows, logs or events. The
   event bus emits only ids/status (`attachment.attached|detached|replaced|control`).
 - The headless `browser_*` tools (#91/#88) work **without** an attachment; an
-  attachment is only a future prerequisite for *visible* surface-bound actions
-  (#92). Such actions will require an active attachment of the same owner and
-  session; otherwise the call fails closed with a fixed error and no fallback.
+  active attachment of the same owner and session is required for the
+  *visible* surface (#92): frame production and the action/control HTTP
+  routes. Otherwise those calls fail closed with a fixed error and no
+  fallback; frame `GET` serves only already-captured owner-bound artifacts.
   See [docs/browser-surface.md](../../browser-surface.md) for the #90 sandbox
-  foundation, the implemented headless surface and the still-deferred
-  takeover/sign-in design.
+  foundation, the implemented headless surface and the visible surface.
 
 ## Browser sandbox profile (#90)
 

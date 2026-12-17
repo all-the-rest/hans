@@ -2,10 +2,7 @@
 //! Fixtures use test-only password hashes; no real provider or sandbox is used.
 
 use base64::Engine;
-use hans::attachment::{
-    authorize_surface_tool, authorize_surface_tool_with, AttachmentRegistry, DISCONNECT_GRACE_MS,
-    MAX_RESULT_BYTES,
-};
+use hans::attachment::{AttachmentRegistry, DISCONNECT_GRACE_MS, MAX_RESULT_BYTES};
 use hans::config::{validate_config, Config};
 use hans::db::Store;
 use hans::events::EventBus;
@@ -1006,26 +1003,30 @@ fn disconnect_fails_pending_and_detaches_after_grace() {
 }
 
 #[test]
-fn surface_tool_authorization_hook_fails_closed() {
+fn attachment_routes_stay_owner_scoped_and_revoke_on_detach() {
     let server = start("tools", Options::default());
     let alice = basic("alice");
     let id = create(server.port, &alice, "tools");
     let registry = &server.attachments;
-    assert!(authorize_surface_tool(registry, "alice", &id, "browser_open").is_err());
-    assert!(authorize_surface_tool_with(None, "alice", &id, "browser_open").is_err());
-    assert!(authorize_surface_tool(registry, "alice", &id, "shell").is_ok());
+    // Headless agent tools do not consult the attachment registry; the
+    // visible-surface HTTP routes do (see `browser_http`).
+    assert!(registry
+        .require_attachment("alice", &id, "browser")
+        .is_err());
     let (status, body) = attach(server.port, &alice, &id, "browser", 4, json!({}));
     assert_eq!(status, 200);
     let att = body["attachmentID"].as_str().unwrap().to_string();
-    assert!(authorize_surface_tool(registry, "alice", &id, "browser_open").is_ok());
+    assert!(registry.require_attachment("alice", &id, "browser").is_ok());
     // Wrong owner or wrong session does not authorize.
-    assert!(authorize_surface_tool(registry, "bob", &id, "browser_open").is_err());
-    assert!(authorize_surface_tool(registry, "alice", "ses_other", "browser_open").is_err());
+    assert!(registry.require_attachment("bob", &id, "browser").is_err());
+    assert!(registry
+        .require_attachment("alice", "ses_other", "browser")
+        .is_err());
     // Replacement keeps authorization only for the new active token.
     let (_, second) = attach(server.port, &alice, &id, "browser", 4, json!({}));
     let new_att = second["attachmentID"].as_str().unwrap().to_string();
     assert_ne!(new_att, att);
-    assert!(authorize_surface_tool(registry, "alice", &id, "browser_open").is_ok());
+    assert!(registry.require_attachment("alice", &id, "browser").is_ok());
     // Detach revokes authorization.
     assert_eq!(
         request(
@@ -1038,7 +1039,9 @@ fn surface_tool_authorization_hook_fails_closed() {
         .0,
         204
     );
-    assert!(authorize_surface_tool(registry, "alice", &id, "browser_open").is_err());
+    assert!(registry
+        .require_attachment("alice", &id, "browser")
+        .is_err());
     // Foreign session remains hidden on attachment routes.
     let (status, _) = request(
         server.port,

@@ -337,7 +337,7 @@ fn engine_fixture() -> EngineFixture {
         }),
         Arc::new(move |_owner, session| control_parents.lock().unwrap().get(session).cloned()),
     ));
-    manager.set_session_guards(control.clone(), attachments.clone());
+    manager.set_control_guard(control.clone());
     let manager = Arc::new(manager);
     let store =
         Arc::new(Store::open_with_crypto(&dir.join("frames.db"), Crypto::new([31u8; 32])).unwrap());
@@ -1173,6 +1173,43 @@ fn session_delete_clears_browser_control_and_frame_state() {
         )
         .unwrap();
     assert_eq!(third.seq, 1);
+}
+
+#[test]
+fn visible_routes_require_an_active_attachment() {
+    let server = start_server("visible-attachment");
+    let session = server.app.store.create_session("alice", "browser").unwrap();
+    let actions = format!("/api/sessions/{}/browser/actions", session.id);
+    let control = format!("/api/sessions/{}/browser/control", session.id);
+    let action =
+        json!({"attachmentID": "att_missing", "action": "focus", "tabID": "tab-1", "args": {}})
+            .to_string();
+    let takeover = json!({"control": "owner"}).to_string();
+    let check = |server: &TestServer| {
+        for (method, path, body) in [
+            ("POST", actions.as_str(), Some(action.as_str())),
+            ("PATCH", control.as_str(), Some(takeover.as_str())),
+        ] {
+            let (status, _, body) = request(server.port, method, path, &basic("alice"), body);
+            assert_eq!(status, 409, "{method} {path}");
+            assert_eq!(
+                json_value(&body)["message"],
+                "browser attachment unavailable"
+            );
+        }
+    };
+    check(&server);
+    let attach = server
+        .app
+        .attachments
+        .attach("alice", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    server
+        .app
+        .attachments
+        .detach("alice", &session.id, &attach.attachment_id)
+        .unwrap();
+    check(&server);
 }
 
 fn json_value(text: &str) -> Value {
