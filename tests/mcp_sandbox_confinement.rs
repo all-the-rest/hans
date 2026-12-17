@@ -110,9 +110,11 @@ fn manager_for(sandbox: Arc<Sandbox>) -> McpManager {
             sandbox: true,
             sandbox_env: Vec::new(),
             sandbox_allow_network: false,
+            hardened_egress: false,
         }],
         agents,
         timeout_ms: 10_000,
+        user_servers_enabled: true,
     };
     McpManager::with_sandbox(&config, false, sandbox)
 }

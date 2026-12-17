@@ -400,6 +400,7 @@ fn manager_config(server: &NewServer) -> McpServerConfig {
         sandbox: false,
         sandbox_env: Vec::new(),
         sandbox_allow_network: false,
+        hardened_egress: false,
     }
 }
 
@@ -494,6 +495,22 @@ fn create(
     };
     if app.mcp.server_config(&server.name).is_some() {
         return fixed(stream, 409, "Conflict", "MCP server already exists", cookie);
+    }
+    // #103: the reservation is bidirectional. A name held by ANY user's
+    // server is an operator-name conflict too; the response is the same fixed
+    // 409 for every owner, so no existence (or owner) leaks.
+    match crate::user_mcp_store::exists_any_owner(&app.store, &server.name) {
+        Ok(true) => return fixed(stream, 409, "Conflict", "MCP server already exists", cookie),
+        Ok(false) => {}
+        Err(_) => {
+            return fixed(
+                stream,
+                500,
+                "InternalError",
+                "mcp configuration could not be updated",
+                cookie,
+            )
+        }
     }
     let _config_guard = config_write_guard();
     let Some(mut root) = load_root(stream, app, cookie)? else {

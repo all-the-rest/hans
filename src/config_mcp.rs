@@ -370,6 +370,7 @@ pub(crate) fn parse_mcp(mcp_input: Option<&Map<String, Value>>) -> Result<McpCon
             sandbox,
             sandbox_env,
             sandbox_allow_network,
+            hardened_egress: false,
         });
     }
     let mut mcp_agents = BTreeMap::new();
@@ -399,9 +400,27 @@ pub(crate) fn parse_mcp(mcp_input: Option<&Map<String, Value>>) -> Result<McpCon
         }
         mcp_agents.insert(agent.clone(), allowed);
     }
+    // `mcp.userServers` (issue #103) is a strict, tiny block. Its only key is
+    // `enabled`; absent means ON (owner decision 2026-12-17). It is a global
+    // kill switch, not a per-user registry — servers persist in SQLite.
+    let user_servers_enabled = match mcp_input.and_then(|m| m.get("userServers")) {
+        None => true,
+        Some(Value::Object(object)) => {
+            if let Some(key) = object.keys().find(|key| key.as_str() != "enabled") {
+                return fail(format!("mcp.userServers has unknown key: {key}"));
+            }
+            match object.get("enabled") {
+                None => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return fail("mcp.userServers.enabled must be a boolean"),
+            }
+        }
+        Some(_) => return fail("mcp.userServers must be an object"),
+    };
     Ok(McpConfig {
         servers,
         agents: mcp_agents,
         timeout_ms: mcp_timeout_ms as u64,
+        user_servers_enabled,
     })
 }

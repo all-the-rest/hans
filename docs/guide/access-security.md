@@ -38,7 +38,17 @@ Its tools are then offered to — and callable by — a session only when the
 comes from the authenticated owner, not from the model: subagents inherit
 it, and a hallucinated call is rejected. Without `permission`, only the
 `mcp.agents` allowlist applies (pre-existing behavior). No agent entry
-means no MCP tools — `plan` stays read-only by default. Warning: MCP
+means no MCP tools — `plan` stays read-only by default.
+
+Carve-out #103 (Owner decision 2026-12-17): user-owned **web** MCP servers
+are owner-implicit instead. Their tools use owner-encoded ids
+`mcp__u<hex-owner>.<hex-name>__<tool>`, need no `mcp.agents` entry and carry
+no `permission` field — ownership alone is the allowlist, and a foreign
+owner's id is indistinguishable from an unknown server. `plan` sees no user
+server. Operator-configured servers keep the permission-gate model described
+above.
+
+Warning: MCP
 servers run **outside** the per-user sandbox as trusted, operator-
 configured processes; see the [README](../../README.md#mcp-servers).
 
@@ -213,8 +223,9 @@ CDP socket. Same-user sibling browser processes also receive GID `999` and
 remain within that user's trust boundary; the root isolation test records
 that documented residual (`AF_UNIX` connect is not mediated by Landlock).
 
-Fail-closed gates: `sandbox.allowNetwork: false` starts **no browser process**
-and causes no page traffic; `local` runtime, non-root supervisors, missing
+Network gates: an explicit `sandbox.allowNetwork: false` (the code default is
+now `true` as of 2026-12-17) starts **no browser process** and causes no page
+traffic; `local` runtime, non-root supervisors, missing
 helper/UID resolver, Landlock < 4 or a disabled/missing sandbox block report
 `unsupported` with a fixed error and no fallback/no profile creation. With
 `allowNetwork: true`, the browser keeps the same family-only network residual

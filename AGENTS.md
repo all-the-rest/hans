@@ -22,11 +22,20 @@ read the README guarantees before touching sandbox, auth or sharing.
   writable; `/proc` not exposed), seccomp (only `AF_UNIX` by default;
   `AF_INET`/`AF_INET6` only with `sandbox.allowNetwork`), a dedicated UID
   per user when available, resource limits and a hard timeout.
-- `sandbox.allowNetwork` is fail-closed (`false` default). Enabling it is
-  a deliberate trust decision: seccomp checks only the socket family,
+- `sandbox.allowNetwork` is **enabled by code default** (owner decision
+  2026-12-17, a deliberate departure from the earlier fail-closed default);
+  operators opt out explicitly with `"allowNetwork": false`. Network access
+  is a trust decision either way: seccomp checks only the socket family,
   never destination, port or URL (loopback, RFC1918 and cloud metadata
   stay reachable; uploads can exfiltrate workspace data). The `local`
-  runtime has no seccomp filter at all. Enable only on trusted hosts.
+  runtime has no seccomp filter at all. Set it to `false` on untrusted hosts.
+- `mcp.userServers.enabled` is **enabled by code default** (same decision).
+  Authenticated users may add their own HTTPS MCP servers, stored per owner
+  with sealed credentials. Operator server names are reserved; `plan` sees
+  no user servers; egress is SSRF-hardened (public HTTPS only, resolved IP
+  pinned, no redirects, no proxy env). The flag is a global kill switch:
+  `false` stops connecting and offering every user-owned server. See
+  `docs/mcp-admin.md`.
 - `sandbox.runtime` defaults to `auto`; if Landlock is unavailable, `auto`
   may fall back to filesystem-only `local` mode, without kernel filesystem
   or network isolation. Explicit `landlock` fails closed when unavailable;

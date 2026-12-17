@@ -8,9 +8,12 @@ operator-file-only.
 
 Only users with the `admin` role (the same rule as the provider-key and
 MCP-toggle routes). Non-admins get `403` (`admin role required`) on every
-route below, before any name lookup. Unknown names get `404`. There are
-no per-user MCP servers: a created server is operator configuration,
-shared by the whole instance like a file-configured one.
+route below, before any name lookup. Unknown names get `404`. Servers
+created here are operator configuration, shared by the whole instance like
+a file-configured one. **User-owned servers are separate** (#103): they are
+never written to `hans.json`, are keyed by `(owner, name)` in the
+`user_mcp_servers` table and are managed through the per-user routes
+described in the "User-owned servers" section below.
 
 | Route | Effect |
 |---|---|
@@ -132,3 +135,58 @@ validation. Test/reconnect/delete are not separately limited.
 Audit actions (detail is the server name only — never URL, description
 or credential): `mcp.server.create`, `mcp.server.test`,
 `mcp.server.reconnect`, `mcp.server.delete`.
+
+## User-owned servers (#103)
+
+`mcp.userServers.enabled` (code default `true`) is the global kill switch.
+An operator sets it to `false` to stop connecting and offering every
+user-owned server; operator servers are unaffected. `plan` never sees a
+user server. User-owned web servers are owner-implicit and automatically
+active: there is no `mcp.agents` entry and no per-tool approval step, even
+when the upstream tool list changes later. They are not subject to the
+operator-server `permission` gate (they carry no `permission` field);
+hallucinated calls are still resolved owner-scoped, so a foreign owner's id
+is indistinguishable from an unknown server.
+
+Storage is the `user_mcp_servers` table (one shared SQLite file, `username`
+as the owner column): `username`, `name`, `url`, `description`, `auth`,
+`enabled`, `created_at`, `updated_at`, primary key `(username, name)`.
+There are deliberately **no columns** for `command`, `args`, `env`,
+`permission`, `principalSecret`, `sandbox`, `sandboxEnv`,
+`sandboxAllowNetwork` or `managedBy`: a user server is HTTPS-only with no
+process and no per-server permission. `url` and `auth` are sealed with the
+owner key and an AEAD namespace binding `(owner, name, field)`; `hans keys
+rotate` re-encrypts them with every other sealed column, and the owner-wipe
+hook deletes all rows for a user. Credentials are write-only: no response,
+event, audit row or log contains a URL, credential, tool schema or config
+value.
+
+Owner-implicit access replaces `mcp.agents` for these servers: the owner
+needs no allowlist entry and no tool approval, including when the upstream
+tool list changes later. Operator names are reserved (a colliding user
+create is refused), the same name may be used by different owners, and a
+foreign owner's server is answered exactly like an unknown one — its
+existence never leaks. Tool names are owner-encoded as
+`mcp__u<hex-owner>.<hex-name>__<tool>` so a call resolves to one owner only.
+
+Egress is hardened on both write and connect: `https` only, no userinfo or
+fragment, no whitespace/controls, no private/loopback/link-local/CGNAT/
+metadata literal. At connect time the host is resolved, **every** answer
+must be a global unicast address, and the connection is pinned to that
+address (no DNS rebinding). Redirects are disabled, proxy environment
+variables are ignored, and each response is capped at 1 MiB. This path is
+independent of `sandbox.allowNetwork` and documents the residual risk that
+a user-controlled public endpoint can itself egress elsewhere.
+
+Quotas: 10 servers per user (enforced in the store) and a 3600 s idle TTL
+(applied in the runtime config) are active. The 8 concurrent connections per
+user are a **declared** quota exposed via `McpManager::user_server_quotas()`;
+it is **not yet enforced** — the per-user connection-pool cap lands with the
+second unit's API work. Do not count it as an active limit today. Config is
+persisted per user and changeable at runtime; a write is followed by a
+reconcile step and existing sessions re-resolve tools at their next step.
+
+The HTTP surface (`POST/GET/PATCH/DELETE /api/mcp/user-servers`, credential
+and test routes) and its acceptance tests are delivered in the second unit;
+this unit provides the config, storage, egress, runtime and reconcile
+foundation only.

@@ -17,7 +17,7 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 - **One shared store:** SQLite, not one database or one server process per user. Designed for 100+ accounts.
 - **Command isolation:** every shell command, every file tool and every Code Mode host call runs through the Rust sandbox with
   - **Landlock** filesystem rules (only the user's workspace, tmp and operator-configured `sandbox.sharedFolders` are writable; `/proc` is not exposed),
-  - a **seccomp** filter (only `AF_UNIX` sockets by default; `AF_INET`/`AF_INET6` only with `sandbox.allowNetwork`; `mount`, `unshare`, `ptrace`, `bpf`, `io_uring`, … are denied),
+  - a **seccomp** filter (`AF_UNIX` always, plus `AF_INET`/`AF_INET6` when `sandbox.allowNetwork` is on — enabled by code default, explicitly settable to `false`; `mount`, `unshare`, `ptrace`, `bpf`, `io_uring`, … are denied),
   - a **dedicated UID per user** when the supervisor has the capability to switch UIDs (the Docker image does),
   - resource limits (2 GiB address space, 256 MiB file size, 300 s CPU, 1024 files, 512 processes) and a hard command timeout.
 - **Agents and subagents:** sessions run as `general`, `build` or `plan`; `plan` is read-only and cannot delegate. An agent can delegate a self-contained task with the `task` tool. The subagent gets its own session (visible to the user, with its own history and agent policy) and its final answer is returned as the tool result. Depth is capped by `agent.maxSubagentDepth`.
@@ -33,9 +33,9 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 
 ### Network access and residual risk
 
-Agent/sandbox commands have **no outbound network by default** (`sandbox.allowNetwork: false`). Set it to `true` to let `shell` use outbound TCP (e.g. `curl` downloads); the Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. Issue #90 adds the fail-closed browser sandbox profile/configuration foundation (`browser`); issues #88/#91 add a **headless browser tool surface** on top of it (built-in CDP engine or an external HTTP-MCP backend). With `sandbox.allowNetwork: false` no browser process is ever started and no browser tool is exposed. Issue #92 adds the **owner-only visible surface**: bounded encrypted frame artifacts, remote input actions and an exclusive takeover lease over the same headless engine. Sign-in/credential handoff (#66) remains deferred — see [docs/browser-surface.md](docs/browser-surface.md).
+Agent/sandbox commands have **outbound network enabled by code default** (owner decision 2026-12-17: `sandbox.allowNetwork` defaults to `true`). Set it explicitly to `false` to let `shell` use no outbound TCP; with it on, `shell` may use outbound TCP (e.g. `curl` downloads). The Code Mode VM itself still has no direct network and can only call `shell`, which follows the sandbox policy. Issue #90 adds the browser sandbox profile/configuration foundation (`browser`); issues #88/#91 add a **headless browser tool surface** on top of it (built-in CDP engine or an external HTTP-MCP backend). With `sandbox.allowNetwork: false` no browser process is ever started and no browser tool is exposed. Issue #92 adds the **owner-only visible surface**: bounded encrypted frame artifacts, remote input actions and an exclusive takeover lease over the same headless engine. Sign-in/credential handoff (#66) remains deferred — see [docs/browser-surface.md](docs/browser-surface.md).
 
-Enabling it is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Enable `sandbox.allowNetwork` only on trusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders.
+Leaving it enabled is a deliberate trust decision: the seccomp filter checks only the socket **family**, never the destination address, port or URL. Loopback, RFC1918, link-local and cloud metadata endpoints (e.g. `169.254.169.254`) are reachable, and uploads can exfiltrate workspace data. There are no per-user network namespaces, no allowlist, no proxy and no TLS inspection. The `local` runtime has no seccomp filter at all, so network access there is unrestricted regardless of this flag. Set `sandbox.allowNetwork: false` on untrusted hosts and networks; see `docs/architecture.md` for the enforcement details. This is unchanged by shared folders. User-owned MCP servers (#103) are a separate, SSRF-hardened HTTPS path and are not gated by this flag; their global switch is `mcp.userServers.enabled`.
 
 ### Shared folders and residual risk
 
@@ -380,9 +380,27 @@ runs per automation (default 100). Deleting an automation deletes its history.
 ## MCP servers
 
 Hans can attach [Model Context Protocol](https://modelcontextprotocol.io) tools
-to agents. Servers are configured by the operator; their tools appear to the
-model as `mcp__<server>__<tool>`. Only the agents listed in `mcp.agents` get a
-server, so `plan` stays read-only by default (no entry means no MCP tools).
+to agents. Operator servers are configured by the operator; their tools appear
+to the model as `mcp__<server>__<tool>`. Only the agents listed in `mcp.agents`
+get an operator server, so `plan` stays read-only by default (no entry means no
+operator MCP tools).
+
+Authenticated users can also add **their own HTTPS MCP servers** (#103) when
+`mcp.userServers.enabled` is on (code default `true`; set it to `false` for a
+global kill switch). Those servers are stored per owner, not in `hans.json`;
+operator names are reserved, a name may be reused by different owners, and a
+foreign owner's server is indistinguishable from a nonexistent one. Ownership
+is the implicit allowlist: the owner's tools are active with no approval step,
+while `plan` sees none. Their tool names are owner-encoded
+(`mcp__u<hex-owner>.<hex-name>__<tool>`). Credentials are write-only and sealed
+under the owner key; URLs, credentials and tool schemas never appear in
+responses, audit, events or logs. Egress accepts public HTTPS only (no
+userinfo/fragment, no private/loopback/link-local/CGNAT/metadata addresses),
+pins the resolved IP against DNS rebinding, rejects redirects, ignores proxy
+environment variables and caps response bodies. Active quotas: 10 servers per
+user and a 3600 s idle TTL. The 8-connections-per-user quota is declared for
+the API unit but **not yet enforced** (no per-user connection pool yet).
+Details: `docs/mcp-admin.md`.
 
 ```json
 "mcp": {
@@ -673,7 +691,7 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "codeTimeoutMs": 30000,
     "codeMaxOutputBytes": 262144,
     "codeMaxHeapBytes": 134217728,
-    "allowNetwork": false,
+    "allowNetwork": true,
     "sharedFolders": [],
     "cgroupRoot": null,
     "cgroupMemoryMaxBytes": null,

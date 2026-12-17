@@ -363,9 +363,10 @@ Recommendation rationale, tied to Hans' stated guarantees:
 
 ## Sandbox reality that bounds every option
 
-- `sandbox.allowNetwork` is fail-closed (`false` default). The seccomp
+- `sandbox.allowNetwork` is enabled by code default since the 2026-12-17
+  owner decision (explicit `false` still disables it). The seccomp
   filter checks only the socket **family**: `AF_UNIX` always;
-  `AF_INET`/`AF_INET6` only with `allowNetwork`. It never checks
+  `AF_INET`/`AF_INET6` with `allowNetwork`. It never checks
   destination, port, or URL. Loopback, RFC1918, link-local and cloud
   metadata endpoints (e.g. `169.254.169.254`) are reachable when it is
   on, and uploads can exfiltrate workspace data. There are no per-user

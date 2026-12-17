@@ -689,3 +689,43 @@ fn inventory_emits_managed_by_for_api_created_servers() {
         "credential leaked into inventory"
     );
 }
+
+#[test]
+fn operator_create_is_409_when_any_owner_holds_the_name() {
+    // #103: operator-name reservation is bidirectional. Seed a persisted user
+    // server row directly (username/name are plaintext columns) because the
+    // user-server HTTP API is delivered in the second unit. The admin create
+    // path must refuse the name with the same fixed 409 for every owner.
+    let server = start("reservation", true, json!([]));
+    let db = server.config_file.parent().unwrap().join("hans.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO user_mcp_servers \
+             (username, name, url, description, auth, enabled, created_at, updated_at) \
+             VALUES ('bob', 'shared-name', '', NULL, NULL, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let create = json!({
+        "name": "shared-name",
+        "description": "must be refused",
+        "transport": "url",
+        "url": server.api_url.as_str()
+    })
+    .to_string();
+    let (status, _, payload) = request(
+        server.port,
+        "POST",
+        "/api/mcp/servers",
+        &alice(),
+        Some(&create),
+    );
+    assert_eq!(status, 409, "{payload}");
+    let body = json_body(&payload);
+    assert_eq!(body["_tag"], "Conflict", "{body}");
+    assert_eq!(body["message"], "MCP server already exists", "{body}");
+    // No foreign owner or config is revealed in the conflict response.
+    assert!(!payload.contains("bob"), "{payload}");
+}

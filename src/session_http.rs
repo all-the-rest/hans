@@ -182,7 +182,11 @@ pub(crate) fn create_session(
                         cookie,
                     );
                 };
-                if app.mcp.server_config(name).is_none() {
+                let operator_server = app.mcp.server_config(name).is_some();
+                // #103: a user may narrow a session to their own server too.
+                // Lookup stays owner-scoped, so a foreign name is "unknown".
+                let own_server = app.mcp.user_server_config(username, name).is_some();
+                if !operator_server && !own_server {
                     return json_response(
                         stream,
                         400,
@@ -190,7 +194,7 @@ pub(crate) fn create_session(
                         cookie,
                     );
                 }
-                if app.mcp.permission_allows(name, &permissions) != Some(true) {
+                if operator_server && app.mcp.permission_allows(name, &permissions) != Some(true) {
                     return json_response(
                         stream,
                         400,
