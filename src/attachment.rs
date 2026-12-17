@@ -704,7 +704,7 @@ impl AttachmentRegistry {
     }
 
     /// Require an active, connected attachment of exactly this owner, session
-    /// and surface (fixed errors, fail-closed for surface-bound tools).
+    /// and surface (fixed errors, fail-closed for visible-surface consumers).
     pub fn require_attachment(
         &self,
         owner: &str,
@@ -737,55 +737,6 @@ impl AttachmentRegistry {
             connected: record.connected,
             last_seen_ms: record.last_seen_ms,
         })
-    }
-}
-
-/// Surface required by a tool name, if it is surface-bound. Future browser
-/// tools (`browser_*`) require a `browser` attachment; all other tools are
-/// unchanged and return `None`.
-pub fn surface_for_tool(tool: &str) -> Option<&'static str> {
-    if tool == "browser" || tool.starts_with("browser_") {
-        Some("browser")
-    } else {
-        None
-    }
-}
-
-pub fn is_surface_bound_tool(tool: &str) -> bool {
-    surface_for_tool(tool).is_some()
-}
-
-/// Fail-closed authorization helper for surface-bound tools. Non-surface
-/// tools always pass. Surface tools require an active, connected attachment
-/// of the same owner and session; there is no fallback or implicit surface.
-pub fn authorize_surface_tool(
-    registry: &AttachmentRegistry,
-    owner: &str,
-    session_id: &str,
-    tool: &str,
-) -> Result<(), String> {
-    let Some(surface) = surface_for_tool(tool) else {
-        return Ok(());
-    };
-    registry
-        .require_attachment(owner, session_id, surface)
-        .map(|_| ())
-}
-
-/// Same helper when the agent has no registry wired: surface tools fail
-/// closed with the fixed unavailable error instead of being allowed.
-pub fn authorize_surface_tool_with(
-    registry: Option<&Arc<AttachmentRegistry>>,
-    owner: &str,
-    session_id: &str,
-    tool: &str,
-) -> Result<(), String> {
-    if !is_surface_bound_tool(tool) {
-        return Ok(());
-    }
-    match registry {
-        Some(registry) => authorize_surface_tool(registry, owner, session_id, tool),
-        None => Err(ERR_ATTACHMENT_UNAVAILABLE.to_string()),
     }
 }
 
@@ -1181,21 +1132,26 @@ mod tests {
     }
 
     #[test]
-    fn idle_ttl_expires_lazily_and_tool_authorization_fails_closed() {
+    fn idle_ttl_expires_lazily_and_attachment_lookup_fails_closed() {
         let (registry, bus) = setup(300);
-        // Browser tools require an active attachment of the same owner/session.
-        assert!(authorize_surface_tool(&registry, "alice", "ses_1", "browser_open").is_err());
-        assert!(authorize_surface_tool_with(None, "alice", "ses_1", "browser_open").is_err());
-        // Non surface tools are unchanged.
-        assert!(authorize_surface_tool(&registry, "alice", "ses_1", "shell").is_ok());
-        assert!(authorize_surface_tool_with(None, "alice", "ses_1", "shell").is_ok());
+        // Visible-surface routes require an active attachment of the same
+        // owner/session; headless agent tools do not consult this registry.
+        assert!(registry
+            .require_attachment("alice", "ses_1", "browser")
+            .is_err());
         let attach = registry
             .attach("alice", "ses_1", "browser", 4, json!({}))
             .unwrap();
-        assert!(authorize_surface_tool(&registry, "alice", "ses_1", "browser_open").is_ok());
+        assert!(registry
+            .require_attachment("alice", "ses_1", "browser")
+            .is_ok());
         // Same owner but different session, or different owner, fail closed.
-        assert!(authorize_surface_tool(&registry, "alice", "ses_other", "browser_open").is_err());
-        assert!(authorize_surface_tool(&registry, "bob", "ses_1", "browser_open").is_err());
+        assert!(registry
+            .require_attachment("alice", "ses_other", "browser")
+            .is_err());
+        assert!(registry
+            .require_attachment("bob", "ses_1", "browser")
+            .is_err());
         // TTL expiry triggers on an operation and emits detached reason idle.
         let last_seen = registry.list("alice", "ses_1")[0].last_seen;
         assert_eq!(registry.reap_at(last_seen + 299_999), 0);

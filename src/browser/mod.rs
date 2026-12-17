@@ -101,10 +101,9 @@ pub fn build_manager(
     mcp: std::sync::Arc<crate::mcp::McpManager>,
     profiles: std::sync::Arc<crate::browser_sandbox::BrowserProfiles>,
     control: std::sync::Arc<crate::browser::control::BrowserControl>,
-    attachments: std::sync::Arc<crate::attachment::AttachmentRegistry>,
 ) -> std::sync::Arc<BrowserManager> {
     let mut manager = BrowserManager::new(config, mcp, profiles);
-    manager.set_session_guards(control, attachments);
+    manager.set_control_guard(control);
     std::sync::Arc::new(manager)
 }
 

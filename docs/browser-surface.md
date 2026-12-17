@@ -12,8 +12,9 @@ built-in CDP client speaking `AF_UNIX` to the #90 profile; #88 adds an
 external HTTP-MCP backend behind the same schema. There is an owner-only **takeover state, frame artifact store and remote-action
 endpoint (#92)**, but still **no sign-in endpoint or form**. Issue #89 adds only a generic,
 in-memory session-bound attachment **control plane** (ids/status, bounded
-JSON command/result routing, owner-only HTTP routes and fail-closed
-`browser_*` tool authorization) with no browser or frame data; see
+JSON command/result routing, owner-only HTTP routes); the #92 visible
+routes enforce it fail-closed (frame production, actions, control), while
+headless `browser_*` agent tools need no attachment; see
 `guide/access-security.md`. (The Playwright setup under `e2e/` drives the Hans
 UI in tests only; it is not an agent surface and is not shipped in the server
 image.)
@@ -301,8 +302,11 @@ from tool arguments or client headers.
   `release` returns control immediately. A disconnected or replaced
   attachment starts a 30 s grace, after which the lazy check returns to
   `agent` and emits `browser.control`. The registry is in-memory only: a
-  restart resets every session to `agent`. Frames/actions still require an
-  active attachment, so no client can drive a headless tab without #89.
+  restart resets every session to `agent`. Frame production and the
+  action/control routes require an active attachment, so no client can
+  drive the visible browser surface without #89; frame `GET` serves only
+  already-captured owner-bound artifacts, and headless `browser_*` agent
+  tools (automations, subagents) do not require an attachment.
 - **Client status.** `hans_rune_ui` ships pure wire helpers
   (`frame_path`, `action_body`, `control_path`/`control_body`,
   `parse_control_view`, `parse_frame_event`) with unit tests that both Rune

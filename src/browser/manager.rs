@@ -17,7 +17,6 @@ use super::tools::{
     finalize_browser_error, finalize_browser_output, is_browser_surface_name, is_browser_tool,
     parse_browser_call, validate_result_url, BrowserCall,
 };
-use crate::attachment::AttachmentRegistry;
 use crate::browser_sandbox::{BrowserProfiles, BROWSER_UNAVAILABLE_PREFIX};
 use crate::config::BrowserEngine;
 use crate::mcp::McpPrincipal;
@@ -75,11 +74,10 @@ pub struct BrowserManager {
     inner: Mutex<Inner>,
     wait: Duration,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// Optional #92 owner-control/attachment guards. Tests using a fake
-    /// profile source deliberately leave these unset so #91 semantics and
-    /// tests stay unchanged; production sets both in `App::create`.
+    /// Optional #92 owner-control guard. Tests using a fake profile source
+    /// deliberately leave it unset so #91 semantics and tests stay
+    /// unchanged; production sets it in `App::create`.
     control: Option<Arc<BrowserControl>>,
-    surface_attachments: Option<Arc<AttachmentRegistry>>,
 }
 
 /// One bounded, scrubbed JPEG still produced by the engine (#92).
@@ -121,19 +119,15 @@ impl BrowserManager {
             wait: DEFAULT_ENGINE_WAIT,
             clock: Arc::new(|| crate::db::now_ms().max(0) as u64),
             control: None,
-            surface_attachments: None,
         }
     }
 
-    /// Wire the owner-only #92 guards in production. No test-only source can
-    /// set them, so a fake engine never implies a visible-surface capability.
-    pub fn set_session_guards(
-        &mut self,
-        control: Arc<BrowserControl>,
-        attachments: Arc<AttachmentRegistry>,
-    ) {
+    /// Wire the owner-only #92 control guard in production. No test-only
+    /// source can set it, so a fake engine never implies a visible-surface
+    /// capability. Visible frame/action/control routes keep enforcing their
+    /// attachment in `browser_http`; headless agent tools need none.
+    pub fn set_control_guard(&mut self, control: Arc<BrowserControl>) {
         self.control = Some(control);
-        self.surface_attachments = Some(attachments);
     }
 
     /// Test-only seam: a fake profile source pointing at a fake `AF_UNIX`
@@ -606,11 +600,6 @@ impl BrowserManager {
                 control
                     .authorize_agent(username, session_id)
                     .map_err(|error| error.to_string())?;
-            }
-        }
-        if let Some(attachments) = &self.surface_attachments {
-            if super::super::attachment::surface_for_tool(tool).is_some() {
-                attachments.require_attachment(username, session_id, "browser")?;
             }
         }
         let max_bytes = self.config.browser.max_text_bytes;
