@@ -945,7 +945,10 @@ impl AutomationRuntime {
         let result = self.execute(&automation, run_count, now, event);
         let finished_at = now_ms();
         if let (Some(jobs), Some(job_id)) = (&self.jobs, &job_id) {
-            jobs.finish(job_id, if result.is_ok() { "finished" } else { "failed" });
+            match &result {
+                Ok(_) => jobs.finish(job_id, "finished"),
+                Err(error) => jobs.fail(job_id, "automation_failed", error),
+            }
         }
         match result {
             Ok(action) => {
