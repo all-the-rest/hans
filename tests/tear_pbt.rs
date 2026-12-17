@@ -740,3 +740,117 @@ fn websocket_frames_roundtrip_for_generated_payloads() {
     )
     .check();
 }
+
+// ---------- prompt guidance (#104) and job metadata (#101) ----------
+
+#[tear_pbt::test]
+fn prompt_guidance_selection_and_override_are_deterministic() {
+    use hans::prompt_variants::{builtin_guidance, family_for, guidance, PromptFamily};
+    property(
+        (
+            gens::string().max_len(24),
+            gens::string().max_len(24),
+            gens::string().max_len(24),
+            gens::bool(),
+        ),
+        |cx, (model_id, alias, override_text, has_override)| {
+            cx.collect("prompt-guidance");
+            prop_assert_eq!(
+                family_for(&model_id),
+                family_for(&model_id.to_ascii_uppercase()),
+                "family selection must be ASCII case-insensitive for {model_id:?}"
+            );
+            let lower = model_id.to_ascii_lowercase();
+            let mut expected: Option<(usize, PromptFamily)> = None;
+            for (pattern, family) in [
+                ("gpt-", PromptFamily::Gpt),
+                ("claude", PromptFamily::Claude),
+                ("kimi", PromptFamily::Kimi),
+            ] {
+                if lower.contains(pattern)
+                    && expected.is_none_or(|(length, _)| pattern.len() > length)
+                {
+                    expected = Some((pattern.len(), family));
+                }
+            }
+            prop_assert_eq!(family_for(&model_id), expected.map(|(_, family)| family));
+            let override_arg = has_override.then_some(override_text.as_str());
+            let got = guidance(&model_id, &alias, override_arg);
+            let overridden = override_arg.is_some_and(|text| !text.trim().is_empty());
+            match override_arg {
+                Some(text) if overridden => {
+                    prop_assert_eq!(got.as_str(), text, "override must win verbatim")
+                }
+                _ => {
+                    let builtin = builtin_guidance(&model_id);
+                    if !builtin.is_empty() {
+                        prop_assert_eq!(got.as_str(), builtin);
+                    } else {
+                        prop_assert_eq!(got.as_str(), builtin_guidance(&alias));
+                    }
+                    prop_assert!(got.is_empty() || got.starts_with("Model guidance ("));
+                }
+            }
+        },
+    )
+    .check();
+}
+
+#[tear_pbt::test]
+fn job_metadata_stays_bounded_redacted_and_owner_scoped() {
+    use hans::jobs::JobRegistry;
+    property(
+        (
+            gens::string().max_len(400),
+            gens::string().max_len(400),
+            gens::string().max_len(400),
+            gens::bool(),
+        ),
+        |cx, (file_name, code, message, fail)| {
+            cx.collect("job-metadata");
+            let registry = JobRegistry::new();
+            let id = registry.begin("alice", "turn", Some("ses_1"), "general");
+            for _ in 0..20 {
+                registry.add_result_file(&id, &file_name);
+            }
+            registry.add_result_file_for_session("alice", "ses_1", &file_name);
+            registry.add_result_file_for_session("bob", "ses_1", &file_name);
+            for _ in 0..12 {
+                if fail {
+                    registry.fail(&id, &code, &message);
+                } else {
+                    registry.finish(&id, "finished");
+                }
+            }
+            let jobs = registry.list("alice", 10);
+            prop_assert_eq!(jobs.len(), 1);
+            prop_assert!(registry.list("bob", 10).is_empty(), "foreign job leaked");
+            let job = &jobs[0];
+            prop_assert!(job.result_files.len() <= 16);
+            prop_assert!(job.timeline.len() <= 8 && !job.timeline.is_empty());
+            for name in &job.result_files {
+                prop_assert!(!name.contains('/') && !name.contains('\\'));
+                prop_assert!(name.chars().all(|c| !c.is_control()));
+                prop_assert!(name.chars().count() <= 128);
+            }
+            if fail {
+                let error = job.error.as_ref().expect("failed job has error");
+                prop_assert!(error.code.chars().count() <= 40);
+                prop_assert!(error
+                    .code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')));
+                prop_assert!(error.message.chars().count() <= 200);
+                prop_assert!(!error.message.contains('\n'));
+                prop_assert!(!error.message.contains("http://"));
+                prop_assert!(!error.message.contains("https://"));
+                let value = job.to_value();
+                prop_assert!(value["error"]["message"].is_string());
+            } else {
+                prop_assert!(job.error.is_none());
+            }
+            prop_assert_eq!(job.status, if fail { "failed" } else { "finished" });
+        },
+    )
+    .check();
+}
