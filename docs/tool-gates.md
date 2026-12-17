@@ -38,7 +38,9 @@ When the matching rule is `ask`, the turn pauses and a row is inserted
 (arguments sealed with the owner's key, capped at 16 KiB). Events:
 `permission.asked` / `permission.replied` on the owner's global event
 stream (ids + decision only, never arguments) and `permission_asked` /
-`permission_replied` on the turn stream. Audit records
+`permission_replied` on the turn stream. A standing custom rule that
+allows without prompting emits `permission.rule_allowed` (ids + tool +
+rule id only; see `docs/events.md`). Audit records
 `permission.ask` / `permission.reply` with `sessionId:requestId:tool`.
 
 - `GET /api/sessions/:id/permissions` — pending requests, oldest first,

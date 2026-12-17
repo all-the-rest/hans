@@ -347,6 +347,7 @@ fn rules_crud_validation_and_isolation() {
 #[test]
 fn auto_rule_proceeds_without_asking_and_is_audited() {
     let server = start("auto", shell_script("echo AUTOMARK > auto.txt"), None);
+    let subscription = server.app.events.try_subscribe("alice", None).unwrap();
     let rule = make_rule(&server, &alice(), json!({"actionPattern": {"tool": "shell", "resource": "*AUTOMARK*"}, "mode": "auto", "note": "NOTEMARKERSECRET"}));
     let rule_id = rule["id"].as_str().unwrap().to_string();
     let id = session(&server, &alice(), "general");
@@ -358,6 +359,17 @@ fn auto_rule_proceeds_without_asking_and_is_audited() {
     let outcomes = audit_details(&server, "rule.outcome");
     assert!(outcomes.iter().any(|d| d.contains(&rule_id) && d.contains("auto")), "{outcomes:?}");
     for detail in outcomes { assert!(!detail.contains("NOTEMARKERSECRET") && !detail.contains("AUTOMARK"), "{detail}"); }
+    // #99: exactly one owner-visible event for the rule-allowed call, ids only.
+    let mut allowed = Vec::new();
+    while let Ok(event) = subscription.rx.recv_timeout(Duration::from_millis(200)) {
+        if event["type"] == "permission.rule_allowed" { allowed.push((*event).clone()); }
+    }
+    assert_eq!(allowed.len(), 1, "{allowed:?}");
+    assert_eq!(allowed[0]["data"]["ruleId"], rule_id.as_str());
+    assert_eq!(allowed[0]["data"]["tool"], "shell");
+    assert_eq!(allowed[0]["data"]["sessionId"], id.as_str());
+    let text = allowed[0].to_string();
+    assert!(!text.contains("NOTEMARKERSECRET") && !text.contains("AUTOMARK"), "{text}");
 }
 
 #[test]
