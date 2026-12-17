@@ -182,14 +182,18 @@ impl ConfigStore {
     /// operator-config writers (provider keys, MCP admin) with the shared lock
     /// so no writer observes a half-applied file.
     pub fn reload(&self) -> ReloadOutcome {
-        self.reload_with(|_| {})
+        self.reload_with(|_, _| Ok(()))
     }
 
     /// Reload with a pre-publication hook: `apply` receives the fully
-    /// validated new config while the write lock is held, before the snapshot
-    /// is swapped. Services can reconcile runtime state first, so a step
-    /// never observes a new config paired with old MCP/gate runtime.
-    pub fn reload_with<F: FnOnce(&Config)>(&self, apply: F) -> ReloadOutcome {
+    /// validated new config and the changed top-level keys while the write
+    /// lock is held, before the snapshot is swapped. Services reconcile
+    /// runtime state first, so a step never observes a new config paired with
+    /// old MCP/models/gate runtime. An error aborts the reload without a swap.
+    pub fn reload_with<F: FnOnce(&Config, &[String]) -> Result<(), String>>(
+        &self,
+        apply: F,
+    ) -> ReloadOutcome {
         let _guard = crate::admin_providers::config_write_guard();
         let current = self.current();
         let Some(path) = current.config.config_path.clone() else {
@@ -244,7 +248,11 @@ impl ConfigStore {
             .current
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        apply(&config);
+        if apply(&config, &changed_keys).is_err() {
+            return ReloadOutcome::Invalid {
+                reason: InvalidReason::Invalid,
+            };
+        }
         let next = Arc::new(ConfigSnapshot {
             generation: current.generation.saturating_add(1),
             config: Arc::new(config),
