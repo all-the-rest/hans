@@ -177,9 +177,12 @@ impl Agent {
         })
     }
 
-    fn job_finish(&self, job_id: &Option<String>, ok: bool) {
+    fn job_finish(&self, job_id: &Option<String>, result: &Result<Message, String>) {
         if let (Some(jobs), Some(id)) = (&self.jobs, job_id) {
-            jobs.finish(id, if ok { "finished" } else { "failed" });
+            match result {
+                Ok(_) => jobs.finish(id, "finished"),
+                Err(error) => jobs.fail(id, "turn_failed", error),
+            }
         }
     }
 
@@ -719,7 +722,7 @@ impl Agent {
         let cancel = Arc::new(AtomicBool::new(false));
         let job_id = self.job_begin(&child, username, 1);
         let result = self.run_unlocked(&child, username, prompt, &mut |_| true, &cancel, 1, None);
-        self.job_finish(&job_id, result.is_ok());
+        self.job_finish(&job_id, &result);
         self.release(&child.id, lock);
         result
             .map(|message| message.content)
@@ -758,7 +761,7 @@ impl Agent {
         };
         let job_id = self.job_begin(session, username, 0);
         let result = self.run_unlocked(session, username, text, emit, cancel, 0, model_override);
-        self.job_finish(&job_id, result.is_ok());
+        self.job_finish(&job_id, &result);
         if owned {
             self.release(&session.id, token);
         }
@@ -1129,6 +1132,13 @@ impl Agent {
                     Ok(output) => (true, output),
                     Err(error) => (false, format!("Error: {error}")),
                 };
+                if ok && matches!(call.name.as_str(), "write_file" | "edit_file") {
+                    if let Some(path) = call.arguments.get("path").and_then(Value::as_str) {
+                        if let Some(jobs) = &self.jobs {
+                            jobs.add_result_file_for_session(username, &session.id, path);
+                        }
+                    }
+                }
                 let audit_detail =
                     if let Some((server, tool)) = crate::mcp::parse_full_name(&call.name) {
                         format!(
@@ -1292,7 +1302,7 @@ impl Agent {
             depth + 1,
             None,
         );
-        self.job_finish(&job_id, result.is_ok());
+        self.job_finish(&job_id, &result);
         self.end_turn(&child.id, cancel);
         self.release(&child.id, lock);
 

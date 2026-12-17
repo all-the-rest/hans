@@ -32,17 +32,7 @@ pub fn handle(
         .jobs
         .list(username, limit)
         .iter()
-        .map(|job| {
-            json!({
-                "id": job.id,
-                "kind": job.kind,
-                "sessionId": job.session_id,
-                "label": job.label,
-                "status": job.status,
-                "startedAt": job.started_at,
-                "endedAt": job.ended_at,
-            })
-        })
+        .map(|job| job.to_value())
         .collect();
     Ok(Response {
         status: 200,
