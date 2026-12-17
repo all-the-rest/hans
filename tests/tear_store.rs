@@ -837,3 +837,169 @@ fn glob_overlong_pattern_is_rejected() {
         "overlong glob pattern error should mention too long/1024: {error}"
     );
 }
+
+// ---------- automations: update/CAS and event subscription reset (#98) ----------
+
+#[tear_pbt::test]
+fn automation_update_respects_claims_owner_scope_and_subscription_reset() {
+    use hans::automation_store::UpdateAutomation;
+    let op = gens::tuple((
+        gens::u8_range(0..=3),
+        gens::u8_range(0..=1),
+        gens::bool(),
+        gens::u8_range(0..=255),
+    ));
+    property(gens::vec(op, 1..=12), |cx, ops| {
+        cx.collect("automation-update");
+        let (store, _guard) = temp_store("automation-update");
+        let trigger = json!({"type": "every", "seconds": 60});
+        let action = json!({"type": "prompt", "prompt": "hi"});
+        let args = json!({});
+        store
+            .insert_automation(NewAutomation {
+                id: "aut_u".to_string(),
+                username: "alice",
+                session_id: "ses_x",
+                name: "initial",
+                trigger: &trigger,
+                action: &action,
+                tz: "UTC",
+                next_due_at: 1000,
+                expires_at: None,
+                args: &args,
+            })
+            .unwrap();
+        store
+            .ensure_event_subscription("aut_u", "srv_old", "ev_old")
+            .unwrap();
+        let mut held: Option<(String, i64)> = None;
+
+        for (kind, actor_idx, flag, name_seed) in ops {
+            let actor = USERS[actor_idx as usize];
+            let before = store.get_automation("aut_u", "alice").unwrap().unwrap();
+            let sub_before = store.event_subscription("aut_u").unwrap();
+            match kind {
+                0 => {
+                    let row = &before;
+                    let token = store
+                        .reserve_automation(
+                            "aut_u",
+                            actor,
+                            row.run_count,
+                            row.next_due_at,
+                            500,
+                            60_000,
+                        )
+                        .unwrap();
+                    let expected = actor == "alice" && row.claim.is_none();
+                    if expected {
+                        let token = token.expect("unclaimed owner reserve must win");
+                        held = Some((token.clone(), row.run_count + 1));
+                        let after = store.get_automation("aut_u", "alice").unwrap().unwrap();
+                        prop_assert_eq!(after.claim.as_deref(), Some(token.as_str()));
+                        prop_assert_eq!(after.run_count, row.run_count + 1);
+                    } else {
+                        prop_assert!(token.is_none(), "foreign/second reserve won");
+                        let after = store.get_automation("aut_u", "alice").unwrap().unwrap();
+                        prop_assert_eq!(after.claim, row.claim);
+                        prop_assert_eq!(after.run_count, row.run_count);
+                    }
+                }
+                1 => {
+                    let Some((token, held_count)) = held.clone() else {
+                        continue;
+                    };
+                    let presented = if flag {
+                        token.clone()
+                    } else {
+                        "wrong".to_string()
+                    };
+                    let settled = store
+                        .settle_automation(
+                            "aut_u",
+                            actor,
+                            held_count,
+                            &presented,
+                            Some(2000),
+                            None,
+                            "ok",
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    let expected =
+                        actor == "alice" && before.claim.as_deref() == Some(token.as_str()) && flag;
+                    prop_assert_eq!(settled, expected);
+                    if expected {
+                        held = None;
+                    }
+                }
+                2 | 3 => {
+                    let trigger_json = if kind == 2 {
+                        json!({"type": "event", "server": "srv_new", "event": "ev_new"})
+                    } else {
+                        json!({"type": "every", "seconds": 120})
+                    };
+                    let event_reset = if kind == 2 {
+                        Some(Some(("srv_new", "ev_new")))
+                    } else {
+                        Some(None)
+                    };
+                    let name = format!("renamed-{name_seed}");
+                    let updated = store
+                        .update_automation(
+                            UpdateAutomation {
+                                id: "aut_u",
+                                username: actor,
+                                name: &name,
+                                trigger: &trigger_json,
+                                action: &action,
+                                tz: "Europe/Berlin",
+                                next_due_at: 7000,
+                                expires_at: Some(9000),
+                                args: &json!({"k": name_seed}),
+                            },
+                            event_reset,
+                        )
+                        .unwrap();
+                    let expected = actor == "alice" && before.claim.is_none();
+                    prop_assert_eq!(updated, expected, "update guard/owner mismatch");
+                    let after = store.get_automation("aut_u", "alice").unwrap().unwrap();
+                    let sub_after = store.event_subscription("aut_u").unwrap();
+                    if expected {
+                        prop_assert_eq!(after.name, name);
+                        prop_assert_eq!(after.trigger, trigger_json);
+                        prop_assert_eq!(after.tz, "Europe/Berlin");
+                        prop_assert_eq!(after.next_due_at, 7000);
+                        prop_assert_eq!(after.expires_at, Some(9000));
+                        if kind == 2 {
+                            let sub = sub_after.expect("reset installed subscription");
+                            prop_assert_eq!(
+                                (sub.server.as_str(), sub.event_name.as_str()),
+                                ("srv_new", "ev_new")
+                            );
+                        } else {
+                            prop_assert!(
+                                sub_after.is_none(),
+                                "reset to no event must clear subscription"
+                            );
+                        }
+                    } else {
+                        prop_assert_eq!(after.name, before.name);
+                        prop_assert_eq!(after.trigger, before.trigger);
+                        prop_assert_eq!(after.next_due_at, before.next_due_at);
+                        prop_assert_eq!(after.expires_at, before.expires_at);
+                        prop_assert_eq!(
+                            sub_after.map(|s| (s.server, s.event_name)),
+                            sub_before.map(|s| (s.server, s.event_name)),
+                            "refused update changed subscription"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .check();
+}
