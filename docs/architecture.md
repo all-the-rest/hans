@@ -518,7 +518,11 @@ anschließend wie bisher zum einmaligen Nachholen frei; doppelte
 100, ungültiges/`<=0`-Limit `400`, fremde ID `404`) liefert
 `{id, automationId, run, trigger, action, startedAt, finishedAt,
 durationMs, outcome, output, error, messageId}` entschlüsselt;
-`GET /api/automations/:id` behält seine Last-Run-Felder unverändert.
+`GET /api/automations/:id` behält seine Last-Run-Felder unverändert;
+`PATCH /api/automations/:id` aktualisiert `name`, `trigger`, `action`, `tz`,
+`expires` und `args` partiell (Owner-gescoped, fremde ID `404`, ungültige
+Felder `400`; nur ein geänderter Trigger setzt den nächsten Lauf und die
+MCP-Event-Subscription in einer Transaktion neu).
 Retention: `automations.historyMaxPerAutomation` (Default 100, 1..1000)
 behaltet je Automation die neuesten N Zeilen; das Pruning nach dem Insert
 löscht nur Historienzeilen und nie die Zähler der Automation. Löschen einer

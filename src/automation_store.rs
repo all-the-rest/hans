@@ -291,6 +291,20 @@ pub struct NewAutomation<'a> {
     pub args: &'a Value,
 }
 
+/// Editable fields of an existing row (#98). Status, run history, claim and
+/// state stay untouched; the owner scope is part of the UPDATE.
+pub struct UpdateAutomation<'a> {
+    pub id: &'a str,
+    pub username: &'a str,
+    pub name: &'a str,
+    pub trigger: &'a Value,
+    pub action: &'a Value,
+    pub tz: &'a str,
+    pub next_due_at: i64,
+    pub expires_at: Option<i64>,
+    pub args: &'a Value,
+}
+
 type AutomationRow = (
     String,
     String,
@@ -448,6 +462,56 @@ impl Store {
             .map_err(|error| error.to_string())?;
         self.get_automation(&input.id, input.username)?
             .ok_or_else(|| "automation was not stored".to_string())
+    }
+
+    /// Owner-scoped config update (#98), optionally resetting the MCP event
+    /// subscription in the same transaction so trigger and subscription can
+    /// never diverge. Refuses while a run claims the row (`claim IS NULL`)
+    /// so a settle with a stale snapshot cannot overwrite the schedule.
+    /// Returns false for a foreign/unknown id (or a concurrently claimed
+    /// row); the caller distinguishes not-found from busy.
+    pub fn update_automation(
+        &self,
+        input: UpdateAutomation<'_>,
+        event_reset: Option<Option<(&str, &str)>>,
+    ) -> Result<bool, String> {
+        let crypto = self.crypto().clone();
+        let name = seal(&crypto, input.username, input.name)?;
+        let action = seal(&crypto, input.username, &json_text(input.action)?)?;
+        let args = seal(&crypto, input.username, &json_text(input.args)?)?;
+        let trigger = json_text(input.trigger)?;
+        let mut conn = self.lock();
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let changes = transaction
+            .execute(
+                "UPDATE automations
+                    SET name=?1, trigger=?2, action=?3, tz=?4, next_due_at=?5,
+                        expires_at=?6, args=?7, updated_at=?8
+                  WHERE id=?9 AND username=?10 AND claim IS NULL",
+                params![
+                    name,
+                    trigger,
+                    action,
+                    input.tz,
+                    input.next_due_at,
+                    input.expires_at,
+                    args,
+                    now_ms(),
+                    input.id,
+                    input.username
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        if changes != 1 {
+            return Ok(false);
+        }
+        if let Some(next) = event_reset {
+            Store::reset_event_subscription_tx(&transaction, input.id, input.username, next)?;
+        }
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// Owner-scoped read. A foreign id is indistinguishable from no row.

@@ -333,7 +333,8 @@ answers `403`, `/automation` is inactive and no scheduler thread starts.
   escalates when its `send` says so (`{prompt}` steers the creating session,
   `{prompt, to:{subagent:"build"}}` starts one silent child).
 - API: `POST /api/automations`, `GET /api/automations`,
-  `GET /api/automations/:id`, `GET /api/automations/:id/runs?limit=N`
+  `GET /api/automations/:id`, `PATCH /api/automations/:id` (partial update;
+  foreign/unknown ids `404`), `GET /api/automations/:id/runs?limit=N`
   (per-run history, newest first, default 20, cap 100),
   `POST /api/automations/:id/{pause,resume,run}`,
   `DELETE /api/automations/:id`. All routes are owner-scoped; foreign ids

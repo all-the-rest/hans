@@ -403,3 +403,105 @@ fn runs_route_over_http_validates_limit_and_owner_scope() {
     );
     assert_eq!(status, 200);
 }
+
+#[test]
+fn patch_updates_in_place_and_keeps_untouched_fields() {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).expect("random source");
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!(
+        "hans-automation-patch-{}-{suffix}",
+        std::process::id()
+    ));
+    let server = start(config(&dir, true));
+    let admin = basic("admin", "admin-password");
+    let bob = basic("bob", "bob-password");
+    let (status, body) = request(server.port, "POST", "/api/sessions", &admin, Some("{}"));
+    assert_eq!(status, 201);
+    let session_id = json_body(&body)["id"].as_str().unwrap().to_string();
+
+    let create = json!({
+        "name": "reminder",
+        "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
+        "action": {"type": "prompt", "prompt": "secret reminder"},
+        "sessionId": session_id,
+        "expires": "2099-02-01T00:00:00Z",
+    })
+    .to_string();
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/automations",
+        &admin,
+        Some(&create),
+    );
+    assert_eq!(status, 201, "{body}");
+    let created = json_body(&body);
+    let id = created["id"].as_str().unwrap().to_string();
+    let expires_at = created["expiresAt"].clone();
+    assert!(!expires_at.is_null());
+
+    // A partial update keeps trigger, action, tz and expiresAt.
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/automations/{id}"),
+        &admin,
+        Some(&json!({"name": "renamed"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let patched = json_body(&body);
+    assert_eq!(patched["id"], id.as_str());
+    assert_eq!(patched["name"], "renamed");
+    assert_eq!(patched["trigger"], created["trigger"]);
+    assert_eq!(patched["action"], created["action"]);
+    assert_eq!(patched["tz"], created["tz"]);
+    assert_eq!(patched["expiresAt"], expires_at);
+    assert_eq!(patched["nextDueAt"], created["nextDueAt"]);
+
+    // Foreign ids stay a fixed 404, before any body validation.
+    let (status, _) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/automations/{id}"),
+        &bob,
+        Some(&json!({"name": "stolen"}).to_string()),
+    );
+    assert_eq!(status, 404);
+
+    // Unknown and invalid fields answer 400 and change nothing.
+    for bad in [
+        json!({"sessionId": session_id}),
+        json!({"status": "paused"}),
+        json!({"trigger": {"type": "every", "seconds": 0}}),
+        json!({"name": ""}),
+    ] {
+        let (status, _) = request(
+            server.port,
+            "PATCH",
+            &format!("/api/automations/{id}"),
+            &admin,
+            Some(&bad.to_string()),
+        );
+        assert_eq!(status, 400, "{bad}");
+    }
+    let (_, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}"),
+        &admin,
+        None,
+    );
+    assert_eq!(json_body(&body)["name"], "renamed");
+
+    // A trigger change reschedules the row.
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/automations/{id}"),
+        &admin,
+        Some(&json!({"trigger": {"type": "every", "seconds": 3600}}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(json_body(&body)["nextDueAt"], created["nextDueAt"]);
+}

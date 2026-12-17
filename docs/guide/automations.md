@@ -113,6 +113,7 @@ Via the REST API (owner-scoped; foreign ids answer `404`):
 POST   /api/automations                       {name, trigger, action, sessionId, tz?, expires?, runNow?, args?} -> 201
 GET    /api/automations                       list (own automations)
 GET    /api/automations/:id                   one automation
+PATCH  /api/automations/:id                   partial update (name, trigger, action, tz, expires, args)
 POST   /api/automations/:id/pause             pause
 POST   /api/automations/:id/resume            resume
 POST   /api/automations/:id/run               run once now; never changes next_due_at

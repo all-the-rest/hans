@@ -176,6 +176,14 @@ pub fn handle(
             Ok(None) => Ok(not_found()),
             Err(message) => Err((500, message)),
         },
+        (None, "PATCH") => match runtime.update(id, username, body, ip) {
+            Ok(Some(item)) => Ok(Response {
+                status: 200,
+                body: with_event_status(app, &item),
+            }),
+            Ok(None) => Ok(not_found()),
+            Err(message) => Ok(error(400, &message)),
+        },
         (None, "DELETE") => match app.store.delete_automation(id, username) {
             Ok(true) => {
                 app.store

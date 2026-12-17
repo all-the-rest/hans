@@ -285,6 +285,44 @@ impl Store {
         Ok(())
     }
 
+    /// Trigger changed (#98): drop the old subscription and every pending
+    /// inbox event from it, then install the new subscription when the
+    /// automation still listens to an event. Runs inside the caller's
+    /// Immediate transaction (`automation_store::update_automation`), so the
+    /// automation row, subscription and inbox commit or roll back together.
+    /// Owner-scoped; terminal inbox rows stay for the documented retention
+    /// and `(server, automation_id, event_id)` dedup invariant.
+    pub fn reset_event_subscription_tx(
+        tx: &Transaction<'_>,
+        automation_id: &str,
+        username: &str,
+        next: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        tx.execute(
+            "DELETE FROM mcp_event_inbox
+              WHERE automation_id=?1 AND username=?2 AND status IN ('pending','claimed')",
+            params![automation_id, username],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "DELETE FROM mcp_event_subscriptions
+              WHERE automation_id=?1
+                AND automation_id IN (SELECT id FROM automations WHERE username=?2)",
+            params![automation_id, username],
+        )
+        .map_err(|error| error.to_string())?;
+        if let Some((server, event_name)) = next {
+            tx.execute(
+                "INSERT INTO mcp_event_subscriptions
+                 (automation_id, server, event_name, cursor, status, error, updated_at)
+                 VALUES (?1, ?2, ?3, NULL, 'connecting', NULL, ?4)",
+                params![automation_id, server, event_name, now_ms()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn event_subscription(
         &self,
         automation_id: &str,
