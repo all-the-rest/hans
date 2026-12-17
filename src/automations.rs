@@ -406,6 +406,15 @@ pub(crate) fn authorize_action_with_models(
 }
 
 /// Validate a full create request, including trigger minima and owner scope.
+#[derive(Clone, Copy, Default)]
+struct PrepareMode {
+    /// PATCH kept the stored trigger: skip create-time future/minimum checks
+    /// (a past `at` or old interval must not block renaming an automation).
+    trigger_unchanged: bool,
+    /// PATCH kept both trigger and action: skip event-authorization checks.
+    action_unchanged: bool,
+}
+
 pub fn prepare(
     body: &Value,
     session: &Session,
@@ -424,6 +433,52 @@ pub(crate) fn prepare_with_models(
     mcp: &crate::mcp::McpManager,
     models: Option<&crate::models::ModelRegistry>,
 ) -> Result<Prepared, String> {
+    prepare_with_mode(
+        body,
+        session,
+        store,
+        config,
+        mcp,
+        models,
+        PrepareMode::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_update_with_models(
+    body: &Value,
+    session: &Session,
+    store: &Store,
+    config: &Config,
+    mcp: &crate::mcp::McpManager,
+    models: Option<&crate::models::ModelRegistry>,
+    trigger_unchanged: bool,
+    action_unchanged: bool,
+) -> Result<Prepared, String> {
+    prepare_with_mode(
+        body,
+        session,
+        store,
+        config,
+        mcp,
+        models,
+        PrepareMode {
+            trigger_unchanged,
+            action_unchanged,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_with_mode(
+    body: &Value,
+    session: &Session,
+    store: &Store,
+    config: &Config,
+    mcp: &crate::mcp::McpManager,
+    models: Option<&crate::models::ModelRegistry>,
+    mode: PrepareMode,
+) -> Result<Prepared, String> {
     let name = string_field(body, "name")?;
     if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(format!(
@@ -441,13 +496,15 @@ pub(crate) fn prepare_with_models(
         .ok_or_else(|| "action must be an object".to_string())?;
     let action_type = string_field(action, "type")?.to_string();
     authorize_action_with_models(action, config, &session.username, session, models)?;
-    crate::automation_events::validate_event_prepare(
-        mcp,
-        config,
-        session,
-        &parsed_trigger,
-        action,
-    )?;
+    if !(mode.trigger_unchanged && mode.action_unchanged) {
+        crate::automation_events::validate_event_prepare(
+            mcp,
+            config,
+            session,
+            &parsed_trigger,
+            action,
+        )?;
+    }
     let mut action = action.clone();
     if action_type == "code" {
         let source = string_field(&action, "source")?;
@@ -470,13 +527,13 @@ pub(crate) fn prepare_with_models(
     };
     let next_due_at = match &parsed_trigger {
         Trigger::At(at) => {
-            if *at <= now {
+            if !mode.trigger_unchanged && *at <= now {
                 return Err("trigger.at must be in the future".to_string());
             }
             *at
         }
         Trigger::Every(seconds) => {
-            if *seconds < minimum {
+            if !mode.trigger_unchanged && *seconds < minimum {
                 return Err(format!(
                     "{action_type} actions require every >= {minimum} seconds"
                 ));
@@ -619,6 +676,136 @@ impl AutomationRuntime {
             self.run_now(&id, username, ip)?;
         }
         Ok(automation)
+    }
+
+    /// Edit one owned automation in place (#98): merge the patch over the
+    /// stored row, validate it through the same create path, then update only
+    /// the editable columns. A foreign or unknown id is `Ok(None)` (fixed
+    /// 404); an untouched field keeps its stored value.
+    pub fn update(
+        &self,
+        id: &str,
+        username: &str,
+        body: &Value,
+        ip: Option<&str>,
+    ) -> Result<Option<Automation>, String> {
+        if !self.automation_config().enabled {
+            return Err("automations are disabled".to_string());
+        }
+        let Some(existing) = self.store.get_automation(id, username)? else {
+            return Ok(None);
+        };
+        let object = body
+            .as_object()
+            .ok_or_else(|| "body must be an object".to_string())?;
+        const EDITABLE: &[&str] = &["name", "trigger", "action", "tz", "expires", "args"];
+        if let Some(key) = object.keys().find(|key| !EDITABLE.contains(&key.as_str())) {
+            return Err(format!("unknown field: {key}"));
+        }
+        if object.is_empty() {
+            return Ok(Some(existing));
+        }
+        let session = self
+            .store
+            .get_session(&existing.session_id, username)?
+            .ok_or_else(|| "session not found for this user".to_string())?;
+        // Preserve the stored prompt destination: PATCH never moves an
+        // automation to another session.
+        let target = existing
+            .action
+            .get("to")
+            .and_then(|to| to.get("session"))
+            .and_then(Value::as_str)
+            .unwrap_or(&existing.session_id)
+            .to_string();
+        let mut merged = json!({
+            "sessionId": target,
+            "name": existing.name,
+            "trigger": existing.trigger,
+            "action": existing.action,
+            "tz": existing.tz,
+            "args": existing.args,
+            "runNow": false,
+        });
+        for key in ["name", "trigger", "action", "tz", "expires", "args"] {
+            if let Some(value) = object.get(key) {
+                merged[key] = value.clone();
+            }
+        }
+        let trigger_unchanged = !object.contains_key("trigger");
+        let action_unchanged = !object.contains_key("action");
+        let prepared = prepare_update_with_models(
+            &merged,
+            &session,
+            &self.store,
+            &self.config,
+            &self.mcp,
+            self.models.as_deref(),
+            trigger_unchanged,
+            action_unchanged,
+        )?;
+        // Only a trigger (or a cron timezone) change moves the next slot;
+        // renaming or retargeting must not shift the schedule.
+        let rescheduled = object.contains_key("trigger")
+            || (object.contains_key("tz") && matches!(prepared.parsed_trigger, Trigger::Cron(_)));
+        let next_due_at = if rescheduled {
+            prepared.next_due_at
+        } else {
+            existing.next_due_at
+        };
+        let expires_at = if object.contains_key("expires") {
+            prepared.expires_at
+        } else {
+            existing.expires_at
+        };
+        if let Some(expires) = expires_at {
+            if !matches!(prepared.parsed_trigger, Trigger::Event { .. }) && expires < next_due_at {
+                return Err("expires must be after the first due time".to_string());
+            }
+        }
+        let trigger_changed = object
+            .get("trigger")
+            .is_some_and(|trigger| *trigger != existing.trigger);
+        let next_subscription = if trigger_changed {
+            crate::mcp_event_store::event_trigger_parts(&prepared.trigger)
+                .map(|(server, event, _)| (server, event))
+        } else {
+            None
+        };
+        let event_reset = trigger_changed.then(|| {
+            next_subscription
+                .as_ref()
+                .map(|(server, event)| (server.as_str(), event.as_str()))
+        });
+        let updated = self.store.update_automation(
+            crate::automation_store::UpdateAutomation {
+                id,
+                username,
+                name: &prepared.name,
+                trigger: &prepared.trigger,
+                action: &prepared.action,
+                tz: &prepared.tz,
+                next_due_at,
+                expires_at,
+                args: &prepared.args,
+            },
+            event_reset,
+        )?;
+        if !updated {
+            if self.store.get_automation(id, username)?.is_some() {
+                return Err("automation is currently running; retry the update".to_string());
+            }
+            // The row vanished between the read and the update: same 404.
+            return Ok(None);
+        }
+        self.store.audit_best_effort(
+            username,
+            "automation.update",
+            &format!("{id}:{}", prepared.action_type),
+            ip,
+        );
+        self.wake();
+        self.store.get_automation(id, username)
     }
 
     /// One scheduler pass. Stale claims are released first, then each due row

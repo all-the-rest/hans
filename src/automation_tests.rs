@@ -714,3 +714,71 @@ fn internal_claim_fields_are_not_serialized() {
     assert!(item.claim.is_none());
     assert!(item.lease_until.is_none());
 }
+
+#[test]
+fn update_refuses_a_claimed_row_and_keeps_previous_values() {
+    use crate::automation_store::UpdateAutomation;
+    let store = store();
+    let due = now_ms() + 60_000;
+    automation_row(
+        &store,
+        "aut_claimed",
+        due,
+        &json!({"type": "every", "seconds": 60}),
+    );
+    let claim = store
+        .reserve_automation("aut_claimed", "alice", 0, due, now_ms(), 60_000)
+        .unwrap();
+    assert!(claim.is_some());
+    let updated = store
+        .update_automation(
+            UpdateAutomation {
+                id: "aut_claimed",
+                username: "alice",
+                name: "renamed",
+                trigger: &json!({"type": "every", "seconds": 60}),
+                action: &json!({"type": "prompt", "prompt": "hello"}),
+                tz: "UTC",
+                next_due_at: due,
+                expires_at: None,
+                args: &json!({}),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!updated, "claimed automation must not be overwritten");
+    let stored = store
+        .get_automation("aut_claimed", "alice")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "check");
+    assert_eq!(stored.next_due_at, due);
+}
+
+#[test]
+fn update_validation_skips_create_time_checks_for_unchanged_trigger() {
+    let store = store();
+    let session = store.create_session("alice", "root").unwrap();
+    let config = validate_config(&minimal_config(), "unit").unwrap();
+    let mcp = crate::mcp::McpManager::new(&config.mcp);
+    let body = json!({
+        "sessionId": session.id,
+        "name": "renamed",
+        "trigger": {"type": "at", "at": "2020-01-01T00:00:00Z"},
+        "action": {"type": "prompt", "prompt": "hello"},
+        "tz": "UTC",
+        "args": {},
+        "runNow": false
+    });
+    // Renaming a past `at` automation must not fail with a create-time error.
+    let prepared = crate::automations::prepare_update_with_models(
+        &body, &session, &store, &config, &mcp, None, true, true,
+    )
+    .unwrap();
+    assert_eq!(prepared.name, "renamed");
+    // A new/changed trigger still has to be in the future.
+    assert!(crate::automations::prepare_update_with_models(
+        &body, &session, &store, &config, &mcp, None, false, true
+    )
+    .is_err());
+}
