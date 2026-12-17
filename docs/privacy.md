@@ -298,8 +298,9 @@ Regeln wie `last_output`/`last_error`); `output_preview` und
 verschlüsselt (AEAD-AAD = Benutzername) und von `hans keys rotate` in
 derselben Transaktion neu verschlüsselt. Abwesende Previews bleiben
 `NULL`. Die API (`GET /api/automations/:id/runs`) ist owner-scoped
-(fremde ID → `404`); das `automation.run.finished`-Event auf dem globalen
-Bus trägt nur IDs/Metadaten, nie Preview-Text. Historie ist Owner-Daten,
+(fremde ID → `404`); die Events `automation.run.finished`, `automation.notify` und
+`notification.read` auf dem globalen Bus tragen nur IDs/Metadaten, nie
+Preview- oder Prompt-Text. Historie ist Owner-Daten,
 kein Audit: Die Audit-Zeilen der Läufe bleiben unverändert payload-frei.
 Das Löschen einer Automation entfernt ihre Historienzeilen in derselben
 Transaktion; die Retention (`automations.historyMaxPerAutomation`,

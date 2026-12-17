@@ -168,6 +168,64 @@ fn health_is_public_and_everything_else_requires_auth() {
 }
 
 #[test]
+fn notification_read_receipts_are_strict_and_owner_scoped() {
+    let server = start("notification-read");
+    let alice = basic("alice", "alice-password");
+    // Unauthenticated callers never reach the handler.
+    assert_eq!(
+        request(
+            server.port,
+            "POST",
+            "/api/notifications/read",
+            None,
+            Some("{}")
+        )
+        .0,
+        401
+    );
+    for body in [
+        "{}",
+        r#"{"notificationIds": []}"#,
+        r#"{"notificationIds": ["bad id!"]}"#,
+        r#"{"notificationIds": ["ntf_ok"], "extra": true}"#,
+        r#"{"notificationIds": "ntf_ok"}"#,
+    ] {
+        assert_eq!(
+            request(
+                server.port,
+                "POST",
+                "/api/notifications/read",
+                Some(&alice),
+                Some(body)
+            )
+            .0,
+            400,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        request(
+            server.port,
+            "GET",
+            "/api/notifications/read",
+            Some(&alice),
+            None
+        )
+        .0,
+        405
+    );
+    let (status, body, _) = request(
+        server.port,
+        "POST",
+        "/api/notifications/read",
+        Some(&alice),
+        Some(r#"{"notificationIds": ["ntf_aut_1_1"]}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["read"], 1);
+}
+
+#[test]
 fn sessions_are_private_to_their_owner() {
     let server = start("ownership");
     let alice = basic("alice", "alice-password");

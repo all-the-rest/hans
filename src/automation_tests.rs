@@ -1,6 +1,7 @@
 //! Unit tests for automations: config, validation, claim reservation, backoff,
 //! encryption and inbox idempotency. Kept outside the ratcheted modules.
 
+use crate::automation_notify::parse_notify;
 use crate::automation_store::{Automation, NewAutomation};
 use crate::automations::{authorize_action, compute_lease_ms, next_due, parse_config, prepare};
 use crate::config::validate_config;
@@ -9,6 +10,7 @@ use crate::db::{now_ms, Store};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tear_pbt::prelude::*;
 
 static TEMP_DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -179,6 +181,53 @@ fn trigger_and_action_validation_is_strict() {
         &crate::mcp::McpManager::empty()
     )
     .is_ok());
+}
+
+#[test]
+fn notify_fields_are_strict_and_default_to_off() {
+    let store = store();
+    let session = store.create_session("alice", "root").unwrap();
+    let config = validate_config(&minimal_config(), "unit").unwrap();
+    let mcp = crate::mcp::McpManager::empty();
+    let mut body = json!({
+        "name": "notify",
+        "trigger": {"type": "every", "seconds": 60},
+        "action": {"type": "prompt", "prompt": "hello"},
+    });
+    let prepared = prepare(&body, &session, &store, &config, &mcp).unwrap();
+    assert!(prepared.action.get("notify").is_none());
+
+    for notify in [
+        json!({"on": "sometimes"}),
+        json!({"destination": "same"}),
+        json!({"on": "finished", "extra": true}),
+        json!({"on": "finished", "destination": "elsewhere"}),
+        json!("finished"),
+    ] {
+        body["action"] = json!({"type": "prompt", "prompt": "hello", "notify": notify});
+        assert!(
+            prepare(&body, &session, &store, &config, &mcp).is_err(),
+            "notify {notify} must be rejected"
+        );
+    }
+    body["action"] = json!({
+        "type": "code",
+        "source": "return 1",
+        "notify": {"on": "always", "destination": "new-thread"}
+    });
+    assert!(prepare(&body, &session, &store, &config, &mcp).is_err());
+
+    body["action"] = json!({
+        "type": "prompt",
+        "prompt": "hello",
+        "notify": {"on": "finished", "destination": "new-thread"}
+    });
+    let prepared = prepare(&body, &session, &store, &config, &mcp).unwrap();
+    assert_eq!(prepared.action["notify"]["on"], "finished");
+    assert_eq!(prepared.action["notify"]["destination"], "new-thread");
+    body["action"] = json!({"type": "prompt", "prompt": "hello", "notify": {"on": "failed"}});
+    let prepared = prepare(&body, &session, &store, &config, &mcp).unwrap();
+    assert_eq!(prepared.action["notify"]["on"], "failed");
 }
 
 #[test]
@@ -781,4 +830,50 @@ fn update_validation_skips_create_time_checks_for_unchanged_trigger() {
         &body, &session, &store, &config, &mcp, None, false, true
     )
     .is_err());
+}
+
+#[tear_pbt::test]
+fn notify_parser_is_strict_under_generated_values() {
+    property(
+        (
+            gens::string(),
+            gens::string(),
+            gens::u32_range(0..=2),
+            gens::bool(),
+        ),
+        |cx, (on, destination, kind_index, include_destination)| {
+            cx.collect("notify-parser");
+            let kind = ["prompt", "code", "shell"][kind_index as usize];
+            let mut notify = serde_json::Map::new();
+            notify.insert("on".to_string(), json!(on));
+            if include_destination {
+                notify.insert("destination".to_string(), json!(destination));
+            }
+            let action = json!({"type": kind, "notify": Value::Object(notify)});
+            let result = parse_notify(&action, kind);
+            let on_ok = matches!(on.as_str(), "finished" | "failed" | "always");
+            let destination = if include_destination {
+                destination.as_str()
+            } else {
+                "same"
+            };
+            let destination_ok = matches!(destination, "same" | "new-thread");
+            let expected =
+                on_ok && destination_ok && (destination != "new-thread" || kind == "prompt");
+            prop_assert_eq!(
+                result.is_ok(),
+                expected,
+                "on={:?} destination={:?} kind={}",
+                on,
+                destination,
+                kind
+            );
+            if let Ok(Some(rule)) = result {
+                prop_assert_eq!(rule.on.as_str(), on.as_str());
+                prop_assert_eq!(rule.destination.as_str(), destination);
+                prop_assert!(matches!(rule.on.as_str(), "finished" | "failed" | "always"));
+                prop_assert!(matches!(rule.destination.as_str(), "same" | "new-thread"));
+            }
+        },
+    );
 }

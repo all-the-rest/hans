@@ -356,6 +356,20 @@ fn route(
             );
             json_response(stream, status, &body, cookie.as_deref())
         }
+        "/api/notifications/read" => {
+            let payload = if request.method == "POST" {
+                request.json()?
+            } else {
+                json!({})
+            };
+            let response = crate::automation_http::handle_notification_read(
+                &app.events,
+                &request.method,
+                &payload,
+                &username,
+            );
+            json_response(stream, response.status, &response.body, cookie.as_deref())
+        }
         _ if path.starts_with("/api/automations") => {
             let payload = request.json()?;
             crate::automation_http::respond_http(

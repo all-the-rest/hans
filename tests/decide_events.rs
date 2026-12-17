@@ -316,6 +316,85 @@ fn decide_prompt_branch_one_call_no_turn_and_delivery_event() {
 }
 
 #[test]
+fn decide_branch_notify_rule_takes_precedence() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "router").unwrap();
+    let sub = fixture.events.subscribe("alice", None);
+    fixture.decide.push_reply("a");
+    let mut action = decide_action();
+    action["branches"]["a"]["notify"] = json!({"on": "always"});
+    // The decide-level rule is the fallback, not an override of the branch.
+    action["notify"] = json!({"on": "failed"});
+    let created = fixture
+        .runtime
+        .create("alice", &session, &body(&session.id, action), None)
+        .unwrap();
+    fixture.runtime.run_now(&created.id, "alice", None).unwrap();
+    let events = collect(&sub);
+    let notify = events
+        .iter()
+        .find(|event| event["type"] == "automation.notify")
+        .expect("branch rule publishes a notification");
+    assert_eq!(notify["data"]["on"], "always");
+    assert_eq!(notify["data"]["outcome"], "finished");
+    assert_eq!(notify["data"]["sessionId"], session.id);
+}
+
+#[test]
+fn decide_level_notify_rule_applies_when_the_branch_has_none() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "router").unwrap();
+    let sub = fixture.events.subscribe("alice", None);
+    fixture.decide.push_reply("a");
+    let mut action = decide_action();
+    action["notify"] = json!({"on": "always"});
+    let created = fixture
+        .runtime
+        .create("alice", &session, &body(&session.id, action), None)
+        .unwrap();
+    fixture.runtime.run_now(&created.id, "alice", None).unwrap();
+    let events = collect(&sub);
+    let notify = events
+        .iter()
+        .find(|event| event["type"] == "automation.notify")
+        .expect("decide-level rule is the fallback");
+    assert_eq!(notify["data"]["on"], "always");
+    assert_eq!(notify["data"]["outcome"], "finished");
+}
+
+#[test]
+fn decide_branch_notify_rule_survives_a_failed_branch() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "router").unwrap();
+    let target = fixture
+        .store
+        .create_session("alice", "branch-target")
+        .unwrap();
+    let sub = fixture.events.subscribe("alice", None);
+    fixture.decide.push_reply("a");
+    let mut action = decide_action();
+    // Branch rule differs from the decide-level rule: a failure must report
+    // the rule that actually governed the run (the branch's `always`).
+    action["branches"]["a"]["notify"] = json!({"on": "always"});
+    action["notify"] = json!({"on": "finished"});
+    let created = fixture
+        .runtime
+        .create("alice", &session, &body(&target.id, action), None)
+        .unwrap();
+    // The branch target vanishes after creation: dispatch fails.
+    fixture.store.delete_session(&target.id, "alice").unwrap();
+    let _ = fixture.runtime.run_now(&created.id, "alice", None);
+    let events = collect(&sub);
+    let notify = events
+        .iter()
+        .find(|event| event["type"] == "automation.notify")
+        .expect("branch rule publishes on the failure path");
+    assert_eq!(notify["data"]["on"], "always");
+    assert_eq!(notify["data"]["outcome"], "skipped");
+    assert_eq!(notify["data"]["sessionId"], Value::Null);
+}
+
+#[test]
 fn decide_invalid_label_fallback_and_error_without_fallback() {
     let fixture = fixture(true);
     let session = fixture.store.create_session("alice", "fallback").unwrap();

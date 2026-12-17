@@ -344,6 +344,112 @@ fn prompt_delivery_is_user_attributed_metadata_bearing_and_idempotent() {
 }
 
 #[test]
+fn notify_new_thread_delivers_into_a_fresh_thread_with_a_metadata_event() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "root").unwrap();
+    let sub = fixture.runtime.events.subscribe("alice", None);
+    insert_due(
+        &fixture,
+        "aut_notify",
+        &session.id,
+        json!({
+            "type": "prompt",
+            "prompt": "secret result",
+            "notify": {"on": "always", "destination": "new-thread"}
+        }),
+        now_ms() - 1,
+    );
+    fixture.runtime.tick().unwrap();
+    let sessions = fixture.store.list_sessions("alice").unwrap();
+    assert_eq!(sessions.len(), 2);
+    let thread = sessions.iter().find(|item| item.id != session.id).unwrap();
+    assert!(thread.title.contains("run 1"), "title: {}", thread.title);
+    assert_eq!(
+        fixture
+            .store
+            .pending_inbox_count(&thread.id, "alice")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .store
+            .pending_inbox_count(&session.id, "alice")
+            .unwrap(),
+        0
+    );
+    let mut notify = None;
+    while let Ok(event) = sub.rx.try_recv() {
+        if event["type"] == "automation.notify" {
+            notify = Some(event.as_ref().clone());
+        }
+    }
+    let notify = notify.expect("automation.notify event");
+    assert_eq!(notify["data"]["notificationId"], "ntf_aut_notify_1");
+    assert_eq!(notify["data"]["automationId"], "aut_notify");
+    assert_eq!(notify["data"]["destination"], "new-thread");
+    assert_eq!(notify["data"]["sessionId"], thread.id);
+    assert_eq!(notify["data"]["outcome"], "finished");
+    assert!(!notify.to_string().contains("secret result"));
+}
+
+#[test]
+fn runs_without_a_notify_rule_publish_no_notification() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "root").unwrap();
+    let sub = fixture.runtime.events.subscribe("alice", None);
+    insert_due(
+        &fixture,
+        "aut_plain",
+        &session.id,
+        json!({"type": "prompt", "prompt": "hello"}),
+        now_ms() - 1,
+    );
+    // A rule that does not match the successful outcome stays silent too.
+    insert_due(
+        &fixture,
+        "aut_failed_only",
+        &session.id,
+        json!({"type": "prompt", "prompt": "hello", "notify": {"on": "failed"}}),
+        now_ms() - 1,
+    );
+    fixture.runtime.tick().unwrap();
+    while let Ok(event) = sub.rx.try_recv() {
+        assert_ne!(event["type"], "automation.notify");
+    }
+}
+
+#[test]
+fn notify_round_trips_through_create_and_update_responses() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "root").unwrap();
+    let body = json!({
+        "name": "notified",
+        "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
+        "action": {"type": "prompt", "prompt": "hello", "notify": {"on": "failed"}},
+    });
+    let item = fixture
+        .runtime
+        .create("alice", &session, &body, None)
+        .unwrap();
+    // The effective default destination is persisted, not just implied.
+    assert_eq!(item.action["notify"]["on"], "failed");
+    assert_eq!(item.action["notify"]["destination"], "same");
+    let patched = fixture
+        .runtime
+        .update(
+            &item.id,
+            "alice",
+            &json!({"action": {"type": "prompt", "prompt": "hello", "notify": {"on": "always", "destination": "new-thread"}}}),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(patched.action["notify"]["on"], "always");
+    assert_eq!(patched.action["notify"]["destination"], "new-thread");
+}
+
+#[test]
 fn subagent_send_creates_exactly_one_silent_child() {
     let fixture = fixture(true);
     let session = fixture.store.create_session("alice", "parent").unwrap();
@@ -472,6 +578,67 @@ fn tick_releases_an_expired_claim_and_runs_the_job_once() {
     assert!(after.claim.is_none());
     assert!(after.lease_until.is_none());
     assert!(after.next_due_at > now);
+}
+
+#[test]
+fn lease_expired_run_publishes_a_failed_notification() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "leased").unwrap();
+    let now = now_ms();
+    insert_due(
+        &fixture,
+        "aut_crash",
+        &session.id,
+        json!({"type": "prompt", "prompt": "hello", "notify": {"on": "failed"}}),
+        now - 1000,
+    );
+    // Simulate a runner that died while holding the claim; run_count was
+    // already bumped by the reservation before the crash.
+    let conn = rusqlite::Connection::open(&fixture.runtime.config.db).unwrap();
+    conn.execute(
+        "UPDATE automations SET claim='orphan', lease_until=?1, run_count=1 WHERE id='aut_crash'",
+        rusqlite::params![now - 1],
+    )
+    .unwrap();
+    drop(conn);
+    let sub = fixture.runtime.events.subscribe("alice", None);
+    fixture.runtime.tick().unwrap();
+    let mut notify = None;
+    while let Ok(event) = sub.rx.try_recv() {
+        if event["type"] == "automation.notify" {
+            notify = Some(event.as_ref().clone());
+        }
+    }
+    let notify = notify.expect("lease expiry must fire a failed rule");
+    assert_eq!(notify["data"]["notificationId"], "ntf_aut_crash_1");
+    assert_eq!(notify["data"]["outcome"], "failed");
+    assert_eq!(notify["data"]["sessionId"], Value::Null);
+}
+
+#[test]
+fn failed_run_publishes_a_failed_notification() {
+    let fixture = fixture(true);
+    let session = fixture.store.create_session("alice", "nofail").unwrap();
+    let sub = fixture.runtime.events.subscribe("alice", None);
+    // Denied by shell_policy at runtime (creation-time validation bypassed).
+    insert_due(
+        &fixture,
+        "aut_notify_fail",
+        &session.id,
+        json!({"type": "shell", "command": "sudo echo denied", "notify": {"on": "failed"}}),
+        now_ms() - 1,
+    );
+    fixture.runtime.tick().unwrap();
+    let mut notify = None;
+    while let Ok(event) = sub.rx.try_recv() {
+        if event["type"] == "automation.notify" {
+            notify = Some(event.as_ref().clone());
+        }
+    }
+    let notify = notify.expect("failed rule must fire on a failed run");
+    assert_eq!(notify["data"]["on"], "failed");
+    assert_eq!(notify["data"]["outcome"], "failed");
+    assert_eq!(notify["data"]["sessionId"], Value::Null);
 }
 
 #[test]

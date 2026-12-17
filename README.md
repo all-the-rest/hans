@@ -312,7 +312,10 @@ at 4 KiB).
 
 Automations run work in the background **without a hidden model loop**. The
 feature is fail-closed: with `automations.enabled` absent or `false`, the API
-answers `403`, `/automation` is inactive and no scheduler thread starts.
+answers `403`, `/automation` is inactive and no scheduler thread starts. The
+only exception is the metadata-only notification receipt
+(`POST /api/notifications/read`), which stays available because it touches no
+automation state.
 
 - Triggers: `{"type":"at","at":"2026-12-08T09:00:00Z"}`,
   `{"type":"every","seconds":60}` (15 s for `code`),
@@ -350,6 +353,17 @@ answers `403`, `/automation` is inactive and no scheduler thread starts.
   deterministic id `msg_aut_<id>_<run>` makes retries idempotent. Sleeping
   sessions receive the message on their next turn (there is no always-open
   SSE connection in v1).
+- Notification rule (#100): an action may carry
+  `notify: {"on":"finished"|"failed"|"always","destination":"same"|"new-thread"}`
+  (defaults: no notification, `same`). `new-thread` (prompt actions only)
+  delivers the run result into a fresh owner session titled after the
+  automation instead of the automation conversation; the delivered message
+  keeps `metadata.automation` with id and run. Matching runs publish a
+  metadata-only `automation.notify` event; clients acknowledge ids with
+  `POST /api/notifications/read`, which publishes `notification.read` for all
+  clients of that owner. The receipt route publishes metadata only and stays
+  available independent of `automations.enabled`. No message content is ever
+  part of a notification.
 
 Missed `every`/`cron` slots are skipped rather than replayed; `runNow` never
 changes `next_due_at`. Errors retry after five minutes, and a job whose user or

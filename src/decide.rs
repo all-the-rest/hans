@@ -312,6 +312,16 @@ pub(crate) fn normalize_branches(
         return Ok(());
     };
     for branch in branches.values_mut() {
+        // Mirror the top-level normalization: persist the effective notify
+        // rule (default destination `same`) so stored branch JSON is complete.
+        let kind = branch.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Ok(Some(rule)) = crate::automation_notify::parse_notify(branch, kind) {
+            if let Some(object) = branch.as_object_mut() {
+                if let Some(notify) = object.get_mut("notify").and_then(Value::as_object_mut) {
+                    notify.insert("destination".to_string(), json!(rule.destination));
+                }
+            }
+        }
         match branch.get("type").and_then(Value::as_str) {
             Some("code") => {
                 let source = branch
@@ -356,6 +366,7 @@ impl AutomationRuntime {
         now: i64,
         run: i64,
         event: Option<&Value>,
+        notify_out: &mut Option<crate::automation_notify::NotifyRule>,
     ) -> Result<ActionResult, String> {
         let action = &automation.action;
         let labels = parse_labels(action)?;
@@ -419,11 +430,24 @@ impl AutomationRuntime {
             .store
             .get_session(&automation.session_id, &automation.username)?
             .ok_or_else(|| format!("session not found: {}", automation.session_id))?;
+        // Write boundaries stay strict; at run time a legacy or loose stored
+        // rule degrades to the decide-level rule instead of failing the run.
+        let mut branch = branch;
+        if crate::automation_notify::parse_notify(&branch, &branch_type).is_err() {
+            if let Some(object) = branch.as_object_mut() {
+                object.remove("notify");
+            }
+        }
         authorize_action(&branch, &self.config, &automation.username, &session)?;
+        // A branch rule (validated above) takes precedence for this run; with
+        // no branch rule the decide action's own rule stays effective.
+        if let Ok(Some(rule)) = crate::automation_notify::parse_notify(&branch, &branch_type) {
+            *notify_out = Some(rule);
+        }
         let mut effective = automation.clone();
         effective.action = branch;
         let mut result = match branch_type.as_str() {
-            "prompt" => self.execute_prompt(&effective, now, run, event),
+            "prompt" => self.execute_prompt(&effective, now, run, event, notify_out.as_ref()),
             "code" => self.execute_code(&effective, now, run, event),
             "shell" => self.execute_shell(&effective),
             other => Err(format!("unknown action type: {other}")),

@@ -227,7 +227,9 @@ User oder eine gelöschte Session pausiert den Job mit Ein-Stunden-Retry.
 
 Zustellung läuft über `session_inbox` mit deterministischer ID
 `msg_aut_<id>_<run>` und wird am Turn-Anfang sowie an Step-Grenzen in das
-Transkript der erzeugenden Session übernommen. Dort landet sie als
+Transkript der Ziel-Session übernommen (Default: erzeugende Session;
+`notify.destination: new-thread` legt pro Lauf eine frische Owner-Session als
+Ziel an). Dort landet sie als
 `role: "user"` mit `metadata.automation` — nicht als Assistant- oder
 System-Injektion. `event`-Trigger bleiben aus, weil Hans' MCP-Schicht keine
 Push-Events kennt; UTC- und Fixed-Offset-Zeiten bleiben als Fallback erhalten,
