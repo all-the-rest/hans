@@ -204,6 +204,9 @@ pub struct ModelEntrySpec {
     pub model: Option<String>,
     pub context_limit: Option<u64>,
     pub is_default: bool,
+    /// Operator prompt-guidance override (`models[i].promptGuidance`);
+    /// server-side prompt text, never exposed over HTTP.
+    pub prompt_guidance: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +306,7 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
                 model: None,
                 context_limit: None,
                 is_default: entries.is_empty(),
+                prompt_guidance: None,
             });
         }
         if entries.is_empty() {
@@ -412,6 +416,31 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
         if is_default {
             defaults += 1;
         }
+        let prompt_guidance = match entry_obj.get("promptGuidance") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                let invalid_control = text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t');
+                let trimmed = text.trim();
+                let invalid = invalid_control || trimmed.chars().count() > 4000;
+                if invalid {
+                    return fail(format!(
+                        "models[{index}].promptGuidance must be a string of at most 4000 characters"
+                    ));
+                }
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => {
+                return fail(format!(
+                    "models[{index}].promptGuidance must be a string of at most 4000 characters"
+                ))
+            }
+        };
         entries.push(ModelEntrySpec {
             id: id.to_string(),
             label,
@@ -419,6 +448,7 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
             model,
             context_limit,
             is_default,
+            prompt_guidance,
         });
     }
     if defaults > 1 {
@@ -470,4 +500,63 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
         decision_provider,
         default_provider: effective[default_index].clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn models_with_prompt_guidance(guidance: Value) -> Value {
+        json!({
+            "providers": {"p": {"type": "fake", "model": "gpt-6.3-astra"}},
+            "models": [{
+                "id": "m",
+                "provider": "p",
+                "promptGuidance": guidance
+            }]
+        })
+    }
+
+    #[test]
+    fn prompt_guidance_is_optional_trimmed_and_bounded() {
+        let parsed =
+            parse_models_config(&models_with_prompt_guidance(json!("  custom  "))).unwrap();
+        assert_eq!(parsed.entries[0].prompt_guidance.as_deref(), Some("custom"));
+        let multiline =
+            parse_models_config(&models_with_prompt_guidance(json!("line1\n\tline2"))).unwrap();
+        assert_eq!(
+            multiline.entries[0].prompt_guidance.as_deref(),
+            Some("line1\n\tline2")
+        );
+        for empty in [json!(""), json!("  \n\t "), Value::Null] {
+            let parsed = parse_models_config(&models_with_prompt_guidance(empty)).unwrap();
+            assert_eq!(parsed.entries[0].prompt_guidance, None);
+        }
+        let max =
+            parse_models_config(&models_with_prompt_guidance(json!("x".repeat(4000)))).unwrap();
+        assert_eq!(max.entries[0].prompt_guidance.as_ref().unwrap().len(), 4000);
+        let absent = parse_models_config(&json!({
+            "providers": {"p": {"type": "fake", "model": "gpt-6.3-astra"}},
+            "models": [{"id": "m", "provider": "p"}]
+        }))
+        .unwrap();
+        assert_eq!(absent.entries[0].prompt_guidance, None);
+    }
+
+    #[test]
+    fn prompt_guidance_rejects_bad_values_with_the_fixed_error() {
+        for bad in [
+            json!(42),
+            json!("a\u{0007}b"),
+            json!("\u{000b}leading"),
+            json!("x".repeat(4001)),
+        ] {
+            let error = parse_models_config(&models_with_prompt_guidance(bad)).unwrap_err();
+            assert_eq!(
+                error,
+                "models[0].promptGuidance must be a string of at most 4000 characters"
+            );
+        }
+    }
 }

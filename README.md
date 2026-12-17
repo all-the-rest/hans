@@ -496,8 +496,9 @@ config file (or passwords) either.
 `0600` file and fully validates it before anything changes. The reload is
 fail-closed: on a read/parse/validation error the last valid snapshot stays
 active and the endpoint answers `400` with a fixed reason. Only `mcp` (servers,
-allowlists, timeout) and `toolGates` are hot in this phase; any other changed
-top-level key — including `secret`, `db`, `host`, `port`, `users`, `roles`,
+allowlists, timeout), `models` (catalogue entries and per-model
+`promptGuidance`) and `toolGates` are hot in this phase; any other changed
+top-level key — including `providers`, `secret`, `db`, `host`, `port`, `users`, `roles`,
 `sandbox`, browser/socket config, `sso` and encryption — yields `409` with
 `changedKeys` and requires a restart. The snapshot is never partially swapped.
 Successful responses are `200 {"generation": N, "changedKeys": [...],
@@ -506,7 +507,9 @@ events (`config.reloaded`) carry only the generation, top-level key names and
 outcome — never config values, file paths or secrets. MCP servers are
 reconciled by name/settings: unchanged connections and runtime toggles are
 kept, changed servers restart disabled, removed servers leave tool offering
-and the call gate. Agent turns re-resolve prompt and tool definitions from the
+and the call gate. A changed `models` catalogue rebuilds the provider registry
+in place under the same lock, so a new `promptGuidance` or model entry is
+visible on the next model step. Agent turns re-resolve prompt and tool definitions from the
 current snapshot at every model step, while the #63 tool gate and session
 owner checks keep enforcing live. There is no file watcher, SIGHUP or
 auto-reload of restart-only fields; roles/users are deliberately never live-

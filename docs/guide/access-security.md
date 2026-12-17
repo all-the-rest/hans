@@ -310,8 +310,9 @@ and MCP env values, so it must be private:
 After editing `hans.json`, an admin can call
 `POST /api/admin/config/reload` (other roles: `403`). It re-reads and fully
 validates the file first; a bad file leaves the running server untouched
-(`400`). Only `mcp` (servers, agent allowlists, timeout) and `toolGates`
-are hot. Changes to users, roles, permissions, secret, db, host/port,
+(`400`). Only `mcp` (servers, agent allowlists, timeout), `models` (catalogue
+entries and per-model `promptGuidance`) and `toolGates` are hot. Changes to
+users, roles, permissions, secret, db, host/port,
 sandbox, browser binary/socket settings, SSO or encryption are rejected with
 `409` and a list of changed key names — restart the server instead. There
 is deliberately no file watcher and no live user/role reload (a typo could

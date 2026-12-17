@@ -915,6 +915,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
                 model: None,
                 context_limit: None,
                 is_default: true,
+                prompt_guidance: None,
             }];
             (provider, providers, entries, None)
         }

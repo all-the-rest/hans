@@ -80,6 +80,7 @@ pub mod models_http;
 pub mod pause_http;
 pub mod policy_http;
 pub mod policy_store;
+pub mod prompt_variants;
 pub mod provider;
 pub mod provider_config;
 pub mod provider_opencode;
