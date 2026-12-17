@@ -197,13 +197,15 @@ impl App {
         let mcp = self.mcp.clone();
         let models = self.models.clone();
         let gates = self.gates.clone();
-        self.config_store.reload_with(|config| {
+        self.config_store.reload_with(|config, changed_keys| {
+            // Rebuilding providers is only needed for catalogue changes; an
+            // mcp/toolGates reload keeps existing provider/session state.
+            if changed_keys.iter().any(|key| key == "models") {
+                models.apply_config(config)?;
+            }
             mcp.reconcile(&config.mcp);
-            // Validation already parsed the model catalogue; a registry
-            // failure here keeps the old entries but never swaps partial MCP
-            // state (the snapshot still advances once validation passed).
-            let _ = models.apply_config(config);
             gates.set_config(config.tool_gates.clone());
+            Ok(())
         })
     }
 

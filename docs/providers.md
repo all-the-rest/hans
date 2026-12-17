@@ -79,8 +79,9 @@ Rules:
 The base system prompt and every sandbox/network/shared-folder/subagent
 sentence stay shared across models. On top of the per-agent addendum, Hans
 appends one short **family guidance** paragraph selected from the effective
-model of the step (resolved again on every step, so a session model switch
-applies on the next step and subagents use their own resolved model):
+model resolved for the turn (the guidance is rebuilt on every step, so a
+session model switch applies on the next turn and subagents use their own
+resolved model):
 
 - Matching is a case-insensitive **substring** on the configured upstream
   model id (`providers.*.model` / `models[i].model`); longest matching
@@ -94,9 +95,10 @@ applies on the next step and subagents use their own resolved model):
   no control characters other than newline/tab; trimmed; empty means no
   override) replaces the built-in guidance for that model entry. It is
   server-side prompt text and is **not** returned by `/api/models`,
-  `/api/me` or provider status. Changing `models[i].promptGuidance` (or
-  another `models` entry) via `POST /api/admin/config/reload` is hot and
-  applies to the next step.
+  `/api/me` or provider status. Changing `models[i].promptGuidance` for the
+  turn's resolved model via `POST /api/admin/config/reload` applies to the
+  next model step; a switch to another model entry applies on the next turn,
+  when the turn's model is resolved.
 
 ```jsonc
 "models": [

@@ -508,8 +508,10 @@ outcome — never config values, file paths or secrets. MCP servers are
 reconciled by name/settings: unchanged connections and runtime toggles are
 kept, changed servers restart disabled, removed servers leave tool offering
 and the call gate. A changed `models` catalogue rebuilds the provider registry
-in place under the same lock, so a new `promptGuidance` or model entry is
-visible on the next model step. Agent turns re-resolve prompt and tool definitions from the
+in place under the same lock, so a new `promptGuidance` for the turn's model is
+visible on the next model step and a new model/default is selected on the next
+turn; reloads of only `mcp`/`toolGates` keep existing provider and session
+state. Agent turns re-resolve prompt and tool definitions from the
 current snapshot at every model step, while the #63 tool gate and session
 owner checks keep enforcing live. There is no file watcher, SIGHUP or
 auto-reload of restart-only fields; roles/users are deliberately never live-

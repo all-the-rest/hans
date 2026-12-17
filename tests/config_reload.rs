@@ -328,6 +328,7 @@ fn in_process_config_writers_keep_the_reload_baseline_in_sync() {
 #[test]
 fn tool_gates_reload_keeps_unchanged_mcp_runtime_state() {
     let s = start("toggle");
+    let provider_before = s.app.models.resolve(Some("m1")).unwrap().1;
     let info = s.app.mcp.set_enabled("echo", false).unwrap();
     assert!(info.disabled);
     assert!(s.app.mcp.server_info("echo").unwrap().disabled);
@@ -342,6 +343,11 @@ fn tool_gates_reload_keeps_unchanged_mcp_runtime_state() {
     assert!(
         s.app.mcp.server_info("echo").unwrap().disabled,
         "unchanged server kept its runtime toggle"
+    );
+    let provider_after = s.app.models.resolve(Some("m1")).unwrap().1;
+    assert!(
+        Arc::ptr_eq(&provider_before, &provider_after),
+        "a toolGates-only reload must not rebuild providers or drop provider session state"
     );
     assert_clean(&body);
 }
