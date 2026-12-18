@@ -552,6 +552,13 @@ fn takeover_blocks_agents_and_allows_owner_actions() {
         fx.control.authorize_agent("alice", "ses_1").unwrap_err(),
         ControlError::Conflict
     );
+    // The agent-side frame pump drives the same browser and is gated too.
+    assert_eq!(
+        fx.pump
+            .capture_once("alice", "ses_1", &attach.attachment_id)
+            .unwrap_err(),
+        BROWSER_CONTROL_CONFLICT
+    );
     // Owner actions are routed through the same fake engine/CDP profile.
     let result = fx
         .manager
@@ -1171,6 +1178,78 @@ fn session_delete_clears_browser_control_and_frame_state() {
         )
         .unwrap();
     assert_eq!(third.seq, 1);
+}
+
+#[test]
+fn profile_delete_clears_owner_leases_and_frame_artifacts() {
+    let server = start_server("profile-delete-state");
+    let session = server.app.store.create_session("alice", "browser").unwrap();
+    let attach = server
+        .app
+        .attachments
+        .attach("alice", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    server
+        .app
+        .browser_control
+        .takeover("alice", &session.id, &attach.attachment_id, "general")
+        .unwrap();
+    let jpeg = b"\xff\xd8\xff\xe0JFIF-profile-delete\xff\xd9";
+    server
+        .app
+        .browser_artifacts
+        .insert_frame(
+            "alice",
+            &session.id,
+            "tab-1",
+            &attach.attachment_id,
+            jpeg,
+            640,
+            360,
+        )
+        .unwrap();
+    assert_eq!(
+        server
+            .app
+            .browser_artifacts
+            .count_for_session("alice", &session.id),
+        1
+    );
+    assert!(server
+        .app
+        .browser_control
+        .authorize_agent("alice", &session.id)
+        .is_err());
+    let (status, _, _) = request(
+        server.port,
+        "DELETE",
+        &format!("/api/sessions/{}/browser/profile", session.id),
+        &basic("alice"),
+        None,
+    );
+    assert_eq!(status, 200);
+    // A stale Owner lease must not keep blocking agents until its grace
+    // expires, and the encrypted frame artifacts die with the profile.
+    assert!(server
+        .app
+        .browser_control
+        .authorize_agent("alice", &session.id)
+        .is_ok());
+    assert_eq!(
+        server
+            .app
+            .browser_control
+            .view("alice", &session.id)
+            .control,
+        ControlState::Agent
+    );
+    assert_eq!(
+        server
+            .app
+            .browser_artifacts
+            .count_for_session("alice", &session.id),
+        0
+    );
 }
 
 #[test]

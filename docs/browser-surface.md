@@ -116,11 +116,14 @@ profile directory itself is opened, validated and re-secured first. The idle
 reaper re-checks a live ready process at most every 5 s per user and stops a
 browser that exceeds the cap; a walk error fails closed (process stopped, data
 kept, profile marked failed) instead of counting as under-cap. Over-cap data is
-kept. A running browser can still grow past the cap between checks (the server
-loop runs every 200 ms). On the first start after an upgrade, legacy pre-#105 per-session
+kept. A running browser can still grow past the cap between measurements (the
+walk runs at most every 5 s per user). A tree that exceeds the walk depth or
+entry budget also fails the start fail-closed; the error names owner deletion
+as the remedy. On every start (idempotently), legacy pre-#105 per-session
 directories under `browser/` are removed through the same no-follow deletion
-(never touching `profile/` and never following symlinks); leftovers still
-count toward the cap and can be removed with the owner deletion endpoint. A per-user
+(never touching `profile/` and never following symlinks); leftover entries
+still count toward the cap and can be removed with the owner deletion
+endpoint, while enumeration errors fail the start. A per-user
 lifecycle lock serializes start/stop/reap/deletion for one user, and the
 browser manager's per-owner drive lock serializes CDP use across sessions of
 that user, so exactly one browser process runs per user. `DELETE
@@ -137,7 +140,10 @@ observe a half-secured root-owned base/parent. The
 in-process registry exposes `starting`/`ready`/`failed`/`unsupported` states,
 a deterministic idle reaper (`browser.sandbox.idleTTL`, default 300 s,
 which also ages out failed/unsupported entries) and per-user/global
-concurrency caps.
+concurrency caps. The manager's in-memory context reaper uses the smaller of
+`browser.idleTTL` and `browser.sandbox.idleTTL`, so a `ready` context never
+outlives the process TTL; a contended owner lock only defers a reap to the
+next tick instead of dropping the context.
 
 **Helper mode `hans sandbox-exec --browser`.** Accepts `--uid`, `--gid`,
 `--profile`, `--socket`, `--allow-network`, `--parent-pid`, `--cgroup-root`,

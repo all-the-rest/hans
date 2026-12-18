@@ -280,35 +280,49 @@ impl BrowserControl {
     /// session (contexts are per session and the drive lock serializes the
     /// shared browser); only this agent gate is owner-wide.
     pub fn authorize_agent(&self, owner: &str, session_id: &str) -> Result<(), ControlError> {
-        let owner_sessions: Vec<String> = {
-            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner
-                .records
-                .keys()
-                .filter(|(record_owner, _)| record_owner == owner)
-                .map(|(_, session)| session.clone())
-                .collect()
-        };
-        for session in owner_sessions {
-            if self.view(owner, &session).control == ControlState::Owner {
-                return Err(ControlError::Conflict);
-            }
-        }
         // A subagent uses its own child session id, so resolve the ancestor
-        // chain outside the control lock: any parent lease blocks the child.
+        // chain first. `parent` reads the store, which must never run under
+        // the control lock (no lock nesting with SQLite).
+        let mut chain = Vec::new();
         let mut current = session_id.to_string();
         let mut visited = std::collections::BTreeSet::new();
-        loop {
-            if !visited.insert(current.clone()) {
-                break;
-            }
-            if self.view(owner, &current).control == ControlState::Owner {
-                return Err(ControlError::Conflict);
-            }
+        while visited.insert(current.clone()) {
+            chain.push(current.clone());
             let Some(parent) = (self.parent)(owner, &current) else {
                 break;
             };
             current = parent;
+        }
+        // One lock hold decides the whole gate: the owner-wide set and the
+        // ancestor chain are checked against the same state, so a takeover
+        // can no longer slip in between a snapshot and a re-lock.
+        let now = self.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let owner_keys: Vec<Key> = inner
+            .records
+            .keys()
+            .filter(|(record_owner, _)| record_owner == owner)
+            .cloned()
+            .collect();
+        for key in owner_keys {
+            let session = key.1.clone();
+            let Some(record) = inner.records.get_mut(&key) else {
+                continue;
+            };
+            self.resolve_locked(&key, &session, record, now);
+            if record.state == ControlState::Owner {
+                return Err(ControlError::Conflict);
+            }
+        }
+        for session in chain {
+            let key = (owner.to_string(), session.clone());
+            let Some(record) = inner.records.get_mut(&key) else {
+                continue;
+            };
+            self.resolve_locked(&key, &session, record, now);
+            if record.state == ControlState::Owner {
+                return Err(ControlError::Conflict);
+            }
         }
         Ok(())
     }
@@ -507,6 +521,37 @@ mod tests {
         );
         control.release("alice", "ses_2");
         assert!(control.authorize_agent("alice", "ses_1").is_ok());
+    }
+
+    #[test]
+    fn takeover_during_ancestor_resolution_is_seen_by_the_agent_gate() {
+        let events = Arc::new(EventBus::new());
+        let slot: Arc<Mutex<Option<Arc<BrowserControl>>>> = Arc::new(Mutex::new(None));
+        let parent_slot = slot.clone();
+        let taken = Arc::new(AtomicBool::new(false));
+        let parent_taken = taken.clone();
+        let control = Arc::new(BrowserControl::with_active(
+            events,
+            Arc::new(|| 1_000_000),
+            Arc::new(|_, _, _| true),
+            Arc::new(move |_, session| {
+                // The owner takes over the child exactly while the ancestor
+                // chain is resolved: between the old snapshot and its re-lock.
+                if session == "ses_child" && !parent_taken.swap(true, Ordering::Relaxed) {
+                    if let Some(control) = parent_slot.lock().unwrap().as_ref() {
+                        control
+                            .takeover("alice", "ses_child", "att_1", "general")
+                            .unwrap();
+                    }
+                }
+                (session == "ses_child").then(|| "ses_parent".to_string())
+            }),
+        ));
+        *slot.lock().unwrap() = Some(control.clone());
+        assert_eq!(
+            control.authorize_agent("alice", "ses_child").unwrap_err(),
+            ControlError::Conflict
+        );
     }
 
     #[test]

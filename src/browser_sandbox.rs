@@ -344,6 +344,10 @@ enum Backend {
     Test(TestSpawner),
 }
 
+/// Test-only replacement for the on-disk usage walk.
+#[cfg(test)]
+type UsageWalk = Arc<dyn Fn(&std::path::Path) -> Result<u64, String> + Send + Sync>;
+
 pub struct BrowserProfiles {
     config: crate::config::BrowserConfig,
     sandbox: Arc<Sandbox>,
@@ -353,6 +357,10 @@ pub struct BrowserProfiles {
     lifecycle: RwLock<()>,
     closed: AtomicBool,
     disk_cap_bytes: AtomicU64,
+    /// Test seam: replace the on-disk usage walk so retry behavior is
+    /// deterministic without provoking a real EMFILE/ENFILE/EIO.
+    #[cfg(test)]
+    walk: Mutex<Option<UsageWalk>>,
 }
 
 /// Alias matching the issue wording (`BrowserSandbox`).
@@ -403,6 +411,8 @@ impl BrowserProfiles {
             lifecycle: RwLock::new(()),
             closed: AtomicBool::new(false),
             disk_cap_bytes: AtomicU64::new(BROWSER_PROFILE_DISK_CAP_BYTES),
+            #[cfg(test)]
+            walk: Mutex::new(None),
         }
     }
 
@@ -426,7 +436,24 @@ impl BrowserProfiles {
             lifecycle: RwLock::new(()),
             closed: AtomicBool::new(false),
             disk_cap_bytes: AtomicU64::new(BROWSER_PROFILE_DISK_CAP_BYTES),
+            #[cfg(test)]
+            walk: Mutex::new(None),
         }
+    }
+
+    /// Measure the owner's browser tree, with the test walk override when one
+    /// was installed.
+    fn measure_disk_usage(&self, root: &std::path::Path) -> Result<u64, String> {
+        #[cfg(test)]
+        if let Some(walk) = self
+            .walk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return walk(root);
+        }
+        tree_disk_usage(root)
     }
 
     fn acquire_owner_lock(&self, username: &str) -> Arc<Mutex<()>> {
@@ -1124,9 +1151,10 @@ impl BrowserProfiles {
     /// The disk cap is re-checked here because a running browser can grow far
     /// past it between starts. Only a live `Ready` profile is measured, at most
     /// every [`DISK_USAGE_RECHECK_MS`] per owner: the walk is a full recursive
-    /// tree scan and the reaper ticks every 200 ms. A walk error fails closed
-    /// (the process is stopped, the data kept, the entry marked `Failed`); an
-    /// unreadable tree is never treated as under-cap. A browser can still grow
+    /// tree scan and the reaper ticks every 200 ms. A walk error is retried
+    /// once (transient EMFILE/ENFILE/EIO), then fails closed (the process is
+    /// stopped, the data kept, the entry marked `Failed`); an unreadable tree
+    /// is never treated as under-cap. A browser can still grow
     /// past the cap between measurements, which is the documented residual.
     pub fn reap_idle(&self, now_ms: u64) -> usize {
         let ttl_ms = self.idle_ttl_ms();
@@ -1139,14 +1167,13 @@ impl BrowserProfiles {
         enum Mode {
             Skip,
             TryLock,
-            Lock,
         }
         let mut reaped = 0usize;
         for owner in owners {
-            // A Starting entry is only approached with `try_lock`: a slow live
-            // spawner must not stall the reaper, but a Starting entry older
-            // than the TTL can only be left over from a panicked start once the
-            // owner lock is free.
+            // Never block the shared reaper thread on an owner: a slow live
+            // start or a long termination must not stall unrelated owners.
+            // An expired entry is retried on the next tick once the lock is
+            // free. A Starting entry younger than the TTL is left alone.
             let mode = {
                 let inner = lock(&self.inner);
                 match inner.profiles.get(&owner) {
@@ -1158,26 +1185,22 @@ impl BrowserProfiles {
                             Mode::Skip
                         }
                     }
-                    Some(_) => Mode::Lock,
+                    Some(_) => Mode::TryLock,
                 }
             };
             // Serialize each reap with start/stop for that owner and with
             // global remove_owner_data/stop_all.
             let _lifecycle = match mode {
                 Mode::Skip => continue,
-                Mode::TryLock | Mode::Lock => self
+                Mode::TryLock => self
                     .lifecycle
                     .read()
                     .unwrap_or_else(|error| error.into_inner()),
             };
             let owner_lock = self.acquire_owner_lock(&owner);
-            let _owner_guard = match mode {
-                Mode::TryLock => match owner_lock.try_lock() {
-                    Ok(guard) => guard,
-                    Err(_) => continue,
-                },
-                Mode::Lock => owner_lock.lock().unwrap_or_else(|error| error.into_inner()),
-                Mode::Skip => unreachable!(),
+            let _owner_guard = match owner_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => continue,
             };
             let mut process: Option<Box<dyn BrowserProcess>> = None;
             let mut measure = false;
@@ -1241,7 +1264,14 @@ impl BrowserProfiles {
             }
             // Measure outside `inner`; the owner lock keeps starts/stops of
             // this owner out, so the tree cannot be replaced mid-walk.
-            let used = tree_disk_usage(&self.sandbox.paths(&owner).base.join("browser"));
+            let root = self.sandbox.paths(&owner).base.join("browser");
+            let used = match self.measure_disk_usage(&root) {
+                Ok(bytes) => Ok(bytes),
+                // One retry absorbs transient walk errors (EMFILE, ENFILE,
+                // EIO) that must not stop a healthy browser; a persistent
+                // error repeats and still fails closed below.
+                Err(_) => self.measure_disk_usage(&root),
+            };
             let mut process: Option<Box<dyn BrowserProcess>> = None;
             {
                 let mut inner = lock(&self.inner);
@@ -1256,7 +1286,9 @@ impl BrowserProfiles {
                         entry.last_usage = Some((now_ms, bytes));
                         if bytes > cap {
                             // Stop the process but keep the data: the owner
-                            // must delete it, and no new start opens it.
+                            // must delete it. A new start still opens and
+                            // validates the profile before the cap check, but
+                            // it never spawns a browser on over-cap data.
                             process = entry.process.take();
                             entry.state = BrowserProfileState::Failed;
                             entry.pid = None;

@@ -57,6 +57,13 @@ struct Inner {
     /// session deletion must not erase live reservations.
     in_flight_per_user: BTreeMap<String, usize>,
     in_flight_global: usize,
+    /// Forget epoch per session key, bumped by [`BrowserManager::forget_session`]
+    /// while drives are in flight. A start carries the epoch it saw when it
+    /// reserved and refuses to install its context after a bump, so a session
+    /// deletion cannot be undone by a concurrent start. Entries are pruned
+    /// when the owner's in-flight count drains.
+    forgotten: BTreeMap<Key, u64>,
+    next_forget: u64,
     /// One drive lock per owner. Sessions of the same user share the single
     /// browser profile/process (#105), so their CDP calls are serialized:
     /// two sessions never drive that profile in parallel. Locks are only
@@ -121,6 +128,8 @@ impl BrowserManager {
                 contexts: BTreeMap::new(),
                 in_flight_per_user: BTreeMap::new(),
                 in_flight_global: 0,
+                forgotten: BTreeMap::new(),
+                next_forget: 0,
                 owner_drive_locks: BTreeMap::new(),
             }),
             wait: DEFAULT_ENGINE_WAIT,
@@ -227,7 +236,10 @@ impl BrowserManager {
         )
     }
 
-    fn reserve(&self, inner: &mut Inner, username: &str) -> Result<(), String> {
+    /// Reserve one in-flight slot and return the session's forget epoch at
+    /// reservation time. A later [`Self::forget_session`] bumps the epoch, so
+    /// the caller's start can detect that its session was dropped meanwhile.
+    fn reserve(&self, inner: &mut Inner, username: &str, key: &Key) -> Result<u64, String> {
         let used = inner.in_flight_per_user.get(username).copied().unwrap_or(0);
         if used >= self.config.browser.max_concurrent_per_user
             || inner.in_flight_global >= self.config.browser.max_concurrent_global
@@ -239,7 +251,7 @@ impl BrowserManager {
             .entry(username.to_string())
             .or_insert(0) += 1;
         inner.in_flight_global += 1;
-        Ok(())
+        Ok(inner.forgotten.get(key).copied().unwrap_or(0))
     }
 
     fn release(&self, inner: &mut Inner, username: &str) {
@@ -247,6 +259,9 @@ impl BrowserManager {
             *used = used.saturating_sub(1);
             if *used == 0 {
                 inner.in_flight_per_user.remove(username);
+                // No drive of this owner is left that could still carry an
+                // older epoch, so the forget tombstones are no longer needed.
+                inner.forgotten.retain(|(owner, _), _| owner != username);
             }
         }
         inner.in_flight_global = inner.in_flight_global.saturating_sub(1);
@@ -272,7 +287,12 @@ impl BrowserManager {
     /// failed or is unsupported never retries inside the same TTL window.
     /// Two concurrent first calls install exactly one context: the loser
     /// reuses the winner's and drops its own (unused) CDP client.
-    fn ensure_context(&self, username: &str, session_id: &str) -> Result<(), String> {
+    fn ensure_context(
+        &self,
+        username: &str,
+        session_id: &str,
+        forget_epoch: u64,
+    ) -> Result<(), String> {
         let key = (username.to_string(), session_id.to_string());
         // Fast path: clone the entry out of the map so no source call or CDP
         // work ever runs while the map lock is held.
@@ -357,6 +377,11 @@ impl BrowserManager {
                     // context and its unused CdpClient is closed on drop.
                     {
                         let mut inner = lock(&self.inner);
+                        if inner.forgotten.get(&key).copied().unwrap_or(0) != forget_epoch {
+                            // The session was dropped while this start was in
+                            // flight: never resurrect its context.
+                            return Err(BROWSER_START_ERROR.to_string());
+                        }
                         match inner.contexts.entry(key.clone()) {
                             Entry::Vacant(entry) => {
                                 entry.insert(Arc::new(Mutex::new(context)));
@@ -627,10 +652,11 @@ impl BrowserManager {
         let max_bytes = self.config.browser.max_text_bytes;
         let call = parse_browser_call(tool, args)
             .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
-        {
+        let key = (username.to_string(), session_id.to_string());
+        let forget_epoch = {
             let mut inner = lock(&self.inner);
-            self.reserve(&mut inner, username)?;
-        }
+            self.reserve(&mut inner, username, &key)?
+        };
         let outcome = match self.config.browser.engine {
             // Only the built-in engine needs a local #90 profile. The MCP
             // backend talks to an external server and must not start one.
@@ -642,21 +668,21 @@ impl BrowserManager {
             BrowserEngine::Cdp => {
                 let drive_lock = self.acquire_drive_lock(username);
                 let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-                self.ensure_context(username, session_id).and_then(|_| {
-                    let key = (username.to_string(), session_id.to_string());
-                    let shared = {
-                        let inner = lock(&self.inner);
-                        inner
-                            .contexts
-                            .get(&key)
-                            .cloned()
-                            .ok_or(BROWSER_START_ERROR)?
-                    };
-                    // Map lock released: only this session's context is locked
-                    // during the (potentially slow) CDP roundtrips.
-                    let mut context = lock_context(&shared);
-                    self.execute_cdp(&mut context, &call, cancel)
-                })
+                self.ensure_context(username, session_id, forget_epoch)
+                    .and_then(|_| {
+                        let shared = {
+                            let inner = lock(&self.inner);
+                            inner
+                                .contexts
+                                .get(&key)
+                                .cloned()
+                                .ok_or(BROWSER_START_ERROR)?
+                        };
+                        // Map lock released: only this session's context is locked
+                        // during the (potentially slow) CDP roundtrips.
+                        let mut context = lock_context(&shared);
+                        self.execute_cdp(&mut context, &call, cancel)
+                    })
             }
             BrowserEngine::Mcp => self.execute_mcp(
                 tool,
@@ -700,47 +726,56 @@ impl BrowserManager {
         if !self.available(username, agent) || self.config.browser.engine != BrowserEngine::Cdp {
             return Err(BROWSER_GATE_ERROR.to_string());
         }
+        // The frame pump drives the shared browser like any agent call: while
+        // the owner holds control it must not capture.
+        if let Some(control) = &self.control {
+            control
+                .authorize_agent(username, session_id)
+                .map_err(|error| error.to_string())?;
+        }
         let max_bytes = self.config.browser.max_text_bytes;
         let max_width = self.config.browser.frames.max_width;
         let max_frame_bytes = self.config.browser.frames.max_bytes;
-        {
+        let key = (username.to_string(), session_id.to_string());
+        let forget_epoch = {
             let mut inner = lock(&self.inner);
-            self.reserve(&mut inner, username)?;
-        }
+            self.reserve(&mut inner, username, &key)?
+        };
         let drive_lock = self.acquire_drive_lock(username);
         let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-        let outcome = self.ensure_context(username, session_id).and_then(|_| {
-            let key = (username.to_string(), session_id.to_string());
-            let shared = {
-                let inner = lock(&self.inner);
-                inner
-                    .contexts
-                    .get(&key)
-                    .cloned()
-                    .ok_or(BROWSER_START_ERROR)?
-            };
-            let context = lock_context(&shared);
-            let tab_id = context
-                .tabs
-                .iter()
-                .find(|(_, tab)| tab.focused)
-                .map(|(id, _)| id.clone())
-                .or_else(|| context.tabs.keys().next().cloned())
-                .ok_or(BROWSER_TAB_ERROR)?;
-            let tab = context.tabs.get(&tab_id).ok_or(BROWSER_TAB_ERROR)?.clone();
-            let client = context
-                .client
-                .clone()
-                .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            client.request(
-                "Runtime.evaluate",
-                json!({"expression": SCRUB_SCRIPT, "returnByValue": true}),
-                Some(&tab.session_id),
-                CDP_TIMEOUT,
-                &cancel,
-            )?;
-            let result = client.request(
+        let outcome = self
+            .ensure_context(username, session_id, forget_epoch)
+            .and_then(|_| {
+                let shared = {
+                    let inner = lock(&self.inner);
+                    inner
+                        .contexts
+                        .get(&key)
+                        .cloned()
+                        .ok_or(BROWSER_START_ERROR)?
+                };
+                let context = lock_context(&shared);
+                let tab_id = context
+                    .tabs
+                    .iter()
+                    .find(|(_, tab)| tab.focused)
+                    .map(|(id, _)| id.clone())
+                    .or_else(|| context.tabs.keys().next().cloned())
+                    .ok_or(BROWSER_TAB_ERROR)?;
+                let tab = context.tabs.get(&tab_id).ok_or(BROWSER_TAB_ERROR)?.clone();
+                let client = context
+                    .client
+                    .clone()
+                    .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
+                let cancel = Arc::new(AtomicBool::new(false));
+                client.request(
+                    "Runtime.evaluate",
+                    json!({"expression": SCRUB_SCRIPT, "returnByValue": true}),
+                    Some(&tab.session_id),
+                    CDP_TIMEOUT,
+                    &cancel,
+                )?;
+                let result = client.request(
                 "Page.captureScreenshot",
                 json!({
                     "format": "jpeg",
@@ -753,31 +788,31 @@ impl BrowserManager {
                 CDP_TIMEOUT,
                 &cancel,
             )?;
-            let encoded = result
-                .get("data")
-                .and_then(Value::as_str)
-                .ok_or("screenshot returned no data")?;
-            let jpeg = base64::engine::general_purpose::STANDARD
-                .decode(encoded.as_bytes())
-                .map_err(|_| "malformed screenshot data")?;
-            if jpeg.is_empty() || jpeg.len() > max_frame_bytes {
-                return Err("frame exceeds the byte cap".to_string());
-            }
-            Ok(CapturedFrame {
-                jpeg,
-                width: result
-                    .get("width")
-                    .and_then(Value::as_u64)
-                    .map(|value| value.min(max_width as u64) as u32)
-                    .unwrap_or(max_width),
-                height: result
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .map(|value| value.min(max_width as u64) as u32)
-                    .unwrap_or(max_width),
-                tab_id,
-            })
-        });
+                let encoded = result
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or("screenshot returned no data")?;
+                let jpeg = base64::engine::general_purpose::STANDARD
+                    .decode(encoded.as_bytes())
+                    .map_err(|_| "malformed screenshot data")?;
+                if jpeg.is_empty() || jpeg.len() > max_frame_bytes {
+                    return Err("frame exceeds the byte cap".to_string());
+                }
+                Ok(CapturedFrame {
+                    jpeg,
+                    width: result
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .map(|value| value.min(max_width as u64) as u32)
+                        .unwrap_or(max_width),
+                    height: result
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .map(|value| value.min(max_width as u64) as u32)
+                        .unwrap_or(max_width),
+                    tab_id,
+                })
+            });
         {
             let mut inner = lock(&self.inner);
             self.release(&mut inner, username);
@@ -804,34 +839,36 @@ impl BrowserManager {
         let max_bytes = self.config.browser.max_text_bytes;
         let parsed = parse_action(action, args)
             .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
-        {
+        let key = (username.to_string(), session_id.to_string());
+        let forget_epoch = {
             let mut inner = lock(&self.inner);
-            self.reserve(&mut inner, username)?;
-        }
+            self.reserve(&mut inner, username, &key)?
+        };
         let drive_lock = self.acquire_drive_lock(username);
         let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-        let outcome = self.ensure_context(username, session_id).and_then(|_| {
-            let key = (username.to_string(), session_id.to_string());
-            let shared = {
-                let inner = lock(&self.inner);
-                inner
-                    .contexts
-                    .get(&key)
-                    .cloned()
-                    .ok_or(BROWSER_START_ERROR)?
-            };
-            let context = lock_context(&shared);
-            let tab = context.tabs.get(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-            let client = context
-                .client
-                .clone()
-                .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            for (method, params) in parsed.to_cdp(tab) {
-                client.request(&method, params, Some(&tab.session_id), CDP_TIMEOUT, &cancel)?;
-            }
-            Ok(())
-        });
+        let outcome = self
+            .ensure_context(username, session_id, forget_epoch)
+            .and_then(|_| {
+                let shared = {
+                    let inner = lock(&self.inner);
+                    inner
+                        .contexts
+                        .get(&key)
+                        .cloned()
+                        .ok_or(BROWSER_START_ERROR)?
+                };
+                let context = lock_context(&shared);
+                let tab = context.tabs.get(tab_id).ok_or(BROWSER_TAB_ERROR)?;
+                let client = context
+                    .client
+                    .clone()
+                    .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
+                let cancel = Arc::new(AtomicBool::new(false));
+                for (method, params) in parsed.to_cdp(tab) {
+                    client.request(&method, params, Some(&tab.session_id), CDP_TIMEOUT, &cancel)?;
+                }
+                Ok(())
+            });
         {
             let mut inner = lock(&self.inner);
             self.release(&mut inner, username);
@@ -858,70 +895,82 @@ impl BrowserManager {
                 return;
             }
         }
-        {
+        let key = (username.to_string(), session_id.to_string());
+        let forget_epoch = {
             let mut inner = lock(&self.inner);
-            if self.reserve(&mut inner, username).is_err() {
-                return;
+            match self.reserve(&mut inner, username, &key) {
+                Ok(epoch) => epoch,
+                Err(_) => return,
             }
-        }
+        };
         // Participate in per-owner serialization: a prewarm is a real start
         // and must hold the drive lock so the idle reaper cannot stop the
         // browser mid-setup.
         let drive_lock = self.acquire_drive_lock(username);
         {
             let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-            let _ = self.ensure_context(username, session_id);
+            let _ = self.ensure_context(username, session_id, forget_epoch);
         }
         let mut inner = lock(&self.inner);
         self.release(&mut inner, username);
     }
 
-    /// Idle reaper. Uses the shared `browser.idleTTL` and the profile registry
-    /// reaper's `browser.sandbox.idleTTL` (which the HTTP reaper also calls).
+    /// Idle reaper. Uses the smaller of `browser.idleTTL` and
+    /// `browser.sandbox.idleTTL`: a context must never stay `Ready` after the
+    /// profile registry may have stopped its process. The profile registry
+    /// reaper uses `browser.sandbox.idleTTL` (the HTTP reaper calls both).
     pub fn reap_idle(&self, now_ms: u64) {
-        let ttl = self.config.browser.idle_ttl_ms();
-        // Remove expired contexts under `inner`, then release it before any
-        // `source.*` call (which takes the profile lifecycle lock).
+        let ttl = self
+            .config
+            .browser
+            .idle_ttl_ms()
+            .min(self.config.browser.sandbox_idle_ttl_ms());
+        // Collect candidate owners first. Contexts are only removed once this
+        // tick actually holds the owner's drive lock, so a contended tick
+        // leaves them in place for the next retry instead of dropping the
+        // only handle and never stopping the process.
         let idle_owners: Vec<String> = {
-            let mut inner = lock(&self.inner);
-            let keys: Vec<Key> = inner
-                .contexts
-                .iter()
-                .filter(|(_, context)| {
-                    now_ms.saturating_sub(lock_context(context).last_used_ms) > ttl
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in &keys {
-                inner.contexts.remove(key);
+            let inner = lock(&self.inner);
+            let mut owners = std::collections::BTreeSet::new();
+            for (key, context) in &inner.contexts {
+                if now_ms.saturating_sub(lock_context(context).last_used_ms) > ttl {
+                    owners.insert(key.0.clone());
+                }
             }
-            // The profile is shared per owner (#105): stop the one browser
-            // only when no context of that owner remains. Otherwise another
-            // session would lose its live browser.
-            keys.iter()
-                .map(|key| key.0.clone())
-                .filter(|owner| !inner.contexts.keys().any(|(other, _)| other == owner))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect()
+            owners.into_iter().collect()
         };
         for owner in &idle_owners {
             // Serialize the stop decision with any in-flight drive/start of
             // the same owner: a reserved call or prewarm may not have a
             // context installed yet but is already using the shared browser.
             // Never block the shared reaper thread on that owner: when the
-            // drive lock is contended, skip it for this tick and retry on the
-            // next one.
+            // drive lock is contended, keep the contexts and retry next tick.
             let drive_lock = self.acquire_drive_lock(owner);
             let Ok(_drive) = drive_lock.try_lock() else {
                 continue;
             };
-            let still_in_use = {
-                let inner = lock(&self.inner);
-                inner.contexts.keys().any(|(other, _)| other == owner)
-                    || inner.in_flight_per_user.get(owner).copied().unwrap_or(0) > 0
+            let stop = {
+                let mut inner = lock(&self.inner);
+                // Re-check under the drive lock: a call may have touched the
+                // context while this tick was deciding.
+                let keys: Vec<Key> = inner
+                    .contexts
+                    .iter()
+                    .filter(|((key_owner, _), context)| {
+                        key_owner == owner
+                            && now_ms.saturating_sub(lock_context(context).last_used_ms) > ttl
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in &keys {
+                    inner.contexts.remove(key);
+                }
+                // The profile is shared per owner (#105): stop the one
+                // browser only when no context of that owner remains.
+                !inner.contexts.keys().any(|(other, _)| other == owner)
+                    && inner.in_flight_per_user.get(owner).copied().unwrap_or(0) == 0
             };
-            if !still_in_use {
+            if stop {
                 let _ = self.source.stop(owner);
             }
         }
@@ -933,12 +982,19 @@ impl BrowserManager {
     /// never calls the profile source here: sibling sessions keep the one
     /// browser running, and the owner's profile data stays on disk. In-flight
     /// reservations still belong to their running calls and are released by
-    /// those calls.
+    /// those calls. While a drive is in flight it may be about to install this
+    /// session's context, so the drop bumps a forget epoch: the start compares
+    /// it under `inner` and refuses to resurrect the context. With no
+    /// in-flight drive there is nothing to invalidate.
     pub fn forget_session(&self, username: &str, session_id: &str) {
         let mut inner = lock(&self.inner);
-        inner
-            .contexts
-            .remove(&(username.to_string(), session_id.to_string()));
+        let key = (username.to_string(), session_id.to_string());
+        inner.contexts.remove(&key);
+        if inner.in_flight_per_user.get(username).copied().unwrap_or(0) > 0 {
+            inner.next_forget = inner.next_forget.wrapping_add(1).max(1);
+            let epoch = inner.next_forget;
+            inner.forgotten.insert(key, epoch);
+        }
     }
 
     pub fn remove_user(&self, username: &str) -> Result<(), String> {
@@ -1037,4 +1093,138 @@ fn validate_result_urls(text: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::engine::{Context, EngineState, ResolvedProfile};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountingSource {
+        stops: AtomicUsize,
+    }
+
+    impl ProfileSource for CountingSource {
+        fn ensure_ready(
+            &self,
+            _username: &str,
+            _session_id: &str,
+            _args: &[String],
+        ) -> Result<ResolvedProfile, String> {
+            Err("not expected in these tests".to_string())
+        }
+        fn touch(&self, _username: &str, _session_id: &str) {}
+        fn stop(&self, _username: &str) -> Result<bool, String> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn remove_user(&self, _username: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_all(&self) -> usize {
+            0
+        }
+    }
+
+    fn test_config(browser: Value) -> Arc<crate::config::Config> {
+        let dir = std::env::temp_dir().join(format!(
+            "hans-manager-unit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let value = json!({
+            "secret": "0123456789abcdef0123456789abcdef",
+            "db": dir.join("hans.db"),
+            "users": [{"username": "alice", "passwordHash": "scrypt$1$a$b", "role": "admin"}],
+            "provider": {"type": "fake"},
+            "sandbox": {"dataDir": dir.join("sandboxes")},
+            "browser": browser,
+        });
+        Arc::new(
+            crate::config::validate_config(&value, &dir.join("hans.json").to_string_lossy())
+                .unwrap(),
+        )
+    }
+
+    fn manager_with(browser: Value) -> (BrowserManager, Arc<CountingSource>) {
+        let config = test_config(browser);
+        let source = Arc::new(CountingSource {
+            stops: AtomicUsize::new(0),
+        });
+        let manager = BrowserManager::with_test_source(
+            config.clone(),
+            Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+            source.clone(),
+            Duration::from_millis(10),
+            Arc::new(|| 0),
+        );
+        (manager, source)
+    }
+
+    fn install_context(manager: &BrowserManager, session: &str, last_used: u64) {
+        manager.inner.lock().unwrap().contexts.insert(
+            ("alice".to_string(), session.to_string()),
+            Arc::new(Mutex::new(Context {
+                state: EngineState::Ready,
+                last_used_ms: last_used,
+                ..Default::default()
+            })),
+        );
+    }
+
+    #[test]
+    fn contended_reap_keeps_expired_context_for_the_next_tick() {
+        let (manager, source) = manager_with(json!({"idleTTL": 1, "sandbox": {"idleTTL": 1}}));
+        install_context(&manager, "ses_1", 0);
+        let drive = manager.acquire_drive_lock("alice");
+        let guard = drive.lock().unwrap();
+        manager.reap_idle(1_000_000);
+        assert_eq!(
+            manager.context_count(),
+            1,
+            "a contended tick must keep the context so the next tick retries"
+        );
+        assert_eq!(source.stops.load(Ordering::SeqCst), 0);
+        drop(guard);
+        manager.reap_idle(1_000_000);
+        assert_eq!(manager.context_count(), 0);
+        assert_eq!(source.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn manager_idle_ttl_never_outlives_the_profile_sandbox_ttl() {
+        let (manager, _source) = manager_with(json!({"idleTTL": 300, "sandbox": {"idleTTL": 1}}));
+        install_context(&manager, "ses_1", 0);
+        manager.reap_idle(2_000);
+        assert_eq!(
+            manager.context_count(),
+            0,
+            "the profile TTL must not stop the process under a Ready context"
+        );
+    }
+
+    #[test]
+    fn forget_epoch_invalidates_a_start_that_reserved_before_the_drop() {
+        let (manager, _source) = manager_with(json!({}));
+        let key = ("alice".to_string(), "ses_1".to_string());
+        let epoch = {
+            let mut inner = manager.inner.lock().unwrap();
+            manager.reserve(&mut inner, "alice", &key).unwrap()
+        };
+        manager.forget_session("alice", "ses_1");
+        let current = {
+            let inner = manager.inner.lock().unwrap();
+            inner.forgotten.get(&key).copied().unwrap_or(0)
+        };
+        assert_ne!(epoch, current, "the drop must be visible to the start");
+        // Draining the reservation prunes the tombstone again.
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            manager.release(&mut inner, "alice");
+        }
+        assert!(manager.inner.lock().unwrap().forgotten.is_empty());
+    }
 }

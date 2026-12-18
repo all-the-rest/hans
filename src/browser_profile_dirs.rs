@@ -202,10 +202,31 @@ fn open_or_create_child_dir(
     Ok(fd)
 }
 
-/// Collect the direct entry names of an open directory FD without re-resolving
-/// any path. Used by the legacy cleanup and the disk-usage walk.
-fn directory_entry_names(dir_fd: i32) -> Result<Vec<CString>, String> {
-    let dup = unsafe { libc::dup(dir_fd) };
+/// Remove pre-#105 per-session profile directories (`browser/<session_id>`)
+/// so they neither count against the disk cap forever nor lock the owner out.
+/// Runs under the owner lifecycle lock with the `browser/` parent already
+/// validated, on every start (idempotent). The current `profile/` entry is
+/// skipped, only real directories with a valid session-id name are removed,
+/// and deletion is FD-relative with `O_NOFOLLOW` (symlinks and other entries
+/// are left untouched). Entries are streamed one name at a time instead of
+/// buffering the whole directory. Per-entry removal is best effort: a leftover
+/// still counts toward the cap and can be removed by the owner deletion
+/// endpoint. Enumeration/inspection errors fail the start (fail-closed).
+fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
+    let mut removed = 0usize;
+    loop {
+        let removed_pass = prune_legacy_session_dirs_pass(browser_fd)?;
+        removed += removed_pass;
+        // Unlinking during a readdir stream can skip entries: repeat until a
+        // pass removes nothing so every legacy directory is eventually seen.
+        if removed_pass == 0 {
+            return Ok(removed);
+        }
+    }
+}
+
+fn prune_legacy_session_dirs_pass(browser_fd: i32) -> Result<usize, String> {
+    let dup = unsafe { libc::dup(browser_fd) };
     if dup < 0 {
         return Err(format!(
             "cannot duplicate browser directory fd: {}",
@@ -218,7 +239,10 @@ fn directory_entry_names(dir_fd: i32) -> Result<Vec<CString>, String> {
         unsafe { libc::close(dup) };
         return Err(format!("cannot enumerate browser directory: {error}"));
     }
-    let mut names = Vec::new();
+    // `dup` shares the directory offset with `browser_fd`; each pass starts
+    // from the beginning so a skipped entry is revisited.
+    unsafe { libc::rewinddir(directory) };
+    let mut removed = 0usize;
     let collect: Result<(), String> = (|| loop {
         unsafe { *libc::__errno_location() = 0 };
         let entry = unsafe { libc::readdir(directory) };
@@ -230,39 +254,17 @@ fn directory_entry_names(dir_fd: i32) -> Result<Vec<CString>, String> {
             return Err(format!("cannot read browser directory entry: {error}"));
         }
         let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if bytes == b"." || bytes == b".." {
+        if bytes == b"." || bytes == b".." || bytes == BROWSER_PROFILE_DIR_NAME.as_bytes() {
             continue;
         }
-        names.push(
-            CString::new(bytes)
-                .map_err(|_| "browser directory contains an invalid entry name".to_string())?,
-        );
-    })();
-    unsafe { libc::closedir(directory) };
-    collect?;
-    Ok(names)
-}
-
-/// Remove pre-#105 per-session profile directories (`browser/<session_id>`)
-/// so they neither count against the disk cap forever nor lock the owner out.
-/// Runs under the owner lifecycle lock with the `browser/` parent already
-/// validated. The current `profile/` entry is skipped, only real directories
-/// with a valid session-id name are removed, and deletion is FD-relative with
-/// `O_NOFOLLOW` (symlinks and other entries are left untouched). Best effort:
-/// a leftover still counts toward the cap and can be removed by the owner
-/// deletion endpoint.
-fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
-    let mut removed = 0usize;
-    for name in directory_entry_names(browser_fd)? {
-        if name.as_bytes() == BROWSER_PROFILE_DIR_NAME.as_bytes() {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
+        let Ok(text) = std::str::from_utf8(bytes) else {
             continue;
         };
         if !crate::browser_sandbox::valid_session_id(text) {
             continue;
         }
+        let name = CString::new(bytes)
+            .map_err(|_| "browser directory contains an invalid entry name".to_string())?;
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
@@ -285,7 +287,9 @@ fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
         if remove_entry_at(browser_fd, &name).unwrap_or(false) {
             removed += 1;
         }
-    }
+    })();
+    unsafe { libc::closedir(directory) };
+    collect?;
     Ok(removed)
 }
 
@@ -320,9 +324,9 @@ pub(crate) fn ensure_profile_dir(
     let result = (|| {
         let browser_fd = open_or_create_browser_parent(base_fd, owner.is_some())?;
         // Upgrade path from pre-#105 per-session profiles: remove stale
-        // `<session_id>` directories once, keeping `profile/` and never
-        // following symlinks. They would otherwise count against the disk cap
-        // forever.
+        // `<session_id>` directories on every start (idempotent), keeping
+        // `profile/` and never following symlinks. They would otherwise count
+        // against the disk cap forever.
         if let Err(error) = prune_legacy_session_dirs(browser_fd) {
             unsafe { libc::close(browser_fd) };
             return Err(error);
@@ -548,7 +552,7 @@ fn usage_at_dir_fd(
 ) -> Result<(), String> {
     if depth > max_depth {
         return Err(format!(
-            "browser profile tree exceeds the maximum walk depth ({max_depth})"
+            "browser profile tree exceeds the maximum walk depth ({max_depth}); delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
         ));
     }
     let dup = unsafe { libc::dup(dir_fd) };
@@ -580,7 +584,10 @@ fn usage_at_dir_fd(
             continue;
         }
         if *budget == 0 {
-            result = Err("browser profile tree exceeds the walk entry budget".to_string());
+            result = Err(
+                "browser profile tree exceeds the walk entry budget; delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
+                    .to_string(),
+            );
             break;
         }
         *budget -= 1;
