@@ -72,6 +72,26 @@ run; otherwise the decide action's rule applies. `notify` never changes what
 is delivered, only where a prompt result goes (`new-thread`) and which
 metadata event is published.
 
+### Run options: `mcpServers` and `systemPrompt` (#106)
+
+Any top-level action may carry two optional run options (a `decide` action's
+chosen branch inherits them):
+
+| Field | Values | Default |
+|---|---|---|
+| `mcpServers` | array of server names the automation owner may use (an operator server with the role permission, or one of the owner's own user servers), de-duplicated, max 64 | `[]` — no MCP servers |
+| `systemPrompt` | `"default"` (the standard Hans prompt) or `"agent"` (plus the target agent's prompt); anything else is a `400` | `"default"` |
+
+They are validated at create/update time, persisted on the action, and
+resolved **once** at the start of each run against the live MCP registry:
+revoked or deleted servers drop out (never widen). The resolved subset and
+prompt choice are pinned on the delivered prompt; the consuming turn keeps
+them for its whole run, so a config reload or a session `mcpServers` PATCH in
+the middle of the run changes neither the offered tools nor the prompt. A
+`decide` action's provider call itself still has no tools and no Hans system
+prompt; the options apply to the prompts and branches it delivers. `plan`
+still sees no MCP tool.
+
 Authorization notes: `code` and `shell` actions require the producing
 session's agent to have the `shell` tool — a `plan` session cannot create
 them. Automation code also has no `code`, `ui`, `task` or other session

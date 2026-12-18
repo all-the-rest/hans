@@ -367,6 +367,7 @@ impl AutomationRuntime {
         run: i64,
         event: Option<&Value>,
         notify_out: &mut Option<crate::automation_notify::NotifyRule>,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<ActionResult, String> {
         let action = &automation.action;
         let labels = parse_labels(action)?;
@@ -447,8 +448,8 @@ impl AutomationRuntime {
         let mut effective = automation.clone();
         effective.action = branch;
         let mut result = match branch_type.as_str() {
-            "prompt" => self.execute_prompt(&effective, now, run, event, notify_out.as_ref()),
-            "code" => self.execute_code(&effective, now, run, event),
+            "prompt" => self.execute_prompt(&effective, now, run, event, notify_out.as_ref(), pins),
+            "code" => self.execute_code(&effective, now, run, event, pins),
             "shell" => self.execute_shell(&effective),
             other => Err(format!("unknown action type: {other}")),
         }?;

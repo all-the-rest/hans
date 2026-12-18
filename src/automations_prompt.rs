@@ -16,6 +16,7 @@ impl AutomationRuntime {
         run: i64,
         event: Option<&Value>,
         notify: Option<&NotifyRule>,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<ActionResult, String> {
         let text = automation
             .action
@@ -77,6 +78,7 @@ impl AutomationRuntime {
                 "late": now > automation.next_due_at,
             }
         });
+        pins.attach(&mut metadata);
         if let Some(payload) = event {
             metadata["mcpEvent"] = json!({
                 "server": payload.get("server"),

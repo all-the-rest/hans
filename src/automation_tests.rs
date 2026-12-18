@@ -231,6 +231,101 @@ fn notify_fields_are_strict_and_default_to_off() {
 }
 
 #[test]
+fn action_run_options_are_strict_owner_scoped_and_defaulted() {
+    let store = store();
+    let session = store.create_session("alice", "root").unwrap();
+    let bob_session = store.create_session("bob", "root").unwrap();
+    let mut input = minimal_config();
+    input["users"] = json!([
+        {"username": "alice", "passwordHash": "scrypt$test", "role": "admin"},
+        {"username": "bob", "passwordHash": "scrypt$test", "role": "user"}
+    ]);
+    input["roles"] = json!({"mcp-user": ["mcp:secret"]});
+    input["mcp"] = json!({
+        "servers": [{"name": "secret", "command": "hans", "permission": "mcp:secret"}],
+        "agents": {"general": ["secret"]}
+    });
+    let config = validate_config(&input, "unit").unwrap();
+    let mcp = crate::mcp::McpManager::empty();
+    mcp.add_server(config.mcp.servers[0].clone(), &["general"])
+        .unwrap();
+    let mut body = json!({
+        "name": "options",
+        "trigger": {"type": "every", "seconds": 60},
+        "action": {"type": "prompt", "prompt": "hello"},
+    });
+    // Defaults: no MCP servers and the standard Hans prompt.
+    let prepared = prepare(&body, &session, &store, &config, &mcp).unwrap();
+    assert_eq!(prepared.action["mcpServers"], json!([]));
+    assert_eq!(prepared.action["systemPrompt"], json!("default"));
+
+    body["action"] = json!({
+        "type": "prompt", "prompt": "hello",
+        "mcpServers": ["secret", "secret"], "systemPrompt": "agent"
+    });
+    let prepared = prepare(&body, &session, &store, &config, &mcp).unwrap();
+    assert_eq!(prepared.action["mcpServers"], json!(["secret"]));
+    assert_eq!(prepared.action["systemPrompt"], json!("agent"));
+
+    // Owner scope: bob's role lacks the operator server's permission.
+    let mut bob_body = body.clone();
+    bob_body["action"] = json!({"type": "prompt", "prompt": "hi", "mcpServers": ["secret"]});
+    let error = prepare(&bob_body, &bob_session, &store, &config, &mcp).unwrap_err();
+    assert!(error.contains("not permitted"), "{error}");
+
+    // Strict shapes and unknown names fail closed.
+    for bad in [
+        json!({"type": "prompt", "prompt": "hi", "mcpServers": "secret"}),
+        json!({"type": "prompt", "prompt": "hi", "mcpServers": [1]}),
+        json!({"type": "prompt", "prompt": "hi", "mcpServers": ["nope"]}),
+        json!({"type": "prompt", "prompt": "hi", "systemPrompt": "other"}),
+        json!({"type": "prompt", "prompt": "hi", "systemPrompt": 1}),
+    ] {
+        body["action"] = bad.clone();
+        assert!(
+            prepare(&body, &session, &store, &config, &mcp).is_err(),
+            "{bad} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn run_pins_resolve_once_and_drop_revoked_servers() {
+    let mut input = minimal_config();
+    input["users"] = json!([
+        {"username": "alice", "passwordHash": "scrypt$test", "role": "admin"},
+        {"username": "bob", "passwordHash": "scrypt$test", "role": "user"}
+    ]);
+    input["roles"] = json!({"mcp-user": ["mcp:secret"]});
+    input["mcp"] = json!({
+        "servers": [{"name": "secret", "command": "hans", "permission": "mcp:secret"}],
+        "agents": {"general": ["secret"]}
+    });
+    let config = validate_config(&input, "unit").unwrap();
+    let mcp = crate::mcp::McpManager::empty();
+    mcp.add_server(config.mcp.servers[0].clone(), &["general"])
+        .unwrap();
+    let action = json!({"type": "prompt", "prompt": "hi", "mcpServers": ["secret", "gone"], "systemPrompt": "agent"});
+    let pins = crate::run_pins::from_action(&action, &mcp, &config, "alice");
+    // Stale names drop out; nothing widens.
+    assert_eq!(pins.mcp_servers, Some(vec!["secret".to_string()]));
+    assert_eq!(
+        pins.system_prompt,
+        Some(crate::run_pins::SystemPromptMode::Agent)
+    );
+    // bob may not use the operator server, so his run resolves to none.
+    let pins = crate::run_pins::from_action(&action, &mcp, &config, "bob");
+    assert_eq!(pins.mcp_servers, Some(Vec::new()));
+    // Absent options pin the empty set and the standard prompt.
+    let pins = crate::run_pins::from_action(&json!({"type": "prompt"}), &mcp, &config, "alice");
+    assert_eq!(pins.mcp_servers, Some(Vec::new()));
+    assert_eq!(
+        pins.system_prompt,
+        Some(crate::run_pins::SystemPromptMode::Default)
+    );
+}
+
+#[test]
 fn shell_and_subagent_actions_use_existing_agent_gates() {
     let store = store();
     let admin = validate_config(&minimal_config(), "unit").unwrap();

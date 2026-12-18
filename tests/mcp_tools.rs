@@ -6,6 +6,8 @@
 
 use serde_json::{json, Value};
 
+use hans::run_pins::{RunPins, SystemPromptMode};
+
 #[path = "mcp_tools/fake.rs"]
 mod fake;
 #[path = "mcp_tools/harness.rs"]
@@ -631,4 +633,213 @@ fn session_create_validates_mcp_selection() {
     );
     assert_eq!(status, 201, "{body}");
     assert!(json_body(&body).get("mcpServers").is_none(), "{body}");
+}
+
+fn tool_names(tools: &[Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn has_mcp_tool(tools: &[Value], name: &str) -> bool {
+    tool_names(tools).iter().any(|tool| tool == name)
+}
+
+#[test]
+fn session_patch_narrows_mcp_selection_with_owner_scope_and_metadata_event() {
+    let server = start("selpatch", vec![read_tool()], json!([]));
+    let sub = server.app.events.subscribe("alice", None);
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "narrow", "mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let patch = |value: Value| {
+        request(
+            server.port,
+            "PATCH",
+            &format!("/api/sessions/{id}"),
+            &alice(),
+            Some(&value.to_string()),
+        )
+    };
+    // Duplicates are de-duplicated, then the selection narrows to nothing.
+    let (status, body) = patch(json!({"mcpServers": ["fake", "fake"]}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["mcpServers"], json!(["fake"]));
+    let (status, body) = patch(json!({"mcpServers": []}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["mcpServers"], json!([]));
+    // Never widening, never malformed, never unknown.
+    for bad in [
+        json!({"mcpServers": ["fake"]}),
+        json!({"mcpServers": "fake"}),
+        json!({"mcpServers": [42]}),
+        json!({"mcpServers": ["nope"]}),
+        json!({"mcpServers": null}),
+    ] {
+        let (status, body) = patch(bad.clone());
+        assert_eq!(status, 400, "{bad} -> {body}");
+    }
+    // A session without a stored subset can be narrowed after the fact.
+    let (_, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "plain"}).to_string()),
+    );
+    let plain = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{plain}"),
+        &alice(),
+        Some(&json!({"mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    // Foreign sessions stay hidden: uniform 404, no field validation first.
+    let (status, _) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{plain}"),
+        &bob(),
+        Some(&json!({"mcpServers": []}).to_string()),
+    );
+    assert_eq!(status, 404);
+    // The bus carries metadata only (session id + names), never config.
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    while let Ok(event) = sub.rx.try_recv() {
+        if event["type"] == "session.updated"
+            && event["data"]["fields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "mcpServers"))
+        {
+            assert!(!event.to_string().contains(MARKER));
+            seen.push((
+                event["data"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                event["data"]["mcpServers"].clone(),
+            ));
+        }
+    }
+    assert!(seen.contains(&(id.clone(), json!(["fake"]))), "{seen:?}");
+    assert!(seen.contains(&(id.clone(), json!([]))), "{seen:?}");
+    assert!(seen.contains(&(plain.clone(), json!(["fake"]))), "{seen:?}");
+    // A server that disappeared after selection is stale: the same name now
+    // fails closed instead of silently keeping a dead entry.
+    assert!(server.app.mcp.remove_server("fake"));
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{plain}"),
+        &alice(),
+        Some(&json!({"mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        json_body(&body)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown MCP server")),
+        "{body}"
+    );
+}
+
+#[test]
+fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() {
+    let server = start("pinreload", vec![read_tool()], json!([]));
+    let session = server
+        .app
+        .store
+        .create_agent_session("alice", "pinned", "general", None)
+        .unwrap();
+    let first = server
+        .app
+        .agent
+        .context_for_step(&session, "alice", 0, None, None);
+    assert!(has_mcp_tool(&first.tools, "mcp__fake__readtool"));
+
+    // PATCH is visible on the next step even though the turn started with an
+    // older session snapshot.
+    server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", &[])
+        .unwrap();
+    let narrowed = server
+        .app
+        .agent
+        .context_for_step(&session, "alice", 0, None, None);
+    assert!(!has_mcp_tool(&narrowed.tools, "mcp__fake__readtool"));
+
+    server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", &["fake".to_string()])
+        .unwrap();
+    let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
+    let pinned = server
+        .app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert!(has_mcp_tool(&pinned.tools, "mcp__fake__readtool"));
+    assert!(
+        pins.tools.is_some(),
+        "the first pinned step captures the set"
+    );
+    let spec = hans::agents::find("general").unwrap();
+    let content = pinned.system_message["content"].as_str().unwrap();
+    assert!(!content.trim().is_empty());
+    assert!(!content.contains(spec.prompt), "default mode omits it");
+
+    // Hot reload retires the server; the pinned run keeps the captured set
+    // while an unpinned step resolves the new config.
+    let mut value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&server.config_file).unwrap()).unwrap();
+    value["mcp"]["servers"] = json!([]);
+    value["mcp"]["agents"] = json!({});
+    std::fs::write(
+        &server.config_file,
+        serde_json::to_string_pretty(&value).unwrap(),
+    )
+    .unwrap();
+    let outcome = server.app.reload_config();
+    assert!(outcome.is_applied(), "{outcome:?}");
+    let after = server
+        .app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert_eq!(pinned.tools, after.tools, "pinned tools survive the reload");
+    let fresh = server
+        .app
+        .agent
+        .context_for_step(&session, "alice", 0, None, None);
+    assert!(!has_mcp_tool(&fresh.tools, "mcp__fake__readtool"));
+
+    // plan stays read-only and sees no MCP tool even when pinned to one.
+    let plan = server
+        .app
+        .store
+        .create_agent_session("alice", "plan", "plan", None)
+        .unwrap();
+    let mut plan_pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Agent);
+    let plan_context =
+        server
+            .app
+            .agent
+            .context_for_step_with_pins(&plan, "alice", 0, None, None, &mut plan_pins);
+    assert!(
+        tool_names(&plan_context.tools)
+            .iter()
+            .all(|tool| !tool.starts_with("mcp__")),
+        "{:?}",
+        tool_names(&plan_context.tools)
+    );
 }

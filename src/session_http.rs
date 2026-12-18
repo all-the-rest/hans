@@ -166,65 +166,20 @@ pub(crate) fn create_session(
         (!default.is_empty()).then_some(default)
     });
     // Per-session MCP selection (#78): optional, narrowing only. Every
-    // selected server must exist and be permitted for the creator —
-    // a session can never widen beyond agent allowlist + role rights.
-    let mcp_servers: Option<Vec<String>> = match body.get("mcpServers") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => {
-            let permissions = app.config.permissions_for_user(username);
-            let mut selected: Vec<String> = Vec::new();
-            for item in items {
-                let Some(name) = item.as_str() else {
-                    return json_response(
-                        stream,
-                        400,
-                        &json!({"_tag": "BadRequest", "message": "mcpServers must be an array of strings"}),
-                        cookie,
-                    );
-                };
-                let operator_server = app.mcp.server_config(name).is_some();
-                // #103: a user may narrow a session to their own server too.
-                // Lookup stays owner-scoped, so a foreign name is "unknown".
-                let own_server = app.mcp.user_server_config(username, name).is_some();
-                if !operator_server && !own_server {
-                    return json_response(
-                        stream,
-                        400,
-                        &json!({"_tag": "BadRequest", "message": format!("unknown MCP server: {name}")}),
-                        cookie,
-                    );
-                }
-                if operator_server && app.mcp.permission_allows(name, &permissions) != Some(true) {
-                    return json_response(
-                        stream,
-                        400,
-                        &json!({"_tag": "BadRequest", "message": format!("MCP server not permitted: {name}")}),
-                        cookie,
-                    );
-                }
-                if !selected.iter().any(|existing| existing == name) {
-                    selected.push(name.to_string());
-                }
-            }
-            if selected.len() > 64 {
-                return json_response(
-                    stream,
-                    400,
-                    &json!({"_tag": "BadRequest", "message": "mcpServers has too many entries"}),
-                    cookie,
-                );
-            }
-            Some(selected)
+    // selected server must exist and be permitted for the creator.
+    let mcp_servers: Option<Vec<String>> =
+        match crate::mcp_subset::parse_names(body.get("mcpServers")) {
+            Ok(names) => names,
+            Err(message) => return bad_request(stream, cookie, &message),
+        };
+    if let Some(names) = &mcp_servers {
+        let permissions = app.config.permissions_for_user(username);
+        if let Err(message) =
+            crate::mcp_subset::validate_selection(&app.mcp, &permissions, username, names)
+        {
+            return bad_request(stream, cookie, &message);
         }
-        Some(_) => {
-            return json_response(
-                stream,
-                400,
-                &json!({"_tag": "BadRequest", "message": "mcpServers must be an array of strings"}),
-                cookie,
-            );
-        }
-    };
+    }
     let session = app
         .store
         .create_agent_session_model_mcp(
@@ -299,15 +254,21 @@ pub(crate) fn patch_session(
     grants_allowed: bool,
     body: &Value,
 ) -> HandlerResult {
-    if let Err(error) = owned_session(app, session_id, username, public_allowed, grants_allowed) {
-        return send_scope_error(stream, cookie, error);
-    }
+    let session = match owned_session(app, session_id, username, public_allowed, grants_allowed) {
+        Ok(session) => session,
+        Err(error) => return send_scope_error(stream, cookie, error),
+    };
     let Some(object) = body.as_object() else {
         return bad_request(stream, cookie, "title is required");
     };
     let mut unknown: Vec<&str> = object
         .keys()
-        .filter(|key| !matches!(key.as_str(), "title" | "model" | "pinned" | "archived"))
+        .filter(|key| {
+            !matches!(
+                key.as_str(),
+                "title" | "model" | "pinned" | "archived" | "mcpServers"
+            )
+        })
         .map(String::as_str)
         .collect();
     unknown.sort();
@@ -324,6 +285,35 @@ pub(crate) fn patch_session(
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return bad_request(stream, cookie, "archived must be a boolean"),
     };
+    // #106: the subset can be set (or narrowed) after creation. `null` is not
+    // a change request here: clearing would widen, so only an array is
+    // accepted. Validation against the live registry happens below.
+    let mcp_requested: Option<Vec<String>> = match object.get("mcpServers") {
+        None => None,
+        Some(Value::Null) => {
+            return bad_request(stream, cookie, "mcpServers must be an array of strings");
+        }
+        Some(value) => match crate::mcp_subset::parse_names(Some(value)) {
+            Ok(Some(names)) => Some(names),
+            Ok(None) => {
+                return bad_request(stream, cookie, "mcpServers must be an array of strings");
+            }
+            Err(message) => return bad_request(stream, cookie, &message),
+        },
+    };
+    if let Some(names) = &mcp_requested {
+        let permissions = app.config.permissions_for_user(username);
+        if let Err(message) =
+            crate::mcp_subset::validate_selection(&app.mcp, &permissions, username, names)
+        {
+            return bad_request(stream, cookie, &message);
+        }
+        if let Err(message) =
+            crate::mcp_subset::ensure_narrowing(session.mcp_servers.as_deref(), names)
+        {
+            return bad_request(stream, cookie, &message);
+        }
+    }
     // A null title is not a change: `{"title":null}` alone must answer
     // 400 (title is required), never a silent 200 no-op with a
     // `session.updated` event claiming a rename that did not happen.
@@ -352,6 +342,9 @@ pub(crate) fn patch_session(
     }
     if archived.is_some() {
         fields.push("archived");
+    }
+    if mcp_requested.is_some() {
+        fields.push("mcpServers");
     }
     if fields.is_empty() {
         return bad_request(stream, cookie, "title is required");
@@ -385,6 +378,11 @@ pub(crate) fn patch_session(
             .set_session_flags(session_id, username, pinned, archived)
             .map_err(|e| HttpError::new(500, e))?;
     }
+    if let Some(names) = &mcp_requested {
+        app.store
+            .set_session_mcp_servers(session_id, username, names)
+            .map_err(|e| HttpError::new(500, e))?;
+    }
     app.store
         .audit_best_effort(username, "session.update", session_id, ip);
     // #73: carry the changed values next to `fields` (owner-only bus;
@@ -401,6 +399,11 @@ pub(crate) fn patch_session(
     }
     if let Some(value) = archived {
         updated_data["archived"] = json!(value);
+    }
+    if let Some(names) = &mcp_requested {
+        // Metadata only: names the owner may already see in the session
+        // payload, never config content, URLs or credentials.
+        updated_data["mcpServers"] = json!(names);
     }
     app.events
         .publish(username, "session.updated", updated_data);

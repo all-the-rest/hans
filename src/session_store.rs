@@ -148,6 +148,26 @@ impl Store {
         Ok(changes > 0)
     }
 
+    /// Set the stored MCP subset for an owned session (#106, narrowing PATCH).
+    /// The caller has already validated every name against the owner's live
+    /// permissions. Returns `false` for foreign/unknown sessions.
+    pub fn set_session_mcp_servers(
+        &self,
+        id: &str,
+        username: &str,
+        servers: &[String],
+    ) -> Result<bool, String> {
+        let text = serde_json::to_string(servers).map_err(|error| error.to_string())?;
+        let changes = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET mcp_servers = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                params![text, now_ms(), id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
+    }
+
     /// Set (or clear) `pinned`/`archived` for an owned session (#55).
     /// `None` leaves that flag untouched. Returns `false` for
     /// foreign/unknown sessions. #76: archiving stamps `archived_at`

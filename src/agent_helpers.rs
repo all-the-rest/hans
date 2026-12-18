@@ -52,19 +52,23 @@ impl Agent {
     /// path before `done` — so a prompt queued while a run is active lands
     /// in the transcript (and the stream) when that run finishes. Entries
     /// retained across an interrupt stay pending and drain at the next run.
+    ///
+    /// #106: returns the first run pin carried by a delivered automation
+    /// message (empty when there is none). Later deliveries never replace it.
     pub(crate) fn drain_automation_inbox(
         &self,
         session: &Session,
         username: &str,
         emit: &mut dyn FnMut(&Value) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<crate::run_pins::RunPins, String> {
         // Held while paused (#65): automation inbox entries and queued
         // user prompts stay pending (never claimed, never dropped) and
         // drain at the next run after resume. Fresh row read, not the
         // possibly-stale session snapshot.
         if self.store.session_is_paused(&session.id)? {
-            return Ok(());
+            return Ok(crate::run_pins::RunPins::default());
         }
+        let mut pins = crate::run_pins::RunPins::default();
         let mut items: Vec<(i64, u8, String, DrainItem)> = Vec::new();
         if self.app_config.automations.enabled {
             for message in self.store.pending_inbox(&session.id, username)? {
@@ -85,12 +89,12 @@ impl Agent {
             ));
         }
         if items.is_empty() {
-            return Ok(());
+            return Ok(pins);
         }
         items.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         for (_, _, _, item) in items {
             if self.store.session_is_paused(&session.id)? {
-                return Ok(());
+                return Ok(pins);
             }
             match item {
                 DrainItem::Automation(peeked) => {
@@ -99,6 +103,11 @@ impl Agent {
                     else {
                         continue;
                     };
+                    if let Some(drained) =
+                        crate::run_pins::RunPins::from_metadata(claimed.metadata.as_ref())
+                    {
+                        pins.absorb(drained);
+                    }
                     let message = self.store.add_message(
                         &session.id,
                         username,
@@ -146,7 +155,7 @@ impl Agent {
                 }
             }
         }
-        Ok(())
+        Ok(pins)
     }
 
     /// Compact one session (#54): summarize every provider-visible message

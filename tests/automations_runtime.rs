@@ -19,16 +19,27 @@ use std::sync::Arc;
 
 struct CountingProvider {
     calls: Arc<AtomicUsize>,
+    systems: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Provider for CountingProvider {
     fn chat(
         &self,
-        _messages: &[Value],
+        messages: &[Value],
         _tools: &[Value],
         _cancel: &AtomicBool,
     ) -> Result<ChatResponse, String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        let system = messages
+            .first()
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.systems
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(system);
         Ok(ChatResponse {
             content: "done".to_string(),
             tool_calls: Vec::new(),
@@ -42,6 +53,7 @@ struct Fixture {
     store: Arc<Store>,
     runtime: AutomationRuntime,
     calls: Arc<AtomicUsize>,
+    systems: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Drop for Fixture {
@@ -90,8 +102,10 @@ fn fixture(enabled: bool) -> Fixture {
     let store = Arc::new(Store::open_with_crypto(&config.db, crypto).unwrap());
     let sandbox = Arc::new(Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap());
     let calls = Arc::new(AtomicUsize::new(0));
+    let systems = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = Arc::new(CountingProvider {
         calls: calls.clone(),
+        systems: systems.clone(),
     });
     let limiter = Arc::new(RateLimiter::new());
     let mcp = Arc::new(McpManager::new(&config.mcp));
@@ -123,6 +137,7 @@ fn fixture(enabled: bool) -> Fixture {
         store,
         runtime,
         calls,
+        systems,
     }
 }
 
@@ -308,6 +323,10 @@ fn prompt_delivery_is_user_attributed_metadata_bearing_and_idempotent() {
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0]["automation"]["id"], item.id);
     assert_eq!(delivered[0]["automation"]["run"], 1);
+    // #106: the run pin is metadata-only and defaults to no MCP servers and
+    // the standard Hans prompt.
+    assert_eq!(delivered[0]["runPins"]["mcpServers"], json!([]));
+    assert_eq!(delivered[0]["runPins"]["systemPrompt"], json!("default"));
     let prompt_message = messages
         .iter()
         .find(|message| message.content == "secret reminder")
@@ -341,6 +360,47 @@ fn prompt_delivery_is_user_attributed_metadata_bearing_and_idempotent() {
             .count(),
         1
     );
+}
+
+#[test]
+fn run_pins_fix_the_prompt_choice_for_delivered_turns() {
+    let fixture = fixture(true);
+    let spec = hans::agents::find("general").unwrap();
+    let run = |title: &str, action: Value| -> String {
+        let session = fixture.store.create_session("alice", title).unwrap();
+        let body = json!({
+            "name": title,
+            "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
+            "action": action,
+            "sessionId": session.id,
+            "runNow": true,
+        });
+        fixture
+            .runtime
+            .create("alice", &session, &body, None)
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        fixture
+            .runtime
+            .agent
+            .run(&session, "alice", "continue", &mut |_| true, &cancel, None)
+            .unwrap();
+        fixture
+            .systems
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last()
+            .cloned()
+            .unwrap()
+    };
+    let agent_prompt = run(
+        "agent",
+        json!({"type": "prompt", "prompt": "x", "systemPrompt": "agent"}),
+    );
+    assert!(agent_prompt.contains(spec.prompt));
+    let default_prompt = run("default", json!({"type": "prompt", "prompt": "y"}));
+    assert!(!default_prompt.trim().is_empty(), "never an empty prompt");
+    assert!(!default_prompt.contains(spec.prompt));
 }
 
 #[test]

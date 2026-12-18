@@ -421,6 +421,21 @@ Active quotas: 10 servers per user, 8 live connections per user (enforced at
 connect time, including `test` probes; a reaped or stopped connection frees its
 slot) and a 3600 s idle TTL. Details: `docs/mcp-admin.md`.
 
+A session's MCP selection is no longer fixed at creation: `PATCH
+/api/sessions/:id` accepts `mcpServers` (array of strings, de-duplicated, max
+64) and can only **narrow** the stored selection (a session with no stored
+subset starts from everything permitted; clearing back to "no subset" is
+refused). Every name is checked owner-scoped against the live registry and the
+owner's permissions, so unknown/stale names fail closed with `400`; foreign
+sessions stay `404`. A session without a subset keeps the legacy behaviour
+(agent allowlist + role permission). The change takes effect at the next step
+and publishes a metadata-only `session.updated` event (`fields:
+["mcpServers"]`, server names only). Automations get optional `mcpServers`
+(a subset, default **none**) and `systemPrompt` (`"default"` = the standard
+Hans prompt, `"agent"` = plus the target agent's prompt); one automation run
+resolves both once and pins them on its delivered prompt, so config reloads or
+session PATCHes mid-run cannot change the offered tools.
+
 ```json
 "mcp": {
   "timeoutMs": 30000,
