@@ -15,7 +15,13 @@ agent id, a title and a transcript. Other users' session ids answer `404`
   below.
 - Read: `GET /api/sessions/:id` returns the session, its messages, its
   `goal` (`null` when none) and — for the owner only — `pendingAutomations`.
-- Rename: `PATCH /api/sessions/:id` with `{"title": "..."}`.
+- Rename: `PATCH /api/sessions/:id` with `{"title": "..."}`. PATCH is
+  limited to 30 requests per minute and user (`429` with `Retry-After`).
+- Delete: `DELETE /api/sessions/:id` also deletes all descendant subagent
+  sessions.
+- Send a message: `POST /api/sessions/:id/messages` with
+  `{"content": "..."}` returns an SSE stream (`user`, `step`, `assistant`,
+  `tool_call`, `tool_result`, `subagent`, `ui`, `done`, `error`).
 
 ### Session system prompt
 
@@ -25,20 +31,21 @@ example a Companion persona:
 - Set it at create (`{"systemPrompt": "..."}`) or later
   (`PATCH /api/sessions/:id {"systemPrompt": "..."}`). It is capped at
   16 KiB, stored encrypted, and only the owner may write it (foreign ids
-  `404`, readable grantees `403`).
+  `404`, readable grantees `403`). Readable grantees and public viewers see
+  it in the session payload, like agent, model and goal.
 - It is injected on every step after your custom instructions and before
   the goal, labelled as owner-provided session instructions. It never
   overrides the sandbox rules, tool policy or base prompt and never grants
   tools: a `plan` session stays read-only.
 - It applies to every agent mode, including automations with
   `systemPrompt: "default"`. Subagent sessions do not inherit it.
-- On create, absent or `null` means no prompt. On PATCH, absent means
-  unchanged, `null` answers `400`, and `""` clears it.
-- Delete: `DELETE /api/sessions/:id` also deletes all descendant subagent
-  sessions.
-- Send a message: `POST /api/sessions/:id/messages` with
-  `{"content": "..."}` returns an SSE stream (`user`, `step`, `assistant`,
-  `tool_call`, `tool_result`, `subagent`, `ui`, `done`, `error`).
+- On create, absent, `null` or `""` means no prompt. On PATCH, absent
+  means unchanged, `null` answers `400`, and `""` clears it. NUL and other
+  control characters (except newline, CR and tab) answer `400`.
+- A fork keeps the source session prompt, re-sealed for the same owner
+  (never a byte copy of the ciphertext).
+- This session field is free text; the automation action `systemPrompt`
+  is a different thing: an enum `"default"`/`"agent"` selecting prompt text.
 
 ## Pick an agent
 

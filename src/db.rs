@@ -96,7 +96,7 @@ fn derive_blocks(
     Some(blocks)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Session {
     pub id: String,
     pub username: String,

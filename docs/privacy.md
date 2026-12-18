@@ -38,7 +38,11 @@ bleiben exklusiv dem Owner.
    (dem Owner), nie mit dem Betrachternamen; Titel und Nachrichten bleiben für
    Empfänger lesbar, während alle Schreibpfade den Owner prüfen. Grants sind
    bei `enabled: false` wirkungslos, aber gespeichert; ein Neustart mit wieder
-   aktivierter Konfiguration macht sie erneut wirksam.
+   aktivierter Konfiguration macht sie erneut wirksam. Der per-Session-
+   System-Prompt (#108) reist als normales Session-Feld mit und ist damit für
+   lesbare Grantee-/Public-Empfänger sichtbar wie Agent, Modell und Goal
+   (bewusste Owner-Entscheidung, #113); `metadata.runPins` wird für Nicht-Owner
+   dagegen entfernt.
 8. Client-Attachments (#89) sind eine reine In-Memory-Control-Plane, strikt
    an `(Owner, Session, Surface)` gebunden und nur für den Session-Owner
    erreichbar (fremde Session-ID `404`, lesbare Grantee/Public-Empfänger
@@ -141,6 +145,7 @@ bleiben exklusiv dem Owner.
 | Test (Datei) | Geschützte Eigenschaft |
 |---|---|
 | `tests/http_api.rs::sessions_are_private_to_their_owner` | Ein anderer Benutzer bekommt 404 beim Lesen, Schreiben und Löschen einer fremden Session. |
+| `tests/session_prompt.rs::*`, `tests/sharing_http.rs::session_prompt_is_visible_to_grantee_and_public_viewers` | Session-System-Prompt (#108/#113): strikte Typ-/16-KiB-/Kontrollzeichen-Validierung auch am Store, versiegelt at rest und an den Owner gebunden, Rekey und Fork (frisch versiegelt, nicht byte-kopiert), Injektion nach Custom Instructions und vor Goal in jedem Prompt-Modus ohne Tool-Gewinn oder Subagent-Vererbung, metadata-only Events/Audit; lesbare Grantee-/Public-Empfänger sehen ihn wie Agent/Modell/Goal. |
 | `tests/sharing_http.rs::named_grant_is_read_only_and_revoke_restores_privacy` | Ein namentlich freigegebener Benutzer sieht Detail, Nachrichten, Kinder, Liste und Suche, darf aber nicht schreiben, umbenennen, löschen oder unterbrechen; nach dem Widerruf ist die Session wieder unsichtbar. |
 | `tests/sharing_http.rs::public_sharing_is_for_authenticated_users_and_audited` | `allowPublic` gilt nur für authentifizierte Benutzer (401 ohne Auth), Audit enthält Actor/Session-ID/Ziel, nie Inhalte. |
 | `tests/sharing_http.rs::config_gates_fail_closed_on_the_same_database` | Deaktivierte Konfiguration sperrt Freigabe-Endpunkte mit 403 und macht gespeicherte Grants/Public-Flags auf derselben DB wirkungslos; `allowPublic: false` sperrt den Public-Toggle. |

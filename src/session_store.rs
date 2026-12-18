@@ -78,8 +78,9 @@ impl Store {
     }
 
     /// Full creation path: additionally stores the owner-provided session
-    /// system prompt (#108). The caller validates type and length; this store
-    /// seals it with the owner key and persists it (empty = `None`).
+    /// system prompt (#108). The caller validates the type; this store
+    /// re-checks the shared length/control-character invariant, seals the
+    /// text with the owner key and persists it (empty = `None`).
     #[allow(clippy::too_many_arguments)]
     pub fn create_agent_session_full(
         &self,
@@ -97,6 +98,9 @@ impl Store {
         let title: String = title.chars().take(200).collect();
         let sealed = self.crypto().encrypt(username, &title)?;
         let system_prompt = system_prompt.filter(|value| !value.is_empty());
+        if let Some(value) = system_prompt {
+            crate::session_prompt::validate(value)?;
+        }
         let sealed_prompt = system_prompt
             .map(|value| self.crypto().encrypt(username, value))
             .transpose()?;
@@ -205,9 +209,11 @@ impl Store {
     }
 
     /// Set (or clear with `None`) the owner-provided system prompt of an
-    /// owned session (#108). The text is sealed with the owner key; callers
-    /// validate type and length first. Returns `false` for foreign/unknown
-    /// sessions, so the HTTP layer keeps the uniform 404 contract.
+    /// owned session (#108). The text is sealed with the owner key; the
+    /// caller validates the type and this store re-checks the shared
+    /// length/control-character invariant. Returns `false` for
+    /// foreign/unknown sessions, so the HTTP layer keeps the uniform 404
+    /// contract.
     pub fn set_session_system_prompt(
         &self,
         id: &str,
@@ -215,6 +221,9 @@ impl Store {
         prompt: Option<&str>,
     ) -> Result<bool, String> {
         let prompt = prompt.filter(|value| !value.is_empty());
+        if let Some(value) = prompt {
+            crate::session_prompt::validate(value)?;
+        }
         let sealed = prompt
             .map(|value| self.crypto().encrypt(username, value))
             .transpose()?;
@@ -299,6 +308,7 @@ impl Store {
         };
         let prompt = match patch.system_prompt {
             Some(Some(text)) if !text.is_empty() => {
+                crate::session_prompt::validate(text)?;
                 Some(Some(self.crypto().encrypt(username, text)?))
             }
             Some(_) => Some(None),
@@ -505,5 +515,35 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         Ok(changes > 0)
+    }
+}
+
+/// Redacted `Debug` for [`crate::db::Session`] (#113): `system_prompt` is
+/// decrypted owner text and must never reach a log or panic message. Every
+/// other field keeps the shape of the former derive.
+impl std::fmt::Debug for crate::db::Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("title", &self.title)
+            .field("agent", &self.agent)
+            .field("parent_id", &self.parent_id)
+            .field("shared_public", &self.shared_public)
+            .field("model", &self.model)
+            .field("pinned", &self.pinned)
+            .field("archived", &self.archived)
+            .field("mcp_servers", &self.mcp_servers)
+            .field(
+                "system_prompt",
+                &self.system_prompt.as_ref().map(|_| "<redacted>"),
+            )
+            .field("paused", &self.paused)
+            .field("paused_at", &self.paused_at)
+            .field("fork_of", &self.fork_of)
+            .field("fork_before_message_id", &self.fork_before_message_id)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
     }
 }
