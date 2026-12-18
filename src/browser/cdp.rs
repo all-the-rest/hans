@@ -1,6 +1,6 @@
 //! Minimal Chrome DevTools Protocol WebSocket client over an `AF_UNIX`
 //! socket. No TCP loopback, no external WebSocket crate, no auto-discovery:
-//! the caller always supplies the derived per-session socket path.
+//! the caller always supplies the derived socket path of the per-user profile.
 
 use base64::Engine;
 use serde_json::{json, Value};

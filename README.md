@@ -82,10 +82,14 @@ implemented, sign-in handoff is not.
   and server shutdown, and the next start reuses the same profile. Owner
   deletion is `DELETE /api/sessions/:id/browser/profile`; `App::wipe_user_data`
   removes everything on user wipe. A 512 MiB per-user disk cap is checked
-  before every start and re-checked by the idle reaper, which stops a browser
-  that grew past it (allocated blocks, symlink-safe walk; over-cap data is
-  kept, never opened, and a running browser can exceed the cap between reaper
-  ticks). Legacy pre-#105 session directories are pruned on first start
+  before every start and re-checked by the idle reaper (at most every 5 s per
+  user while a ready process is live), which stops a browser that grew past
+  it (symlink-safe allocated-block walk including directory blocks, bounded by
+  a depth cap and entry budget; a walk error fails closed). No browser process
+  is started on over-cap data, though the profile directory is opened,
+  validated and re-secured before the cap check; over-cap data is kept, and a
+  running browser can exceed the cap between checks. Legacy pre-#105 session
+  directories are pruned on first start
   without touching `profile/` or following symlinks; leftovers count toward
   the cap until owner deletion. Exactly one
   browser process runs per user, with starts/stops serialized and CDP drives
@@ -958,6 +962,7 @@ src/                 Rust implementation (single binary)
   sandbox.rs         Landlock + seccomp + per-user UID helper (same binary)
   sandbox/browser.rs internal `--browser` helper (browser profile/sandbox)
   browser_sandbox.rs browser profile registry, lifecycle, idle reaper, caps
+  browser_profile_dirs.rs persistent per-user profile dirs and bounded disk-usage walk
   config_browser.rs  strict shared `browser` configuration parser
   codemode.rs        psychoscript host functions and limits
   http.rs            HTTP/SSE server, auth, rate limits, audit route

@@ -31,7 +31,7 @@ use crate::db::now_ms;
 use crate::sandbox::{BrowserLaunch, Sandbox, BROWSER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES};
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -42,9 +42,19 @@ pub const BROWSER_UNAVAILABLE_PREFIX: &str = "browser sandbox unavailable: ";
 /// Per-user cap for persistent browser profile data. Chrome profiles (cache,
 /// storage, service workers) grow quickly; 512 MiB matches the helper's
 /// per-file `RLIMIT_FSIZE` and bounds total disk use per user. It is enforced
-/// fail-closed before every start: an over-cap profile is never opened and its
-/// data is kept until the owner deletes it.
+/// fail-closed before every start: no browser process is started on an
+/// over-cap profile (the profile directory is still opened, validated and
+/// re-secured first) and its data is kept until the owner deletes it.
 pub const BROWSER_PROFILE_DISK_CAP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// While a `Ready` browser is live, the idle reaper re-measures its profile
+/// tree at most this often per owner. The server reaper ticks every 200 ms;
+/// a full recursive walk per tick and owner would be far too expensive.
+const DISK_USAGE_RECHECK_MS: u64 = 5_000;
+
+const DISK_CAP_EXCEEDED_REASON: &str = "browser profile disk cap exceeded; browser process stopped";
+const DISK_CHECK_FAILED_REASON: &str =
+    "browser profile disk usage check failed; browser process stopped";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserProfileState {
@@ -84,10 +94,6 @@ pub struct BrowserProfile {
 impl BrowserProfile {
     pub fn is_ready(&self) -> bool {
         self.state == BrowserProfileState::Ready
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
     }
 }
 
@@ -268,6 +274,10 @@ struct Entry {
     error: Option<String>,
     process: Option<Box<dyn BrowserProcess>>,
     generation: u64,
+    /// Last completed disk-usage measurement `(at_ms, bytes)`. The idle
+    /// reaper measures a live `Ready` profile at most every
+    /// [`DISK_USAGE_RECHECK_MS`] instead of walking the whole tree per tick.
+    last_usage: Option<(u64, u64)>,
 }
 
 impl Entry {
@@ -520,6 +530,7 @@ impl BrowserProfiles {
             error: Some(reason),
             process: None,
             generation: 0,
+            last_usage: None,
         }
     }
 
@@ -795,6 +806,7 @@ impl BrowserProfiles {
                     error: None,
                     process: None,
                     generation,
+                    last_usage: None,
                 },
             );
             (
@@ -827,7 +839,9 @@ impl BrowserProfiles {
             remove_stale_socket(&profile_dir, BROWSER_SOCKET_NAME).map_err(unavailable)?;
             // Per-user disk cap: checked before every spawn against the whole
             // browser tree (profile plus any leftover legacy directories).
-            // Over-cap data is never opened; the owner must delete it.
+            // The profile directory above is already opened/validated by
+            // `ensure_profile_dir`; over-cap data starts no process and the
+            // owner must delete it.
             let used = tree_disk_usage(&base.join("browser")).map_err(unavailable)?;
             let cap = self.disk_cap_bytes.load(Ordering::SeqCst);
             if used > cap {
@@ -1108,9 +1122,12 @@ impl BrowserProfiles {
     /// profiles reaped.
     ///
     /// The disk cap is re-checked here because a running browser can grow far
-    /// past it between starts; a browser may still exceed the cap between
-    /// reaper ticks (the HTTP loop runs every 200 ms), which is the documented
-    /// residual.
+    /// past it between starts. Only a live `Ready` profile is measured, at most
+    /// every [`DISK_USAGE_RECHECK_MS`] per owner: the walk is a full recursive
+    /// tree scan and the reaper ticks every 200 ms. A walk error fails closed
+    /// (the process is stopped, the data kept, the entry marked `Failed`); an
+    /// unreadable tree is never treated as under-cap. A browser can still grow
+    /// past the cap between measurements, which is the documented residual.
     pub fn reap_idle(&self, now_ms: u64) -> usize {
         let ttl_ms = self.idle_ttl_ms();
         let cap = self.disk_cap_bytes.load(Ordering::SeqCst);
@@ -1162,10 +1179,8 @@ impl BrowserProfiles {
                 Mode::Lock => owner_lock.lock().unwrap_or_else(|error| error.into_inner()),
                 Mode::Skip => unreachable!(),
             };
-            // Measure outside `inner`; the owner lock keeps starts/stops of
-            // this owner out, so the tree cannot be replaced mid-walk.
-            let used = tree_disk_usage(&self.sandbox.paths(&owner).base.join("browser"));
             let mut process: Option<Box<dyn BrowserProcess>> = None;
+            let mut measure = false;
             {
                 let mut inner = lock(&self.inner);
                 let Some(entry) = inner.profiles.get_mut(&owner) else {
@@ -1179,26 +1194,21 @@ impl BrowserProfiles {
                         }
                         continue;
                     }
+                    BrowserProfileState::Failed | BrowserProfileState::Unsupported => {
+                        if now_ms.saturating_sub(entry.last_used_ms) >= ttl_ms {
+                            inner.profiles.remove(&owner);
+                            reaped += 1;
+                        }
+                        continue;
+                    }
                     BrowserProfileState::Ready => {
-                        let over_cap = matches!(&used, Ok(bytes) if *bytes > cap);
                         let alive = entry
                             .process
                             .as_mut()
                             .map(|process| process.is_alive())
                             .unwrap_or(false);
                         let expired = now_ms.saturating_sub(entry.last_used_ms) >= ttl_ms;
-                        if over_cap {
-                            // Stop the process but keep the data: the owner
-                            // must delete it, and no new start opens it.
-                            process = entry.process.take();
-                            entry.state = BrowserProfileState::Failed;
-                            entry.pid = None;
-                            entry.error = Some(
-                                "browser profile disk cap exceeded; browser process stopped"
-                                    .to_string(),
-                            );
-                            reaped += 1;
-                        } else if !alive {
+                        if !alive {
                             process = entry.process.take();
                             entry.state = BrowserProfileState::Failed;
                             entry.pid = None;
@@ -1212,13 +1222,56 @@ impl BrowserProfiles {
                                 process = entry.process;
                             }
                             reaped += 1;
+                        } else {
+                            // Only a live, unexpired Ready profile is worth a
+                            // full walk, and only once per recheck interval.
+                            measure = entry
+                                .last_usage
+                                .map(|(at, _)| now_ms.saturating_sub(at) >= DISK_USAGE_RECHECK_MS)
+                                .unwrap_or(true);
                         }
                     }
-                    BrowserProfileState::Failed | BrowserProfileState::Unsupported => {
-                        if now_ms.saturating_sub(entry.last_used_ms) >= ttl_ms {
-                            inner.profiles.remove(&owner);
+                }
+            }
+            if let Some(mut process) = process {
+                process.terminate();
+            }
+            if !measure {
+                continue;
+            }
+            // Measure outside `inner`; the owner lock keeps starts/stops of
+            // this owner out, so the tree cannot be replaced mid-walk.
+            let used = tree_disk_usage(&self.sandbox.paths(&owner).base.join("browser"));
+            let mut process: Option<Box<dyn BrowserProcess>> = None;
+            {
+                let mut inner = lock(&self.inner);
+                let Some(entry) = inner.profiles.get_mut(&owner) else {
+                    continue;
+                };
+                if entry.state != BrowserProfileState::Ready {
+                    continue;
+                }
+                match used {
+                    Ok(bytes) => {
+                        entry.last_usage = Some((now_ms, bytes));
+                        if bytes > cap {
+                            // Stop the process but keep the data: the owner
+                            // must delete it, and no new start opens it.
+                            process = entry.process.take();
+                            entry.state = BrowserProfileState::Failed;
+                            entry.pid = None;
+                            entry.error = Some(DISK_CAP_EXCEEDED_REASON.to_string());
                             reaped += 1;
                         }
+                    }
+                    Err(_) => {
+                        // Fail closed like the start path: an unreadable or
+                        // oversized tree must never count as under-cap.
+                        process = entry.process.take();
+                        entry.state = BrowserProfileState::Failed;
+                        entry.pid = None;
+                        entry.error = Some(DISK_CHECK_FAILED_REASON.to_string());
+                        reaped += 1;
                     }
                 }
             }

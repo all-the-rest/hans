@@ -8,10 +8,10 @@
 //! canonical writable directory that must not overlap dataDir, workspaces,
 //! `sandbox.sharedFolders`, the database or the config file.
 //!
-//! The browser profile's CDP socket itself lives inside the per-session
-//! profile under `dataDir/<username>/browser/<sessionID>`; `socketDir` is the
-//! operator-approved base directory validated for future socket artifacts and
-//! never accepted from tool input.
+//! The browser profile's CDP socket itself lives inside the persistent
+//! per-user profile at `dataDir/<username>/browser/profile/cdp.sock`;
+//! `socketDir` is the operator-approved base directory validated for future
+//! socket artifacts and never accepted from tool input.
 
 use crate::config::{canonicalize_nearest, paths_overlap, valid_mcp_server_name};
 use serde_json::Value;

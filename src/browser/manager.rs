@@ -47,9 +47,10 @@ struct Inner {
     /// Each is behind its own lock so CDP I/O never holds the map lock; lock
     /// order is always `inner` → context, never the reverse. `inner` is never
     /// held across a `source.*` call: those take `BrowserProfiles`' lifecycle
-    /// lock, while session deletion holds `lifecycle` and then takes `inner`
-    /// through `forget_session`. The only cross-component nesting is therefore
-    /// `lifecycle` → `inner`, never the reverse.
+    /// and per-owner locks, so the cross-component order is
+    /// drive → source (lifecycle → owner) and drive → `inner`, never the
+    /// reverse. `forget_session` takes only `inner`; session deletion no
+    /// longer holds the browser lifecycle guard.
     contexts: BTreeMap<Key, Arc<Mutex<Context>>>,
     /// In-flight calls only. Context counts are derived from `contexts` and
     /// are deliberately never mixed into these counters: a reaper tick or a
@@ -907,10 +908,13 @@ impl BrowserManager {
             // Serialize the stop decision with any in-flight drive/start of
             // the same owner: a reserved call or prewarm may not have a
             // context installed yet but is already using the shared browser.
-            // Without this lock the reaper could kill a freshly started
-            // browser mid-call.
+            // Never block the shared reaper thread on that owner: when the
+            // drive lock is contended, skip it for this tick and retry on the
+            // next one.
             let drive_lock = self.acquire_drive_lock(owner);
-            let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let Ok(_drive) = drive_lock.try_lock() else {
+                continue;
+            };
             let still_in_use = {
                 let inner = lock(&self.inner);
                 inner.contexts.keys().any(|(other, _)| other == owner)
@@ -923,25 +927,17 @@ impl BrowserManager {
         // In-flight reservations are untouched: only contexts were reaped.
     }
 
-    /// Drop only the in-memory context. Used by session deletion while the
-    /// caller holds `BrowserProfiles`' exclusive lifecycle guard — calling the
-    /// profile source there would try to take that guard again and deadlock.
+    /// Drop only this session's in-memory context. The persistent browser
+    /// profile and process are shared per owner (#105), so session deletion
+    /// never calls the profile source here: sibling sessions keep the one
+    /// browser running, and the owner's profile data stays on disk. In-flight
+    /// reservations still belong to their running calls and are released by
+    /// those calls.
     pub fn forget_session(&self, username: &str, session_id: &str) {
         let mut inner = lock(&self.inner);
         inner
             .contexts
             .remove(&(username.to_string(), session_id.to_string()));
-        // Only the context is dropped; in-flight reservations still belong
-        // to their running calls and are released by those calls.
-    }
-
-    /// Drop the session's in-memory context. The persistent browser profile
-    /// is shared per owner (#105) and is deliberately never removed here:
-    /// only [`Self::clear_owner_data`] (owner deletion) or a user wipe deletes
-    /// stored browser data.
-    pub fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
-        self.forget_session(username, session_id);
-        Ok(())
     }
 
     pub fn remove_user(&self, username: &str) -> Result<(), String> {

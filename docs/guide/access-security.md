@@ -204,10 +204,13 @@ stop the process group at most and keep the data; the next start reuses it.
 The owner can delete it with `DELETE /api/sessions/:id/browser/profile`
 (owner-only, foreign session `404`), and the owner-wipe hook
 `App::wipe_user_data` removes it on user wipe. A 512 MiB per-user disk cap is
-checked before every start and re-checked by the idle reaper, which stops a
-browser that grew past it (symlink-safe allocated-block walk; over-cap data is
-kept but never opened, and a running browser can exceed the cap between reaper
-ticks). Legacy pre-#105 session directories are pruned on first start without
+checked before every start and re-checked by the idle reaper (at most every
+5 s per user while a ready process is live), which stops a browser that grew
+past it (symlink-safe allocated-block walk including directory blocks,
+bounded by a depth cap and entry budget; a walk error fails closed). No
+browser process is started on over-cap data, though the profile directory is
+opened, validated and re-secured before the cap check; over-cap data is kept,
+and a running browser can exceed the cap between checks. Legacy pre-#105 session directories are pruned on first start without
 touching `profile/` or following symlinks. Exactly
 one browser process runs per user with serialized CDP access. Per-user/global
 concurrency caps apply; sessions of one user deliberately share the profile

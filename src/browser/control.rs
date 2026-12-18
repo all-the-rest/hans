@@ -205,8 +205,14 @@ impl BrowserControl {
         }
     }
 
-    /// Owner-only transition into exclusive control. `plan` never gains a
-    /// lease, and an inactive/replaced attachment cannot take over.
+    /// Owner-only transition into exclusive control for one session. The
+    /// lease (like the session's browser context) is per session, while the
+    /// browser profile and process are shared per owner (#105): the per-owner
+    /// drive lock serializes CDP use, so two sessions of the same owner can
+    /// each hold an `Owner` lease without racing on the one browser. Agent
+    /// gating is owner-wide ([`Self::authorize_agent`]): any active owner
+    /// lease blocks agents in all of that owner's sessions. `plan` never gains
+    /// a lease, and an inactive/replaced attachment cannot take over.
     pub fn takeover(
         &self,
         owner: &str,
@@ -270,7 +276,9 @@ impl BrowserControl {
     /// call passes this; the conflict is fixed and cannot be overridden by
     /// the model or by a client header. Since #105 there is one browser per
     /// owner, so an active takeover by the owner blocks agents in *all* of
-    /// that owner's sessions, not only the leased one.
+    /// that owner's sessions, not only the leased one. Owner leases stay per
+    /// session (contexts are per session and the drive lock serializes the
+    /// shared browser); only this agent gate is owner-wide.
     pub fn authorize_agent(&self, owner: &str, session_id: &str) -> Result<(), ControlError> {
         let owner_sessions: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -461,13 +469,25 @@ mod tests {
     }
 
     #[test]
-    fn owner_takeover_blocks_agents_in_sibling_sessions() {
+    fn owner_leases_are_per_session_but_agent_gating_is_owner_wide() {
         let (control, _, _, _) = fixture();
+        // Two attachments of the same owner in sibling sessions can both hold
+        // `Owner`: leases are per session, and the one shared browser is
+        // serialized by the per-owner drive lock.
         control
             .takeover("alice", "ses_1", "att_1", "general")
             .unwrap();
-        // The browser is per owner (#105): a sibling session of the same
-        // owner cannot drive it while the owner holds takeover.
+        control
+            .takeover("alice", "ses_2", "att_2", "general")
+            .unwrap();
+        assert_eq!(control.view("alice", "ses_1").control, ControlState::Owner);
+        assert_eq!(control.view("alice", "ses_2").control, ControlState::Owner);
+        // ... but agents in both sessions are blocked while either lease is
+        // held: the browser is per owner (#105).
+        assert_eq!(
+            control.authorize_agent("alice", "ses_1").unwrap_err(),
+            ControlError::Conflict
+        );
         assert_eq!(
             control.authorize_agent("alice", "ses_2").unwrap_err(),
             ControlError::Conflict
@@ -476,8 +496,17 @@ mod tests {
         assert!(control.authorize_agent("bob", "ses_2").is_ok());
         // Owner authorization stays per session/attachment.
         assert!(control.authorize_owner("alice", "ses_1", "att_1").is_ok());
+        assert!(control.authorize_owner("alice", "ses_2", "att_2").is_ok());
+        assert!(control.authorize_owner("alice", "ses_1", "att_2").is_err());
+        // Releasing one lease leaves the sibling lease and the owner-wide gate.
         control.release("alice", "ses_1");
-        assert!(control.authorize_agent("alice", "ses_2").is_ok());
+        assert_eq!(control.view("alice", "ses_2").control, ControlState::Owner);
+        assert_eq!(
+            control.authorize_agent("alice", "ses_1").unwrap_err(),
+            ControlError::Conflict
+        );
+        control.release("alice", "ses_2");
+        assert!(control.authorize_agent("alice", "ses_1").is_ok());
     }
 
     #[test]

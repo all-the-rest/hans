@@ -328,8 +328,13 @@ pub(crate) fn ensure_profile_dir(
             return Err(error);
         }
         let profile_path = base.join("browser").join(BROWSER_PROFILE_DIR_NAME);
-        let c_name = CString::new(BROWSER_PROFILE_DIR_NAME)
-            .map_err(|_| "invalid browser profile name".to_string())?;
+        let c_name = match CString::new(BROWSER_PROFILE_DIR_NAME) {
+            Ok(name) => name,
+            Err(_) => {
+                unsafe { libc::close(browser_fd) };
+                return Err("invalid browser profile name".to_string());
+            }
+        };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let existing = unsafe {
             libc::fstatat(
@@ -522,13 +527,70 @@ pub(crate) fn remove_stale_socket(profile: &Path, socket_name: &str) -> Result<(
     result
 }
 
+/// Hard bounds for the disk-usage walk. A runaway or adversarial tree must
+/// fail closed instead of exhausting stack, memory or time in the server.
+pub(crate) const USAGE_WALK_MAX_DEPTH: usize = 32;
+pub(crate) const USAGE_WALK_MAX_ENTRIES: u64 = 100_000;
+
 /// Recursively sum the allocated on-disk bytes (`st_blocks * 512`) of every
-/// non-directory entry below `dir_fd` using only `*at` syscalls with
-/// `O_NOFOLLOW`: a planted symlink is skipped and never traversed, and no path
-/// component is re-resolved between the check and the use. Hard links are
-/// counted once per name (like `du` without inode deduplication).
-fn usage_at_dir_fd(dir_fd: i32, total: &mut u64) -> Result<(), String> {
-    for name in directory_entry_names(dir_fd)? {
+/// entry below `dir_fd`, including directory blocks, using only `*at`
+/// syscalls with `O_NOFOLLOW`: a planted symlink is skipped and never
+/// traversed, and no path component is re-resolved between the check and the
+/// use. Hard links are counted once per name (like `du` without inode
+/// deduplication). `depth` and `budget` bound the recursion: exceeding either
+/// returns an error instead of silently reporting a partial total.
+fn usage_at_dir_fd(
+    dir_fd: i32,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut u64,
+    total: &mut u64,
+) -> Result<(), String> {
+    if depth > max_depth {
+        return Err(format!(
+            "browser profile tree exceeds the maximum walk depth ({max_depth})"
+        ));
+    }
+    let dup = unsafe { libc::dup(dir_fd) };
+    if dup < 0 {
+        return Err(format!(
+            "cannot duplicate browser directory fd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let directory = unsafe { libc::fdopendir(dup) };
+    if directory.is_null() {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(format!("cannot enumerate browser directory: {error}"));
+    }
+    let mut result = Ok(());
+    loop {
+        unsafe { *libc::__errno_location() = 0 };
+        let entry = unsafe { libc::readdir(directory) };
+        if entry.is_null() {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error().unwrap_or(0) != 0 {
+                result = Err(format!("cannot read browser directory entry: {error}"));
+            }
+            break;
+        }
+        let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if *budget == 0 {
+            result = Err("browser profile tree exceeds the walk entry budget".to_string());
+            break;
+        }
+        *budget -= 1;
+        let name = match CString::new(bytes) {
+            Ok(name) => name,
+            Err(_) => {
+                result = Err("browser directory contains an invalid entry name".to_string());
+                break;
+            }
+        };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } < 0
         {
@@ -536,10 +598,15 @@ fn usage_at_dir_fd(dir_fd: i32, total: &mut u64) -> Result<(), String> {
             if error.raw_os_error() == Some(libc::ENOENT) {
                 continue;
             }
-            return Err(format!("cannot inspect browser profile entry: {error}"));
+            result = Err(format!("cannot inspect browser profile entry: {error}"));
+            break;
         }
+        let blocks = stat.st_blocks.max(0) as u64;
         match stat.st_mode & libc::S_IFMT {
             libc::S_IFDIR => {
+                // Count the directory inode itself as well: a tree of empty
+                // directories must not dodge the cap.
+                *total = total.saturating_add(blocks.saturating_mul(512));
                 let child = unsafe {
                     libc::openat(
                         dir_fd,
@@ -552,33 +619,55 @@ fn usage_at_dir_fd(dir_fd: i32, total: &mut u64) -> Result<(), String> {
                     if error.raw_os_error() == Some(libc::ENOENT) {
                         continue;
                     }
-                    return Err(format!(
+                    result = Err(format!(
                         "cannot open browser profile subdirectory without following symlinks: {error}"
                     ));
+                    break;
                 }
-                let result = usage_at_dir_fd(child, total);
+                let nested = usage_at_dir_fd(child, depth + 1, max_depth, budget, total);
                 unsafe { libc::close(child) };
-                result?;
+                if let Err(error) = nested {
+                    result = Err(error);
+                    break;
+                }
             }
             libc::S_IFLNK => continue,
             _ => {
-                let blocks = stat.st_blocks.max(0) as u64;
                 *total = total.saturating_add(blocks.saturating_mul(512));
             }
         }
     }
-    Ok(())
+    unsafe { libc::closedir(directory) };
+    result
 }
 
-/// Sum the allocated on-disk bytes of all entries below `root` without
-/// following symlinks. Missing entries are treated as zero; any other error
-/// fails closed.
+/// Sum the allocated on-disk bytes below `root` without following symlinks,
+/// using the production depth/entry bounds. Missing entries are treated as
+/// zero; any other error fails closed.
 pub(crate) fn tree_disk_usage(root: &Path) -> Result<u64, String> {
+    tree_disk_usage_with_limits(root, USAGE_WALK_MAX_DEPTH, USAGE_WALK_MAX_ENTRIES)
+}
+
+/// [`tree_disk_usage`] with explicit bounds, so tests can prove the caps
+/// without building a hundred-thousand-entry tree.
+pub(crate) fn tree_disk_usage_with_limits(
+    root: &Path,
+    max_depth: usize,
+    max_entries: u64,
+) -> Result<u64, String> {
     let Some(root_fd) = open_dir_nofollow(root)? else {
         return Ok(0);
     };
     let mut total = 0u64;
-    let result = usage_at_dir_fd(root_fd, &mut total);
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(root_fd, &mut stat) } < 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(root_fd) };
+        return Err(format!("cannot stat browser profile root: {error}"));
+    }
+    total = total.saturating_add((stat.st_blocks.max(0) as u64).saturating_mul(512));
+    let mut budget = max_entries;
+    let result = usage_at_dir_fd(root_fd, 0, max_depth, &mut budget, &mut total);
     unsafe { libc::close(root_fd) };
     result.map(|_| total)
 }
