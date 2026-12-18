@@ -106,6 +106,7 @@ pub mod run_pins;
 pub mod sandbox;
 pub mod search_http;
 pub mod session_http;
+pub mod session_prompt;
 pub mod session_store;
 pub mod sso;
 pub mod storage_host;

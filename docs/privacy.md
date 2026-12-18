@@ -21,7 +21,7 @@ bleiben exklusiv dem Owner.
    (`health_is_public_and_everything_else_requires_auth`).
 2. Jede Session und Nachricht wird mit dem Benutzernamen gespeichert; Lese-,
    Schreib- und Löschzugriff prüft ihn erneut (`sessions_are_private_to_their_owner`).
-3. Titel und Inhalte liegen **verschlüsselt** in SQLite. Der Schlüssel ist pro
+3. Titel, der per-Session-System-Prompt (#108) und Inhalte liegen **verschlüsselt** in SQLite. Der Schlüssel ist pro
    Benutzer aus dem Master-Key abgeleitet; ein falscher Key oder eine auf einen
    anderen Benutzer umgeschriebene Zeile ist nicht entschlüsselbar
    (`content_is_encrypted_at_rest_and_bound_to_the_owner`).

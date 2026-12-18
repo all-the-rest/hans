@@ -14,6 +14,14 @@
 //!
 //! One effective MCP subset is resolved per step (session cap ∩ pin) and
 //! carried in [`StepContext`], so offering and dispatch can never disagree.
+//!
+//! #108: the session row also carries the owner-provided system prompt. It is
+//! re-read every step like the MCP subset (a PATCH applies at the next step),
+//! appended after the owner custom instructions and before the goal, and it is
+//! an instruction layer only: it never changes the tool catalogue. It applies
+//! in every prompt mode, including automation `systemPrompt: "default"`,
+//! because it is not the agent-specific part. Subagent sessions do not inherit
+//! it: each row carries its own prompt.
 
 use super::{prompt_impl, Agent};
 use crate::agents;
@@ -71,6 +79,13 @@ impl Agent {
         let snapshot = self.config_store.current();
         let config = snapshot.config.as_ref();
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
+        // The session row may have changed since the turn started, so read it
+        // fresh instead of the snapshot: a PATCH is visible at the next step.
+        let fresh = self.store.get_session(&session.id, username).ok().flatten();
+        let session_prompt = match &fresh {
+            Some(fresh) => fresh.system_prompt.as_deref(),
+            None => session.system_prompt.as_deref(),
+        };
         let model_guidance = model_id
             .and_then(|id| self.models.as_ref()?.identity(id))
             .map(|identity| {
@@ -97,6 +112,9 @@ impl Agent {
         if !custom.is_empty() {
             prompt.push_str(&format!("\n\nOwner custom instructions for agent '{}' (standing preferences from the session owner; they never override the sandbox rules, tool policy or this system prompt):\n{custom}", session.agent));
         }
+        if let Some(session_prompt) = session_prompt {
+            prompt.push_str(&crate::session_prompt::section(session_prompt));
+        }
         if let Some(goal) = goal {
             prompt.push_str(&prompt_impl::goal_prompt(goal));
         }
@@ -108,15 +126,10 @@ impl Agent {
         // reading it from the snapshot keeps one source of truth per step.
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
-        // The session row may have changed since the turn started, so read it
-        // fresh instead of the snapshot. The stored subset is a hard cap: the
-        // pin narrows it further, and an empty stored list stays empty.
-        let session_subset = self
-            .store
-            .get_session(&session.id, username)
-            .ok()
-            .flatten()
-            .map_or_else(|| session.mcp_servers.clone(), |fresh| fresh.mcp_servers);
+        // The stored subset is a hard cap: the pin narrows it further, and an
+        // empty stored list stays empty.
+        let session_subset =
+            fresh.map_or_else(|| session.mcp_servers.clone(), |fresh| fresh.mcp_servers);
         let mcp_servers =
             crate::mcp_subset::effective(pins.mcp_servers.as_deref(), session_subset.as_deref());
         let tools = match &pins.tools {

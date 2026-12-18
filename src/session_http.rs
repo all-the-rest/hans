@@ -165,6 +165,12 @@ pub(crate) fn create_session(
         let default = app.models.default_id_for_user(username);
         (!default.is_empty()).then_some(default)
     });
+    // Optional owner-provided session prompt (#108): strict type, 16 KiB cap,
+    // empty = none. It is an instruction layer, never a tool grant.
+    let system_prompt = match crate::session_prompt::parse_create(body.get("systemPrompt")) {
+        Ok(value) => value,
+        Err(message) => return bad_request(stream, cookie, &message),
+    };
     // Per-session MCP selection (#78): optional, narrowing only. Every
     // selected server must exist and be permitted for the creator.
     let mcp_servers: Option<Vec<String>> =
@@ -182,13 +188,14 @@ pub(crate) fn create_session(
     }
     let session = app
         .store
-        .create_agent_session_model_mcp(
+        .create_agent_session_full(
             username,
             title,
             agent,
             None,
             model_id.as_deref(),
             mcp_servers.as_deref(),
+            system_prompt.as_deref(),
         )
         .map_err(|e| HttpError::new(500, e))?;
     app.store
@@ -275,7 +282,7 @@ pub(crate) fn patch_session(
         .filter(|key| {
             !matches!(
                 key.as_str(),
-                "title" | "model" | "pinned" | "archived" | "mcpServers"
+                "title" | "model" | "pinned" | "archived" | "mcpServers" | "systemPrompt"
             )
         })
         .map(String::as_str)
@@ -317,6 +324,19 @@ pub(crate) fn patch_session(
             return bad_request(stream, cookie, &message);
         }
     }
+    // #108: absent = unchanged, `null`/non-string = fixed 400 (strict type,
+    // like the other PATCH fields), empty string clears the stored prompt.
+    let system_prompt = match crate::session_prompt::parse_patch(object.get("systemPrompt")) {
+        Ok(value) => value,
+        Err(message) => return bad_request(stream, cookie, &message),
+    };
+    let system_prompt_changed = match &system_prompt {
+        crate::session_prompt::Patch::Absent => false,
+        crate::session_prompt::Patch::Clear => session.system_prompt.is_some(),
+        crate::session_prompt::Patch::Set(text) => {
+            session.system_prompt.as_deref() != Some(text.as_str())
+        }
+    };
     // A null title is not a change: `{"title":null}` alone must answer
     // 400 (title is required), never a silent 200 no-op with a
     // `session.updated` event claiming a rename that did not happen.
@@ -354,8 +374,12 @@ pub(crate) fn patch_session(
     if mcp_changed {
         fields.push("mcpServers");
     }
+    if system_prompt_changed {
+        fields.push("systemPrompt");
+    }
     if fields.is_empty() {
-        if mcp_requested.is_some() {
+        if mcp_requested.is_some() || !matches!(system_prompt, crate::session_prompt::Patch::Absent)
+        {
             // The only requested change was the value already stored: answer
             // the current row without a write, audit row or bus event.
             return json_response(
@@ -429,6 +453,20 @@ pub(crate) fn patch_session(
     {
         return Err(HttpError::new(404, "Not found"));
     }
+    if system_prompt_changed {
+        let value = match &system_prompt {
+            crate::session_prompt::Patch::Clear => None,
+            crate::session_prompt::Patch::Set(text) => Some(text.as_str()),
+            crate::session_prompt::Patch::Absent => unreachable!("changed implies present"),
+        };
+        if !app
+            .store
+            .set_session_system_prompt(session_id, username, value)
+            .map_err(|e| HttpError::new(500, e))?
+        {
+            return Err(HttpError::new(404, "Not found"));
+        }
+    }
     app.store
         .audit_best_effort(username, "session.update", session_id, ip);
     // #73: carry the changed values next to `fields` (owner-only bus;
@@ -453,6 +491,8 @@ pub(crate) fn patch_session(
             updated_data["mcpServers"] = json!(names);
         }
     }
+    // #108: the session prompt is already named by `fields`; its content is
+    // never echoed on the bus or into an audit row.
     app.events
         .publish(username, "session.updated", updated_data);
     match app

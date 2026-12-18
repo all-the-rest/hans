@@ -432,6 +432,37 @@ Serveränderung folgen. `plan` bleibt read-only und bekommt das Tool nie.
 Es gibt keinen Pairing-Code; ein Geräte-Pairing bekäme, falls nötig, einen
 eigenen Kanal in der Geräte-UI, nie das Chat-Transkript.
 
+### 108. Per-Session-System-Prompt statt gespeicherter Agent-Profile
+
+Owner-Entscheid 2026-12-18 (minimale Variante): Eine Session trägt genau ein
+optionales, vom Owner gesetztes System-Prompt-Feld; es gibt keine
+gespeicherten Agent-Profile, keine Per-User-Profilregistry und keine UI.
+Das Feld wird bei `POST /api/sessions` oder per `PATCH /api/sessions/:id`
+gesetzt (strikt String, max. 16 KiB UTF-8-Bytes), mit dem Owner-Key at rest
+versiegelt und in der Schlüsselrotation neu verschlüsselt. Bei Create
+bedeuten absent/`null` "kein Prompt"; bei PATCH bedeutet absent "unverändert",
+`null` ist ein fester `400` (strikter Typ wie `pinned`/`archived`/`mcpServers`)
+und der leere String löscht den gespeicherten Prompt.
+
+Injektion: pro Step wird die Session-Zeile frisch gelesen (ein PATCH wirkt ab
+dem nächsten Step) und der Prompt nach den Custom Instructions des Owners und
+vor dem Goal angehängt, klar gelabelt als Owner-Anweisung, die Sandbox-Regeln,
+Tool-Policy oder das Basis-Prompt nie überschreibt. Er gilt in jedem
+Prompt-Modus, auch Automation `systemPrompt:"default"`, weil er die
+Owner-Schicht und nicht der agentspezifische Teil ist. Er gewährt nie Tools:
+`plan` darf ihn setzen und sehen, bleibt aber read-only. Subagenten erben ihn
+nicht - jede Session-Zeile trägt ihr eigenes Feld, Kind-Sessions werden ohne
+Prompt erzeugt. Forks kopieren ihn (neu versiegelt). `session.updated` nennt
+nur den Feldnamen, Audit-Zeilen nur die Session-ID; Prompt-Inhalt erscheint
+weder im Event noch im Audit. Ein unveränderter Wert ist ein 200-No-op ohne
+Event und Audit.
+
+Verworfen wurde die volle Companion-Variante (persistierte Agent-Profile mit
+Name, Modell, Prompt und Toolset): Sie hätte eine Profilregistry, Auswahl-
+und Rechtepfade sowie UI gebraucht, während ein per-Session-Feld dieselbe
+Persona pro Companion abbildet, sobald der Client pro Companion eine Session
+anlegt.
+
 ## Verworfene Alternativen
 
 | Alternative | Warum verworfen |

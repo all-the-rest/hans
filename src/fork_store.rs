@@ -7,6 +7,15 @@
 use crate::db::{now_ms, random_id, Session, Store};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
+/// `(sealed title, agent, model, mcp subset, sealed system prompt)`.
+type ForkSource = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 type RawMessage = (
     String,
     String,
@@ -41,15 +50,23 @@ impl Store {
             let transaction = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            let source: Option<(String, String, Option<String>, Option<String>)> = transaction
+            let source: Option<ForkSource> = transaction
                 .query_row(
-                    "SELECT title, agent, model, mcp_servers FROM sessions WHERE id = ?1 AND username = ?2",
+                    "SELECT title, agent, model, mcp_servers, system_prompt FROM sessions WHERE id = ?1 AND username = ?2",
                     params![source_id, username],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(|error| error.to_string())?;
-            let Some((sealed_title, agent, model, mcp_servers)) = source else {
+            let Some((sealed_title, agent, model, mcp_servers, sealed_prompt)) = source else {
                 return Ok(None);
             };
             let boundary_ok: bool = transaction
@@ -99,12 +116,18 @@ impl Store {
             };
             let fork_title: String = fork_title.chars().take(200).collect();
             let sealed_fork_title = crypto.encrypt(username, &fork_title)?;
+            // #108: a fork keeps the source's owner-provided session prompt,
+            // re-sealed for the same owner instead of byte-copied.
+            let fork_prompt = match sealed_prompt {
+                Some(text) => Some(crypto.encrypt(username, &crypto.decrypt(username, &text)?)?),
+                None => None,
+            };
             transaction
                 .execute(
                     "INSERT INTO sessions
                      (id, username, title, agent, parent_id, shared_public, model,
-                      pinned, archived, fork_of, fork_before_message_id, created_at, updated_at, mcp_servers)
-                     VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, 0, 0, ?6, ?7, ?8, ?8, ?9)",
+                      pinned, archived, fork_of, fork_before_message_id, created_at, updated_at, mcp_servers, system_prompt)
+                     VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, 0, 0, ?6, ?7, ?8, ?8, ?9, ?10)",
                     params![
                         new_id,
                         username,
@@ -114,7 +137,8 @@ impl Store {
                         source_id,
                         before_message_id,
                         now,
-                        mcp_servers
+                        mcp_servers,
+                        fork_prompt
                     ],
                 )
                 .map_err(|error| error.to_string())?;

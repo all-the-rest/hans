@@ -11,10 +11,29 @@ agent id, a title and a transcript. Other users' session ids answer `404`
 (never `403`), so their existence does not leak.
 
 - Create: `POST /api/sessions` with `{"title": "optional", "agent": "general"}`
-  (agent defaults to `general`).
+  (agent defaults to `general`); an optional `systemPrompt` is described
+  below.
 - Read: `GET /api/sessions/:id` returns the session, its messages, its
   `goal` (`null` when none) and — for the owner only — `pendingAutomations`.
 - Rename: `PATCH /api/sessions/:id` with `{"title": "..."}`.
+
+### Session system prompt
+
+One session can carry an optional owner-provided instruction text, for
+example a Companion persona:
+
+- Set it at create (`{"systemPrompt": "..."}`) or later
+  (`PATCH /api/sessions/:id {"systemPrompt": "..."}`). It is capped at
+  16 KiB, stored encrypted, and only the owner may write it (foreign ids
+  `404`, readable grantees `403`).
+- It is injected on every step after your custom instructions and before
+  the goal, labelled as owner-provided session instructions. It never
+  overrides the sandbox rules, tool policy or base prompt and never grants
+  tools: a `plan` session stays read-only.
+- It applies to every agent mode, including automations with
+  `systemPrompt: "default"`. Subagent sessions do not inherit it.
+- On create, absent or `null` means no prompt. On PATCH, absent means
+  unchanged, `null` answers `400`, and `""` clears it.
 - Delete: `DELETE /api/sessions/:id` also deletes all descendant subagent
   sessions.
 - Send a message: `POST /api/sessions/:id/messages` with

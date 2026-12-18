@@ -36,11 +36,32 @@ impl Store {
         model: Option<&str>,
         mcp_servers: Option<&[String]>,
     ) -> Result<crate::db::Session, String> {
+        self.create_agent_session_full(username, title, agent, parent_id, model, mcp_servers, None)
+    }
+
+    /// Full creation path: additionally stores the owner-provided session
+    /// system prompt (#108). The caller validates type and length; this store
+    /// seals it with the owner key and persists it (empty = `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent_session_full(
+        &self,
+        username: &str,
+        title: &str,
+        agent: &str,
+        parent_id: Option<&str>,
+        model: Option<&str>,
+        mcp_servers: Option<&[String]>,
+        system_prompt: Option<&str>,
+    ) -> Result<crate::db::Session, String> {
         let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
         let id = random_id("ses_");
         let now = now_ms();
         let title: String = title.chars().take(200).collect();
         let sealed = self.crypto().encrypt(username, &title)?;
+        let system_prompt = system_prompt.filter(|value| !value.is_empty());
+        let sealed_prompt = system_prompt
+            .map(|value| self.crypto().encrypt(username, value))
+            .transpose()?;
         let model = model.filter(|value| !value.is_empty());
         let mcp_servers_text = mcp_servers
             .map(|servers| serde_json::to_string(servers).unwrap_or_else(|_| "[]".to_string()));
@@ -64,9 +85,19 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at, mcp_servers)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-            params![id, username, sealed, spec.id, parent_id, model, now, mcp_servers_text],
+            "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at, mcp_servers, system_prompt)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+            params![
+                id,
+                username,
+                sealed,
+                spec.id,
+                parent_id,
+                model,
+                now,
+                mcp_servers_text,
+                sealed_prompt
+            ],
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -133,6 +164,30 @@ impl Store {
         .map_err(|e| e.to_string())?;
         drop(conn);
         self.owned_message(id, username)
+    }
+
+    /// Set (or clear with `None`) the owner-provided system prompt of an
+    /// owned session (#108). The text is sealed with the owner key; callers
+    /// validate type and length first. Returns `false` for foreign/unknown
+    /// sessions, so the HTTP layer keeps the uniform 404 contract.
+    pub fn set_session_system_prompt(
+        &self,
+        id: &str,
+        username: &str,
+        prompt: Option<&str>,
+    ) -> Result<bool, String> {
+        let prompt = prompt.filter(|value| !value.is_empty());
+        let sealed = prompt
+            .map(|value| self.crypto().encrypt(username, value))
+            .transpose()?;
+        let changes = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET system_prompt = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                params![sealed, now_ms(), id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changes > 0)
     }
 
     /// Set (or clear, with `None` filtered by the caller) the stored model
