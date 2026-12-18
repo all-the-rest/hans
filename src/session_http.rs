@@ -5,11 +5,18 @@
 //! exactly like the pre-existing PATCH contract. Event/audit payloads
 //! carry ids and field names only — never values or content.
 
-use crate::http::{json_response, App, HttpError};
+use crate::http::{json_response, send_rate_limited, App, HttpError};
 use serde_json::{json, Value};
 use std::net::TcpStream;
 
 type HandlerResult = Result<(), HttpError>;
+
+/// Per-user bucket for `PATCH /api/sessions/:id` (#113). Every call can
+/// seal a 16 KiB prompt, write an audit row and publish an event, so it
+/// shares the limiter with the message/command routes but keeps its own
+/// key: 30/min leaves room for UI bursts (rename, pin, archive, prompt)
+/// without a new config knob. Excess answers `429` with `Retry-After`.
+pub const PATCH_PER_MINUTE: u32 = 30;
 
 fn bad_request(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> HandlerResult {
     json_response(
@@ -274,6 +281,16 @@ pub(crate) fn patch_session(
         Ok(session) => session,
         Err(error) => return send_scope_error(stream, cookie, error),
     };
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("session_patch:{username}"),
+        PATCH_PER_MINUTE,
+        60_000,
+        crate::db::now_ms().max(0) as u64,
+    ) {
+        app.store
+            .audit_best_effort(username, "session.update", "rate-limited", ip);
+        return send_rate_limited(stream, retry_after_ms, cookie);
+    }
     let Some(object) = body.as_object() else {
         return bad_request(stream, cookie, "title is required");
     };
@@ -337,13 +354,14 @@ pub(crate) fn patch_session(
             session.system_prompt.as_deref() != Some(text.as_str())
         }
     };
-    // A null title is not a change: `{"title":null}` alone must answer
-    // 400 (title is required), never a silent 200 no-op with a
+    // A null title is rejected even beside another field: `{"title":null}`
+    // must answer 400 (title is required), never a silent 200 no-op or a
     // `session.updated` event claiming a rename that did not happen.
     let title_present = matches!(object.get("title"), Some(Value::String(_)));
     let title = match object.get("title") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Null) => return bad_request(stream, cookie, "title is required"),
         Some(_) => return bad_request(stream, cookie, "title must be a string"),
     };
     let requested = match crate::models_http::requested_model(body) {

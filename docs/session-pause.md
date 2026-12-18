@@ -71,7 +71,7 @@ agent caller cannot start a turn on a paused session either — and a
 parent's pause never blocks a child, whose row is separate.
 
 Unchanged while paused: `POST .../interrupt` still answers, and
-`GET` reads, `PATCH` (title/model/pinned/archived), `fork` (the fork
+`GET` reads, `PATCH` (title/model/pinned/archived/mcpServers/systemPrompt), `fork` (the fork
 starts **unpaused**), `compact`, shares, and `DELETE` all behave as
 before. The busy error for an active, unpaused run is unchanged
 (`409 SessionBusy` / `202` when queued).

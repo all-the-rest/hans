@@ -9,6 +9,9 @@
 //!
 //! Rules:
 //! - At most [`MAX_BYTES`] UTF-8 bytes (16 KiB).
+//! - No control characters except newline, carriage return and tab: the
+//!   text is re-sent to providers, so NUL and other C0/DEL bytes are a
+//!   fixed `400` instead of being stored.
 //! - An empty string is stored as `None` (no prompt).
 //! - On create, absent and `null` both mean "no prompt" (like `mcpServers`).
 //! - On PATCH, absent means "unchanged", `null` is rejected with a fixed 400
@@ -34,10 +37,24 @@ pub enum Patch {
     Set(String),
 }
 
-fn checked(text: &str) -> Result<Option<String>, String> {
+/// Shared invariant for every prompt write, HTTP or store: the 16 KiB cap
+/// and no control characters besides `\n`, `\r` and `\t`. Keeping it here
+/// makes the rule local to the store functions too, not only the HTTP layer.
+pub fn validate(text: &str) -> Result<(), String> {
     if text.len() > MAX_BYTES {
         return Err(format!("systemPrompt exceeds {MAX_BYTES} bytes"));
     }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err("systemPrompt must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+fn checked(text: &str) -> Result<Option<String>, String> {
+    validate(text)?;
     Ok((!text.is_empty()).then(|| text.to_string()))
 }
 
@@ -124,6 +141,26 @@ mod tests {
         assert!(parse_patch(Some(&json!(too_long)))
             .unwrap_err()
             .contains("exceeds"));
+    }
+
+    #[test]
+    fn control_characters_are_rejected_except_newline_cr_tab() {
+        assert!(validate("plain text\nwith\r\n\tallowed controls").is_ok());
+        for bad in ["nul\0byte", "bell\u{7}", "del\u{7f}", "esc\u{1b}[0m"] {
+            assert_eq!(
+                validate(bad).unwrap_err(),
+                "systemPrompt must not contain control characters",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_create(Some(&json!("bad\0"))).unwrap_err(),
+            "systemPrompt must not contain control characters"
+        );
+        assert_eq!(
+            parse_patch(Some(&json!("\u{7}"))).unwrap_err(),
+            "systemPrompt must not contain control characters"
+        );
     }
 
     #[test]

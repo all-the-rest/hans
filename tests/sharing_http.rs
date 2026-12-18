@@ -278,6 +278,49 @@ fn run_pins_stay_private_in_shared_transcripts() {
 }
 
 #[test]
+fn session_prompt_is_visible_to_grantee_and_public_viewers() {
+    // Owner decision (#113): the session system prompt is ordinary session
+    // payload data, like agent/model/goal, so readable non-owners see it.
+    // Only run-pin metadata stays owner-only.
+    let server = start("prompt", on(true, true));
+    let (alice, bob, carol) = (basic("alice"), basic("bob"), basic("carol"));
+    let marker = "SHARED_SESSION_PROMPT_MARKER";
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&alice),
+        Some(&json!({"title": "prompted", "systemPrompt": marker}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    assert_eq!(grant(server.port, &alice, &id, "bob").0, 200);
+    assert_eq!(public_toggle(server.port, &alice, &id, "{\"public\":true}").0, 200);
+    for viewer in [&alice, &bob, &carol] {
+        let (status, body) = request(
+            server.port,
+            "GET",
+            &format!("/api/sessions/{id}"),
+            Some(viewer.as_str()),
+            None,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json_body(&body)["systemPrompt"], marker, "{viewer}");
+    }
+    // The list payload carries it too (it is part of every session value).
+    let (status, body) = request(server.port, "GET", "/api/sessions", Some(bob.as_str()), None);
+    assert_eq!(status, 200);
+    let listed = json_body(&body);
+    let row = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .expect("granted session is listed");
+    assert_eq!(row["systemPrompt"], marker);
+}
+
+#[test]
 fn share_endpoints_are_owner_only_and_strict() {
     let server = start("strict", on(true, false));
     let (alice, bob) = (basic("alice"), basic("bob"));

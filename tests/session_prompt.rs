@@ -157,8 +157,11 @@ fn create_and_patch_validate_type_cap_and_null_rule() {
     assert_eq!(body["systemPrompt"], json!("be terse"));
     let id = body["id"].as_str().unwrap().to_string();
 
-    // Create: null/absent mean no prompt; wrong shapes and over-cap fail 400.
+    // Create: null/absent/"" mean no prompt; wrong shapes and over-cap fail 400.
     let (status, body) = create(&server, &alice, json!({"title": "n", "systemPrompt": null}));
+    assert_eq!(status, 201, "{body}");
+    assert!(body.get("systemPrompt").is_none(), "{body}");
+    let (status, body) = create(&server, &alice, json!({"title": "e", "systemPrompt": ""}));
     assert_eq!(status, 201, "{body}");
     assert!(body.get("systemPrompt").is_none(), "{body}");
     for bad in [json!(7), json!(true), json!(["x"]), json!({"x": 1})] {
@@ -201,6 +204,33 @@ fn create_and_patch_validate_type_cap_and_null_rule() {
     let (status, body) = patch(&server, &alice, &id, json!({"systemPrompt": ""}));
     assert_eq!(status, 200, "{body}");
     assert!(body.get("systemPrompt").is_none(), "{body}");
+
+    // Control characters: newline/CR/tab stay, NUL and the other C0/DEL
+    // characters are a fixed 400 before anything is stored.
+    let allowed = "line one\nline two\r\n\tindented";
+    let (status, body) = create(
+        &server,
+        &alice,
+        json!({"title": "c", "systemPrompt": allowed}),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["systemPrompt"], json!(allowed));
+    for bad in ["nul\0", "bell\u{7}", "del\u{7f}"] {
+        let (status, body) = create(&server, &alice, json!({"title": "c", "systemPrompt": bad}));
+        assert_eq!(status, 400, "{bad:?} -> {body}");
+        assert_eq!(
+            body["message"],
+            json!("systemPrompt must not contain control characters"),
+            "{body}"
+        );
+        let (status, body) = patch(&server, &alice, &id, json!({"systemPrompt": bad}));
+        assert_eq!(status, 400, "{bad:?} -> {body}");
+        assert_eq!(
+            body["message"],
+            json!("systemPrompt must not contain control characters"),
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -416,6 +446,22 @@ fn prompt_is_sealed_at_rest_survives_rekey_and_is_copied_by_fork() {
         .unwrap();
     assert!(stored.starts_with(hans::crypto::PREFIX), "{stored}");
     assert!(!stored.contains(marker));
+    let stored_fork: String = raw
+        .query_row(
+            "SELECT system_prompt FROM sessions WHERE id = ?1",
+            rusqlite::params![fork_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        stored_fork.starts_with(hans::crypto::PREFIX),
+        "{stored_fork}"
+    );
+    assert!(!stored_fork.contains(marker));
+    assert_ne!(
+        stored_fork, stored,
+        "a fork must re-seal the prompt for the owner, not byte-copy the ciphertext"
+    );
     drop(raw);
 
     let new = hans::crypto::Crypto::new([9u8; 32]);
@@ -445,4 +491,172 @@ fn prompt_is_sealed_at_rest_survives_rekey_and_is_copied_by_fork() {
         Some(marker)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn null_title_is_400_even_beside_an_unchanged_field() {
+    let server = start("null-title");
+    let alice = basic("alice", "alice-password");
+    let (_, body) = create(
+        &server,
+        &alice,
+        json!({"title": "t", "systemPrompt": "stored"}),
+    );
+    let id = body["id"].as_str().unwrap().to_string();
+    for payload in [
+        json!({"title": null}),
+        // #113: this used to answer 200 because only the unchanged prompt was
+        // left; a null title is invalid regardless of its neighbours.
+        json!({"title": null, "systemPrompt": "stored"}),
+        json!({"title": null, "systemPrompt": ""}),
+    ] {
+        let (status, body) = patch(&server, &alice, &id, payload.clone());
+        assert_eq!(status, 400, "{payload} -> {body}");
+        assert_eq!(
+            body["message"],
+            json!("title is required"),
+            "{payload} -> {body}"
+        );
+    }
+    let (_, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{id}"),
+        &alice,
+        None,
+    );
+    assert_eq!(body["systemPrompt"], json!("stored"));
+}
+
+#[test]
+fn pinned_run_keeps_captured_tools_but_re_reads_the_session_prompt() {
+    let server = start("pinned-fresh");
+    let app = &server.app;
+    let session = app
+        .store
+        .create_agent_session_full(
+            "alice",
+            "pinned",
+            "general",
+            None,
+            None,
+            None,
+            Some("PROMPT_ONE"),
+        )
+        .unwrap();
+    let mut pins = RunPins::new(Vec::new(), SystemPromptMode::Default);
+    let first = app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert!(
+        pins.tools.is_some(),
+        "the first pinned step captures the tools"
+    );
+    let captured = first.tools.clone();
+    assert!(prompt_string(&first.system_message).contains("PROMPT_ONE"));
+
+    // The tool offer is frozen for the run, but the owner prompt layer is not:
+    // a PATCH is visible at the next step even with captured tools.
+    assert!(app
+        .store
+        .set_session_system_prompt(&session.id, "alice", Some("PROMPT_TWO"))
+        .unwrap());
+    let second = app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    let prompt = prompt_string(&second.system_message);
+    assert!(prompt.contains("PROMPT_TWO"), "{prompt}");
+    assert!(!prompt.contains("PROMPT_ONE"), "{prompt}");
+    assert_eq!(
+        second.tools, captured,
+        "captured tools stay fixed for the run"
+    );
+}
+
+#[test]
+fn store_rechecks_the_prompt_invariant_and_debug_redacts_it() {
+    let dir = temp_dir("guard");
+    let store = Store::open(&dir.join("hans.db")).unwrap();
+    let marker = "STORE_GUARD_MARKER";
+    let session = store
+        .create_agent_session_full("alice", "t", "general", None, None, None, Some(marker))
+        .unwrap();
+    let debug = format!("{session:?}");
+    assert!(!debug.contains(marker), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    let reread = store.get_session(&session.id, "alice").unwrap().unwrap();
+    assert!(!format!("{reread:?}").contains(marker));
+    assert!(format!("{reread:?}").contains(session.id.as_str()));
+
+    let too_long = "x".repeat(hans::session_prompt::MAX_BYTES + 1);
+    assert!(store
+        .create_agent_session_full("alice", "t", "general", None, None, None, Some(&too_long))
+        .unwrap_err()
+        .contains("exceeds"));
+    assert!(store
+        .set_session_system_prompt(&session.id, "alice", Some(&too_long))
+        .unwrap_err()
+        .contains("exceeds"));
+    assert!(store
+        .patch_session(
+            &session.id,
+            "alice",
+            hans::session_store::SessionPatch {
+                system_prompt: Some(Some(&too_long)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .contains("exceeds"));
+    // The control-character rule is part of the same shared invariant.
+    assert!(store
+        .set_session_system_prompt(&session.id, "alice", Some("bad\0"))
+        .unwrap_err()
+        .contains("control characters"));
+    // Rejected writes changed nothing.
+    assert_eq!(
+        store
+            .get_session(&session.id, "alice")
+            .unwrap()
+            .unwrap()
+            .system_prompt
+            .as_deref(),
+        Some(marker)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn patch_is_rate_limited_per_user_with_retry_after() {
+    let server = start("patch-limit");
+    let alice = basic("alice", "alice-password");
+    let bob = basic("bob", "bob-password");
+    let (_, body) = create(&server, &alice, json!({"title": "limit"}));
+    let id = body["id"].as_str().unwrap().to_string();
+    let (status, body) = patch(&server, &alice, &id, json!({"title": "one"}));
+    assert_eq!(status, 200, "{body}");
+    // Drain the bucket at a timestamp ahead of the wall clock: Basic-auth
+    // hashing is slow, and a real-time burst could refill a token between
+    // two requests. With `last_ms` in the future the route sees no refill.
+    let future = hans::db::now_ms().max(0) as u64 + 60_000;
+    for _ in 0..hans::session_http::PATCH_PER_MINUTE {
+        assert!(server
+            .app
+            .limiter
+            .check(
+                "session_patch:alice",
+                hans::session_http::PATCH_PER_MINUTE,
+                60_000,
+                future,
+            )
+            .is_ok());
+    }
+    let (status, body) = patch(&server, &alice, &id, json!({"title": "over"}));
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["_tag"], "RateLimited");
+    // A per-user bucket: another user's session is unaffected.
+    let (_, body) = create(&server, &bob, json!({"title": "bob"}));
+    let bob_id = body["id"].as_str().unwrap().to_string();
+    let (status, body) = patch(&server, &bob, &bob_id, json!({"title": "bob2"}));
+    assert_eq!(status, 200, "{body}");
 }

@@ -140,7 +140,8 @@ or credential): `mcp.server.create`, `mcp.server.test`,
 
 A session can be narrowed to a subset of MCP servers at any time, not just at
 creation. `PATCH /api/sessions/:id` accepts `mcpServers` beside
-`title`/`model`/`pinned`/`archived`:
+`title`/`model`/`pinned`/`archived`/`systemPrompt` (the session prompt is
+free text; the automation `systemPrompt` below is the enum):
 
 - Array of strings, de-duplicated in first-seen order, at most 64 entries;
   `null` and other shapes are a fixed `400`. (Session *creation* still
