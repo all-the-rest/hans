@@ -139,10 +139,13 @@ impl EventBus {
         let mut pending: Vec<Arc<Value>> = Vec::new();
         let mut gap = false;
         if let Some(since) = since {
+            // A client can never legitimately know a seq above the last one
+            // this bus issued; it comes from before a restart, when the
+            // per-owner sequence reset. An empty ring is exactly that case.
+            let after_restart = since > inner.next_seq.get(owner).copied().unwrap_or(0);
             if let Some(ring) = inner.rings.get(owner).filter(|ring| !ring.is_empty()) {
-                if since.saturating_add(1) < ring.front().map(|(seq, _)| *seq).unwrap_or(0) {
-                    gap = true;
-                }
+                let oldest = ring.front().map(|(seq, _)| *seq).unwrap_or(0);
+                gap = after_restart || since.saturating_add(1) < oldest;
                 if !gap {
                     for (seq, event) in ring {
                         if *seq > since {
@@ -150,6 +153,8 @@ impl EventBus {
                         }
                     }
                 }
+            } else {
+                gap = after_restart;
             }
         }
         if gap {
@@ -233,6 +238,26 @@ mod tests {
         bus.publish("alice", "session.created", json!({}));
         let sub = bus.subscribe("alice", None);
         assert!(sub.rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn stale_since_after_restart_requests_resync() {
+        // A fresh bus models the restart: its per-owner sequence starts over,
+        // so a `since` from the previous process can never be replayed.
+        let bus = EventBus::new();
+        let sub = bus.subscribe("alice", Some(42));
+        let first = sub.rx.recv().unwrap();
+        assert_eq!(first["type"], "resync_required");
+    }
+
+    #[test]
+    fn since_at_the_latest_seq_resumes_without_resync() {
+        let bus = EventBus::new();
+        let seq = bus.publish("alice", "session.created", json!({}));
+        let sub = bus.subscribe("alice", Some(seq));
+        assert!(sub.rx.recv_timeout(Duration::from_millis(50)).is_err());
+        bus.publish("alice", "session.updated", json!({}));
+        assert_eq!(sub.rx.recv().unwrap()["type"], "session.updated");
     }
 
     #[test]
