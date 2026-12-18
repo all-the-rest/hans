@@ -1190,6 +1190,56 @@ fn reap_idle_skips_contended_prewarm_and_retries_next_tick() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn forgotten_session_is_not_resurrected_by_an_in_flight_start() {
+    let browser = json!({
+        "enabled": true, "engine": "cdp",
+        "maxConcurrentPerUser": 4, "maxConcurrentGlobal": 8,
+        "idleTTL": 300, "maxTextBytes": 4096
+    });
+    let (manager, _source, entered, gate, _clock, dir) =
+        gated_manager("forget-race", browser, "ses_2");
+    manager
+        .call(
+            "browser_tabs",
+            &json!({}),
+            "alice",
+            "ses_1",
+            "general",
+            &["browser".to_string()],
+            None,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    let second = {
+        let manager = manager.clone();
+        std::thread::spawn(move || {
+            manager.call(
+                "browser_tabs",
+                &json!({}),
+                "alice",
+                "ses_2",
+                "general",
+                &["browser".to_string()],
+                None,
+                &Arc::new(AtomicBool::new(false)),
+            )
+        })
+    };
+    wait_for_flag(&entered);
+    // The start is already inside the source; the session deletion must win
+    // instead of being undone when the start finally installs its context.
+    manager.forget_session("alice", "ses_2");
+    open_gate(&gate);
+    assert!(second.join().unwrap().is_err());
+    assert_eq!(
+        manager.context_count(),
+        1,
+        "only ses_1's context may remain after the drop"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A source that stands in for `BrowserProfiles`' lifecycle lock. The manager
 /// must never hold its own `inner` lock while calling any of these methods.
 struct LifecycleSource {

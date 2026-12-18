@@ -1103,11 +1103,13 @@ fn tree_disk_usage_counts_directory_blocks_and_is_bounded() {
     let error =
         crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 2, 100).unwrap_err();
     assert!(error.contains("depth"), "{error}");
+    assert!(error.contains("delete stored browser data"), "{error}");
 
     // Entries: a, b, file, c.
     assert!(crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 4).is_ok());
     let error = crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 3).unwrap_err();
     assert!(error.contains("budget"), "{error}");
+    assert!(error.contains("delete stored browser data"), "{error}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1168,6 +1170,73 @@ fn idle_reaper_fails_closed_when_disk_usage_walk_errors() {
     assert!(base.join("browser-moved/profile").exists());
     wait_dead(pid);
     profiles.stop_all();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn transient_disk_walk_error_is_retried_before_failing_a_healthy_browser() {
+    let (dir, config, sandbox) = fixture("reap-walk-retry", 2, 8, 300, true);
+    let profiles = BrowserProfiles::new_for_test(
+        config,
+        sandbox,
+        Arc::new(|| 10),
+        Arc::new(spawn_fake_browser),
+    );
+    profiles.start("alice", "ses_1").unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let walk_calls = calls.clone();
+    *profiles.walk.lock().unwrap() = Some(Arc::new(move |_| {
+        if walk_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(
+                "cannot read browser directory entry: Too many open files (os error 24)"
+                    .to_string(),
+            )
+        } else {
+            Ok(4096)
+        }
+    }));
+    // The first walk error is transient: one retry keeps the healthy browser.
+    assert_eq!(profiles.reap_idle(10), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        profiles.profile("alice").unwrap().state,
+        BrowserProfileState::Ready
+    );
+    profiles.stop_all();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reap_does_not_block_on_a_busy_owner_lock() {
+    let (dir, config, sandbox) = fixture("reap-busy-lock", 2, 8, 1, true);
+    let now = Arc::new(AtomicU64::new(1000));
+    let clock_now = now.clone();
+    let profiles = Arc::new(BrowserProfiles::new_for_test(
+        config,
+        sandbox,
+        Arc::new(move || clock_now.load(Ordering::Relaxed)),
+        Arc::new(spawn_fake_browser),
+    ));
+    let started = profiles.start("alice", "ses_1").unwrap();
+    let pid = started.pid.unwrap() as i32;
+    now.store(5000, Ordering::Relaxed);
+    let owner_lock = profiles.acquire_owner_lock("alice");
+    let guard = owner_lock.lock().unwrap();
+    let reaper = profiles.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = sender.send(reaper.reap_idle(5000));
+    });
+    let completed = receiver.recv_timeout(Duration::from_millis(500));
+    drop(guard);
+    assert!(
+        completed.is_ok(),
+        "the shared reaper must not block on an owner lock"
+    );
+    handle.join().unwrap();
+    // The skipped tick left the entry in place, so a later tick reaps it.
+    assert_eq!(profiles.reap_idle(5000), 1);
+    wait_dead(pid);
     let _ = std::fs::remove_dir_all(dir);
 }
 

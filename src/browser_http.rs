@@ -140,6 +140,13 @@ pub(crate) fn handle(
                         .audit_best_effort(username, "browser.profile", "delete-failed", ip);
                     return Err(HttpError::new(500, "browser data cleanup failed"));
                 }
+                // The stored profile is gone, so owner-bound leases, frame
+                // artifacts and pump rate-limit entries must not outlive it
+                // (a stale Owner lease would keep blocking agents until the
+                // grace expires). Same in-memory cleanup as the user wipe.
+                app.browser_control.remove_user(username);
+                let _ = app.browser_artifacts.remove_user(username);
+                app.browser_frames.remove_user(username);
                 app.store
                     .audit_best_effort(username, "browser.profile", "deleted", ip);
                 json_response(stream, 200, &json!({"deleted": true}), cookie)

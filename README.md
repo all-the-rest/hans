@@ -92,8 +92,8 @@ implemented, sign-in handoff is not.
   a depth cap and entry budget; a walk error fails closed). No browser process
   is started on over-cap data, though the profile directory is opened,
   validated and re-secured before the cap check; over-cap data is kept, and a
-  running browser can exceed the cap between checks. Legacy pre-#105 session
-  directories are pruned on first start
+  running browser can exceed the cap between measurements. Legacy pre-#105
+  session directories are pruned on every start (idempotently)
   without touching `profile/` or following symlinks; leftovers count toward
   the cap until owner deletion. Exactly one
   browser process runs per user, with starts/stops serialized and CDP drives

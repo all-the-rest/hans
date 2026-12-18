@@ -33,13 +33,29 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, String> {
     }
 }
 
-/// Recursively delete every entry below `dir_fd` using only `*at` syscalls
-/// with `O_NOFOLLOW`; intermediate path components are never re-resolved.
-pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
-    let dup = unsafe { libc::dup(dir_fd) };
+/// Maximum number of entry names held in memory at once during recursive
+/// removal. The directory is re-enumerated per batch, so a huge or hostile
+/// directory never buffers every name.
+const REMOVE_NAME_BATCH: usize = 128;
+/// Safety bound for the re-enumerate-and-remove loop. A directory can only need
+/// more passes if entries are recreated concurrently.
+const MAX_REMOVE_PASSES: usize = 65_536;
+
+/// Read at most `limit` direct entry names from an open directory FD.
+fn read_name_batch(dir_fd: i32, limit: usize) -> Result<Vec<CString>, String> {
+    // A fresh open file description per batch: `dup` would share the directory
+    // offset with the caller, so later batches would start where the previous
+    // one stopped instead of re-enumerating from the beginning.
+    let dup = unsafe {
+        libc::openat(
+            dir_fd,
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if dup < 0 {
         return Err(format!(
-            "cannot duplicate browser directory fd: {}",
+            "cannot reopen browser directory fd: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -49,8 +65,11 @@ pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
         unsafe { libc::close(dup) };
         return Err(format!("cannot enumerate browser directory: {error}"));
     }
-    let mut names: Vec<CString> = Vec::new();
+    let mut names: Vec<CString> = Vec::with_capacity(limit);
     let collect: Result<(), String> = (|| loop {
+        if names.len() >= limit {
+            return Ok(());
+        }
         unsafe { *libc::__errno_location() = 0 };
         let entry = unsafe { libc::readdir(directory) };
         if entry.is_null() {
@@ -70,10 +89,25 @@ pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
     })();
     unsafe { libc::closedir(directory) };
     collect?;
-    for name in names {
-        remove_entry_at(dir_fd, &name)?;
+    Ok(names)
+}
+
+/// Recursively delete every entry below `dir_fd` using only `*at` syscalls
+/// with `O_NOFOLLOW`; intermediate path components are never re-resolved.
+/// Names are removed in bounded batches: deleting while a `readdir` stream is
+/// open can skip entries, so each batch is followed by a fresh enumeration
+/// until the directory is empty.
+pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
+    for _ in 0..MAX_REMOVE_PASSES {
+        let names = read_name_batch(dir_fd, REMOVE_NAME_BATCH)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        for name in names {
+            remove_entry_at(dir_fd, &name)?;
+        }
     }
-    Ok(())
+    Err("browser directory kept changing during removal".to_string())
 }
 
 /// Delete one direct child entry without following symlinks. Directories are
@@ -258,4 +292,42 @@ pub(crate) fn binary_accessible_for_ids(binary: &Path, uid: u32, gid: u32) -> Re
         directory = dir.parent();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hans-browser-paths-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn recursive_removal_streams_in_batches_and_removes_everything() {
+        let dir = temp_dir("batched-remove");
+        let root = dir.join("tree");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        for index in 0..(REMOVE_NAME_BATCH * 3 + 7) {
+            std::fs::write(root.join(format!("file-{index}")), b"x").unwrap();
+        }
+        for index in 0..REMOVE_NAME_BATCH {
+            std::fs::create_dir_all(root.join("nested").join(format!("dir-{index}"))).unwrap();
+        }
+        let fd = open_dir_nofollow(&root).unwrap().unwrap();
+        // One batch never buffers more than the requested number of names.
+        assert_eq!(read_name_batch(fd, 4).unwrap().len(), 4);
+        remove_dir_contents_fd(fd).unwrap();
+        unsafe { libc::close(fd) };
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
