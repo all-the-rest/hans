@@ -609,6 +609,58 @@ fn mcp_backend_result_is_capped_and_no_content_is_persisted() {
 }
 
 #[test]
+fn session_mcp_subset_is_a_hard_cap_for_the_browser_backend() {
+    let fx = fixture(true, true, "browser");
+    let permissions = vec!["browser".to_string()];
+    let cancel = Arc::new(AtomicBool::new(false));
+    let call_with = |subset: Option<&[String]>| {
+        fx.manager.call(
+            "browser_tabs",
+            &json!({}),
+            "alice",
+            "ses_1",
+            "general",
+            &permissions,
+            subset,
+            &cancel,
+        )
+    };
+    // No stored subset: no restriction, the backend is reachable.
+    assert!(call_with(None).is_ok());
+    // An empty subset denies it exactly like any other MCP server.
+    let empty: Vec<String> = Vec::new();
+    let error = call_with(Some(&empty)).unwrap_err();
+    assert!(error.contains("not selected"), "{error}");
+    // A selection that excludes the backend denies it too; including it works.
+    let other = vec!["other".to_string()];
+    assert!(call_with(Some(&other)).is_err());
+    let included = vec!["browser".to_string()];
+    assert!(call_with(Some(&included)).is_ok());
+}
+
+#[test]
+fn code_mode_browser_hook_keeps_the_session_hard_cap() {
+    let fx = fixture(true, true, "browser");
+    let hook = |subset: Option<&[String]>| {
+        BrowserManager::code_hook(
+            Some(fx.manager.clone()),
+            "alice".to_string(),
+            "ses_1".to_string(),
+            "general",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_tool: &str| Ok(())),
+            subset,
+        )
+        .expect("browser surface is available")
+    };
+    let empty: Vec<String> = Vec::new();
+    let error = hook(Some(&empty))("browser_tabs", &json!({})).unwrap_err();
+    assert!(error.contains("not selected"), "{error}");
+    // No stored subset means no restriction, exactly like chat dispatch.
+    assert!(hook(None)("browser_tabs", &json!({})).is_ok());
+}
+
+#[test]
 fn raw_browser_mcp_tool_names_are_hard_rejected_on_the_model_path() {
     for (enabled, allow_network, permission, agent) in [
         (true, true, "browser", "general"),

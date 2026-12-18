@@ -30,13 +30,13 @@ fn handle_connection(app: &App, mut stream: TcpStream) {
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
-            send_error(&mut stream, error.status, &error.message);
+            send_error(&mut stream, error.status, &error.message, error.tag);
             return;
         }
     };
     prepare_cors(app, &request);
     if let Err(error) = route(app, &request, &mut stream, peer) {
-        send_error(&mut stream, error.status, &error.message);
+        send_error(&mut stream, error.status, &error.message, error.tag);
     }
 }
 
@@ -60,7 +60,7 @@ fn route(
             let headers = response_headers(204, "text/plain", 0, None);
             let _ = stream.write_all(headers.as_bytes());
         } else {
-            send_error(stream, 403, "origin not allowed");
+            send_error(stream, 403, "origin not allowed", None);
         }
         return Ok(());
     }

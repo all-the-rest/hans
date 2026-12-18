@@ -783,6 +783,7 @@ fn rejected_session_patch_does_not_write_the_mcp_subset() {
     );
     assert_eq!(status, 201, "{body}");
     let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let sub = server.app.events.subscribe("alice", None);
     // The empty title is rejected before the CAS: nothing is written.
     let (status, body) = request(
         server.port,
@@ -792,9 +793,23 @@ fn rejected_session_patch_does_not_write_the_mcp_subset() {
         Some(&json!({"title": "   ", "mcpServers": []}).to_string()),
     );
     assert_eq!(status, 400, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["_tag"], "BadRequest", "{parsed}");
+    assert!(
+        parsed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("title")),
+        "{parsed}"
+    );
     let stored = server.app.store.get_session(&id, "alice").unwrap().unwrap();
     assert_eq!(stored.mcp_servers, Some(vec!["fake".to_string()]));
     assert_eq!(stored.title, "keep");
+    // A rejected PATCH leaves no audit row and publishes no event either.
+    assert!(audit(&server, "session.update").is_empty());
+    assert!(
+        sub.rx.try_recv().is_err(),
+        "a rejected PATCH must not publish an event"
+    );
 }
 
 #[test]
@@ -824,16 +839,27 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
         .context_for_step(&session, "alice", 0, None, None);
     assert!(!has_mcp_tool(&narrowed.tools, "mcp__fake__readtool"));
 
+    // A separate session that allows the server, for the pinned-run checks
+    // (a stored selection is never widened back).
+    let pinned_session = server
+        .app
+        .store
+        .create_agent_session("alice", "pinned-run", "general", None)
+        .unwrap();
     server
         .app
         .store
-        .set_session_mcp_servers(&session.id, "alice", Some(&[]), &["fake".to_string()])
+        .set_session_mcp_servers(&pinned_session.id, "alice", None, &["fake".to_string()])
         .unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
-    let pinned = server
-        .app
-        .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    let pinned = server.app.agent.context_for_step_with_pins(
+        &pinned_session,
+        "alice",
+        0,
+        None,
+        None,
+        &mut pins,
+    );
     assert!(has_mcp_tool(&pinned.tools, "mcp__fake__readtool"));
     assert!(
         pins.tools.is_some(),
@@ -857,15 +883,19 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     .unwrap();
     let outcome = server.app.reload_config();
     assert!(outcome.is_applied(), "{outcome:?}");
-    let after = server
-        .app
-        .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    let after = server.app.agent.context_for_step_with_pins(
+        &pinned_session,
+        "alice",
+        0,
+        None,
+        None,
+        &mut pins,
+    );
     assert_eq!(pinned.tools, after.tools, "pinned tools survive the reload");
     let fresh = server
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, None);
+        .context_for_step(&pinned_session, "alice", 0, None, None);
     assert!(!has_mcp_tool(&fresh.tools, "mcp__fake__readtool"));
 
     // plan stays read-only and sees no MCP tool even when pinned to one.
@@ -924,6 +954,212 @@ fn session_mcp_write_is_a_compare_and_swap() {
         .store
         .set_session_mcp_servers(&session.id, "alice", Some(&["fake".to_string()]), &[])
         .unwrap());
+    // The store repeats the narrowing check: no caller can widen under a cap.
+    let error = server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", Some(&[]), &["fake".to_string()])
+        .unwrap_err();
+    assert!(error.contains("only narrow"), "{error}");
+    assert_eq!(
+        server
+            .app
+            .store
+            .get_session(&session.id, "alice")
+            .unwrap()
+            .unwrap()
+            .mcp_servers,
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn session_patch_cas_conflict_is_a_tagged_409_and_a_missing_row_is_404() {
+    let server = start("mcpcashttp", vec![read_tool()], json!([]));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "cas"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    // Rewrite the stored JSON with an escape: it decodes to the same value,
+    // but the CAS compares the serialized text, so the next PATCH loses
+    // deterministically (exactly like a concurrent writer).
+    let conn = rusqlite::Connection::open(server.dir.join("hans.db")).unwrap();
+    conn.execute(
+        "UPDATE sessions SET mcp_servers = '[\"\\u0066ake\"]' WHERE id = ?1",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    drop(conn);
+    let sub = server.app.events.subscribe("alice", None);
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"mcpServers": []}).to_string()),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["_tag"], "SessionConflict", "{body}");
+    assert!(
+        sub.rx.try_recv().is_err(),
+        "a lost CAS must not publish an event"
+    );
+    // A row that vanished before the PATCH is a uniform 404.
+    server.app.store.delete_session_tree(&id, "alice").unwrap();
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"mcpServers": []}).to_string()),
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["_tag"], "NotFoundError", "{body}");
+}
+
+#[test]
+fn agent_dispatch_gates_mcp_calls_by_the_effective_subset() {
+    // The round-2 test above calls `mcp.call` directly; this one drives a real
+    // turn so the `agent.rs` wiring (context.mcp_servers -> dispatch) is what
+    // rejects the hallucinated call.
+    let server = start(
+        "dispatchgate",
+        vec![read_tool()],
+        json!([
+            {"tool": "mcp__fake__readtool", "args": {"input": "x"}},
+            {"content": "done"}
+        ]),
+    );
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "gated", "mcpServers": []}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        &alice(),
+        Some(&json!({"content": "call it"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let events = events_of(&body);
+    let result = events
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["name"] == "mcp__fake__readtool")
+        .unwrap_or_else(|| panic!("no tool result in {events:?}"));
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not selected"),
+        "{result}"
+    );
+}
+
+#[test]
+fn session_patch_accepts_an_own_user_server_and_rejects_a_foreign_owner() {
+    let server = start("seluser", vec![read_tool()], json!([]));
+    for (auth, name) in [(alice(), "mine"), (bob(), "bobs")] {
+        let (status, body) = request(
+            server.port,
+            "POST",
+            "/api/mcp/user-servers",
+            &auth,
+            Some(&json!({"name": name, "url": "https://example.com/mcp"}).to_string()),
+        );
+        assert_eq!(status, 201, "{body}");
+    }
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "user"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"mcpServers": ["mine"]}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["mcpServers"], json!(["mine"]));
+    // Another owner's user server is exactly an unknown server: the lookup is
+    // owner-scoped, never by bare name across tenants.
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"mcpServers": ["bobs"]}).to_string()),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        json_body(&body)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown MCP server: bobs")),
+        "{body}"
+    );
+}
+
+#[test]
+fn session_patch_rolls_back_every_write_when_a_later_one_fails() {
+    let server = start("patchtx", vec![read_tool()], json!([]));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "tx", "mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    // Force the write after the CAS to fail: an injected DB error must not
+    // answer 500 with the subset already committed.
+    let conn = rusqlite::Connection::open(server.dir.join("hans.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_pinned BEFORE UPDATE OF pinned ON sessions
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"mcpServers": [], "pinned": true}).to_string()),
+    );
+    assert_eq!(status, 500, "{body}");
+    drop(conn);
+    let stored = server.app.store.get_session(&id, "alice").unwrap().unwrap();
+    assert_eq!(
+        stored.mcp_servers,
+        Some(vec!["fake".to_string()]),
+        "the CAS commits only together with the other writes"
+    );
+    assert!(!stored.pinned);
 }
 
 fn call_fake(server: &TestServer, subset: Option<&[String]>) -> Result<String, String> {
@@ -1000,16 +1236,21 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
 
     // 4. Both sides allow the server: the effective set carries it and the
     // same value is what dispatch receives.
+    let both = server
+        .app
+        .store
+        .create_agent_session("alice", "both", "general", None)
+        .unwrap();
     server
         .app
         .store
-        .set_session_mcp_servers(&session.id, "alice", Some(&[]), &["fake".to_string()])
+        .set_session_mcp_servers(&both.id, "alice", None, &["fake".to_string()])
         .unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Agent);
     let context = server
         .app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&both, "alice", 0, None, None, &mut pins);
     assert_eq!(context.mcp_servers, Some(vec!["fake".to_string()]));
     assert!(has_mcp_tool(&context.tools, "mcp__fake__readtool"));
 }

@@ -443,9 +443,12 @@ only) only when the value actually changes. The effective subset of a step is
 `pin ∩ session`: the session is the hard cap and an automation pin narrows it
 further. Automations get optional `mcpServers` (a subset, default **none**)
 and `systemPrompt` (`"default"` = the standard Hans prompt, `"agent"` = plus
-the target agent's prompt); one automation run resolves both once and pins
+the target agent's prompt; the choice applies only to the delivered turn -
+subagent children inherit the MCP subset but keep their own agent prompt);
+one automation run resolves both once and pins
 them on its delivered prompt, so config reloads cannot change the offered
-tools and a narrowing session PATCH can only tighten them. Automations stored
+tools and a narrowing session PATCH can only tighten dispatch (dispatch never
+exceeds the offer). Automations stored
 before #106 use the new defaults on their next run.
 
 ```json

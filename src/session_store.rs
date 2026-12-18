@@ -5,9 +5,47 @@
 use crate::db::{now_ms, random_id, Message, Store};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// `(session_id, stored tool_calls, stored usage, stored model)` for an owned message.
 type ExistingMessage = (String, Option<String>, Option<String>, Option<String>);
+
+/// One owner-scoped session PATCH, applied as a single transaction (#106
+/// follow-up): every requested write commits together or none does. Sealing
+/// (title, system prompt) happens before the transaction, so a crypto failure
+/// also changes nothing.
+#[derive(Default)]
+pub struct SessionPatch<'a> {
+    /// Compare-and-swap MCP subset: `(expected stored value, new value)`.
+    pub mcp_servers: Option<(Option<&'a [String]>, &'a [String])>,
+    pub title: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    /// `Some(None)` clears, `Some(Some(text))` sets, `None` leaves it.
+    pub system_prompt: Option<Option<&'a str>>,
+}
+
+/// Result of [`Store::patch_session`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchOutcome {
+    Updated,
+    /// The session does not exist for this owner (or vanished concurrently).
+    Missing,
+    /// The MCP compare-and-swap lost: the stored value changed since the read.
+    McpConflict,
+}
+
+/// `requested ⊆ expected`: a stored selection may only narrow, never widen.
+fn ensure_subset(expected: &[String], requested: &[String]) -> Result<(), String> {
+    let cap: HashSet<&str> = expected.iter().map(String::as_str).collect();
+    if let Some(name) = requested.iter().find(|name| !cap.contains(name.as_str())) {
+        return Err(format!(
+            "mcpServers can only narrow: {name} is not in the stored selection"
+        ));
+    }
+    Ok(())
+}
 
 impl Store {
     /// Create a session bound to an agent, an optional parent and an optional
@@ -207,8 +245,10 @@ impl Store {
     /// The caller has already validated every name against the owner's live
     /// permissions. `expected` is the value the narrowing check ran against:
     /// the UPDATE is a compare-and-swap, so a concurrent change between read
-    /// and write affects zero rows instead of overwriting blindly. Returns
-    /// `false` for foreign/unknown sessions or a lost race.
+    /// and write affects zero rows instead of overwriting blindly. The same
+    /// check is repeated here: with a stored cap, `servers` must be a subset
+    /// of it, so no store caller can widen. Returns `false` for
+    /// foreign/unknown sessions or a lost race.
     pub fn set_session_mcp_servers(
         &self,
         id: &str,
@@ -216,6 +256,9 @@ impl Store {
         expected: Option<&[String]>,
         servers: &[String],
     ) -> Result<bool, String> {
+        if let Some(expected) = expected {
+            ensure_subset(expected, servers)?;
+        }
         let text = serde_json::to_string(servers).map_err(|error| error.to_string())?;
         let expected = expected
             .map(serde_json::to_string)
@@ -232,6 +275,123 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         Ok(changes > 0)
+    }
+
+    /// Apply one owner-scoped PATCH atomically (#106 follow-up): the MCP
+    /// compare-and-swap and the rename/model/flags/prompt writes share one
+    /// IMMEDIATE transaction. A lost CAS or a missing row rolls everything
+    /// back, so a failure can never answer 409/404/500 with a subset already
+    /// committed.
+    pub fn patch_session(
+        &self,
+        id: &str,
+        username: &str,
+        patch: SessionPatch<'_>,
+    ) -> Result<PatchOutcome, String> {
+        // Seal and serialize before taking the lock: these can fail, and a
+        // failure must not leave a partially written row.
+        let title = match patch.title {
+            Some(title) => {
+                let title: String = title.chars().take(200).collect();
+                Some(self.crypto().encrypt(username, &title)?)
+            }
+            None => None,
+        };
+        let prompt = match patch.system_prompt {
+            Some(Some(text)) if !text.is_empty() => {
+                Some(Some(self.crypto().encrypt(username, text)?))
+            }
+            Some(_) => Some(None),
+            None => None,
+        };
+        let (mcp_text, expected) = match patch.mcp_servers {
+            Some((expected, servers)) => {
+                if let Some(expected) = expected {
+                    ensure_subset(expected, servers)?;
+                }
+                (
+                    Some(serde_json::to_string(servers).map_err(|e| e.to_string())?),
+                    expected
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            None => (None, None),
+        };
+        let now = now_ms();
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
+                params![id, username],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Ok(PatchOutcome::Missing);
+        }
+        if let Some(text) = &mcp_text {
+            let changes = tx
+                .execute(
+                    "UPDATE sessions SET mcp_servers = ?1, updated_at = ?2 \
+                     WHERE id = ?3 AND username = ?4 AND mcp_servers IS ?5",
+                    params![text, now, id, username, expected],
+                )
+                .map_err(|e| e.to_string())?;
+            if changes == 0 {
+                // Dropping the transaction rolls back every write below.
+                return Ok(PatchOutcome::McpConflict);
+            }
+        }
+        if let Some(title) = &title {
+            tx.execute(
+                "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                params![title, now, id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(model) = patch.model {
+            tx.execute(
+                "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                params![model, now, id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if patch.pinned.is_some() || patch.archived.is_some() {
+            tx.execute(
+                "UPDATE sessions SET
+                   pinned = COALESCE(?1, pinned),
+                   archived = COALESCE(?2, archived),
+                   archived_at = CASE
+                       WHEN ?2 IS NULL THEN archived_at
+                       WHEN ?2 = 1 THEN COALESCE(archived_at, ?3)
+                       ELSE NULL
+                     END,
+                   updated_at = ?3
+                 WHERE id = ?4 AND username = ?5",
+                params![
+                    patch.pinned.map(|value| value as i32),
+                    patch.archived.map(|value| value as i32),
+                    now,
+                    id,
+                    username
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(prompt) = &prompt {
+            tx.execute(
+                "UPDATE sessions SET system_prompt = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
+                params![prompt, now, id, username],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(PatchOutcome::Updated)
     }
 
     /// Set (or clear) `pinned`/`archived` for an owned session (#55).

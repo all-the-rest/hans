@@ -6,7 +6,9 @@
 //! and session PATCHes during the run cannot widen or replace the offered
 //! tools. A pin delivered mid-run applies from the next step; later deliveries
 //! never replace an adopted pin, and the terminal drains adopt nothing because
-//! no step follows. Normal turns carry no pin and keep the per-step refresh.
+//! no step follows. Their row is claimed when delivered, so such a pin is lost
+//! for later runs too - it is not deferred to the next turn. Normal turns carry
+//! no pin and keep the per-step refresh.
 //!
 //! Set semantics: the session's stored subset is a hard cap and the pin
 //! narrows further ([`crate::mcp_subset::effective`]). Child and subagent
@@ -86,6 +88,18 @@ impl RunPins {
         }
     }
 
+    /// Pin for a child/subagent run: it inherits the parent's MCP subset (the
+    /// subset is about reach, not about who speaks), but never the prompt
+    /// mode. `systemPrompt` belongs to the delivered turn; a child keeps its
+    /// own agent's prompt even when the parent ran with `"default"`.
+    pub fn for_child(&self) -> Self {
+        Self {
+            mcp_servers: self.mcp_servers.clone(),
+            system_prompt: None,
+            tools: None,
+        }
+    }
+
     /// First pin wins: a later automation delivery in the same run can never
     /// widen or replace an established tool set.
     pub fn absorb(&mut self, other: Self) {
@@ -111,9 +125,11 @@ impl RunPins {
         metadata[METADATA_KEY] = self.to_metadata();
     }
 
-    /// Read a stored pin. `None` for rows written before #106 (no key). A
-    /// present but malformed pin fails closed as a whole: no MCP servers and
-    /// the default prompt, never a partial list and never "all MCPs".
+    /// Read a stored pin. `None` for rows written before #106 (no key). Each
+    /// field fails closed on its own: a malformed or missing `mcpServers`
+    /// list becomes "no MCP servers" (never a partial list and never "all
+    /// MCPs"), an invalid `systemPrompt` becomes `"default"`. A valid field
+    /// is kept even when the other one is malformed.
     pub fn from_metadata(metadata: Option<&Value>) -> Option<Self> {
         let raw = metadata?.get(METADATA_KEY)?;
         let object = raw.as_object();
@@ -175,8 +191,10 @@ impl RunPins {
         Ok(Self::new(mcp_servers, system_prompt))
     }
 
-    /// Persist the effective options on the stored action so create/read/update
-    /// responses always show the complete values (like `notify`).
+    /// Write the effective options onto an action before it is persisted, so
+    /// create/update responses show the complete values (like `notify`).
+    /// Actions stored before #106 keep missing fields until their next
+    /// update; readers default them.
     pub fn normalize_action(&self, action: &mut Value) {
         if let Some(object) = action.as_object_mut() {
             object.insert(
@@ -318,8 +336,16 @@ mod tests {
         pins.absorb(RunPins::new(vec!["b".to_string()], SystemPromptMode::Agent));
         assert_eq!(pins.mcp_servers, Some(Vec::new()));
         assert_eq!(pins.system_prompt, Some(SystemPromptMode::Default));
-        let child = pins.metadata_only();
+        let child = pins.for_child();
         assert!(child.tools.is_none());
         assert_eq!(child.mcp_servers, Some(Vec::new()));
+        // The prompt mode belongs to the delivered turn: a child always uses
+        // its own agent's prompt, even when the parent ran with "default".
+        assert_eq!(child.system_prompt, None);
+        // The full metadata (used at turn entry) keeps the prompt mode.
+        assert_eq!(
+            pins.metadata_only().system_prompt,
+            Some(SystemPromptMode::Default)
+        );
     }
 }

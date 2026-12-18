@@ -546,6 +546,18 @@ fn decide_branches_cannot_override_run_options() {
         .create("alice", &session, &body(&session.id, action), None)
         .unwrap();
     assert_eq!(created.action["systemPrompt"], json!("agent"));
+    // The delivered branch inherits the top-level options as its run pin.
+    fixture.decide.push_reply("a");
+    fixture.runtime.run_now(&created.id, "alice", None).unwrap();
+    let drained = fixture.store.drain_inbox(&session.id, "alice").unwrap();
+    assert_eq!(drained.len(), 1);
+    let pins = hans::run_pins::RunPins::from_metadata(drained[0].metadata.as_ref())
+        .expect("branch delivery carries the inherited pin");
+    assert_eq!(pins.mcp_servers, Some(Vec::new()));
+    assert_eq!(
+        pins.system_prompt,
+        Some(hans::run_pins::SystemPromptMode::Agent)
+    );
 }
 
 #[test]

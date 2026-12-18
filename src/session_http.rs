@@ -353,10 +353,12 @@ pub(crate) fn patch_session(
         }
     };
     // Never rewrite (or announce) an unchanged subset: a repeated value is a
-    // valid no-op, not a `session.updated` event.
+    // valid no-op, not a `session.updated` event. Comparison is by set, so a
+    // permutation of the same names is no change either; `None` (no cap)
+    // differs from an empty stored list and is a real narrowing.
     let mcp_changed = mcp_requested
         .as_ref()
-        .is_some_and(|names| session.mcp_servers.as_deref() != Some(names.as_slice()));
+        .is_some_and(|names| crate::mcp_subset::changed(session.mcp_servers.as_deref(), names));
     // Changed-field names in deterministic order for the bus event.
     let mut fields: Vec<&str> = Vec::new();
     if title_present {
@@ -409,62 +411,49 @@ pub(crate) fn patch_session(
             return bad_request(stream, cookie, "title is required");
         }
     }
-    // The CAS runs before the other writes: a lost race must not leave a
-    // renamed/modelled row behind while the request answers 409.
-    if mcp_changed {
-        let names = mcp_requested.as_ref().expect("changed implies requested");
-        // Compare-and-swap against the row the narrowing check read: a
-        // concurrent widening/replacement loses with zero affected rows.
-        let updated = app
-            .store
-            .set_session_mcp_servers(session_id, username, session.mcp_servers.as_deref(), names)
-            .map_err(|e| HttpError::new(500, e))?;
-        if !updated {
-            // No event and no audit row for a write that did not happen.
-            return match app
-                .store
-                .get_session(session_id, username)
-                .map_err(|e| HttpError::new(500, e))?
-            {
-                Some(_) => Err(HttpError::new(409, "session changed concurrently")),
-                None => Err(HttpError::new(404, "Not found")),
-            };
+    // Every write of this PATCH is one transaction: a lost CAS or a failure
+    // mid-way rolls back, so the answer can never be 409/404/500 with the
+    // subset already committed.
+    let outcome = app
+        .store
+        .patch_session(
+            session_id,
+            username,
+            crate::session_store::SessionPatch {
+                mcp_servers: mcp_changed.then(|| {
+                    (
+                        session.mcp_servers.as_deref(),
+                        mcp_requested
+                            .as_ref()
+                            .expect("changed implies requested")
+                            .as_slice(),
+                    )
+                }),
+                title: title.as_deref().map(str::trim),
+                model: requested.as_deref(),
+                pinned,
+                archived,
+                system_prompt: system_prompt_changed.then(|| match &system_prompt {
+                    crate::session_prompt::Patch::Clear => None,
+                    crate::session_prompt::Patch::Set(text) => Some(text.as_str()),
+                    crate::session_prompt::Patch::Absent => unreachable!("changed implies present"),
+                }),
+            },
+        )
+        .map_err(|e| HttpError::new(500, e))?;
+    match outcome {
+        crate::session_store::PatchOutcome::Updated => {}
+        crate::session_store::PatchOutcome::Missing => {
+            return Err(HttpError::new(404, "Not found"))
         }
-    }
-    if let Some(title) = &title {
-        app.store
-            .rename_session(session_id, username, title.trim())
-            .map_err(|e| HttpError::new(500, e))?;
-    }
-    if let Some(id) = &requested {
-        if !app
-            .store
-            .set_session_model(session_id, username, id)
-            .map_err(|e| HttpError::new(500, e))?
-        {
-            return Err(HttpError::new(404, "Not found"));
-        }
-    }
-    if (pinned.is_some() || archived.is_some())
-        && !app
-            .store
-            .set_session_flags(session_id, username, pinned, archived)
-            .map_err(|e| HttpError::new(500, e))?
-    {
-        return Err(HttpError::new(404, "Not found"));
-    }
-    if system_prompt_changed {
-        let value = match &system_prompt {
-            crate::session_prompt::Patch::Clear => None,
-            crate::session_prompt::Patch::Set(text) => Some(text.as_str()),
-            crate::session_prompt::Patch::Absent => unreachable!("changed implies present"),
-        };
-        if !app
-            .store
-            .set_session_system_prompt(session_id, username, value)
-            .map_err(|e| HttpError::new(500, e))?
-        {
-            return Err(HttpError::new(404, "Not found"));
+        crate::session_store::PatchOutcome::McpConflict => {
+            // A CAS conflict is a state conflict, not a busy turn: do not
+            // report it as `SessionBusy`.
+            return Err(HttpError::tagged(
+                409,
+                "session changed concurrently",
+                "SessionConflict",
+            ));
         }
     }
     app.store

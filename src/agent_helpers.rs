@@ -44,6 +44,25 @@ impl Agent {
         self.store.session_is_paused(session_id)
     }
 
+    /// Effective MCP subset for a child session: the parent's stored subset
+    /// (read fresh; a failed read fails closed, a missing row keeps the turn
+    /// snapshot) is a hard cap and the run pin narrows it. Never
+    /// `pin.or(parent)`: a pin must not widen the parent cap.
+    pub(crate) fn child_mcp_subset(
+        &self,
+        parent: &Session,
+        username: &str,
+        pins: &crate::run_pins::RunPins,
+    ) -> Option<Vec<String>> {
+        let read = match self.store.get_session(&parent.id, username) {
+            Ok(Some(fresh)) => crate::mcp_subset::SessionRead::Stored(fresh.mcp_servers),
+            Ok(None) => crate::mcp_subset::SessionRead::Missing,
+            Err(_) => crate::mcp_subset::SessionRead::Failed,
+        };
+        let parent_subset = crate::mcp_subset::cap_after_read(read, parent.mcp_servers.clone());
+        crate::mcp_subset::effective(pins.mcp_servers.as_deref(), parent_subset.as_deref())
+    }
+
     /// Deliver pending automation inbox entries and queued user prompts as
     /// user messages in one deterministic order: `created_at` ascending,
     /// automation before user queue on ties, then entry id. Each entry is

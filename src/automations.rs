@@ -484,7 +484,16 @@ fn prepare_with_mode(
         .ok_or_else(|| "action must be an object".to_string())?;
     let action_type = string_field(action, "type")?.to_string();
     authorize_action_with_models(action, config, &session.username, session, models)?;
-    let run_options = crate::run_pins::RunPins::from_action_options(action, mcp, config, session)?;
+    // Re-validating stored options on every update would turn a rename into a
+    // 400 as soon as one selected MCP server disappeared. An unchanged action
+    // is kept verbatim: run-time resolution drops stale names fail-closed.
+    let run_options = if mode.action_unchanged {
+        None
+    } else {
+        Some(crate::run_pins::RunPins::from_action_options(
+            action, mcp, config, session,
+        )?)
+    };
     if !(mode.trigger_unchanged && mode.action_unchanged) {
         crate::automation_events::validate_event_prepare(
             mcp,
@@ -495,7 +504,9 @@ fn prepare_with_mode(
         )?;
     }
     let mut action = action.clone();
-    run_options.normalize_action(&mut action);
+    if let Some(run_options) = &run_options {
+        run_options.normalize_action(&mut action);
+    }
     // Persist the effective rule (default destination `same`) so create,
     // read and update responses always show the complete `notify` object.
     if let Some(rule) = parse_notify(&action, &action_type)? {

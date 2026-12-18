@@ -51,6 +51,8 @@ impl Request {
 pub(crate) struct HttpError {
     pub(crate) status: u16,
     pub(crate) message: String,
+    /// Context-specific `_tag` overriding the generic status mapping.
+    pub(crate) tag: Option<&'static str>,
 }
 
 impl HttpError {
@@ -58,6 +60,16 @@ impl HttpError {
         Self {
             status,
             message: message.into(),
+            tag: None,
+        }
+    }
+
+    /// Same as [`Self::new`] with an explicit `_tag` (e.g. a state conflict
+    /// that must not be reported as `SessionBusy`).
+    pub(crate) fn tagged(status: u16, message: impl Into<String>, tag: &'static str) -> Self {
+        Self {
+            tag: Some(tag),
+            ..Self::new(status, message)
         }
     }
 }
@@ -289,8 +301,9 @@ pub(crate) fn send_rate_limited(
 /// `docs/errors.md`; clients key on status + `_tag`, never on message
 /// text. Context-specific variants stay explicit at their call sites —
 /// the automation-disabled `403` (`AutomationsDisabled`), the
-/// session-busy `409` (`SessionBusy` in `send_error` below) and the
-/// MCP-run approval `409` (`ApprovalRequired`).
+/// session-busy `409` (`SessionBusy` in `send_error` below), the
+/// session-PATCH CAS conflict `409` (`SessionConflict`, carried on
+/// [`HttpError`]) and the MCP-run approval `409` (`ApprovalRequired`).
 pub(crate) fn tag_for_status(status: u16) -> &'static str {
     match status {
         400 => "BadRequest",
@@ -308,12 +321,22 @@ pub(crate) fn tag_for_status(status: u16) -> &'static str {
     }
 }
 
-pub(crate) fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
-    let tag = if status == 409 {
-        "SessionBusy"
-    } else {
-        tag_for_status(status)
-    };
+pub(crate) fn send_error(
+    stream: &mut TcpStream,
+    status: u16,
+    message: &str,
+    tag: Option<&'static str>,
+) {
+    // A 409 without an explicit tag keeps the session-busy default of the
+    // send/reservation paths; callers with a different conflict (e.g. the
+    // session PATCH CAS) pass their own.
+    let tag = tag.unwrap_or_else(|| {
+        if status == 409 {
+            "SessionBusy"
+        } else {
+            tag_for_status(status)
+        }
+    });
     let _ = json_response(
         stream,
         status,
