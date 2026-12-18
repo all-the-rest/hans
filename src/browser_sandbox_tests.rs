@@ -7,6 +7,7 @@ use super::*;
 use crate::browser::engine::ProfileSource;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -953,7 +954,7 @@ fn idle_reaper_stops_browser_over_disk_cap_and_keeps_data() {
     assert!(started.profile_dir.exists(), "over-cap data is kept");
     assert!(started.profile_dir.join("Cache").exists());
     wait_dead(pid);
-    // The over-cap profile is never opened by a new start.
+    // A new start refuses over-cap data without spawning a browser.
     let error = profiles.start("alice", "ses_2").unwrap_err();
     assert!(error.contains("disk cap"), "{error}");
     profiles.remove_owner_data("alice").unwrap();
@@ -1071,6 +1072,97 @@ fn tree_disk_usage_counts_blocks_and_skips_symlinks() {
     );
     // A symlink as the root is refused, never followed.
     assert!(crate::browser_profile_dirs::tree_disk_usage(&root.join("link-dir")).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tree_disk_usage_counts_directory_blocks_and_is_bounded() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = temp_dir("tree-bounds");
+    let root = dir.join("tree");
+    std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+    std::fs::write(root.join("a/file"), vec![b'x'; 8192]).unwrap();
+    let usage = crate::browser_profile_dirs::tree_disk_usage(&root).unwrap();
+    let mut expected = std::fs::symlink_metadata(&root).unwrap().blocks() * 512;
+    for path in [root.join("a"), root.join("a/b"), root.join("a/b/c")] {
+        expected += std::fs::symlink_metadata(path).unwrap().blocks() * 512;
+    }
+    expected += std::fs::symlink_metadata(root.join("a/file"))
+        .unwrap()
+        .blocks()
+        * 512;
+    assert_eq!(usage, expected, "directory blocks are counted too");
+
+    // Depth: root(0) -> a(1) -> b(2) -> c(3).
+    assert!(crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 3, 100).is_ok());
+    let error =
+        crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 2, 100).unwrap_err();
+    assert!(error.contains("depth"), "{error}");
+
+    // Entries: a, b, file, c.
+    assert!(crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 4).is_ok());
+    let error = crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 3).unwrap_err();
+    assert!(error.contains("budget"), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn idle_reaper_measures_a_live_profile_at_most_every_five_seconds() {
+    let (dir, config, sandbox) = fixture("reap-cadence", 2, 8, 300, true);
+    let profiles = BrowserProfiles::new_for_test(
+        config,
+        sandbox,
+        Arc::new(|| 10),
+        Arc::new(spawn_fake_browser),
+    );
+    profiles.set_disk_cap_bytes_for_test(64 * 1024);
+    let started = profiles.start("alice", "ses_1").unwrap();
+    // The first tick measures the small tree and caches the result.
+    assert_eq!(profiles.reap_idle(10), 0);
+    assert_eq!(
+        profiles.profile("alice").unwrap().state,
+        BrowserProfileState::Ready
+    );
+    std::fs::write(started.profile_dir.join("Cache"), vec![b'x'; 128 * 1024]).unwrap();
+    // Within the 5 s window the cached measurement is reused: no stop yet.
+    assert_eq!(profiles.reap_idle(1_010), 0);
+    assert_eq!(
+        profiles.profile("alice").unwrap().state,
+        BrowserProfileState::Ready
+    );
+    // After 5 s the tree is measured again and the over-cap browser stops.
+    assert_eq!(profiles.reap_idle(5_010), 1);
+    let snapshot = profiles.profile("alice").unwrap();
+    assert_eq!(snapshot.state, BrowserProfileState::Failed);
+    assert!(snapshot.error.unwrap().contains("disk cap"));
+    assert!(started.profile_dir.join("Cache").exists(), "data is kept");
+    profiles.stop_all();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn idle_reaper_fails_closed_when_disk_usage_walk_errors() {
+    let (dir, config, sandbox) = fixture("reap-walk-error", 2, 8, 300, true);
+    let profiles = BrowserProfiles::new_for_test(
+        config,
+        sandbox.clone(),
+        Arc::new(|| 10),
+        Arc::new(spawn_fake_browser),
+    );
+    let started = profiles.start("alice", "ses_1").unwrap();
+    let pid = started.pid.unwrap() as i32;
+    let base = sandbox.paths("alice").base;
+    // Replace the browser parent with a symlink: the no-follow walk errors.
+    std::fs::rename(base.join("browser"), base.join("browser-moved")).unwrap();
+    std::os::unix::fs::symlink(base.join("browser-moved"), base.join("browser")).unwrap();
+    assert_eq!(profiles.reap_idle(10), 1);
+    let snapshot = profiles.profile("alice").unwrap();
+    assert_eq!(snapshot.state, BrowserProfileState::Failed);
+    assert!(snapshot.error.unwrap().contains("disk usage check failed"));
+    // A walk error never counts as under-cap: the process stops, data stays.
+    assert!(base.join("browser-moved/profile").exists());
+    wait_dead(pid);
+    profiles.stop_all();
     let _ = std::fs::remove_dir_all(dir);
 }
 

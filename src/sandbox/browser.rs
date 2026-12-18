@@ -1,6 +1,6 @@
 //! Browser-process sandbox (#90): dedicated `--browser` helper mode and the
 //! server-side spawn path. Long-lived browser trees get their own profile
-//! rules (write only the per-session profile, read-only binary/system runtime,
+//! rules (write only the per-user profile, read-only binary/system runtime,
 //! no workspace/sharedFolders/dataDir/config/db/`/proc`), dedicated UID/GID
 //! drop, seccomp socket families gated by `allowNetwork`, and limits without
 //! the short-command `RLIMIT_CPU` kill.
@@ -345,7 +345,7 @@ fn apply_browser_landlock(
     }
     let ruleset_fd = ruleset_fd as i32;
     let result = (|| {
-        // Writable: ONLY the per-session profile (including its tmp subdir).
+        // Writable: ONLY the shared per-user profile (including its tmp subdir).
         add_path(ruleset_fd, profile, rw, true)?;
         // Read-only operator-pinned binary plus system runtime paths.
         add_path(ruleset_fd, binary, ro, true)?;

@@ -60,9 +60,10 @@ default 2 GiB, >0), `maxProcesses` (default 64, >0) and `envAllowlist`
 `*_SECRET`, `*_TOKEN`, `*_PASSWORD`/`*_PASSWD`/`*_PASS`, `*_CREDENTIAL*`,
 secret/auth/session/agent/netrc words — and any `PROXY` variable are rejected
 at startup and again in the helper). `browser.sandbox.socketDir` is
-operator-validated config; the actual CDP socket is always derived inside the
-profile directory from the validated server-side session ID and is never
-accepted as a caller-supplied path. `hans doctor`
+operator-validated config; the actual CDP socket is always `<profile>/cdp.sock`
+inside the per-user profile directory. The session ID is validated at the start
+boundary but never selects the path, and no caller-supplied socket path is
+accepted. `hans doctor`
 reports a sanitized `browser` summary (no paths or env values).
 
 **Profile and socket path binding.** There is exactly one persistent browser
@@ -102,11 +103,15 @@ uniform `404`) and `App::wipe_user_data` (the owner-wipe hook that calls
 `remove_user` before removing the sandbox base tree; no user-removal HTTP
 route exists yet). A per-user disk cap (512 MiB, matching the helper's
 per-file `RLIMIT_FSIZE`) is measured over the whole `browser/` tree (allocated
-blocks via an FD-relative walk that never follows symlinks) and checked before
-every start; the idle reaper re-checks it and stops a running browser that
-exceeds it. Over-cap data is kept but never opened. A running browser can
-still grow past the cap between reaper ticks (the server loop runs every
-200 ms). On the first start after an upgrade, legacy pre-#105 per-session
+blocks via an FD-relative walk that never follows symlinks, counts directory
+blocks and is bounded by a depth cap and an entry budget) and checked before
+every start: no browser process is started on over-cap data, although the
+profile directory itself is opened, validated and re-secured first. The idle
+reaper re-checks a live ready process at most every 5 s per user and stops a
+browser that exceeds the cap; a walk error fails closed (process stopped, data
+kept, profile marked failed) instead of counting as under-cap. Over-cap data is
+kept. A running browser can still grow past the cap between checks (the server
+loop runs every 200 ms). On the first start after an upgrade, legacy pre-#105 per-session
 directories under `browser/` are removed through the same no-follow deletion
 (never touching `profile/` and never following symlinks); leftovers still
 count toward the cap and can be removed with the owner deletion endpoint. A per-user
@@ -321,7 +326,10 @@ from tool arguments or client headers.
   `{control: "agent"|"owner", leaseExpiresAt, updatedAt}`. Only the session
   owner can take over and `plan` sessions cannot; agent/subagent browser
   calls fail server-side with a fixed conflict while `control=owner`.
-  `release` returns control immediately. A disconnected or replaced
+  Leases are per session, but #105 shares one browser per owner, so agent
+  gating is owner-wide: any active owner lease blocks agents in all of that
+  owner's sessions, while the per-owner drive lock serializes the shared
+  browser. `release` returns control immediately. A disconnected or replaced
   attachment starts a 30 s grace, after which the lazy check returns to
   `agent` and emits `browser.control`. The registry is in-memory only: a
   restart resets every session to `agent`. Frame production and the
@@ -484,9 +492,10 @@ connector: Hans never starts, installs, or discovers a browser.
 
 ### (c) Headless tools only — no visible/computer surface (today)
 
-- **Isolation:** Per-session profiles, dedicated UID and a root-owned parent
-  keep the built-in engine inside the existing per-user Landlock/UID model;
-  the headless tools add explicit `tabID` scoping and fixed fail-closed gates.
+- **Isolation:** One persistent per-user profile, dedicated UID and a
+  root-owned parent keep the built-in engine inside the existing per-user
+  Landlock/UID model; the headless tools add explicit `tabID` scoping and
+  fixed fail-closed gates.
 - **Resource cost:** One browser tree per active user, bounded by
   per-user/global concurrency caps and idle TTL; no browser binary is
   shipped (the operator pins it and #90 validates it).
@@ -504,7 +513,13 @@ connector: Hans never starts, installs, or discovers a browser.
 The exclusive-control state below is implemented by #92; the rules keep later
 work from improvising it:
 
-- Exclusive-control state **per session**: `control: "agent" | "owner"`
+- The lease is **per session**, and so are browser contexts, but since #105
+  there is one browser profile and process per owner: the per-owner drive lock
+  serializes CDP use, so two sessions of the same owner may each hold
+  `owner`. Agent gating is **owner-wide**: while any session of an owner holds
+  `owner`, agent/subagent driving attempts in every session of that owner
+  conflict. Releasing one lease does not release a sibling's.
+- Exclusive-control state per session: `control: "agent" | "owner"`
   (default `agent` when a browser surface exists at all). The state is
   server-side, owner-scoped, and visible in the session payload
   (e.g. `GET /api/sessions/:id`) and as ids/status-only events on the

@@ -591,7 +591,7 @@ fn prewarm_and_idle_reaper_manage_context_lifecycle() {
     assert_eq!(fx.source.stops.load(Ordering::SeqCst), 1);
     assert!(call(&fx, "browser_tabs", json!({})).is_ok());
     assert_eq!(fx.source.starts.load(Ordering::SeqCst), 2);
-    fx.manager.remove_session("alice", "ses_1").unwrap();
+    fx.manager.forget_session("alice", "ses_1");
     fx.manager.stop_all();
     assert!(fx.source.stops.load(Ordering::SeqCst) >= 2);
 }
@@ -982,6 +982,10 @@ fn concurrent_first_calls_are_serialized_and_share_one_context() {
             .is_err(),
         "second call must wait for the per-owner drive lock"
     );
+    assert!(
+        !second_entered.load(Ordering::SeqCst),
+        "second call must not enter the profile source while the first holds the drive lock"
+    );
 
     // Let the first call install its context and tab completely; the second
     // call then reuses that context. Release both gates defensively in case
@@ -1065,7 +1069,7 @@ fn gated_manager(
 }
 
 #[test]
-fn reap_idle_waits_for_another_sessions_start_before_stopping() {
+fn reap_idle_skips_contended_owner_and_retries_next_tick() {
     let browser = json!({
         "enabled": true, "engine": "cdp",
         "maxConcurrentPerUser": 4, "maxConcurrentGlobal": 8,
@@ -1113,24 +1117,31 @@ fn reap_idle_waits_for_another_sessions_start_before_stopping() {
         })
     };
     assert!(
-        receiver.recv_timeout(Duration::from_millis(150)).is_err(),
-        "reaper must wait for the in-flight start instead of stopping the browser"
+        receiver.recv_timeout(Duration::from_millis(150)).is_ok(),
+        "a contended owner must not block the shared reaper thread"
     );
-    open_gate(&gate);
-    second.join().unwrap().unwrap();
-    assert!(receiver.recv_timeout(Duration::from_secs(2)).is_ok());
     reaper.join().unwrap();
     assert_eq!(
         source.stops.load(Ordering::SeqCst),
         0,
-        "the in-use browser must never be stopped"
+        "the contended owner is skipped for this tick"
     );
-    assert!(manager.context_count() >= 1);
+    open_gate(&gate);
+    second.join().unwrap().unwrap();
+    // The next tick is uncontended and stops the now-idle shared browser.
+    clock.store(1_000_000 + 7_000, Ordering::SeqCst);
+    manager.reap_idle(1_000_000 + 7_000);
+    assert_eq!(
+        source.stops.load(Ordering::SeqCst),
+        1,
+        "the retry stops the idle browser"
+    );
+    assert_eq!(manager.context_count(), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn reap_idle_waits_for_prewarm_before_stopping() {
+fn reap_idle_skips_contended_prewarm_and_retries_next_tick() {
     let browser = json!({
         "enabled": true, "engine": "cdp", "prewarm": true,
         "maxConcurrentPerUser": 4, "maxConcurrentGlobal": 8,
@@ -1165,14 +1176,16 @@ fn reap_idle_waits_for_prewarm_before_stopping() {
         })
     };
     assert!(
-        receiver.recv_timeout(Duration::from_millis(150)).is_err(),
-        "reaper must wait for the prewarm instead of stopping the browser"
+        receiver.recv_timeout(Duration::from_millis(150)).is_ok(),
+        "a contended prewarm must not block the shared reaper thread"
     );
-    open_gate(&gate);
-    prewarm.join().unwrap();
-    assert!(receiver.recv_timeout(Duration::from_secs(2)).is_ok());
     reaper.join().unwrap();
     assert_eq!(source.stops.load(Ordering::SeqCst), 0);
+    open_gate(&gate);
+    prewarm.join().unwrap();
+    clock.store(1_000_000 + 7_000, Ordering::SeqCst);
+    manager.reap_idle(1_000_000 + 7_000);
+    assert_eq!(source.stops.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

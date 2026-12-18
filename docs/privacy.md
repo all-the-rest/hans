@@ -62,11 +62,16 @@ bleiben exklusiv dem Owner.
    User-Entfernen-Endpunkt existiert noch nicht, jeder künftige Pfad MUSS
    `App::wipe_user_data` und `policy_store::wipe_user_policy` aufrufen.
    Ein per-User-Disk-Cap (512 MiB) wird vor jedem Start und erneut durch den
-   Idle-Reaper über den gesamten `browser/`-Baum geprüft (alloziierte Blöcke,
-   FD-relativer Walk ohne Symlink-Folgen); der Reaper stoppt einen laufenden
-   Browser, der ihn überschreitet. Über-Cap-Daten bleiben erhalten, werden
-   aber nie geöffnet. Ein laufender Browser kann den Cap zwischen
-   Reaper-Ticks (200-ms-Loop) weiter überschreiten. Beim ersten Start nach
+   Idle-Reaper über den gesamten `browser/`-Baum geprüft (alloziierte Blöcke
+   inklusive Verzeichnissen, FD-relativer Walk ohne Symlink-Folgen, begrenzt
+   durch Tiefen- und Eintrags-Limit); der Reaper misst einen laufenden,
+   bereiten Prozess höchstens alle 5 s pro Benutzer und stoppt einen Browser,
+   der ihn überschreitet. Ein Walk-Fehler schlägt fail-closed fehl (Prozess
+   gestoppt, Daten behalten, Eintrag `failed`). Über-Cap-Daten bleiben
+   erhalten; es wird kein Browserprozess darauf gestartet (das
+   Profilverzeichnis selbst wird vor der Cap-Prüfung geöffnet, validiert und
+   gesichert). Ein laufender Browser kann den Cap zwischen Prüfungen (200-ms-
+   Loop) weiter überschreiten. Beim ersten Start nach
    einem Upgrade werden Alt-Verzeichnisse aus der Pre-#105-Session-Layout
    unter `browser/` symlink-sicher entfernt (`profile/` bleibt unberührt);
    Reste zählen weiter gegen den Cap und lassen sich über die Owner-Löschung
@@ -120,10 +125,11 @@ bleiben exklusiv dem Owner.
      Secret erscheint nicht im Bild, in Events, Audit, Logs oder DB-Metadaten.
      `browser.frame`/`browser.control`-Events und Action-Audit enthalten nur
      IDs, Status, Maße und `seq` (≤8 KiB Event-Cap), nie Bytes, URLs oder
-     Seitentext. Der Takeover-Lease lebt nur im Prozess, ist exklusive (Agent/
-     Subagent-Konflikt), `plan` und Grantee können ihn nicht übernehmen, und
-     nach Disconnect/Replace gilt eine 30-s-Gnade statt sofortiger stiller
-     Rückgabe. Alle Frames/Aktionen laufen im #90-Profil über die #91-Engine;
+     Seitentext. Der Takeover-Lease lebt nur im Prozess und ist pro Session,
+     aber die Agent-Sperre gilt owner-weit (ein Browser pro Benutzer):
+     Agent/Subagent-Konflikte gelten in allen Sessions des Owners, `plan` und
+     Grantee können nicht übernehmen, und nach Disconnect/Replace gilt eine
+     30-s-Gnade statt sofortiger stiller Rückgabe. Alle Frames/Aktionen laufen im #90-Profil über die #91-Engine;
      der HTTP-Client erhält keine Roh-CDP-, `evaluate`- oder URL-Operation und
      keinen Token in der Frame-URL (fremd/abgelaufen → einheitlich `404`).
 
