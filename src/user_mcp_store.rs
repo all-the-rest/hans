@@ -19,8 +19,9 @@ use crate::mcp_egress::validate_url;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-/// Owner quotas decided in issue #103. The API (second unit) enforces them;
-/// the store enforces the per-user server count as a defense in depth.
+/// Owner quotas decided in issue #103. The store enforces the per-user server
+/// count as a defense in depth; the runtime enforces the concurrent-connection
+/// cap (`mcp::user_slots`) and the HTTP API reports all three.
 pub const MAX_SERVERS_PER_USER: usize = 10;
 pub const MAX_CONCURRENT_PER_USER: usize = 8;
 pub const IDLE_TTL_SECONDS: u64 = 3600;
@@ -118,7 +119,10 @@ fn valid_description(description: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_auth(auth: &McpAuthConfig) -> Result<(), String> {
+/// Validate the COMPLETE credential shape (`kind`, `name`, `value`) before a
+/// caller chooses between clearing and setting: `{"kind":"none","value":…}`
+/// is invalid, never a silent clear.
+pub(crate) fn valid_auth(auth: &McpAuthConfig) -> Result<(), String> {
     let value = auth.value.as_deref();
     match auth.kind.as_str() {
         "none" => {
@@ -459,8 +463,7 @@ fn config_from_row(
 }
 
 /// Internal runtime helper: contains decrypted credentials, never serialize.
-/// Consumed by the second unit's admin/test routes.
-#[allow(dead_code)]
+/// Used by the user-server HTTP routes (secret scrubbing) and tests.
 pub(crate) fn config_for(
     store: &Store,
     owner: &str,

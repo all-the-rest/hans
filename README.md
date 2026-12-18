@@ -397,14 +397,18 @@ under the owner key; URLs, credentials and tool schemas never appear in
 responses, audit, events or logs. Egress accepts public HTTPS only (no
 userinfo/fragment, no private/loopback/link-local/CGNAT/metadata addresses),
 pins the resolved IP against DNS rebinding, rejects redirects, ignores proxy
-environment variables and caps response bodies. Active quotas: 10 servers per
-user and a 3600 s idle TTL. The 8-connections-per-user quota is declared for
-the API unit but **not yet enforced** (no per-user connection pool yet).
-Details: `docs/mcp-admin.md`.
+environment variables and caps response bodies. Manage them over
+`GET/POST /api/mcp/user-servers`, `PATCH/DELETE /api/mcp/user-servers/:name`,
+`PUT .../:name/credential` and `POST .../:name/test|reconnect|stop` (every
+authenticated user, strictly owner-scoped; the kill switch answers `403`).
+Active quotas: 10 servers per user, 8 live connections per user (enforced at
+connect time, including `test` probes; a reaped or stopped connection frees its
+slot) and a 3600 s idle TTL. Details: `docs/mcp-admin.md`.
 
 ```json
 "mcp": {
   "timeoutMs": 30000,
+  "userServers": {"enabled": true},
   "servers": [
     {"name": "echo", "command": "hans", "args": ["mcp-echo"], "permission": "mcp:echo"}
   ],

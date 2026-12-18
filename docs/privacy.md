@@ -232,6 +232,7 @@ Audit und UI zeigen nur Benutzernamen, nie Nachrichteninhalte.
 | Browser / Rune-Web | Die Antworten des eigenen Benutzers, Basic-Auth-Header im Speicher | Passwörter anderer Benutzer, fremde Sessions |
 | OpenTunnel-Relay (optional, #14) | Verbindungsmetadata wie Zeit und Volumen; TLS-Ciphertext | HTTP-Klartext, Basic Auth, Private Key, Session-Inhalte. TLS terminiert im Hans-Tunnel-Prozess. |
 | MCP-Server (Admin-konfiguriert) | Argumente der aufgerufenen Tools des freigegebenen Agenten; sandboxierte stdio-Server sehen nur Workspace/tmp und die per `sandboxEnv` freigegebenen Env-Werte des eigenen Benutzers | Fremde Sessions, Sandbox-Dateien anderer Benutzer — bei trusted stdio/HTTP nur sofern der Betreiber den Helfer nicht ausdrücklich anders konfiguriert |
+| MCP-Server (user-eigen, #103) | Argumente der aufgerufenen Tools des Owners; das konfigurierte HTTPS-Ziel sieht Pfad/Query der Owner-URL und ggf. das write-only Credential im Request | Fremde Owner-Server und -Credentials, fremde Sessions, Hans-Config/DB/Secrets; nur öffentliche HTTPS-Ziele (SSRF-gehärtet, IP-gepinnt) |
 | Browser-Prozess (#90-Grundlage; #91-Headless-Engine) | Nur sein eigenes ephemeres Profil (`HOME`/`TMPDIR`), der gepinnte Binary, System-Runtime read-only und die explizit allowlisteten Env-Namen; mit `sandbox.allowNetwork` zusätzlich Familien-only-Netz (Loopback/RFC1918/Metadata erreichbar); andere Sessions desselben Benutzers teilen UID/GID und sind daher nicht gegeneinander isoliert (dokumentiertes Restrisiko) | Fremde Benutzer-Profile, Workspaces, `sharedFolders`, Config, DB, Secrets, `/proc`; Pfade unterhalb der schreibgeschützten System-Roots (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`, ...) werden bei aktiviertem CDP-Browser für `sharedFolders`/`dataDir`/DB/Config abgewiesen; ohne `allowNetwork` gar kein Prozessstart |
 | Hans-Betreiber | Konfiguration, Audit-Log, Master-Key | Klartext der Nachrichten ohne den jeweiligen Benutzer-Key |
 
@@ -256,6 +257,21 @@ scheitern mit festem Fehler. Inventar/Detail zeigen Status sowie `sandbox`/
 kann über den `task`-Aufruf keine höheren Rechte erlangen: `plan` darf keine
 Subagenten starten, und jeder Agent behält seine eigene Tool-Policy und
 seinen eigenen Benutzernamen.
+
+User-eigene MCP-Server (#103, `docs/mcp-admin.md`) gehören immer genau einem
+Benutzer: Die Routen unter `/api/mcp/user-servers` sind für alle
+authentifizierten Benutzer offen, aber der Owner ist der authentifizierte
+Name, kein Body-Feld; fremde Namen antworten uniform `404` wie unbekannte,
+Operator-Namen `409`, und der Kill-Switch `mcp.userServers.enabled` antwortet
+ein festes `403`. URL und Credential liegen mit dem Owner-Key versiegelt in
+`user_mcp_servers` (AEAD bindet Owner/Name/Feld), Credentials sind write-only
+und erscheinen nie in Antworten, Audit-Zeilen (`mcp.user_server.*`, nur Name
+plus fixe Statusklasse), Events (`mcp.user_server` mit Aktion/Name/Status),
+Logs oder DB-Klartext. Egress ist öffentliches HTTPS mit Auflösung und
+IP-Pinning (keine Redirects, keine Proxy-Env, Body-Cap), unabhängig von
+`sandbox.allowNetwork`; die 8-Verbindungen-Quote pro Benutzer wird zur
+Verbindungszeit durchgesetzt (`user_slots`, inklusive `test`-Probes; eine
+freigegebene, gestoppte oder ge-reapte Verbindung gibt ihren Slot wieder frei).
 
 ## Automations (Welle 11, #43)
 

@@ -295,6 +295,43 @@ fn route(
                 crate::search_http::handle(app, &request.method, &payload, &username),
             )
         }
+        _ if path == "/api/mcp/user-servers" || path.starts_with("/api/mcp/user-servers/") => {
+            // #103 owner-scoped user servers: every authenticated user, never
+            // admin-only. The kill switch and the method check run BEFORE
+            // body parsing, so the fixed 403 / 405 win over malformed JSON;
+            // an over-cap Content-Length is still rejected by `read_request`
+            // with 413 before routing. `handle` repeats both checks for
+            // direct callers.
+            if !app.mcp.user_servers_enabled() {
+                json_response(
+                    stream,
+                    403,
+                    &crate::user_mcp_http::kill_switch_body(),
+                    cookie.as_deref(),
+                )
+            } else if let Some(reply) = crate::user_mcp_http::precheck_method(path, &request.method)
+            {
+                json_response(stream, reply.status, &reply.body, cookie.as_deref())
+            } else {
+                // `429` goes through `send_rate_limited` for the Retry-After
+                // header; everything else is a plain JSON reply.
+                let payload = request.json()?;
+                let reply = crate::user_mcp_http::handle(
+                    app,
+                    path,
+                    &request.method,
+                    &payload,
+                    &username,
+                    ip_text.as_deref(),
+                );
+                match reply.retry_after_ms {
+                    Some(retry_after_ms) => {
+                        send_rate_limited(stream, retry_after_ms, cookie.as_deref())
+                    }
+                    None => json_response(stream, reply.status, &reply.body, cookie.as_deref()),
+                }
+            }
+        }
         _ if path == "/api/mcp/servers" || path.starts_with("/api/mcp/servers/") => {
             // #62 admin routes (create/test/reconnect/delete) are stream-based
             // so creation can answer 429 with Retry-After; everything else

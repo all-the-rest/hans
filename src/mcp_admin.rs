@@ -404,68 +404,6 @@ fn manager_config(server: &NewServer) -> McpServerConfig {
     }
 }
 
-fn sanitize_tool_names(names: Vec<String>, secrets: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for name in names {
-        if out.len() >= 100 {
-            break;
-        }
-        if name.chars().any(char::is_control)
-            || secrets
-                .iter()
-                .any(|secret| !secret.is_empty() && name.contains(secret.as_str()))
-        {
-            continue;
-        }
-        let cleaned: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(128)
-            .collect();
-        if !cleaned.is_empty() {
-            out.push(cleaned);
-        }
-    }
-    out
-}
-
-fn config_secrets(config: &McpServerConfig) -> Vec<String> {
-    let mut secrets = Vec::new();
-    if let Some(auth) = &config.auth {
-        if let Some(value) = &auth.value {
-            secrets.push(value.clone());
-        }
-    }
-    if let Some(url) = &config.url {
-        secrets.push(url.clone());
-    }
-    if let Some(command) = &config.command {
-        secrets.push(command.clone());
-    }
-    secrets.extend(config.args.iter().cloned());
-    secrets.extend(config.env.values().cloned());
-    secrets
-}
-
-fn sanitized_protocol(version: &str) -> Value {
-    if !version.is_empty()
-        && version.len() <= 64
-        && version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        json!(version)
-    } else {
-        Value::Null
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn create(
     app: &App,
@@ -493,12 +431,16 @@ fn create(
         Ok(server) => server,
         Err(message) => return fixed(stream, 400, "BadRequest", message, cookie),
     };
+    // #103: take the shared config lock BEFORE the collision checks so a
+    // concurrent user create (which holds the same lock) can never both pass
+    // the bidirectional name-reservation check.
+    let _config_guard = config_write_guard();
     if app.mcp.server_config(&server.name).is_some() {
         return fixed(stream, 409, "Conflict", "MCP server already exists", cookie);
     }
-    // #103: the reservation is bidirectional. A name held by ANY user's
-    // server is an operator-name conflict too; the response is the same fixed
-    // 409 for every owner, so no existence (or owner) leaks.
+    // The reservation is bidirectional. A name held by ANY user's server is
+    // an operator-name conflict too; the response is the same fixed 409 for
+    // every owner, so no existence (or owner) leaks.
     match crate::user_mcp_store::exists_any_owner(&app.store, &server.name) {
         Ok(true) => return fixed(stream, 409, "Conflict", "MCP server already exists", cookie),
         Ok(false) => {}
@@ -512,7 +454,6 @@ fn create(
             )
         }
     }
-    let _config_guard = config_write_guard();
     let Some(mut root) = load_root(stream, app, cookie)? else {
         return Ok(());
     };
@@ -589,7 +530,7 @@ fn test_server(
     let Some(config) = app.mcp.server_config(name) else {
         return not_found(stream, cookie);
     };
-    let secrets = config_secrets(&config);
+    let secrets = crate::mcp_policy_gate::server_secrets(&config);
     let principal = crate::mcp::McpPrincipal {
         username: username.to_string(),
         session_id: None,
@@ -599,17 +540,17 @@ fn test_server(
             Ok(probe) => (
                 "ready",
                 Value::Null,
-                sanitized_protocol(&probe.protocol_version),
-                sanitize_tool_names(probe.tools, &secrets),
+                crate::mcp_http_shared::sanitized_protocol(&probe.protocol_version),
+                crate::mcp_http_shared::sanitize_tool_names(probe.tools, &secrets),
             ),
             Err(probe_error) => {
                 let code = crate::mcp::classify_probe_error(&probe_error);
-                let status = if code == "authentication_failed" {
-                    "needs_auth"
-                } else {
-                    "unavailable"
-                };
-                (status, json!(code), Value::Null, Vec::new())
+                (
+                    crate::mcp_http_shared::probe_status(code),
+                    json!(code),
+                    Value::Null,
+                    Vec::new(),
+                )
             }
         };
     app.store
@@ -648,7 +589,7 @@ fn reconnect(
     let Some(config) = app.mcp.server_config(name) else {
         return not_found(stream, cookie);
     };
-    let secrets = config_secrets(&config);
+    let secrets = crate::mcp_policy_gate::server_secrets(&config);
     let principal = crate::mcp::McpPrincipal {
         username: username.to_string(),
         session_id: None,
@@ -658,7 +599,7 @@ fn reconnect(
         .reconnect_server_with_principal(name, Some(&principal))
     {
         Ok(info) => {
-            let tools = sanitize_tool_names(
+            let tools = crate::mcp_http_shared::sanitize_tool_names(
                 app.mcp
                     .server_tool_infos(name)
                     .into_iter()
@@ -671,18 +612,14 @@ fn reconnect(
                 "name": name,
                 "status": info.status,
                 "error": Value::Null,
-                "protocolVersion": sanitized_protocol(info.protocol_version.as_deref().unwrap_or("")),
+                "protocolVersion": crate::mcp_http_shared::sanitized_protocol(info.protocol_version.as_deref().unwrap_or("")),
                 "disabled": info.disabled,
                 "tools": tools,
                 "toolCount": count,
             })
         }
         Err(code) => {
-            let status = if code == "authentication_failed" {
-                "needs_auth"
-            } else {
-                "unavailable"
-            };
+            let status = crate::mcp_http_shared::probe_status(&code);
             let disabled = app
                 .mcp
                 .server_info(name)

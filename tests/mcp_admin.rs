@@ -50,6 +50,21 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn start(name: &str, with_file: bool, script: Value) -> TestServer {
+    start_configured(name, with_file, script, true)
+}
+
+/// Same fixture with `mcp.userServers.enabled` toggled: the kill-switch
+/// answer must be checked on the wire, before body parsing.
+fn start_with_user_servers(name: &str, enabled: bool) -> TestServer {
+    start_configured(name, true, json!([]), enabled)
+}
+
+fn start_configured(
+    name: &str,
+    with_file: bool,
+    script: Value,
+    user_servers_enabled: bool,
+) -> TestServer {
     let dir = temp_dir(name);
     std::fs::create_dir_all(&dir).unwrap();
     let (api_url, api_fake) = spawn_fake(
@@ -78,6 +93,7 @@ fn start(name: &str, with_file: bool, script: Value) -> TestServer {
         "limits": {"messagesPerMinute": 1000, "loginPerMinute": 1000, "toolCallsPerMinute": 1000},
         "mcp": {
             "timeoutMs": 10000,
+            "userServers": {"enabled": user_servers_enabled},
             "servers": [{"name": "opweb", "url": op_url, "permission": "mcp:op"}],
             "agents": {"general": ["opweb"]}
         }
@@ -692,22 +708,20 @@ fn inventory_emits_managed_by_for_api_created_servers() {
 
 #[test]
 fn operator_create_is_409_when_any_owner_holds_the_name() {
-    // #103: operator-name reservation is bidirectional. Seed a persisted user
-    // server row directly (username/name are plaintext columns) because the
-    // user-server HTTP API is delivered in the second unit. The admin create
-    // path must refuse the name with the same fixed 409 for every owner.
+    // #103: operator-name reservation is bidirectional. Bob (a non-admin)
+    // creates a user-owned server over the real per-user route; the admin
+    // create path must then refuse the name with the same fixed 409 for
+    // every owner.
     let server = start("reservation", true, json!([]));
-    let db = server.config_file.parent().unwrap().join("hans.db");
-    {
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute(
-            "INSERT INTO user_mcp_servers \
-             (username, name, url, description, auth, enabled, created_at, updated_at) \
-             VALUES ('bob', 'shared-name', '', NULL, NULL, 1, 0, 0)",
-            [],
-        )
-        .unwrap();
-    }
+    let user_create = json!({"name": "shared-name", "url": "https://example.com/mcp"}).to_string();
+    let (status, _, payload) = request(
+        server.port,
+        "POST",
+        "/api/mcp/user-servers",
+        &basic("bob", "bob-password"),
+        Some(&user_create),
+    );
+    assert_eq!(status, 201, "{payload}");
     let create = json!({
         "name": "shared-name",
         "description": "must be refused",
@@ -728,4 +742,40 @@ fn operator_create_is_409_when_any_owner_holds_the_name() {
     assert_eq!(body["message"], "MCP server already exists", "{body}");
     // No foreign owner or config is revealed in the conflict response.
     assert!(!payload.contains("bob"), "{payload}");
+}
+
+#[test]
+fn kill_switch_403_wins_over_body_parsing_on_the_wire() {
+    let server = start_with_user_servers("kill-switch-http", false);
+    for body in [
+        "not json at all",
+        r#"{"name":"x","url":"https://example.com/mcp"}"#,
+    ] {
+        let (status, _, payload) = request(
+            server.port,
+            "POST",
+            "/api/mcp/user-servers",
+            &alice(),
+            Some(body),
+        );
+        assert_eq!(status, 403, "{body}: {payload}");
+        let parsed = json_body(&payload);
+        assert_eq!(parsed["_tag"], "UserServersDisabled", "{parsed}");
+    }
+}
+
+#[test]
+fn wrong_method_on_a_known_route_is_405_not_a_body_error() {
+    let server = start("method-405", true, json!([]));
+    // PUT is not a collection method; the malformed body must not turn the
+    // method mismatch into a 400 from JSON parsing.
+    let (status, _, payload) = request(
+        server.port,
+        "PUT",
+        "/api/mcp/user-servers",
+        &alice(),
+        Some("not json"),
+    );
+    assert_eq!(status, 405, "{payload}");
+    assert_eq!(json_body(&payload)["_tag"], "MethodNotAllowed");
 }

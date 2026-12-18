@@ -80,6 +80,66 @@ fn reconcile_skips_operator_names_in_both_directions() {
 }
 
 #[test]
+fn connection_cap_is_enforced_at_connect_time_and_a_freed_slot_reopens_it() {
+    let manager = super::super::McpManager::empty();
+    manager.reconcile_user_servers(vec![
+        ("alice".to_string(), config("one"), true),
+        ("alice".to_string(), config("two"), true),
+    ]);
+    // Occupy every slot of alice exactly as live connections would.
+    let mut held: Vec<_> = (0..crate::user_mcp_store::MAX_CONCURRENT_PER_USER)
+        .map(|_| manager.user_connection_slot("alice").expect("slot"))
+        .collect();
+    assert_eq!(
+        manager.user_connection_count("alice"),
+        crate::user_mcp_store::MAX_CONCURRENT_PER_USER
+    );
+    let principal = McpPrincipal {
+        username: "alice".to_string(),
+        session_id: None,
+    };
+    // A `test` probe is a connect: refused at the cap with the fixed error.
+    let err = manager
+        .probe_user_server("alice", "one", &principal)
+        .unwrap_err();
+    assert_eq!(err, CONNECTION_LIMIT_ERROR);
+    // The cap is per owner, not global.
+    assert!(manager.user_connection_slot("bob").is_some());
+    // A reaped/stopped connection frees exactly one slot for the next connect.
+    held.pop();
+    assert_eq!(
+        manager.user_connection_count("alice"),
+        crate::user_mcp_store::MAX_CONCURRENT_PER_USER - 1
+    );
+    let err = manager
+        .probe_user_server("alice", "one", &principal)
+        .unwrap_err();
+    assert_ne!(err, CONNECTION_LIMIT_ERROR, "freed slot was not reusable");
+    // The failed handshake released its reservation again.
+    assert_eq!(
+        manager.user_connection_count("alice"),
+        crate::user_mcp_store::MAX_CONCURRENT_PER_USER - 1
+    );
+}
+
+#[test]
+fn server_connect_refuses_at_the_cap_and_releases_a_failed_reservation() {
+    use super::super::user_slots::{OwnerSlots, CONNECTION_LIMIT_ERROR as LIMIT};
+    let slots = OwnerSlots::new(1);
+    let held = slots.try_acquire().expect("slot");
+    let server = super::super::Server::new(config("capped"), false, None).with_slots(slots.clone());
+    let timeout = std::time::Duration::from_millis(1000);
+    // The real `ensure` path checks the cap before any transport work.
+    assert_eq!(server.ensure_selected(timeout, None).unwrap_err(), LIMIT);
+    drop(held);
+    // With the slot free the connect is attempted and fails on the transport,
+    // not on the cap: a failed start releases its reservation again.
+    let err = server.ensure_selected(timeout, None).unwrap_err();
+    assert_ne!(err, LIMIT, "slot was not released: {err}");
+    assert_eq!(slots.active(), 0, "failed connect must release its slot");
+}
+
+#[test]
 fn url_marker_token_never_leaks_into_a_call_error() {
     let marker = "MARKER-egress-9d31";
     let mut cfg = config("remote");

@@ -76,6 +76,7 @@ pub mod mcp_errors;
 pub mod mcp_event_store;
 pub mod mcp_events;
 pub mod mcp_http;
+pub(crate) mod mcp_http_shared;
 pub mod mcp_policy_gate;
 pub mod mcp_policy_http;
 pub mod mcp_policy_store;
@@ -108,6 +109,7 @@ pub mod storage_http;
 pub mod tools;
 pub mod turn_stream;
 pub mod update;
+pub mod user_mcp_http;
 #[allow(dead_code)]
 pub(crate) mod user_mcp_store;
 pub mod workspaces_http;

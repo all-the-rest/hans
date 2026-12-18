@@ -3,11 +3,13 @@
 //! idle/stop and tool state machine.
 
 use super::connection::{flatten_result, Connection, Transport};
+use super::user_slots::{ConnectionSlot, OwnerSlots, CONNECTION_LIMIT_ERROR};
 use super::{McpPrincipal, McpTool, PrincipalHeaders, SandboxUser};
 use crate::config::McpServerConfig;
 use crate::sandbox::{is_sandbox_unavailable_error, Sandbox};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,10 +40,31 @@ fn effective_idle_ttl(config: &McpServerConfig) -> Option<u64> {
         .or_else(|| config.sandbox.then_some(3600))
 }
 
+/// A live connection plus the per-owner slot it holds (if any). The slot is
+/// released exactly when this value is dropped (invalidate/stop/reap/replace),
+/// so the owner's connection count always mirrors live transports.
+struct LiveConnection {
+    connection: Connection,
+    _slot: Option<ConnectionSlot>,
+}
+
+impl Deref for LiveConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+impl DerefMut for LiveConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     needs_auth: AtomicBool,
-    connection: Mutex<Option<Connection>>,
+    connection: Mutex<Option<LiveConnection>>,
     tools: Mutex<Vec<McpTool>>,
     events_cache: Mutex<Option<Arc<Vec<crate::mcp_events::EventType>>>>,
     events_unsupported: Mutex<Vec<String>>,
@@ -210,6 +233,7 @@ impl Entry {
         events_enabled: bool,
         timeout: Duration,
         sandbox_user: Option<&SandboxUser>,
+        slots: Option<&Arc<OwnerSlots>>,
     ) -> Result<(), String> {
         self.reap_if_idle(effective_idle_ttl(config));
         if self
@@ -228,13 +252,26 @@ impl Entry {
             self.touch();
             return Ok(());
         }
+        // Reserve the owner's connection slot BEFORE the transport starts:
+        // concurrent connects (steps, probes, reconnects) can then never
+        // exceed the cap. A failed start drops the slot again.
+        let slot = match slots {
+            Some(slots) => match slots.try_acquire() {
+                Some(slot) => Some(slot),
+                None => return Err(CONNECTION_LIMIT_ERROR.to_string()),
+            },
+            None => None,
+        };
         match Connection::start(config, timeout, events_enabled, sandbox_user) {
             Ok((started, tools)) => {
                 *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = tools;
                 *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
                 self.needs_auth.store(false, Ordering::Relaxed);
                 self.clear_events_cache();
-                *connection = Some(started);
+                *connection = Some(LiveConnection {
+                    connection: started,
+                    _slot: slot,
+                });
                 self.touch();
                 Ok(())
             }
@@ -256,6 +293,7 @@ impl Entry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request_value(
         &self,
         config: &McpServerConfig,
@@ -264,8 +302,9 @@ impl Entry {
         params: Value,
         cancel: &Arc<AtomicBool>,
         timeout: Duration,
+        slots: Option<&Arc<OwnerSlots>>,
     ) -> Result<Value, String> {
-        self.ensure(config, events_enabled, timeout, None)?;
+        self.ensure(config, events_enabled, timeout, None, slots)?;
         let result = {
             let mut guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
             let connection = guard
@@ -374,6 +413,9 @@ pub(crate) struct Server {
     disabled: AtomicBool,
     sandbox: Option<Arc<Sandbox>>,
     sandbox_unavailable: AtomicBool,
+    /// Per-owner live-connection budget (#103). `None` for operator servers,
+    /// which are not subject to the user cap.
+    slots: Option<Arc<OwnerSlots>>,
     singleton: Arc<Entry>,
     /// Sandboxed stdio pool (#77), keyed `session:<user>:<session_id>` or
     /// deterministic fallback `user:<username>` for admin/direct calls.
@@ -396,9 +438,16 @@ impl Server {
             disabled: AtomicBool::new(false),
             sandbox,
             sandbox_unavailable: AtomicBool::new(unavailable),
+            slots: None,
             singleton: Arc::new(Entry::default()),
             entries: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Attach the owner's connection budget (user-owned servers only).
+    pub(super) fn with_slots(mut self, slots: Arc<OwnerSlots>) -> Self {
+        self.slots = Some(slots);
+        self
     }
 
     pub(super) fn is_sandboxed(&self) -> bool {
@@ -817,8 +866,13 @@ impl Server {
             // a context-free admin/inventory probe starts no trusted process.
             return Ok(());
         }
-        self.singleton
-            .ensure(&self.config, self.events_enabled, timeout, None)
+        self.singleton.ensure(
+            &self.config,
+            self.events_enabled,
+            timeout,
+            None,
+            self.slots.as_ref(),
+        )
     }
 
     pub(crate) fn ensure_selected(
@@ -830,16 +884,26 @@ impl Server {
             return Err(format!("MCP server {} is disconnected", self.config.name));
         }
         if !self.config.sandbox {
-            return self
-                .singleton
-                .ensure(&self.config, self.events_enabled, timeout, None);
+            return self.singleton.ensure(
+                &self.config,
+                self.events_enabled,
+                timeout,
+                None,
+                self.slots.as_ref(),
+            );
         }
         if self.enforce_confinement() {
             return Err(self.fixed_unavailable_error());
         }
         let entry = self.entry_for(principal)?;
         let user = self.sandbox_user(principal)?;
-        if let Err(error) = entry.ensure(&self.config, self.events_enabled, timeout, Some(&user)) {
+        if let Err(error) = entry.ensure(
+            &self.config,
+            self.events_enabled,
+            timeout,
+            Some(&user),
+            self.slots.as_ref(),
+        ) {
             if is_sandbox_unavailable_error(&error) {
                 self.mark_sandbox_unavailable(&error);
                 return Err(self.fixed_unavailable_error());
@@ -908,6 +972,7 @@ impl Server {
             params,
             cancel,
             timeout,
+            self.slots.as_ref(),
         )
     }
 

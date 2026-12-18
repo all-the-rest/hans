@@ -14,6 +14,7 @@ instead of the generic mapping for that status.
 | `UnauthorizedError` | 401 | Not authenticated (public sharing is not anonymous access) | yes |
 | `ForbiddenError` | 403 | Authenticated but not allowed (role/permission/owner-write) | yes |
 | `AutomationsDisabled` † | 403 | Feature gate: `automations.enabled` is off — distinct from an authz `403 ForbiddenError` | yes |
+| `UserServersDisabled` † | 403 | Feature gate: `mcp.userServers.enabled` is off (every `/api/mcp/user-servers` route) — distinct from an authz `403 ForbiddenError` | yes |
 | `NotFoundError` | 404 | Unknown id, or invisible foreign id (existence never leaks as 403) | yes |
 | `MethodNotAllowed` | 405 | Route exists, method does not | yes |
 | `Conflict` | 409 | State conflict (incl. paused session: `session is paused`) | yes |
