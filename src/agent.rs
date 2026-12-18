@@ -19,6 +19,8 @@ mod context_impl;
 mod helpers_impl;
 #[path = "agent_prompt.rs"]
 mod prompt_impl;
+#[path = "mcp_proposal_tool.rs"]
+mod proposal_impl;
 
 use helpers_impl::to_provider_messages;
 
@@ -64,6 +66,9 @@ pub struct Agent {
     jobs: Option<Arc<crate::jobs::JobRegistry>>,
     /// Shared headless browser manager (#88/#91); `None` means no browser.
     pub(crate) browser: Option<Arc<crate::browser::BrowserManager>>,
+    /// In-memory agent-proposed MCP configuration changes (#93), shared by
+    /// the tool and the HTTP confirmation surface.
+    proposals: Arc<crate::mcp_proposals::McpProposalRegistry>,
 }
 
 /// Collect stream events until the synchronously executing VM returns. Host
@@ -113,6 +118,7 @@ impl Agent {
             turn_explicit: Arc::new(Mutex::new(HashMap::new())),
             jobs: None,
             browser: None,
+            proposals: Arc::new(crate::mcp_proposals::McpProposalRegistry::new()),
         }
     }
 
@@ -152,6 +158,12 @@ impl Agent {
 
     pub fn jobs(&self) -> Option<Arc<crate::jobs::JobRegistry>> {
         self.jobs.clone()
+    }
+
+    /// The in-memory proposal registry (#93); the HTTP surface confirms
+    /// proposals through this same instance.
+    pub(crate) fn mcp_proposals(&self) -> &Arc<crate::mcp_proposals::McpProposalRegistry> {
+        &self.proposals
     }
 
     /// Begin a #59 job row for one turn: `turn` at depth 0, `subagent`
@@ -1079,6 +1091,8 @@ impl Agent {
                         let mut gate_emit = |event: &Value| emit(event);
                         self.run_question_call(session, username, &call, cancel, &mut gate_emit)
                     }
+                } else if call.name == "mcp_config_propose" {
+                    self.mcp_config_propose_tool(session, username, spec, &call.arguments)
                 } else if call.name == "ui" {
                     // Typed widgets: validate, persist as a `role: "ui"` message
                     // and stream an event so buttons/progress appear immediately.

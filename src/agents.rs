@@ -22,6 +22,10 @@ pub const ALL_TOOLS: &[&str] = &[
     "code",
     // Session-level helper, wired in agent.rs; never exposed in Code Mode.
     "rename_session",
+    // Prepares an in-memory MCP configuration proposal for explicit
+    // owner/admin confirmation; never writes configuration itself and is
+    // never offered to the read-only `plan` agent.
+    "mcp_config_propose",
     // No-op tool that renders typed widgets in every client. No sandbox access.
     "ui",
 ];

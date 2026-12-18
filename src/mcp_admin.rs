@@ -29,6 +29,78 @@ const CREATE_RATE_WINDOW_MS: u64 = 60_000;
 const PROBE_RATE_MAX: u32 = 10;
 const PROBE_RATE_WINDOW_MS: u64 = 60_000;
 
+/// One validated write outcome shared by the admin HTTP routes and the
+/// proposal apply path (#93): both must go through the SAME load -> validate
+/// -> atomic write sequence. Variants map to the fixed responses the #62
+/// routes already sent, so extracting the core changed no behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdminWriteError {
+    Conflict(&'static str),
+    Unavailable,
+    Load,
+    Invalid,
+    Write,
+}
+
+impl AdminWriteError {
+    /// `(status, tag, fixed message)` - never a path, value or credential.
+    pub(crate) fn reply(self) -> (u16, &'static str, &'static str) {
+        match self {
+            Self::Conflict(message) => (409, "Conflict", message),
+            Self::Unavailable => (409, "Conflict", "runtime configuration is unavailable"),
+            Self::Load => (
+                500,
+                "InternalError",
+                "mcp configuration could not be loaded",
+            ),
+            Self::Invalid => (
+                500,
+                "InternalError",
+                "mcp configuration could not be updated",
+            ),
+            Self::Write => (
+                500,
+                "InternalError",
+                "mcp configuration could not be written",
+            ),
+        }
+    }
+}
+
+/// Read the operator config root from disk. Callers that mutate it hold
+/// `CONFIG_WRITE_LOCK` across load -> validate -> write.
+pub(crate) fn load_root_value(config: &crate::config::Config) -> Result<Value, AdminWriteError> {
+    let Some(path) = config.config_path.clone() else {
+        return Err(AdminWriteError::Unavailable);
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|_| AdminWriteError::Load)?;
+    serde_json::from_str(&raw).map_err(|_| AdminWriteError::Load)
+}
+
+/// Fully validate a mutated root and atomically replace the 0600 operator
+/// config. The caller holds `CONFIG_WRITE_LOCK`.
+pub(crate) fn write_root_value(
+    config: &crate::config::Config,
+    config_store: &crate::config_store::ConfigStore,
+    root: &Value,
+) -> Result<(), AdminWriteError> {
+    let Some(path) = config.config_path.clone() else {
+        return Err(AdminWriteError::Unavailable);
+    };
+    // The mutated root must pass the full config parser before it is
+    // written, guaranteeing the restart/round-trip invariant.
+    if validate_config(root, "mcp-admin-write").is_err() {
+        return Err(AdminWriteError::Invalid);
+    }
+    if write_config_atomic(&path, root).is_err() {
+        return Err(AdminWriteError::Write);
+    }
+    // This path holds CONFIG_WRITE_LOCK; record our own write as the new
+    // diff baseline so a later reload does not re-apply/restart our change.
+    config_store.record_written(root.clone());
+    Ok(())
+}
+
 fn fixed(
     stream: &mut TcpStream,
     status: u16,
@@ -76,14 +148,14 @@ fn probe_rate_limited(
 
 /// A validated create request. `auth` is `none` unless a credential was
 /// supplied; the value is carried only to the config write below.
-struct NewServer {
-    name: String,
-    description: Option<String>,
-    url: String,
-    auth: McpAuthConfig,
+pub(crate) struct NewServer {
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) url: String,
+    pub(crate) auth: McpAuthConfig,
 }
 
-fn validate_create_body(body: &Value) -> Result<NewServer, &'static str> {
+pub(crate) fn validate_create_body(body: &Value) -> Result<NewServer, &'static str> {
     let object = body.as_object().ok_or("invalid MCP server")?;
     if object.keys().any(|key| {
         !matches!(
@@ -272,97 +344,79 @@ fn is_unique_local(v6: Ipv6Addr) -> bool {
     v6.segments()[0] & 0xfe00 == 0xfc00
 }
 
-fn load_root(
-    stream: &mut TcpStream,
-    app: &App,
-    cookie: Option<&str>,
-) -> Result<Option<Value>, HttpError> {
-    let path = match app.config.config_path.clone() {
-        Some(path) => path,
-        None => {
-            fixed(
-                stream,
-                409,
-                "Conflict",
-                "runtime configuration is unavailable",
-                cookie,
-            )?;
-            return Ok(None);
-        }
-    };
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(_) => {
-            fixed(
-                stream,
-                500,
-                "InternalError",
-                "mcp configuration could not be loaded",
-                cookie,
-            )?;
-            return Ok(None);
-        }
-    };
-    match serde_json::from_str(&raw) {
-        Ok(value) => Ok(Some(value)),
-        Err(_) => {
-            fixed(
-                stream,
-                500,
-                "InternalError",
-                "mcp configuration could not be loaded",
-                cookie,
-            )?;
-            Ok(None)
-        }
+/// Create one API-managed operator server. The caller holds
+/// `CONFIG_WRITE_LOCK`; on success the operator config, the policy seed and
+/// the runtime registration are updated exactly like the #62 route.
+pub(crate) fn create_server_locked(app: &App, server: &NewServer) -> Result<(), AdminWriteError> {
+    if app.mcp.server_config(&server.name).is_some() {
+        return Err(AdminWriteError::Conflict("MCP server already exists"));
     }
+    // The reservation is bidirectional. A name held by ANY user's server is
+    // an operator-name conflict too; the response is the same fixed 409 for
+    // every owner, so no existence (or owner) leaks.
+    match crate::user_mcp_store::exists_any_owner(&app.store, &server.name) {
+        Ok(true) => return Err(AdminWriteError::Conflict("MCP server already exists")),
+        Ok(false) => {}
+        Err(_) => return Err(AdminWriteError::Invalid),
+    }
+    let mut root = load_root_value(&app.config)?;
+    if apply_create_to_root(&mut root, entry_value(server)).is_err() {
+        return Err(AdminWriteError::Invalid);
+    }
+    // Seed policy state before persisting/registering so the first sync
+    // is pending-review, not bootstrap; on failure abort with neither
+    // the config file nor the runtime touched. (A seeded row for a
+    // server whose config write then fails is inert and fail-closed.)
+    let owner = crate::mcp_policy_store::operator_owner(&app.config);
+    if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner).is_err() {
+        return Err(AdminWriteError::Invalid);
+    }
+    write_root_value(&app.config, &app.config_store, &root)?;
+    app.mcp
+        .add_server(manager_config(server), &["general"])
+        .map_err(|_| AdminWriteError::Invalid)?;
+    Ok(())
 }
 
-fn write_root(
-    stream: &mut TcpStream,
-    app: &App,
-    root: &Value,
-    cookie: Option<&str>,
-) -> Result<bool, HttpError> {
-    let Some(path) = app.config.config_path.clone() else {
-        fixed(
-            stream,
-            409,
-            "Conflict",
-            "runtime configuration is unavailable",
-            cookie,
-        )?;
-        return Ok(false);
+/// Remove one API-managed operator server and its runtime registration.
+/// The caller holds `CONFIG_WRITE_LOCK` and already checked that the runtime
+/// knows the name (the #62 route answers `404` otherwise).
+pub(crate) fn delete_server_locked(app: &App, name: &str) -> Result<(), AdminWriteError> {
+    let mut root = load_root_value(&app.config)?;
+    match apply_delete_to_root(&mut root, name) {
+        Err(_) => return Err(AdminWriteError::Invalid),
+        Ok(DeleteOutcome::NotFound) => return Err(AdminWriteError::Invalid),
+        Ok(DeleteOutcome::OperatorManaged) => {
+            return Err(AdminWriteError::Conflict("server is operator-managed"))
+        }
+        Ok(DeleteOutcome::Removed) => {}
+    }
+    // Policy state first: on failure abort with config intact.
+    if crate::mcp_policy_store::delete_server(&app.store, name).is_err() {
+        return Err(AdminWriteError::Invalid);
+    }
+    // Config write failed after the policy delete succeeded: re-seed a bare
+    // server row (best-effort) so the still configured server's next sync is
+    // pending-review instead of bootstrap-approving its tools.
+    let reseed_bare_row = |app: &App| {
+        let owner = crate::mcp_policy_store::operator_owner(&app.config);
+        for _ in 0..10 {
+            let _ = crate::mcp_policy_store::ensure_server_row(&app.store, name, &owner);
+            if crate::mcp_policy_store::server_row_exists(&app.store, name) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     };
-    // The mutated root must pass the full config parser before it is
-    // written, guaranteeing the restart/round-trip invariant.
-    if validate_config(root, "mcp-admin-write").is_err() {
-        fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be updated",
-            cookie,
-        )?;
-        return Ok(false);
+    if let Err(error) = write_root_value(&app.config, &app.config_store, &root) {
+        reseed_bare_row(app);
+        return Err(error);
     }
-    if write_config_atomic(&path, root).is_err() {
-        fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be written",
-            cookie,
-        )?;
-        return Ok(false);
-    }
-    // This path holds CONFIG_WRITE_LOCK; record our own write as the new
-    // diff baseline so a later reload does not re-apply/restart our change.
-    app.config_store.record_written(root.clone());
-    Ok(true)
+    app.mcp.remove_server(name);
+    Ok(())
 }
 
-fn entry_value(server: &NewServer) -> Value {
+pub(crate) fn entry_value(server: &NewServer) -> Value {
     let mut entry = json!({
         "name": server.name,
         "url": server.url,
@@ -384,7 +438,7 @@ fn entry_value(server: &NewServer) -> Value {
     entry
 }
 
-fn manager_config(server: &NewServer) -> McpServerConfig {
+pub(crate) fn manager_config(server: &NewServer) -> McpServerConfig {
     McpServerConfig {
         name: server.name.clone(),
         command: None,
@@ -435,66 +489,9 @@ fn create(
     // concurrent user create (which holds the same lock) can never both pass
     // the bidirectional name-reservation check.
     let _config_guard = config_write_guard();
-    if app.mcp.server_config(&server.name).is_some() {
-        return fixed(stream, 409, "Conflict", "MCP server already exists", cookie);
-    }
-    // The reservation is bidirectional. A name held by ANY user's server is
-    // an operator-name conflict too; the response is the same fixed 409 for
-    // every owner, so no existence (or owner) leaks.
-    match crate::user_mcp_store::exists_any_owner(&app.store, &server.name) {
-        Ok(true) => return fixed(stream, 409, "Conflict", "MCP server already exists", cookie),
-        Ok(false) => {}
-        Err(_) => {
-            return fixed(
-                stream,
-                500,
-                "InternalError",
-                "mcp configuration could not be updated",
-                cookie,
-            )
-        }
-    }
-    let Some(mut root) = load_root(stream, app, cookie)? else {
-        return Ok(());
-    };
-    if apply_create_to_root(&mut root, entry_value(&server)).is_err() {
-        return fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be updated",
-            cookie,
-        );
-    }
-    // Seed policy state before persisting/registering so the first sync
-    // is pending-review, not bootstrap; on failure abort with neither
-    // the config file nor the runtime touched. (A seeded row for a
-    // server whose config write then fails is inert and fail-closed.)
-    let owner = crate::mcp_policy_store::operator_owner(&app.config);
-    if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner).is_err() {
-        return fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be updated",
-            cookie,
-        );
-    }
-    if !write_root(stream, app, &root, cookie)? {
-        return Ok(());
-    }
-    if app
-        .mcp
-        .add_server(manager_config(&server), &["general"])
-        .is_err()
-    {
-        return fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be updated",
-            cookie,
-        );
+    if let Err(error) = create_server_locked(app, &server) {
+        let (status, tag, message) = error.reply();
+        return fixed(stream, status, tag, message, cookie);
     }
     app.store
         .audit_best_effort(username, "mcp.server.create", &server.name, ip);
@@ -787,73 +784,13 @@ fn delete(
         return not_found(stream, cookie);
     }
     let _config_guard = config_write_guard();
-    let Some(mut root) = load_root(stream, app, cookie)? else {
-        return Ok(());
-    };
-    match apply_delete_to_root(&mut root, name) {
-        Err(_) => fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be updated",
-            cookie,
-        ),
-        Ok(DeleteOutcome::NotFound) => fixed(
-            stream,
-            500,
-            "InternalError",
-            "mcp configuration could not be updated",
-            cookie,
-        ),
-        Ok(DeleteOutcome::OperatorManaged) => fixed(
-            stream,
-            409,
-            "Conflict",
-            "server is operator-managed",
-            cookie,
-        ),
-        Ok(DeleteOutcome::Removed) => {
-            // Policy state first: on failure abort with config intact.
-            if crate::mcp_policy_store::delete_server(&app.store, name).is_err() {
-                return fixed(
-                    stream,
-                    500,
-                    "InternalError",
-                    "mcp configuration could not be updated",
-                    cookie,
-                );
-            }
-            // Config write failed after the policy delete succeeded:
-            // re-seed a bare server row (best-effort) so the still
-            // configured server's next sync is pending-review instead of
-            // bootstrap-approving its tools.
-            let reseed_bare_row = |app: &App| {
-                let owner = crate::mcp_policy_store::operator_owner(&app.config);
-                for _ in 0..10 {
-                    let _ = crate::mcp_policy_store::ensure_server_row(&app.store, name, &owner);
-                    if crate::mcp_policy_store::server_row_exists(&app.store, name) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            };
-            match write_root(stream, app, &root, cookie) {
-                Ok(true) => {}
-                Ok(false) => {
-                    reseed_bare_row(app);
-                    return Ok(());
-                }
-                Err(error) => {
-                    reseed_bare_row(app);
-                    return Err(error);
-                }
-            }
-            app.mcp.remove_server(name);
-            app.store
-                .audit_best_effort(username, "mcp.server.delete", name, ip);
-            json_response(stream, 200, &json!({"name": name, "deleted": true}), cookie)
-        }
+    if let Err(error) = delete_server_locked(app, name) {
+        let (status, tag, message) = error.reply();
+        return fixed(stream, status, tag, message, cookie);
     }
+    app.store
+        .audit_best_effort(username, "mcp.server.delete", name, ip);
+    json_response(stream, 200, &json!({"name": name, "deleted": true}), cookie)
 }
 
 /// Dispatch entry for the #62 routes. Returns `None` for everything else

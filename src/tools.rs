@@ -219,6 +219,26 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "mcp_config_propose",
+                "description": "Prepare an MCP configuration change as a typed proposal for explicit confirmation. This creates NO write: the proposal lives in memory for ten minutes and is applied only after the owner approves it through the API (operator-target changes require the admin role). Never carries credentials; those go through the separate credential form. Only `general` and `build` may call it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "enum": ["operator", "user"], "description": "`operator` = the shared instance configuration (admin only); `user` = your own MCP servers."},
+                        "action": {"type": "string", "enum": ["create", "update", "delete"], "description": "`update` is only supported for your own user servers."},
+                        "name": {"type": "string", "description": "MCP server name (ASCII alphanumerics, `-`, `_`, no `__`, at most 64 chars)."},
+                        "url": {"type": "string", "description": "Endpoint for a create or user update: HTTP(S) for the operator configuration, public HTTPS for your own servers."},
+                        "description": {"type": "string", "description": "Optional server description, at most 512 characters."},
+                        "enabled": {"type": "boolean", "description": "Optional runtime toggle for a user update."}
+                    },
+                    "required": ["target", "action", "name"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "document",
                 "description": "Store a revisionable document as a ui block in the session transcript. The revision is 1 + the number of earlier ui messages in this session containing a document with the same id (owner-scoped). There is no server-side widget state; accept/reject are ordinary user messages. Only `general` and `build` may call it.",
                 "parameters": {
@@ -714,10 +734,18 @@ mod tests {
         let definitions = tool_definitions();
         assert_eq!(
             definitions.len(),
-            13,
-            "original 10 plus app_bundle/document/question"
+            14,
+            "original 10 plus app_bundle/document/question/mcp_config_propose"
         );
-        for name in ["code", "shell", "ui", "app_bundle", "document", "question"] {
+        for name in [
+            "code",
+            "shell",
+            "ui",
+            "app_bundle",
+            "document",
+            "question",
+            "mcp_config_propose",
+        ] {
             assert!(definitions
                 .iter()
                 .any(|definition| { definition["function"]["name"] == name }));
@@ -733,7 +761,7 @@ mod tests {
                 .iter()
                 .filter_map(|definition| definition["function"]["name"].as_str())
                 .collect();
-            assert_eq!(names.len(), 13, "{id} gets every schema");
+            assert_eq!(names.len(), 14, "{id} gets every schema");
             for name in APP_TOOL_NAMES {
                 assert_eq!(names.iter().filter(|offered| *offered == name).count(), 1);
             }

@@ -536,6 +536,23 @@ file-only on purpose: an HTTP request must never choose a local binary
 to spawn. Operator-file servers answer `409` on delete. See
 `docs/mcp-admin.md`.
 
+Agents can also **propose** MCP configuration changes instead of writing
+them (`mcp_config_propose`, offered to `general`/`build` only, never
+`plan`). A proposal is typed, credential-free, validated against the
+hypothetical state (full config validation for the shared operator
+configuration, the #103 store/egress rules for your own servers) and kept
+in memory for 10 minutes with a random id and a SHA-256 content hash bound
+to `(owner, session)`. It writes nothing: the owner (or an admin for the
+operator configuration) confirms it over the API -
+`GET /api/mcp/config-proposals[/:id]`,
+`POST /api/mcp/config-proposals/:id/approve` with `{"hash": "…"}` (idempotent;
+hash mismatch `409`, expired `410`, foreign/unknown `404`) and
+`POST …/:id/deny` (a no-op that only drops the proposal). Approved changes
+are applied exactly once through the same validated write paths as the
+routes above. Credentials are never part of a proposal: use
+`PUT /api/mcp/user-servers/:name/credential`. Audit and events carry only
+the proposal id, field names and outcome. See `docs/mcp-admin.md`.
+
 ## Roles and permissions
 
 Roles map to permission lists in `config.roles`; the built-ins always exist and

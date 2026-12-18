@@ -81,8 +81,9 @@ Suite bleibt bei 6 Tests grün.
 Stand: 2026-12-01. Server und Schema sind implementiert; das Wire-Schema ist
 **Version 3**. Es gibt keine neuen Rechte: beide Tools bleiben auf `general`
 und `build` beschränkt, `plan` bekommt sie nicht, Code Mode und der generische
-Sandbox-Executor führen sie nicht aus. Es werden 12 Tool-Schemata angeboten
-(`general`/`build` 12, `plan` 4; plus `task` bei erlaubter Tiefe).
+Sandbox-Executor führen sie nicht aus. Es werden 14 Tool-Schemata angeboten
+(`general`/`build` 14, `plan` 4; `task` kommt bei erlaubter Tiefe hinzu) — seit #93
+ist `mcp_config_propose` dabei (`plan` bleibt bei 4).
 
 ### Admin-Allowlist und `app_bundle`
 

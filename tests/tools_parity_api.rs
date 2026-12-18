@@ -146,11 +146,11 @@ fn session(server: &TestServer, auth: &str, title: &str) -> String {
 fn agent_policy_offers_search_tools_to_planners_but_no_write_or_rename() {
     assert_eq!(
         tool_definitions().len(),
-        13,
-        "10 base schemas plus app_bundle, question, document and conditional task"
+        14,
+        "10 base schemas plus app_bundle, question, document, mcp_config_propose and conditional task"
     );
-    assert_eq!(find("general").unwrap().tools.len(), 10);
-    assert_eq!(find("build").unwrap().tools.len(), 10);
+    assert_eq!(find("general").unwrap().tools.len(), 11);
+    assert_eq!(find("build").unwrap().tools.len(), 11);
     assert_eq!(READ_TOOLS.len(), 4);
     let names: Vec<String> = tool_definitions_for(READ_TOOLS, false)
         .iter()
@@ -170,6 +170,7 @@ fn agent_policy_offers_search_tools_to_planners_but_no_write_or_rename() {
         "ui",
         "app_bundle",
         "document",
+        "mcp_config_propose",
     ] {
         assert!(
             !names.iter().any(|name| name == forbidden),

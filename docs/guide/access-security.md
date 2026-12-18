@@ -48,6 +48,13 @@ owner's id is indistinguishable from an unknown server. `plan` sees no user
 server. Operator-configured servers keep the permission-gate model described
 above.
 
+Agents (`general`/`build`, never `plan`) can prepare MCP configuration
+changes with `mcp_config_propose`, but nothing is written until the owner
+confirms the proposal over the API; operator-target proposals need the
+admin role. Proposals never carry credentials, and audit/events only carry
+the proposal id, field names and outcome. See
+[`docs/mcp-admin.md`](../mcp-admin.md#agent-proposed-configuration-changes-93-phase-1).
+
 Warning: MCP
 servers run **outside** the per-user sandbox as trusted, operator-
 configured processes; see the [README](../../README.md#mcp-servers).
