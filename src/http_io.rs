@@ -260,12 +260,18 @@ pub(crate) fn json_response(
         .map_err(|e| HttpError::new(500, e.to_string()))
 }
 
+/// The one `429` body. `send_rate_limited` and handlers that return a
+/// rate-limit `Reply` share it, so tests assert exactly what production sends.
+pub(crate) fn rate_limited_body() -> Value {
+    json!({"_tag": "RateLimited", "message": "too many requests"})
+}
+
 pub(crate) fn send_rate_limited(
     stream: &mut TcpStream,
     retry_after_ms: u64,
     cookie: Option<&str>,
 ) -> Result<(), HttpError> {
-    let text = json!({"_tag": "RateLimited", "message": "too many requests"}).to_string();
+    let text = rate_limited_body().to_string();
     let seconds = retry_after_ms.div_ceil(1000).max(1);
     let mut headers = response_headers(429, "application/json; charset=utf-8", text.len(), cookie);
     headers = headers.replace(

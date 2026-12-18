@@ -17,9 +17,9 @@ pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
 mod connection;
 mod reconcile;
 mod server;
-// Ephemeral registry mutators are exercised by the second unit's routes; the
-// persisted rows remain the source of truth and reconcile wins.
-#[allow(dead_code)]
+mod user_slots;
+// Ephemeral registry mutators back the user-server HTTP routes; the persisted
+// rows remain the source of truth and reconcile wins.
 pub(crate) mod user_servers;
 
 use serde_json::Value;
@@ -214,6 +214,10 @@ pub struct McpManager {
     /// User-owned servers (#103), keyed by `(owner, name)`. Same names for
     /// different owners are allowed; ownership is the implicit allowlist.
     user_servers: RwLock<BTreeMap<user_servers::UserKey, user_servers::UserServerEntry>>,
+    /// Per-owner live-connection budgets (#103), shared by every runtime
+    /// entry of one owner across reconciles so the cap cannot be reset by
+    /// re-registering a server.
+    user_slots: std::sync::Mutex<BTreeMap<String, Arc<user_slots::OwnerSlots>>>,
     /// `mcp.userServers.enabled` global kill switch; hot-reloadable (#97).
     user_servers_enabled: RwLock<bool>,
     /// Hot-reloadable (#97); read through `timeout()` so a reload can update
@@ -279,6 +283,7 @@ impl McpManager {
             servers: RwLock::new(servers),
             allow: RwLock::new(config.agents.clone()),
             user_servers: RwLock::new(BTreeMap::new()),
+            user_slots: std::sync::Mutex::new(BTreeMap::new()),
             user_servers_enabled: RwLock::new(config.user_servers_enabled),
             timeout: RwLock::new(timeout),
             events_enabled,
@@ -303,6 +308,7 @@ impl McpManager {
             servers: RwLock::new(Vec::new()),
             allow: RwLock::new(BTreeMap::new()),
             user_servers: RwLock::new(BTreeMap::new()),
+            user_slots: std::sync::Mutex::new(BTreeMap::new()),
             user_servers_enabled: RwLock::new(true),
             timeout: RwLock::new(Duration::from_secs(30)),
             events_enabled: false,
@@ -613,7 +619,9 @@ impl McpManager {
     }
 
     /// Reap every idle-expired connection (#79; called lazily from
-    /// status reads and `ensure`, and available for server ticks).
+    /// status reads and `ensure`, and available for server ticks). Includes
+    /// user-owned servers: an idle user connection must release its
+    /// per-owner slot even when nobody touches that owner's inventory.
     pub fn reap_idle_servers(&self) {
         let servers = self
             .servers
@@ -621,6 +629,16 @@ impl McpManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         for server in &servers {
+            server.reap_if_idle();
+        }
+        let user_servers: Vec<Arc<Server>> = self
+            .user_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|entry| entry.server.clone())
+            .collect();
+        for server in &user_servers {
             server.reap_if_idle();
         }
     }

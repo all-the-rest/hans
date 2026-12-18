@@ -178,15 +178,62 @@ variables are ignored, and each response is capped at 1 MiB. This path is
 independent of `sandbox.allowNetwork` and documents the residual risk that
 a user-controlled public endpoint can itself egress elsewhere.
 
-Quotas: 10 servers per user (enforced in the store) and a 3600 s idle TTL
-(applied in the runtime config) are active. The 8 concurrent connections per
-user are a **declared** quota exposed via `McpManager::user_server_quotas()`;
-it is **not yet enforced** — the per-user connection-pool cap lands with the
-second unit's API work. Do not count it as an active limit today. Config is
-persisted per user and changeable at runtime; a write is followed by a
-reconcile step and existing sessions re-resolve tools at their next step.
+### Routes
 
-The HTTP surface (`POST/GET/PATCH/DELETE /api/mcp/user-servers`, credential
-and test routes) and its acceptance tests are delivered in the second unit;
-this unit provides the config, storage, egress, runtime and reconcile
-foundation only.
+Every authenticated user manages only their own servers; no route is
+admin-only and the owner is always the authenticated username, never a
+request field. A foreign owner's server answers exactly like an unknown one
+(uniform `404`, never `403`/`409`). With `mcp.userServers.enabled: false`
+every route below answers a fixed `403 UserServersDisabled`. Base path
+`/api/mcp/user-servers`:
+
+| Route | Effect |
+|---|---|
+| `POST /api/mcp/user-servers` | Strict body `{name, url, description?}`. Persists, reconciles, `201` with the sanitized entry. |
+| `GET /api/mcp/user-servers` | Own servers only: `{data: [{name, description, enabled, status, connected, protocolVersion, idleTtlSeconds, lastUsedAt, stoppedAt, createdAt, updatedAt}], limits: {maxServers, maxConcurrentConnections, idleTtlSeconds}}`. Never a URL or credential. |
+| `PATCH /api/mcp/user-servers/:name` | Strict subset `{url?, description?, enabled?}` (`description: null` clears it). `200` sanitized entry. |
+| `DELETE /api/mcp/user-servers/:name` | Removes the row, stops the live connection and reconciles. `200 {name, deleted: true}`. |
+| `PUT /api/mcp/user-servers/:name/credential` | Write-only auth `{kind: "none"|"bearer"|"header", name?, value?}` (`none` clears). The value and header name never appear in a response. |
+| `POST /api/mcp/user-servers/:name/test` | Throwaway handshake; sanitized `{name, status, error, protocolVersion, tools, toolCount}`. Never changes the live connection. |
+| `POST /api/mcp/user-servers/:name/reconnect` | Real handshake retry on the owner's entry; a failure is a fixed error class, never upstream text. |
+| `POST /api/mcp/user-servers/:name/stop` | Stops the owner's live connection now; the next call restarts transparently. |
+
+A method mismatch on a known shape answers `405`; unknown tails and
+undecodable names answer `404`. Bodies are strict: unknown keys answer one
+fixed `400` (`invalid MCP server`) without echoing a value. In particular
+`command`, `args`, `env`, `transport: "stdio"` (or any stdio marker),
+`principalSecret`, `permission`, `sandbox*`, `managedBy` and file paths are
+never accepted: a user server is HTTPS-only and has no process. `name` uses
+the config shape (ASCII alphanumerics, `-`, `_`, no `__`, at most 64 chars):
+an invalid name answers `400`, a collision with an operator server `409`
+(`MCP server name is reserved`) and an existing own name `409`
+(`user MCP server already exists`). The URL must pass the hardened egress
+policy below at write time and is revalidated at connect time. Descriptions
+are at most 512 characters without control characters.
+
+### Quotas, limits and audit
+
+10 servers per user are enforced by the store (the API answers
+`409 user MCP server quota exceeded`), and the 3600 s idle TTL is applied in
+the runtime config. 8 concurrent connections per user is enforced by the
+runtime (`mcp::user_slots`): every live user-server connection holds one
+per-owner slot for its lifetime, a connect that would exceed the cap is
+refused with a fixed `409` (`test`/`reconnect`) or a fixed connect error, and
+a reaped, stopped or failed connection releases its slot. `test` probes count
+too, so probing cannot exceed the same budget. `GET` reports all three numbers
+under `limits`.
+
+Server writes (create/update/delete), credential writes and
+test/reconnect/stop probes are rate-limited per user through the login limiter
+(10/min per class): excess answers `429` with `Retry-After` before any
+validation. Audit actions are
+`mcp.user_server.create|update|delete|credential|test|reconnect|stop` with the
+server name (and a fixed status class for test/reconnect) only — never URL,
+credential or config content. The owner-routed `mcp.user_server` event carries
+`{action, name, status}` only. Every persisted write is followed by a
+reconcile under the shared config write lock (`App::reconcile_user_servers`,
+serialized with reload and the admin writers, so a stale snapshot can never
+overwrite a newer one); existing sessions re-resolve tools at their next step.
+A failed reconcile never fails the request: the persisted row is the truth,
+the response/audit/event are still produced and one fixed content-free warning
+is logged until the next successful reconcile converges the runtime.

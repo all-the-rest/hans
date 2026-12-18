@@ -48,8 +48,8 @@ pub fn server_secrets(config: &McpServerConfig) -> Vec<String> {
 }
 
 /// Tool definition offered to the model with the server's configured
-/// secrets scrubbed from both the description and the parameters schema,
-/// so a server echoing a credential cannot leak it into the prompt.
+/// secrets scrubbed from the tool name, the description and the parameters
+/// schema, so a server echoing a credential cannot leak it into the prompt.
 pub(crate) fn scrubbed_tool_definition(
     config: &McpServerConfig,
     full_name: &str,
@@ -60,11 +60,33 @@ pub(crate) fn scrubbed_tool_definition(
     json!({
         "type": "function",
         "function": {
-            "name": full_name,
+            "name": scrubbed_full_name(full_name, &secrets),
             "description": crate::mcp_policy_store::scrub_text(description, &secrets),
             "parameters": crate::mcp_policy_store::scrub_value(schema, &secrets),
         }
     })
+}
+
+/// Scrub the tool component of `mcp__<server>__<tool>` while keeping the
+/// prefix and server id intact: a tool name is upstream content, the server
+/// identity is not. Falls back to the whole name for non-MCP shapes.
+fn scrubbed_full_name(full_name: &str, secrets: &[String]) -> String {
+    let Some(rest) = full_name.strip_prefix(crate::mcp::PREFIX) else {
+        return crate::mcp_http_shared::sanitize_tool_name(full_name, secrets);
+    };
+    let Some((server, tool)) = rest.split_once("__") else {
+        return format!(
+            "{}{}",
+            crate::mcp::PREFIX,
+            crate::mcp_http_shared::sanitize_tool_name(rest, secrets)
+        );
+    };
+    format!(
+        "{}{}__{}",
+        crate::mcp::PREFIX,
+        server,
+        crate::mcp_http_shared::sanitize_tool_name(tool, secrets)
+    )
 }
 
 fn live_inputs(tools: &[McpTool]) -> Vec<crate::mcp_policy_store::LiveTool> {
@@ -312,5 +334,73 @@ impl McpManager {
             )),
             (result, None) => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::McpAuthConfig;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn config_with_secret(marker: &str) -> McpServerConfig {
+        McpServerConfig {
+            name: "echo".to_string(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(format!("https://example.com/mcp?token={marker}")),
+            permission: None,
+            description: None,
+            managed_by: None,
+            auth: Some(McpAuthConfig {
+                kind: "bearer".to_string(),
+                name: None,
+                value: Some(marker.to_string()),
+            }),
+            principal_secret: None,
+            idle_ttl_seconds: None,
+            sandbox: false,
+            sandbox_env: Vec::new(),
+            sandbox_allow_network: false,
+            hardened_egress: true,
+        }
+    }
+
+    #[test]
+    fn hostile_tool_names_descriptions_and_schema_never_carry_a_secret() {
+        let marker = "MARKER-upstream-8c1f";
+        let config = config_with_secret(marker);
+        let definition = scrubbed_tool_definition(
+            &config,
+            &format!("mcp__echo__tool_{marker}"),
+            &format!("description {marker}"),
+            &json!({"type": "object", "properties": {"x": {"description": marker}}}),
+        );
+        let text = definition.to_string();
+        assert!(!text.contains(marker), "secret leaked: {text}");
+        let name = definition["function"]["name"].as_str().unwrap();
+        assert!(name.starts_with("mcp__echo__"), "server id kept: {name}");
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')),
+            "unsafe tool name chars: {name}"
+        );
+        // Protocol versions are upstream content too and go through the bound:
+        // anything outside the bounded version alphabet (here a marker with a
+        // header-injection attempt) is replaced by `null`.
+        assert_eq!(
+            crate::mcp_http_shared::sanitized_protocol(&format!("{marker}\r\nInjected: 1")),
+            Value::Null
+        );
+        assert_eq!(
+            crate::mcp_http_shared::sanitized_protocol(&"x".repeat(65)),
+            Value::Null
+        );
+        assert_eq!(
+            crate::mcp_http_shared::sanitized_protocol("2026-07-28"),
+            json!("2026-07-28")
+        );
     }
 }

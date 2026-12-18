@@ -9,6 +9,8 @@
 
 use super::{McpPrincipal, McpServerConfig, PREFIX};
 use crate::mcp_policy_gate::scrubbed_tool_definition;
+// Re-exported for the HTTP layer: the cap refusal is a fixed public string.
+pub(crate) use super::user_slots::CONNECTION_LIMIT_ERROR;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -20,6 +22,20 @@ pub(crate) type UserKey = (String, String);
 pub(crate) struct UserServerEntry {
     pub(crate) server: Arc<super::Server>,
     pub(crate) enabled: bool,
+}
+
+/// Servers removed from the runtime registry whose connections are still
+/// live. Dropping this stops them; callers that hold `CONFIG_WRITE_LOCK`
+/// keep it until after the guard is dropped so `stop_all` (which waits for an
+/// in-flight RPC on the connection mutex) cannot stall reload or other users.
+pub(crate) struct RetiredServers(Vec<Arc<super::Server>>);
+
+impl Drop for RetiredServers {
+    fn drop(&mut self) {
+        for server in self.0.drain(..) {
+            server.stop_all();
+        }
+    }
 }
 
 /// Enforce the user-server invariant set at the registration boundary. Both
@@ -84,14 +100,48 @@ pub(crate) fn parse_tool_id(id: &str) -> Option<(String, String)> {
 
 impl super::McpManager {
     /// `(servers per user, concurrent connections per user, idle TTL seconds)`.
-    /// Exposed so the second unit's API can report and enforce the same
-    /// numbers the store/runtime were built with.
+    /// The HTTP API reports these numbers and the runtime enforces the
+    /// connection cap ([`super::user_slots`]); this is the one source for all
+    /// three.
     pub(crate) fn user_server_quotas() -> (usize, usize, u64) {
         (
             crate::user_mcp_store::MAX_SERVERS_PER_USER,
             crate::user_mcp_store::MAX_CONCURRENT_PER_USER,
             crate::user_mcp_store::IDLE_TTL_SECONDS,
         )
+    }
+
+    /// The owner's shared connection budget, created on first use.
+    fn owner_slots(&self, owner: &str) -> Arc<super::user_slots::OwnerSlots> {
+        let mut slots = self
+            .user_slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        slots
+            .entry(owner.to_string())
+            .or_insert_with(|| {
+                super::user_slots::OwnerSlots::new(crate::user_mcp_store::MAX_CONCURRENT_PER_USER)
+            })
+            .clone()
+    }
+
+    /// Reserve one of the owner's live-connection slots, or `None` at the cap.
+    pub(crate) fn user_connection_slot(
+        &self,
+        owner: &str,
+    ) -> Option<super::user_slots::ConnectionSlot> {
+        self.owner_slots(owner).try_acquire()
+    }
+
+    /// Live user-server connections for one owner (slots held right now).
+    #[cfg(test)]
+    pub(crate) fn user_connection_count(&self, owner: &str) -> usize {
+        self.user_slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(owner)
+            .map(|slots| slots.active())
+            .unwrap_or(0)
     }
 
     pub(crate) fn user_servers_enabled(&self) -> bool {
@@ -104,6 +154,7 @@ impl super::McpManager {
     /// Global admin kill switch. Disabling stops every live user connection
     /// immediately; enabling does not reconnect until the next step asks for
     /// the tools (config -> reconcile -> per-step re-resolution).
+    #[cfg(test)]
     pub(crate) fn set_user_servers_enabled(&self, enabled: bool) {
         *self
             .user_servers_enabled
@@ -130,6 +181,7 @@ impl super::McpManager {
     /// Register one user server in the runtime. The operator name space is
     /// reserved, so a user name colliding with an operator server is refused.
     /// No agent allowlist entry is added: ownership is the implicit allowlist.
+    #[cfg(test)]
     pub(crate) fn add_user_server(
         &self,
         owner: &str,
@@ -147,11 +199,10 @@ impl super::McpManager {
         }
         let config = normalize_user_config(config);
         let key = (owner.to_string(), config.name.clone());
-        let server = Arc::new(super::Server::new(
-            config,
-            self.events_enabled,
-            self.sandbox.clone(),
-        ));
+        let server = Arc::new(
+            super::Server::new(config, self.events_enabled, self.sandbox.clone())
+                .with_slots(self.owner_slots(owner)),
+        );
         let mut slots = self
             .user_servers
             .write()
@@ -163,17 +214,26 @@ impl super::McpManager {
         Ok(())
     }
 
-    pub(crate) fn remove_user_server(&self, owner: &str, name: &str) -> bool {
+    /// Remove one runtime entry WITHOUT stopping it: the returned guard stops
+    /// the connection when dropped, so a caller holding the config write lock
+    /// can release it first. `None` = unknown/foreign.
+    pub(crate) fn take_user_server(&self, owner: &str, name: &str) -> Option<RetiredServers> {
         let entry = self
             .user_servers
             .write()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&(owner.to_string(), name.to_string()));
-        if let Some(entry) = entry {
-            entry.server.stop_all();
-            true
-        } else {
-            false
+            .remove(&(owner.to_string(), name.to_string()))?;
+        Some(RetiredServers(vec![entry.server]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_user_server(&self, owner: &str, name: &str) -> bool {
+        match self.take_user_server(owner, name) {
+            Some(retired) => {
+                drop(retired);
+                true
+            }
+            None => false,
         }
     }
 
@@ -195,6 +255,7 @@ impl super::McpManager {
     }
 
     /// Global admin removal of every user server and its live connection.
+    #[cfg(test)]
     pub(crate) fn remove_all_user_servers(&self) -> usize {
         let removed: Vec<UserServerEntry> = {
             let mut slots = self
@@ -209,23 +270,7 @@ impl super::McpManager {
         removed.len()
     }
 
-    pub(crate) fn set_user_server_enabled(&self, owner: &str, name: &str, enabled: bool) -> bool {
-        let mut slots = self
-            .user_servers
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        match slots.get_mut(&(owner.to_string(), name.to_string())) {
-            Some(entry) => {
-                entry.enabled = enabled;
-                if !enabled {
-                    entry.server.stop_all();
-                }
-                true
-            }
-            None => false,
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn user_server_names(&self, owner: &str) -> Vec<String> {
         self.user_servers
             .read()
@@ -261,6 +306,61 @@ impl super::McpManager {
             .map(|entry| entry.server.clone())
     }
 
+    /// Owner-scoped throwaway probe for `POST …/user-servers/:name/test`.
+    /// Same bounded handshake as the operator route, but the lookup is
+    /// `(owner, name)`: a foreign owner's name is exactly an unknown server.
+    pub(crate) fn probe_user_server(
+        &self,
+        owner: &str,
+        name: &str,
+        principal: &McpPrincipal,
+    ) -> Result<super::McpProbe, String> {
+        let server = self
+            .user_server_for(owner, name)
+            .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+        // A probe opens a throwaway connection: it counts against the same
+        // per-owner cap and releases the slot when the handshake is done.
+        let _slot = self
+            .user_connection_slot(owner)
+            .ok_or_else(|| super::user_slots::CONNECTION_LIMIT_ERROR.to_string())?;
+        let timeout = self.timeout().min(std::time::Duration::from_secs(30));
+        let (connection, tools) = server.probe(timeout, Some(principal))?;
+        Ok(super::McpProbe {
+            protocol_version: connection.protocol_version.clone(),
+            tools: tools.into_iter().map(|tool| tool.name).collect(),
+        })
+    }
+
+    /// Owner-scoped real handshake retry for `POST …/reconnect`. Never touches
+    /// another owner's entry; the fixed error class is returned on failure.
+    /// The connection-cap refusal keeps its own class end-to-end (the HTTP
+    /// layer answers its documented `409`); every other failure is classified.
+    pub(crate) fn reconnect_user_server(
+        &self,
+        owner: &str,
+        name: &str,
+        principal: &McpPrincipal,
+    ) -> Result<super::McpServerInfo, String> {
+        let server = self
+            .user_server_for(owner, name)
+            .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+        match server.force_reconnect(self.timeout(), Some(principal)) {
+            Ok(()) => Ok(server.info()),
+            Err(error) if error == CONNECTION_LIMIT_ERROR => {
+                Err(CONNECTION_LIMIT_ERROR.to_string())
+            }
+            Err(error) => Err(super::classify_probe_error(&error).to_string()),
+        }
+    }
+
+    /// Owner-scoped manual stop for `POST …/stop`: drops the live connection
+    /// now; the next call restarts transparently. `None` = unknown/foreign.
+    pub(crate) fn stop_user_server(&self, owner: &str, name: &str) -> Option<super::McpServerInfo> {
+        let server = self.user_server_for(owner, name)?;
+        server.stop_all();
+        Some(server.info())
+    }
+
     fn user_server_enabled(&self, owner: &str, name: &str) -> bool {
         self.user_servers
             .read()
@@ -271,9 +371,16 @@ impl super::McpManager {
 
     /// Apply the persisted per-user rows to the runtime. Unchanged rows keep
     /// their `Arc` (and therefore their live connection). Changed rows start
-    /// enabled — user servers need no tool approval — and retired rows are
-    /// stopped. Sessions re-resolve this registry at their next step.
-    pub(crate) fn reconcile_user_servers(&self, rows: Vec<(String, McpServerConfig, bool)>) {
+    /// enabled — user servers need no tool approval. Retired entries are only
+    /// REMOVED here; the returned [`RetiredServers`] stops their connections
+    /// when dropped, so a caller holding the config write lock can drop the
+    /// guard first and never stall reload/other writers behind an in-flight
+    /// MCP call (up to `mcp.timeoutMs`). Sessions re-resolve this registry at
+    /// their next step.
+    pub(crate) fn reconcile_user_servers(
+        &self,
+        rows: Vec<(String, McpServerConfig, bool)>,
+    ) -> RetiredServers {
         // Persisted rows are the source of truth, but they still pass through
         // the same invariant gate as an API create. Rows that collide with an
         // operator name are skipped so the operator namespace stays reserved
@@ -317,20 +424,17 @@ impl super::McpManager {
             if next.contains_key(&key) {
                 continue;
             }
-            let server = Arc::new(super::Server::new(
-                config,
-                self.events_enabled,
-                self.sandbox.clone(),
-            ));
+            let server = Arc::new(
+                super::Server::new(config, self.events_enabled, self.sandbox.clone())
+                    .with_slots(self.owner_slots(&owner)),
+            );
             next.insert(key, UserServerEntry { server, enabled });
         }
         *self
             .user_servers
             .write()
             .unwrap_or_else(|error| error.into_inner()) = next;
-        for server in retired {
-            server.stop_all();
-        }
+        RetiredServers(retired)
     }
 }
 

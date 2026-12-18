@@ -75,7 +75,8 @@ impl App {
         // A failed load is reported through the operator warning channel with
         // a fixed message: never URLs, credentials or tool schemas.
         match crate::user_mcp_store::configs(&store) {
-            Ok(rows) => mcp.reconcile_user_servers(rows),
+            // No lock is held at startup, so retiring stops immediately.
+            Ok(rows) => drop(mcp.reconcile_user_servers(rows)),
             Err(_) => warn(
                 "hans: could not load user MCP servers; their tools stay unavailable until a successful reconcile",
             ),
@@ -205,7 +206,12 @@ impl App {
         let mcp = self.mcp.clone();
         let models = self.models.clone();
         let gates = self.gates.clone();
-        self.config_store.reload_with(|config, changed_keys| {
+        // Retired user servers are only collected inside the hook and stopped
+        // after `reload_with` released CONFIG_WRITE_LOCK: `stop_all` waits for
+        // an in-flight RPC on the connection mutex (up to `mcp.timeoutMs`) and
+        // must not stall the reload or every other user's writes.
+        let retired = std::sync::Mutex::new(Vec::new());
+        let outcome = self.config_store.reload_with(|config, changed_keys| {
             // #103: read the persisted user rows BEFORE any runtime mutation.
             // If a row is undecryptable, `reload_with` aborts without swapping
             // the snapshot; because the read happens first, no operator MCP
@@ -221,20 +227,48 @@ impl App {
             // Apply the rows already read above against the freshly reconciled
             // operator registry, so the bidirectional name reservation holds
             // in both directions. Infallible: no `?` after any mutation.
-            mcp.reconcile_user_servers(rows);
+            let user_retired = mcp.reconcile_user_servers(rows);
+            retired
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(user_retired);
             gates.set_config(config.tool_gates.clone());
             Ok(())
-        })
+        });
+        // The lock is released here; dropping the guards stops the connections.
+        drop(retired);
+        outcome
     }
 
     /// Config-update -> reconcile bridge for per-user MCP servers (#103).
-    /// The second unit's API calls this after every persisted write; existing
+    /// `user_mcp_http` calls this after every persisted write; existing
     /// sessions pick the change up at their next step because tool resolution
     /// reads the registry on each turn.
+    ///
+    /// Serialized against every other config writer (reload, MCP admin,
+    /// provider keys): the lock covers BOTH the store snapshot and the runtime
+    /// apply, so a reconcile can never overwrite a newer snapshot with a
+    /// stale one.
     pub fn reconcile_user_servers(&self) -> Result<(), String> {
-        let rows = crate::user_mcp_store::configs(&self.store)?;
-        self.mcp.reconcile_user_servers(rows);
+        let retired = {
+            let _guard = crate::admin_providers::config_write_guard();
+            self.reconcile_user_servers_locked()?
+        };
+        // Stop retired connections only after the lock is released.
+        drop(retired);
         Ok(())
+    }
+
+    /// Same as [`Self::reconcile_user_servers`] for a caller that already
+    /// holds `CONFIG_WRITE_LOCK` (e.g. a handler between its persisted write
+    /// and the reconcile). The standard mutex is not reentrant, so this
+    /// variant must never take the lock itself, and the returned guard must be
+    /// dropped only AFTER the caller releases the lock.
+    pub(crate) fn reconcile_user_servers_locked(
+        &self,
+    ) -> Result<crate::mcp::user_servers::RetiredServers, String> {
+        let rows = crate::user_mcp_store::configs(&self.store)?;
+        Ok(self.mcp.reconcile_user_servers(rows))
     }
 
     /// Owner-wipe cleanup hook for future user removal: stop/remove every
