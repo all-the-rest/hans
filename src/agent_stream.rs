@@ -101,10 +101,23 @@ pub(crate) fn stream_step(
     } else {
         Some(usage.to_json())
     };
+    // Persist a display copy: a credential smuggled into an mcp_config_propose
+    // unknown field must not survive in the transcript. Dispatch still uses
+    // the raw `calls` returned below, so the tool can reject it.
     let calls_json = if calls.is_empty() {
         None
     } else {
-        Some(serde_json::to_value(&calls).unwrap_or(Value::Null))
+        let display: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "name": call.name,
+                    "arguments": crate::mcp_proposals::echo_arguments(&call.name, &call.arguments),
+                })
+            })
+            .collect();
+        Some(Value::Array(display))
     };
     let assistant = store
         .finalise_message(

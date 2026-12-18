@@ -29,6 +29,12 @@ const CREATE_RATE_WINDOW_MS: u64 = 60_000;
 const PROBE_RATE_MAX: u32 = 10;
 const PROBE_RATE_WINDOW_MS: u64 = 60_000;
 
+/// Audit actions of the operator MCP write paths. Shared with the proposal
+/// apply path (#93) so a confirmed proposal writes exactly the same row as
+/// the direct admin route instead of duplicating the literal.
+pub(crate) const AUDIT_CREATE: &str = "mcp.server.create";
+pub(crate) const AUDIT_DELETE: &str = "mcp.server.delete";
+
 /// One validated write outcome shared by the admin HTTP routes and the
 /// proposal apply path (#93): both must go through the SAME load -> validate
 /// -> atomic write sequence. Variants map to the fixed responses the #62
@@ -494,7 +500,7 @@ fn create(
         return fixed(stream, status, tag, message, cookie);
     }
     app.store
-        .audit_best_effort(username, "mcp.server.create", &server.name, ip);
+        .audit_best_effort(username, AUDIT_CREATE, &server.name, ip);
     json_response(
         stream,
         201,
@@ -789,7 +795,7 @@ fn delete(
         return fixed(stream, status, tag, message, cookie);
     }
     app.store
-        .audit_best_effort(username, "mcp.server.delete", name, ip);
+        .audit_best_effort(username, AUDIT_DELETE, name, ip);
     json_response(stream, 200, &json!({"name": name, "deleted": true}), cookie)
 }
 

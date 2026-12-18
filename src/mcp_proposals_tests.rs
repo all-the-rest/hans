@@ -1,20 +1,21 @@
-//! Unit tests for the in-memory MCP proposal registry and the field diff.
+//! Unit tests for the in-memory MCP proposal registry.
 
 use super::*;
 
 fn proposal(id: &str, owner: &str, now: i64) -> McpProposal {
-    McpProposal {
-        id: id.to_string(),
-        owner: owner.to_string(),
-        session_id: "ses_test".to_string(),
-        target: ProposalTarget::User,
-        action: ProposalAction::Create,
-        name: "search".to_string(),
-        url: Some("https://mcp.example.com/mcp".to_string()),
-        description: Some("private endpoint".to_string()),
-        enabled: None,
-        fields: vec!["server.url".to_string()],
-        hash: content_hash(
+    McpProposal::new(
+        id.to_string(),
+        owner.to_string(),
+        "ses_test".to_string(),
+        ProposalTarget::User,
+        ProposalAction::Create,
+        "search".to_string(),
+        Some("https://mcp.example.com/mcp".to_string()),
+        Some("private endpoint".to_string()),
+        None,
+        vec!["server.url".to_string()],
+        None,
+        content_hash(
             owner,
             "ses_test",
             ProposalTarget::User,
@@ -24,10 +25,8 @@ fn proposal(id: &str, owner: &str, now: i64) -> McpProposal {
             Some("private endpoint"),
             None,
         ),
-        created_at: now,
-        expires_at: now + PROPOSAL_TTL_MS,
-        state: ProposalState::Pending,
-    }
+        now,
+    )
 }
 
 #[test]
@@ -122,41 +121,27 @@ fn content_hash_is_stable_and_binds_every_field() {
 }
 
 #[test]
-fn diff_paths_lists_keys_and_indexes_never_values() {
-    let before = json!({"mcp": {"servers": [{"name": "a", "url": "https://old.example"}],
-        "agents": {"general": ["a"]}}});
-    let after = json!({"mcp": {"servers": [{"name": "a", "url": "https://new.example"},
-        {"name": "b", "url": "https://b.example"}],
-        "agents": {"general": ["a", "b"]}}});
-    let paths = diff_paths(&before, &after, 32);
-    assert!(
-        paths.iter().any(|path| path == "mcp.servers[0].url"),
-        "{paths:?}"
-    );
-    assert!(
-        paths.iter().any(|path| path == "mcp.servers[1]"),
-        "{paths:?}"
-    );
-    assert!(
-        paths.iter().any(|path| path == "mcp.agents.general[1]"),
-        "{paths:?}"
-    );
-    let joined = paths.join(",");
-    assert!(
-        !joined.contains("https://"),
-        "values must never appear: {joined}"
-    );
-    assert!(!joined.contains("old.example"), "{joined}");
-    // A removal is reported at the removed key.
-    let removed = diff_paths(&after, &before, 32);
-    assert!(
-        removed.iter().any(|path| path == "mcp.servers[1]"),
-        "{removed:?}"
-    );
+fn debug_never_prints_url_or_description() {
+    let entry = proposal("prop_a", "alice", 1_000);
+    let text = format!("{entry:?}");
+    assert!(!text.contains("mcp.example.com"), "{text}");
+    assert!(!text.contains("private endpoint"), "{text}");
+    assert!(text.contains("prop_a"), "{text}");
 }
 
 #[test]
-fn registry_is_owner_scoped_and_hides_values() {
+fn view_shows_sanitized_values_to_the_owner() {
+    let entry = proposal("prop_a", "alice", 1_000);
+    let view = entry.view();
+    assert_eq!(view["values"]["url"], "https://mcp.example.com/mcp");
+    assert_eq!(view["values"]["description"], "private endpoint");
+    // The hash is a non-secret integrity fingerprint: approval repeats it.
+    assert_eq!(view["hash"], entry.hash);
+    assert!(view.get("auth").is_none());
+}
+
+#[test]
+fn registry_is_owner_scoped() {
     let registry = McpProposalRegistry::new();
     let now = 1_000;
     registry
@@ -168,9 +153,6 @@ fn registry_is_owner_scoped_and_hides_values() {
     let alice = registry.list("alice", now);
     assert_eq!(alice.len(), 1);
     assert_eq!(alice[0]["id"], "prop_a");
-    let text = alice[0].to_string();
-    assert!(!text.contains("mcp.example.com"), "{text}");
-    assert!(!text.contains("private endpoint"), "{text}");
     // A foreign id is exactly an unknown id.
     assert!(registry.get("bob", "prop_a", now).is_none());
     assert!(registry.get("alice", "prop_b", now).is_none());
@@ -178,6 +160,7 @@ fn registry_is_owner_scoped_and_hides_values() {
         registry.claim("bob", "prop_a", &proposal("prop_a", "alice", now).hash, now),
         Claim::NotFound
     ));
+    assert_eq!(registry.deny("bob", "prop_a", now), Deny::NotFound);
 }
 
 #[test]
@@ -214,6 +197,29 @@ fn claim_applies_once_and_repeats_are_idempotent() {
     registry.finish("prop_b", Finish::Retry);
     assert!(matches!(
         registry.claim("alice", "prop_b", &other_hash, now),
+        Claim::Pending(_)
+    ));
+}
+
+#[test]
+fn stuck_applying_entry_recovers_after_the_timeout() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    let entry = proposal("prop_a", "alice", now);
+    let hash = entry.hash.clone();
+    registry.propose(entry, now).unwrap();
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now),
+        Claim::Pending(_)
+    ));
+    // A panic during apply never calls finish: still busy right after ...
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now + APPLY_STUCK_MS - 1),
+        Claim::Busy
+    ));
+    // ... but deterministically claimable again after the timeout.
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now + APPLY_STUCK_MS),
         Claim::Pending(_)
     ));
 }
@@ -274,6 +280,58 @@ fn deny_is_a_no_op_and_expiry_is_reported() {
     ));
     assert_eq!(registry.deny("alice", "prop_d", later), Deny::NotFound);
     assert!(registry.get("bob", "prop_d", now).is_some());
+}
+
+#[test]
+fn expiry_precedes_hash_and_deny_reaps_after_grace() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    registry
+        .propose(proposal("prop_a", "alice", now), now)
+        .unwrap();
+    // Expired wins over a wrong hash (the promise is the 410).
+    registry.force_expire_at("prop_a", now - 1_000);
+    assert!(matches!(
+        registry.claim("alice", "prop_a", "deadbeef", now),
+        Claim::Expired(_)
+    ));
+    assert!(matches!(
+        registry.deny("alice", "prop_a", now),
+        Deny::Expired(_)
+    ));
+    // Past the grace window both reap deterministically, in the same call.
+    let beyond = now + PROPOSAL_GRACE_MS;
+    assert!(matches!(
+        registry.deny("alice", "prop_a", beyond),
+        Deny::NotFound
+    ));
+}
+
+#[test]
+fn claim_reaps_deterministically_without_a_prior_access() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    let entry = proposal("prop_a", "alice", now);
+    let hash = entry.hash.clone();
+    registry.propose(entry, now).unwrap();
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now),
+        Claim::Pending(_)
+    ));
+    registry.finish("prop_a", Finish::Applied);
+    // An applied repeat is idempotent inside TTL + grace ...
+    let beyond_ttl = now + PROPOSAL_TTL_MS + 1;
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, beyond_ttl),
+        Claim::Applied(_)
+    ));
+    // ... and reaped by the claim itself once the window is over - no
+    // unrelated list/get is needed to make the answer deterministic.
+    let beyond = now + PROPOSAL_TTL_MS + PROPOSAL_GRACE_MS;
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, beyond),
+        Claim::NotFound
+    ));
 }
 
 #[test]

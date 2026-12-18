@@ -5,9 +5,10 @@
 //! current state: it reads the operator config root (under the shared config
 //! write lock) or the owner's user-server row, builds the hypothetical new
 //! state, validates it with the same validators the write APIs use, and
-//! stores an in-memory proposal bound to `(owner, session, hash)`. It never
-//! writes configuration and never touches a live connection. The owner (or an
-//! admin for the operator configuration) confirms it over the HTTP API.
+//! stores an in-memory proposal bound to `(owner, hash)`, where the hash covers
+//! the typed content plus the session id. It never writes configuration and
+//! never touches a live connection. The owner (or an admin for the operator
+//! configuration) confirms it over the HTTP API.
 //!
 //! Errors are fixed strings: no URL, description, credential or config value
 //! is ever echoed into the tool result/transcript.
@@ -15,8 +16,10 @@
 use super::{Agent, AgentSpec};
 use crate::config::valid_mcp_server_name;
 use crate::db::{now_ms, Session};
+use crate::json_diff::diff_paths;
 use crate::mcp_proposals::{
-    content_hash, diff_paths, McpProposal, ProposalAction, ProposalTarget, PROPOSAL_TTL_MS,
+    content_hash, operator_fingerprint, user_fingerprint, McpProposal, ProposalAction,
+    ProposalTarget, PROPOSAL_TTL_MS,
 };
 use serde_json::{json, Value};
 
@@ -38,12 +41,10 @@ struct Proposed {
 fn parse_args(args: &Value) -> Result<Proposed, String> {
     let invalid = || "invalid mcp_config_propose arguments".to_string();
     let object = args.as_object().ok_or_else(invalid)?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "target" | "action" | "name" | "url" | "description" | "enabled"
-        )
-    }) {
+    if object
+        .keys()
+        .any(|key| !crate::mcp_proposals::PROPOSE_ARG_KEYS.contains(&key.as_str()))
+    {
         // Never echo the offending key: a caller may have smuggled a
         // credential into an unknown field.
         return Err(invalid());
@@ -101,7 +102,7 @@ fn operator_fields(
     agent: &Agent,
     username: &str,
     proposed: &Proposed,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<String>), String> {
     if !crate::admin_providers::is_admin(&agent.app_config, username) {
         return Err("admin role required for operator MCP configuration".to_string());
     }
@@ -137,7 +138,9 @@ fn operator_fields(
             .map_err(|_| invalid.to_string())?;
             crate::config::validate_config(&after, "mcp-proposal")
                 .map_err(|_| invalid.to_string())?;
-            Ok(diff_paths(&root, &after, MAX_FIELDS))
+            // A create is proposed against "absent"; a same-named server
+            // appearing meanwhile is caught by the create path's conflict.
+            Ok((diff_paths(&root, &after, MAX_FIELDS), None))
         }
         ProposalAction::Delete => {
             if proposed.url.is_some()
@@ -151,6 +154,18 @@ fn operator_fields(
             if agent.mcp.server_config(&proposed.name).is_none() {
                 return Err("unknown MCP server".to_string());
             }
+            // Pre-state: the exact entry this proposal was computed against.
+            // A recreated/updated same-named server makes the approve a 409.
+            let pre_state = root
+                .get("mcp")
+                .and_then(|mcp| mcp.get("servers"))
+                .and_then(Value::as_array)
+                .and_then(|servers| {
+                    servers.iter().find(|entry| {
+                        entry.get("name").and_then(Value::as_str) == Some(proposed.name.as_str())
+                    })
+                })
+                .map(operator_fingerprint);
             let mut after = root.clone();
             match crate::mcp_config_write::apply_delete_to_root(&mut after, &proposed.name) {
                 Ok(crate::mcp_config_write::DeleteOutcome::Removed) => {}
@@ -163,7 +178,7 @@ fn operator_fields(
             }
             crate::config::validate_config(&after, "mcp-proposal")
                 .map_err(|_| invalid.to_string())?;
-            Ok(diff_paths(&root, &after, MAX_FIELDS))
+            Ok((diff_paths(&root, &after, MAX_FIELDS), pre_state))
         }
         ProposalAction::Update => {
             Err("operator MCP servers can only be created or deleted".to_string())
@@ -173,7 +188,11 @@ fn operator_fields(
 
 /// User-target proposals act on the owner's own row through the same store
 /// and egress validators as the #103 API. Returns the changed field names.
-fn user_fields(agent: &Agent, username: &str, proposed: &Proposed) -> Result<Vec<String>, String> {
+fn user_fields(
+    agent: &Agent,
+    username: &str,
+    proposed: &Proposed,
+) -> Result<(Vec<String>, Option<String>), String> {
     if !agent.mcp.user_servers_enabled() {
         return Err("user MCP servers are disabled".to_string());
     }
@@ -210,18 +229,18 @@ fn user_fields(agent: &Agent, username: &str, proposed: &Proposed) -> Result<Vec
             if proposed.description.is_some() {
                 fields.push("server.description".to_string());
             }
-            Ok(fields)
+            Ok((fields, None))
         }
         ProposalAction::Update => {
             let current = crate::user_mcp_store::config_for(store, username, &proposed.name)
                 .map_err(|_| "user MCP server state is unavailable".to_string())?
                 .ok_or("unknown user MCP server")?;
-            let enabled = crate::user_mcp_store::list(store, username)
+            let row = crate::user_mcp_store::list(store, username)
                 .map_err(|_| "user MCP server state is unavailable".to_string())?
                 .into_iter()
                 .find(|row| row.name == proposed.name)
-                .map(|row| row.enabled)
                 .ok_or("unknown user MCP server")?;
+            let enabled = row.enabled;
             let mut fields = Vec::new();
             if let Some(url) = proposed.url.as_deref() {
                 crate::mcp_egress::validate_url(url)
@@ -246,7 +265,9 @@ fn user_fields(agent: &Agent, username: &str, proposed: &Proposed) -> Result<Vec
             if fields.is_empty() {
                 return Err("proposal changes nothing".to_string());
             }
-            Ok(fields)
+            // Pre-state: the row version this proposal was computed against;
+            // any write meanwhile (here or by the #103 routes) is a 409.
+            Ok((fields, Some(user_fingerprint(row.updated_at))))
         }
         ProposalAction::Delete => {
             if proposed.url.is_some()
@@ -257,11 +278,15 @@ fn user_fields(agent: &Agent, username: &str, proposed: &Proposed) -> Result<Vec
                     "a delete proposal must not carry url, description or enabled".to_string(),
                 );
             }
-            match crate::user_mcp_store::exists(store, username, &proposed.name) {
-                Ok(true) => Ok(vec!["server".to_string()]),
-                Ok(false) => Err("unknown user MCP server".to_string()),
-                Err(_) => Err("user MCP server state is unavailable".to_string()),
-            }
+            let row = crate::user_mcp_store::list(store, username)
+                .map_err(|_| "user MCP server state is unavailable".to_string())?
+                .into_iter()
+                .find(|row| row.name == proposed.name)
+                .ok_or("unknown user MCP server")?;
+            Ok((
+                vec!["server".to_string()],
+                Some(user_fingerprint(row.updated_at)),
+            ))
         }
     }
 }
@@ -294,7 +319,7 @@ impl Agent {
             ));
         }
         let proposed = parse_args(args)?;
-        let fields = match proposed.target {
+        let (fields, pre_state) = match proposed.target {
             ProposalTarget::Operator => operator_fields(self, username, &proposed)?,
             ProposalTarget::User => user_fields(self, username, &proposed)?,
         };
@@ -321,6 +346,7 @@ impl Agent {
             proposed.description.clone(),
             proposed.enabled,
             fields.clone(),
+            pre_state,
             hash.clone(),
             now,
         );

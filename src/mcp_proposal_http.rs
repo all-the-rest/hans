@@ -12,18 +12,22 @@
 //!
 //! A foreign or unknown id is the same `404`. The confirmation must repeat
 //! the proposal hash (`409` on mismatch), is idempotent after the first
-//! application and answers `410` once the short TTL expired. Operator-target
-//! proposals require the admin role at propose AND approve time; user-target
-//! proposals act only on the caller's own rows through the #103 store and
-//! reconcile path. The proposal view never contains a URL, description or
-//! credential - only ids, field names and status.
+//! application until the tombstone is reaped and answers `410` once the short
+//! TTL expired. Operator-target proposals require the admin role at propose
+//! AND approve time; user-target proposals act only on the caller's own rows
+//! through the #103 store and reconcile path. The owner-only view carries
+//! ids, field names, status and a sanitized value display (`url`,
+//! `description`, `enabled`) - never a credential. With
+//! `mcp.userServers.enabled: false` the read surface answers the #103 `403`.
 
-use crate::admin_providers::{config_write_guard, is_admin};
+use crate::admin_providers::is_admin;
 use crate::http::App;
-use crate::mcp_admin::{AdminWriteError, NewServer};
-use crate::mcp_proposals::{Claim, Deny, Finish, McpProposal, ProposalAction, ProposalTarget};
-use crate::user_mcp_store::{NewUserServer, UserServerPatch};
+use crate::mcp_proposals::{Claim, Deny, Finish, ProposalTarget};
 use serde_json::{json, Value};
+
+#[path = "mcp_proposal_apply.rs"]
+mod apply_impl;
+use apply_impl::{apply, ApplyError};
 
 pub const BASE: &str = "/api/mcp/config-proposals";
 const RATE_WINDOW_MS: u64 = 60_000;
@@ -88,13 +92,26 @@ fn rate_limit(app: &App, username: &str) -> Result<(), Reply> {
     }
 }
 
+/// The #103 kill switch closes the read surface too: with user servers
+/// disabled, list/get answer the same fixed `403` as every #103 route instead
+/// of serving a user proposal.
+fn kill_switch(app: &App) -> Option<Reply> {
+    (!app.mcp.user_servers_enabled()).then(|| reply(403, crate::user_mcp_http::kill_switch_body()))
+}
+
 fn list(app: &App, username: &str) -> Reply {
+    if let Some(disabled) = kill_switch(app) {
+        return disabled;
+    }
     let now = crate::db::now_ms();
     let data = app.agent.mcp_proposals().list(username, now);
     reply(200, json!({"data": data}))
 }
 
 fn get(app: &App, username: &str, id: &str) -> Reply {
+    if let Some(disabled) = kill_switch(app) {
+        return disabled;
+    }
     let now = crate::db::now_ms();
     match app.agent.mcp_proposals().get(username, id, now) {
         Some(view) => reply(200, view),
@@ -113,160 +130,6 @@ fn parse_hash(payload: &Value) -> Result<String, ()> {
         return Err(());
     }
     Ok(hash.to_ascii_lowercase())
-}
-
-/// Why an approved proposal could not be applied. `Gone` = the state drifted
-/// since it was prepared (the proposal is discarded, fixed `409`);
-/// `Internal` keeps it pending for a retry.
-enum ApplyError {
-    Gone,
-    Internal,
-}
-
-fn map_admin_error(error: AdminWriteError) -> ApplyError {
-    match error {
-        AdminWriteError::Conflict(_) => ApplyError::Gone,
-        _ => ApplyError::Internal,
-    }
-}
-
-fn apply_operator(
-    app: &App,
-    proposal: &McpProposal,
-    username: &str,
-    ip: Option<&str>,
-) -> Result<(), ApplyError> {
-    match proposal.action {
-        ProposalAction::Create => {
-            let server = NewServer {
-                name: proposal.name.clone(),
-                description: proposal.description.clone(),
-                url: proposal.url.clone().ok_or(ApplyError::Gone)?,
-                auth: crate::config::McpAuthConfig {
-                    kind: "none".to_string(),
-                    name: None,
-                    value: None,
-                },
-            };
-            let _guard = config_write_guard();
-            crate::mcp_admin::create_server_locked(app, &server).map_err(map_admin_error)?;
-            app.store
-                .audit_best_effort(username, "mcp.server.create", &proposal.name, ip);
-        }
-        ProposalAction::Delete => {
-            if app.mcp.server_config(&proposal.name).is_none() {
-                return Err(ApplyError::Gone);
-            }
-            let _guard = config_write_guard();
-            crate::mcp_admin::delete_server_locked(app, &proposal.name).map_err(map_admin_error)?;
-            app.store
-                .audit_best_effort(username, "mcp.server.delete", &proposal.name, ip);
-        }
-        ProposalAction::Update => return Err(ApplyError::Gone),
-    }
-    Ok(())
-}
-
-/// Apply one user-target proposal through the #103 store, then reconcile the
-/// owner runtime under the shared config lock. A failed reconcile never fails
-/// the confirmation: the persisted row is the truth and the runtime converges
-/// on the next successful reconcile. On success it writes the same
-/// `mcp.user_server.*` audit row and `mcp.user_server` event as the #103
-/// routes.
-fn apply_user(
-    app: &App,
-    proposal: &McpProposal,
-    username: &str,
-    ip: Option<&str>,
-) -> Result<(), ApplyError> {
-    let guard = config_write_guard();
-    let mut retired: Vec<crate::mcp::user_servers::RetiredServers> = Vec::new();
-    let mut updated: Option<crate::user_mcp_store::UserServerInfo> = None;
-    match proposal.action {
-        ProposalAction::Create => {
-            let url = proposal.url.as_deref().ok_or(ApplyError::Gone)?;
-            if app.mcp.server_config(&proposal.name).is_some() {
-                return Err(ApplyError::Gone);
-            }
-            let new = NewUserServer {
-                name: &proposal.name,
-                url,
-                description: proposal.description.as_deref(),
-                enabled: true,
-                auth: None,
-            };
-            crate::user_mcp_store::insert(&app.store, username, &new)
-                .map_err(|_| ApplyError::Gone)?;
-        }
-        ProposalAction::Update => {
-            let patch = UserServerPatch {
-                url: proposal.url.as_deref(),
-                description: proposal.description.as_deref().map(Some),
-                enabled: proposal.enabled,
-            };
-            match crate::user_mcp_store::update(&app.store, username, &proposal.name, &patch) {
-                Ok(Some(info)) => updated = Some(info),
-                _ => return Err(ApplyError::Gone),
-            }
-        }
-        ProposalAction::Delete => {
-            match crate::user_mcp_store::delete(&app.store, username, &proposal.name) {
-                Ok(true) => {
-                    if let Some(entry) = app.mcp.take_user_server(username, &proposal.name) {
-                        retired.push(entry);
-                    }
-                }
-                _ => return Err(ApplyError::Gone),
-            }
-        }
-    }
-    let mut reconciled = true;
-    match app.reconcile_user_servers_locked() {
-        Ok(entries) => retired.push(entries),
-        Err(_) => reconciled = false,
-    }
-    drop(guard);
-    drop(retired);
-    // The per-resource trail is never bypassed by applying through a proposal:
-    // same audit action and event payload as the #103 create/update/delete.
-    match proposal.action {
-        ProposalAction::Create => {
-            app.store
-                .audit_best_effort(username, "mcp.user_server.create", &proposal.name, ip);
-            crate::user_mcp_http::publish(app, username, "created", &proposal.name, "registered");
-        }
-        ProposalAction::Update => {
-            app.store
-                .audit_best_effort(username, "mcp.user_server.update", &proposal.name, ip);
-            let status = updated
-                .as_ref()
-                .map(|info| crate::user_mcp_http::info_json(app, username, info))
-                .and_then(|entry| entry["status"].as_str().map(str::to_string))
-                .unwrap_or_else(|| "unknown".to_string());
-            crate::user_mcp_http::publish(app, username, "updated", &proposal.name, &status);
-        }
-        ProposalAction::Delete => {
-            app.store
-                .audit_best_effort(username, "mcp.user_server.delete", &proposal.name, ip);
-            crate::user_mcp_http::publish(app, username, "deleted", &proposal.name, "removed");
-        }
-    }
-    if !reconciled {
-        eprintln!("hans: user MCP servers could not be reconciled after a proposal; runtime keeps the previous state until the next successful reconcile");
-    }
-    Ok(())
-}
-
-fn apply(
-    app: &App,
-    proposal: &McpProposal,
-    username: &str,
-    ip: Option<&str>,
-) -> Result<(), ApplyError> {
-    match proposal.target {
-        ProposalTarget::Operator => apply_operator(app, proposal, username, ip),
-        ProposalTarget::User => apply_user(app, proposal, username, ip),
-    }
 }
 
 fn approve(app: &App, username: &str, id: &str, payload: &Value, ip: Option<&str>) -> Reply {
@@ -459,6 +322,21 @@ pub fn handle(
     }
 }
 
+#[cfg(test)]
+#[path = "mcp_proposal_apply_tests.rs"]
+mod apply_tests;
+#[cfg(test)]
+#[path = "mcp_proposal_confirm_tests.rs"]
+mod confirm_tests;
+#[cfg(test)]
+#[path = "mcp_proposal_echo_tests.rs"]
+mod echo_tests;
+#[cfg(test)]
+#[path = "mcp_proposal_tcp_tests.rs"]
+mod tcp_tests;
+#[cfg(test)]
+#[path = "mcp_proposal_test_support.rs"]
+mod test_support;
 #[cfg(test)]
 #[path = "mcp_proposal_tests.rs"]
 mod tests;
