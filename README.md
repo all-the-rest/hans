@@ -75,7 +75,11 @@ implemented, sign-in handoff is not.
   server-side constant; session IDs are still validated
   (`^[A-Za-z0-9_-]{1,128}$`) but never select it. The only CDP socket path is
   `<profile>/cdp.sock` (AF_UNIX, direct child, never TCP loopback and never a
-  caller-supplied path). In root mode the per-user base is
+  caller-supplied path). Before writing the WebSocket handshake the root
+  server verifies the connected peer's UID (`SO_PEERCRED`) against the
+  profile's sandbox UID; a browser-planted symlink to another user's or a
+  privileged `AF_UNIX` socket fails closed before any data is sent. In root
+  mode the per-user base is
   root-owned `0710` (group = user GID) so the sandbox UID cannot rename or
   replace `browser/`; cleanup uses FD-relative no-follow deletion.
   Cookies/logins persist across idle expiry, session delete, retention prune

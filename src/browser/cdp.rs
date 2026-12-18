@@ -6,6 +6,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -405,6 +406,44 @@ fn reader_loop(mut stream: UnixStream, state: Arc<ReaderState>) {
     state.fail_pending("browser CDP connection closed");
 }
 
+/// Pure acceptance rule for the peer-owner check, kept separate so it can be
+/// property-tested: `None` is the test-seam skip, `Some` must match exactly.
+fn peer_uid_allowed(peer_uid: u32, expected_uid: Option<u32>) -> bool {
+    expected_uid.is_none_or(|expected| peer_uid == expected)
+}
+
+/// Enforce the expected owner of a connected `AF_UNIX` peer via
+/// `SO_PEERCRED`, before any bytes are written. The profile directory is
+/// writable by the sandbox UID, so the socket path alone is not a trust
+/// boundary: a compromised browser could point `cdp.sock` at another user's
+/// CDP socket or a root-accessible `AF_UNIX` socket. The error text is fixed
+/// and never echoes the path or the observed credentials.
+fn check_peer_uid(stream: &UnixStream, expected_uid: Option<u32>) -> Result<(), String> {
+    let Some(expected_uid) = expected_uid else {
+        return Ok(());
+    };
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` owns a live AF_UNIX fd; `credentials` and `len` are
+    // valid writable storage of the size passed to `getsockopt`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(credentials).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err("browser CDP peer credentials unavailable".to_string());
+    }
+    if !peer_uid_allowed(credentials.uid, Some(expected_uid)) {
+        return Err("browser CDP peer rejected".to_string());
+    }
+    Ok(())
+}
+
 pub struct CdpClient {
     writer: Arc<Mutex<UnixStream>>,
     pending: PendingCalls,
@@ -415,11 +454,13 @@ pub struct CdpClient {
 impl CdpClient {
     pub fn connect(
         path: &Path,
+        expected_uid: Option<u32>,
         timeout: Duration,
         on_event: EventCallback,
     ) -> Result<Self, String> {
         let mut stream = UnixStream::connect(path)
             .map_err(|error| format!("browser CDP socket unavailable: {error}"))?;
+        check_peer_uid(&stream, expected_uid)?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|_| "browser CDP socket timeout setup failed".to_string())?;
@@ -606,6 +647,103 @@ impl Drop for CdpClient {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use tear_pbt::prelude::*;
+
+    fn current_uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn socket_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn peer_uid_is_accepted_iff_it_matches_the_expected_uid() {
+        use std::os::unix::net::UnixListener;
+        let dir = socket_dir("hans-cdp-peer");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("cdp.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let uid = current_uid();
+        check_peer_uid(&client, Some(uid)).expect("the current uid must be accepted");
+        check_peer_uid(&client, None).expect("None skips the check");
+        assert_eq!(
+            check_peer_uid(&client, Some(uid.wrapping_add(1))),
+            Err("browser CDP peer rejected".to_string())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn connect_rejects_a_foreign_peer_before_the_handshake() {
+        use std::os::unix::net::UnixListener;
+        let dir = socket_dir("hans-cdp-reject");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("cdp.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 64];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            received
+        });
+        let outcome = CdpClient::connect(
+            &path,
+            Some(current_uid().wrapping_add(1)),
+            Duration::from_millis(500),
+            Arc::new(|_| {}),
+        );
+        match outcome {
+            Err(error) => assert_eq!(error, "browser CDP peer rejected"),
+            Ok(_) => panic!("a foreign peer must be rejected"),
+        }
+        assert!(
+            server.join().unwrap().is_empty(),
+            "no handshake byte may reach a foreign peer"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tear_pbt::test]
+    fn peer_uid_acceptance_requires_an_exact_match() {
+        property(
+            (
+                gens::u32_range(0..=1_000_000),
+                gens::u32_range(0..=1_000_000),
+                gens::bool(),
+            ),
+            |cx, (peer, expected, skip)| {
+                cx.collect("peer-uid");
+                let expected = if skip { None } else { Some(expected) };
+                let allowed = peer_uid_allowed(peer, expected);
+                match expected {
+                    None => prop_assert!(allowed, "None must skip the check"),
+                    Some(expected) => prop_assert_eq!(
+                        allowed,
+                        peer == expected,
+                        "peer {} expected {}",
+                        peer,
+                        expected
+                    ),
+                }
+            },
+        )
+        .check();
+    }
 
     #[test]
     fn callback_panic_closes_reader_and_fails_pending_calls() {
@@ -684,8 +822,13 @@ mod tests {
                 data.extend_from_slice(&chunk[..n]);
             }
         });
-        let client =
-            CdpClient::connect(&path, Duration::from_millis(500), Arc::new(|_| {})).unwrap();
+        let client = CdpClient::connect(
+            &path,
+            Some(current_uid()),
+            Duration::from_millis(500),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
         server.join().unwrap();
         drop(client);
         let _ = std::fs::remove_dir_all(dir);

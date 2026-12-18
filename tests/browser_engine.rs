@@ -91,6 +91,7 @@ impl ProfileSource for FakeSource {
             .unwrap_or(EngineState::Ready);
         Ok(ResolvedProfile {
             socket_path: socket,
+            peer_uid: Some(unsafe { libc::geteuid() }),
             state,
         })
     }
