@@ -842,9 +842,8 @@ time.sleep(60)
         std::sync::Arc::new(config.clone()),
         sandbox.clone(),
     );
-    let bob_profile = profiles.profile_dir("bob", "ses_bob").unwrap();
-    let alice_profile = profiles.profile_dir("alice", "ses_alice").unwrap();
-    let bob_other = profiles.profile_dir("bob", "ses_bob2").unwrap();
+    let bob_profile = profiles.profile_dir("bob").unwrap();
+    let alice_profile = profiles.profile_dir("alice").unwrap();
     let base_args = |workspace: &Path, other: &Path| {
         vec![
             workspace.to_string_lossy().into_owned(),
@@ -855,10 +854,9 @@ time.sleep(60)
             other.to_string_lossy().into_owned(),
         ]
     };
-    let bob_other_report = bob_other.join("browser-probe.json");
     // Plant an existing alice-owned file inside alice's future profile before
     // bob starts, so bob's cross-user profile read assertion cannot pass via
-    // ENOENT. Alice's later start replaces this stale profile normally.
+    // ENOENT. Alice's later start adopts the persistent profile unchanged.
     let alice_target = alice_profile.join("cross-user-marker");
     let alice_browser_parent = alice_profile.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&alice_profile).unwrap();
@@ -910,18 +908,17 @@ time.sleep(60)
             "ses_bob2",
             &base_args(
                 &bob_workspace_marker,
-                // Same-UID sibling session: DAC would allow the directory
-                // owner, so this verifies Landlock denies cross-profile reads.
                 &bob_profile.join("browser-probe.json"),
             ),
         )
         .unwrap();
-    let bob2_report = wait_report(&bob_other_report);
+    // A second session of the same user reuses the one profile and process.
+    assert_eq!(started_bob2.profile_dir, bob_profile);
+    assert_eq!(started_bob2.pid, started_bob.pid, "one process per user");
 
     for (label, snapshot, uid) in [
         ("alice", &started_alice, 20000u32),
         ("bob", &started_bob, 20001u32),
-        ("bob2", &started_bob2, 20001u32),
     ] {
         let metadata = std::fs::metadata(&snapshot.profile_dir).unwrap();
         assert_eq!(metadata.uid(), uid, "{label} profile owner");
@@ -957,7 +954,6 @@ time.sleep(60)
     for (label, report, uid, profile) in [
         ("alice", &alice_report, 20000u32, &alice_profile),
         ("bob", &bob_report, 20001u32, &bob_profile),
-        ("bob2", &bob2_report, 20001u32, &bob_other),
     ] {
         assert_eq!(report["uid"], serde_json::json!(uid), "{label}");
         assert_eq!(report["gid"], serde_json::json!(uid), "{label}");
@@ -1047,9 +1043,11 @@ time.sleep(60)
     }
     assert_eq!(alice_report["other_profile_read"], "denied");
     assert_eq!(bob_report["other_profile_read"], "denied");
-    assert_eq!(bob2_report["other_profile_read"], "denied");
     assert!(alice_profile.join("cdp.sock").exists());
     assert!(alice_profile.join("written.txt").exists());
+    // The cross-user marker planted before bob's start survives alice's
+    // start: adopting a persistent profile never deletes stored data.
+    assert!(alice_target.exists());
 
     // A same-UID process without the browser's traversal group (the shell
     // sandbox runs with an empty supplementary list) cannot traverse the
@@ -1085,54 +1083,22 @@ time.sleep(60)
         );
     }
 
-    // Documented #90 residual: same-user browser sessions (bob -> bob2) share
-    // the user's UID and the traversal GID, so a sibling browser process can
-    // traverse the parent and reach another session's cdp.sock (Landlock does
-    // not mediate AF_UNIX connect). The fake script closed its listener, so
-    // connect reaches the path and returns ECONNREFUSED rather than
-    // PermissionError. Cross-user alice -> bob remains blocked by the
-    // root-owned 0710 user base (group = owner GID) and dedicated UID.
-    {
-        use std::os::unix::process::CommandExt;
-        let mut probe = Command::new("/usr/bin/python3");
-        probe
-            .arg("-c")
-            .arg(format!(
-                "import socket\npath = {:?}\ntry:\n s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n s.connect(path)\n print('CONNECTED')\nexcept ConnectionRefusedError:\n print('REACHABLE')\nexcept PermissionError:\n print('DENIED')\nexcept Exception as e:\n print(type(e).__name__, e)\n",
-                bob_profile.join("cdp.sock").to_string_lossy()
-            ))
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin");
-        unsafe {
-            probe.pre_exec(|| {
-                let groups = [999u32];
-                if libc::setgroups(1, groups.as_ptr()) < 0
-                    || libc::setgid(20001) < 0
-                    || libc::setuid(20001) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let output = probe.output().expect("run sibling browser DAC probe");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("REACHABLE"),
-            "same-user sibling browser must reach cdp.sock (documented residual): stdout={stdout} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    // With one browser process per user (#105) there is no same-user sibling
+    // browser process to probe any more: sessions of the same user share the
+    // one profile/process by design (the user is the trust boundary).
+    // Cross-user alice -> bob remains blocked by the root-owned 0710 user base
+    // (group = owner GID) and dedicated UID, covered above.
 
-    let pids: Vec<i32> = [started_alice.pid, started_bob.pid, started_bob2.pid]
+    let pids: Vec<i32> = [started_alice.pid, started_bob.pid]
         .into_iter()
         .map(|pid| pid.unwrap() as i32)
         .collect();
     profiles.stop_all();
-    for profile in [&alice_profile, &bob_profile, &bob_other] {
+    // Shutdown terminates processes but keeps persistent profile data.
+    for profile in [&alice_profile, &bob_profile] {
         assert!(
-            !profile.exists(),
-            "profile must be deleted: {}",
+            profile.exists(),
+            "profile must survive shutdown: {}",
             profile.display()
         );
     }
@@ -1146,6 +1112,16 @@ time.sleep(60)
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(dead, "browser pid {pid} must be terminated");
+    }
+    // Explicit owner deletion (or user wipe) removes it.
+    profiles.remove_user("alice").unwrap();
+    profiles.remove_user("bob").unwrap();
+    for profile in [&alice_profile, &bob_profile] {
+        assert!(
+            !profile.exists(),
+            "profile must be deleted by owner removal: {}",
+            profile.display()
+        );
     }
     drop(env);
 

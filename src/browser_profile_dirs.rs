@@ -1,16 +1,25 @@
-//! Browser profile directory setup and verification (#90).
+//! Browser profile directory setup and verification (#90/#105).
+//!
+//! There is exactly one persistent profile directory per user:
+//! `<sandbox.dataDir>/<username>/browser/profile`. It is created once and
+//! reused across sessions, idle reaps and server restarts; only an owner
+//! deletion or a user wipe removes it.
 
-use crate::browser_paths::{remove_entry_at, remove_profile_in_base};
+use crate::browser_paths::{open_dir_nofollow, remove_entry_at};
 use crate::sandbox::BROWSER_TRAVERSAL_GID;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Fixed profile directory name below the per-user `browser/` parent. It is a
+/// constant, never derived from a tool argument or session id.
+pub const BROWSER_PROFILE_DIR_NAME: &str = "profile";
+
 /// Serializes browser parent/profile directory creation across concurrent
-/// starts (also for different sessions of the same user). Without this, a
-/// second start can observe a just-created `browser/` parent before the
-/// creator chowns/chmods it and wrongly reject it as planted.
+/// starts. Without this, a second start can observe a just-created
+/// `browser/` parent before the creator chowns/chmods it and wrongly reject
+/// it as planted.
 static PROFILE_SETUP_LOCK: Mutex<()> = Mutex::new(());
 
 fn current_ids() -> (u32, u32) {
@@ -193,9 +202,99 @@ fn open_or_create_child_dir(
     Ok(fd)
 }
 
-pub(crate) fn ensure_profile_dirs(
+/// Collect the direct entry names of an open directory FD without re-resolving
+/// any path. Used by the legacy cleanup and the disk-usage walk.
+fn directory_entry_names(dir_fd: i32) -> Result<Vec<CString>, String> {
+    let dup = unsafe { libc::dup(dir_fd) };
+    if dup < 0 {
+        return Err(format!(
+            "cannot duplicate browser directory fd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let directory = unsafe { libc::fdopendir(dup) };
+    if directory.is_null() {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(format!("cannot enumerate browser directory: {error}"));
+    }
+    let mut names = Vec::new();
+    let collect: Result<(), String> = (|| loop {
+        unsafe { *libc::__errno_location() = 0 };
+        let entry = unsafe { libc::readdir(directory) };
+        if entry.is_null() {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error().unwrap_or(0) == 0 {
+                return Ok(());
+            }
+            return Err(format!("cannot read browser directory entry: {error}"));
+        }
+        let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(
+            CString::new(bytes)
+                .map_err(|_| "browser directory contains an invalid entry name".to_string())?,
+        );
+    })();
+    unsafe { libc::closedir(directory) };
+    collect?;
+    Ok(names)
+}
+
+/// Remove pre-#105 per-session profile directories (`browser/<session_id>`)
+/// so they neither count against the disk cap forever nor lock the owner out.
+/// Runs under the owner lifecycle lock with the `browser/` parent already
+/// validated. The current `profile/` entry is skipped, only real directories
+/// with a valid session-id name are removed, and deletion is FD-relative with
+/// `O_NOFOLLOW` (symlinks and other entries are left untouched). Best effort:
+/// a leftover still counts toward the cap and can be removed by the owner
+/// deletion endpoint.
+fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
+    let mut removed = 0usize;
+    for name in directory_entry_names(browser_fd)? {
+        if name.as_bytes() == BROWSER_PROFILE_DIR_NAME.as_bytes() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
+            continue;
+        };
+        if !crate::browser_sandbox::valid_session_id(text) {
+            continue;
+        }
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                browser_fd,
+                name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                continue;
+            }
+            return Err(format!("cannot inspect legacy browser directory: {error}"));
+        }
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            continue;
+        }
+        if remove_entry_at(browser_fd, &name).unwrap_or(false) {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Ensure the one persistent per-user profile directory exists, is a real
+/// directory owned by the sandbox UID/GID, and has mode `0700` plus a secured
+/// `tmp/`. An existing profile is adopted (after owner/type checks) instead
+/// of being deleted: cookies, logins and storage survive restarts.
+pub(crate) fn ensure_profile_dir(
     base: &Path,
-    session_id: &str,
     owner: Option<(u32, u32)>,
 ) -> Result<PathBuf, String> {
     let _serialized = PROFILE_SETUP_LOCK
@@ -220,9 +319,17 @@ pub(crate) fn ensure_profile_dirs(
     let base_fd = open_dir_no_follow(base)?;
     let result = (|| {
         let browser_fd = open_or_create_browser_parent(base_fd, owner.is_some())?;
-        let profile_path = base.join("browser").join(session_id);
-        let c_name =
-            CString::new(session_id).map_err(|_| "invalid browser session id".to_string())?;
+        // Upgrade path from pre-#105 per-session profiles: remove stale
+        // `<session_id>` directories once, keeping `profile/` and never
+        // following symlinks. They would otherwise count against the disk cap
+        // forever.
+        if let Err(error) = prune_legacy_session_dirs(browser_fd) {
+            unsafe { libc::close(browser_fd) };
+            return Err(error);
+        }
+        let profile_path = base.join("browser").join(BROWSER_PROFILE_DIR_NAME);
+        let c_name = CString::new(BROWSER_PROFILE_DIR_NAME)
+            .map_err(|_| "invalid browser profile name".to_string())?;
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let existing = unsafe {
             libc::fstatat(
@@ -233,10 +340,12 @@ pub(crate) fn ensure_profile_dirs(
             )
         };
         if existing == 0 {
+            // Persistent profile from an earlier session/server run: never
+            // delete it. Validate its type and owner, then re-secure it.
             if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                 unsafe { libc::close(browser_fd) };
                 return Err(format!(
-                    "stale browser profile path is not a real directory: {}",
+                    "browser profile path is not a real directory: {}",
                     profile_path.display()
                 ));
             }
@@ -244,16 +353,9 @@ pub(crate) fn ensure_profile_dirs(
             if stat.st_uid != 0 && stat.st_uid != expected {
                 unsafe { libc::close(browser_fd) };
                 return Err(format!(
-                    "stale browser profile {} is owned by unexpected UID {} (expected {expected})",
+                    "browser profile {} is owned by unexpected UID {} (expected {expected})",
                     profile_path.display(),
                     stat.st_uid
-                ));
-            }
-            if let Err(error) = remove_entry_at(browser_fd, &c_name) {
-                unsafe { libc::close(browser_fd) };
-                return Err(format!(
-                    "cannot clean stale browser profile {}: {error}",
-                    profile_path.display()
                 ));
             }
         } else {
@@ -265,14 +367,14 @@ pub(crate) fn ensure_profile_dirs(
                     profile_path.display()
                 ));
             }
-        }
-        if unsafe { libc::mkdirat(browser_fd, c_name.as_ptr(), 0o700) } < 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe { libc::close(browser_fd) };
-            return Err(format!(
-                "cannot create browser profile {}: {error}",
-                profile_path.display()
-            ));
+            if unsafe { libc::mkdirat(browser_fd, c_name.as_ptr(), 0o700) } < 0 {
+                let error = std::io::Error::last_os_error();
+                unsafe { libc::close(browser_fd) };
+                return Err(format!(
+                    "cannot create browser profile {}: {error}",
+                    profile_path.display()
+                ));
+            }
         }
         let profile_fd = unsafe {
             libc::openat(
@@ -365,7 +467,6 @@ pub(crate) fn ensure_profile_dirs(
                 unsafe {
                     libc::close(profile_fd);
                 }
-                let _ = remove_profile_in_base(base, session_id);
                 return Err(error);
             }
         };
@@ -377,4 +478,107 @@ pub(crate) fn ensure_profile_dirs(
     })();
     unsafe { libc::close(base_fd) };
     result
+}
+
+/// Remove a stale CDP socket left behind by a terminated browser process.
+/// The path is a fixed direct child of the profile: a symlink, directory or
+/// regular file there is refused (never unlinked) so a planted entry cannot be
+/// used to remove unrelated data. A missing socket is fine.
+pub(crate) fn remove_stale_socket(profile: &Path, socket_name: &str) -> Result<(), String> {
+    let profile_fd = open_dir_no_follow(profile)?;
+    let result = (|| {
+        let c_name = CString::new(socket_name).map_err(|_| "invalid browser socket name")?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                profile_fd,
+                c_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(format!("cannot inspect stale browser socket: {error}"));
+        }
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            return Err(
+                "stale browser socket path exists but is not a socket; refusing to remove it"
+                    .to_string(),
+            );
+        }
+        if unsafe { libc::unlinkat(profile_fd, c_name.as_ptr(), 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(format!("cannot remove stale browser socket: {error}"));
+            }
+        }
+        Ok(())
+    })();
+    unsafe { libc::close(profile_fd) };
+    result
+}
+
+/// Recursively sum the allocated on-disk bytes (`st_blocks * 512`) of every
+/// non-directory entry below `dir_fd` using only `*at` syscalls with
+/// `O_NOFOLLOW`: a planted symlink is skipped and never traversed, and no path
+/// component is re-resolved between the check and the use. Hard links are
+/// counted once per name (like `du` without inode deduplication).
+fn usage_at_dir_fd(dir_fd: i32, total: &mut u64) -> Result<(), String> {
+    for name in directory_entry_names(dir_fd)? {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } < 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                continue;
+            }
+            return Err(format!("cannot inspect browser profile entry: {error}"));
+        }
+        match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                let child = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if child < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::ENOENT) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "cannot open browser profile subdirectory without following symlinks: {error}"
+                    ));
+                }
+                let result = usage_at_dir_fd(child, total);
+                unsafe { libc::close(child) };
+                result?;
+            }
+            libc::S_IFLNK => continue,
+            _ => {
+                let blocks = stat.st_blocks.max(0) as u64;
+                *total = total.saturating_add(blocks.saturating_mul(512));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sum the allocated on-disk bytes of all entries below `root` without
+/// following symlinks. Missing entries are treated as zero; any other error
+/// fails closed.
+pub(crate) fn tree_disk_usage(root: &Path) -> Result<u64, String> {
+    let Some(root_fd) = open_dir_nofollow(root)? else {
+        return Ok(0);
+    };
+    let mut total = 0u64;
+    let result = usage_at_dir_fd(root_fd, &mut total);
+    unsafe { libc::close(root_fd) };
+    result.map(|_| total)
 }

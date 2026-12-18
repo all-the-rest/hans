@@ -333,7 +333,7 @@ fn browser_profile_gates_fail_closed_without_spawning() {
     let profiles = BrowserProfiles::new(Arc::new(config.clone()), sandbox.clone());
     let error = profiles.start("alice", "ses_network").unwrap_err();
     assert!(error.contains("allowNetwork"), "{error}");
-    let snapshot = profiles.profile("alice", "ses_network").unwrap();
+    let snapshot = profiles.profile("alice").unwrap();
     assert_eq!(snapshot.state, BrowserProfileState::Unsupported);
     assert!(!snapshot.profile_dir.exists());
     assert_eq!(snapshot.uid, 0);
@@ -342,16 +342,16 @@ fn browser_profile_gates_fail_closed_without_spawning() {
     // Production path derivation is strict and never comes from tool args.
     assert!(valid_session_id("ses_abc-123"));
     assert!(!valid_session_id("a/b"));
-    let profile = profiles.profile_dir("alice", "ses_ok").unwrap();
+    let profile = profiles.profile_dir("alice").unwrap();
     assert_eq!(
         profile,
-        sandbox.paths("alice").base.join("browser").join("ses_ok")
+        sandbox.paths("alice").base.join("browser").join("profile")
     );
     assert_eq!(
-        profiles.socket_path("alice", "ses_ok").unwrap(),
+        profiles.socket_path("alice").unwrap(),
         profile.join("cdp.sock")
     );
-    assert!(profiles.profile_dir("alice", "../escape").is_err());
+    assert!(profiles.profile_dir("../escape").is_err());
     assert!(profiles.start("alice", "../escape").is_err());
 
     // Local runtime is never a fallback for browser processes.
@@ -366,10 +366,10 @@ fn browser_profile_gates_fail_closed_without_spawning() {
         let error = profiles.start("alice", "ses_local").unwrap_err();
         assert!(error.contains("local"), "{error}");
         assert_eq!(
-            profiles.profile("alice", "ses_local").unwrap().state,
+            profiles.profile("alice").unwrap().state,
             BrowserProfileState::Unsupported
         );
-        assert!(!profiles.profile_dir("alice", "ses_local").unwrap().exists());
+        assert!(!profiles.profile_dir("alice").unwrap().exists());
     }
 
     // A root supervisor without a UID resolver also refuses (when Landlock is
@@ -387,7 +387,7 @@ fn browser_profile_gates_fail_closed_without_spawning() {
                 "{error}"
             );
             assert_eq!(
-                profiles.profile("alice", "ses_uid").unwrap().state,
+                profiles.profile("alice").unwrap().state,
                 BrowserProfileState::Unsupported
             );
         }
@@ -722,7 +722,7 @@ fn http_request(
 }
 
 #[test]
-fn http_delete_session_removes_browser_profile_tree() {
+fn http_delete_session_keeps_persistent_browser_profile() {
     let fixture = Fixture::new("http-delete");
     let value = fixture.base_value();
     let config = fixture.validate(&value).unwrap();
@@ -735,17 +735,15 @@ fn http_delete_session_removes_browser_profile_tree() {
         .create_agent_session_model("alice", "child", "general", Some(&parent.id), None)
         .unwrap();
     let sibling = store.create_session("alice", "sibling").unwrap();
-    let mut directories = Vec::new();
-    for session in [&parent, &child, &sibling] {
-        let profile = sandbox
-            .paths("alice")
-            .base
-            .join("browser")
-            .join(&session.id);
-        std::fs::create_dir_all(profile.join("tmp")).unwrap();
-        std::fs::write(profile.join("secret-marker"), "cookie").unwrap();
-        directories.push(profile);
-    }
+    let base = sandbox.paths("alice").base;
+    let profile = base.join("browser").join("profile");
+    std::fs::create_dir_all(profile.join("tmp")).unwrap();
+    std::fs::write(profile.join("Cookies"), "cookie").unwrap();
+    // Legacy per-session directory from the old ephemeral layout: session
+    // deletion no longer removes anything under browser/ either.
+    let legacy = base.join("browser").join(&sibling.id);
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("secret-marker"), "cookie").unwrap();
     let (listener, port) = bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
@@ -758,9 +756,12 @@ fn http_delete_session_removes_browser_profile_tree() {
         None,
     );
     assert_eq!(status, 204);
-    assert!(!directories[0].exists(), "parent profile removed");
-    assert!(!directories[1].exists(), "child profile removed");
-    assert!(directories[2].exists(), "unrelated session profile kept");
+    // Session deletion keeps the shared per-user browser data (#105).
+    assert!(
+        profile.exists(),
+        "persistent profile survives session delete"
+    );
+    assert!(legacy.exists(), "session delete never touches browser data");
     assert!(store.get_session(&parent.id, "alice").unwrap().is_none());
     assert!(store.get_session(&child.id, "alice").unwrap().is_none());
     assert!(store.get_session(&sibling.id, "alice").unwrap().is_some());
@@ -772,70 +773,96 @@ fn http_delete_session_removes_browser_profile_tree() {
     // App-level owner-wipe hook stops/removes browser profiles and then the
     // user base tree; future user-removal routes must call this.
     app_handle.wipe_user_data("alice").unwrap();
-    assert!(!sandbox.paths("alice").base.join("browser").exists());
-    assert!(!sandbox.paths("alice").base.exists());
+    assert!(!base.join("browser").exists());
+    assert!(!base.exists());
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
 
 #[test]
-fn http_delete_session_cleanup_failure_keeps_session_tree_retryable() {
-    let fixture = Fixture::new("http-delete-fail");
+fn http_owner_browser_profile_delete_is_owner_scoped_and_symlink_safe() {
+    let fixture = Fixture::new("http-profile-delete");
     let value = fixture.base_value();
     let config = fixture.validate(&value).unwrap();
     let app = App::create(config, &mut |_| {}).unwrap();
     let store = app.store.clone();
     let app_handle = app.clone();
     let sandbox = app.sandbox.clone();
-    let parent = store.create_session("alice", "parent").unwrap();
-    let child = store
-        .create_agent_session_model("alice", "child", "general", Some(&parent.id), None)
+    let alice_session = store.create_session("alice", "alice-session").unwrap();
+    let bob_session = store.create_session("bob", "bob-session").unwrap();
+    let plan_session = store
+        .create_agent_session_model("alice", "plan-session", "plan", None, None)
         .unwrap();
-    let outside = fixture.dir.join("outside-cleanup");
-    std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(outside.join("keep.txt"), "untouched").unwrap();
     let base = sandbox.paths("alice").base;
-    std::fs::create_dir_all(&base).unwrap();
-    // Plant a symlink at <base>/browser so profile cleanup fails closed with
-    // the symlink refusal error after the parent tree check succeeds.
-    std::os::unix::fs::symlink(&outside, base.join("browser")).unwrap();
-
+    let profile = base.join("browser").join("profile");
+    std::fs::create_dir_all(profile.join("tmp")).unwrap();
+    std::fs::write(profile.join("Cookies"), "alice-login").unwrap();
     let (listener, port) = bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
     let handle = std::thread::spawn(move || serve_listener(app, listener, flag));
-    let (status, body) = http_request(
+
+    // Foreign session (404, never 403) and unauthenticated caller (401):
+    // data untouched in both cases.
+    let (status, _) = http_request(
         port,
         "DELETE",
-        &format!("/api/sessions/{}", parent.id),
+        &format!("/api/sessions/{}/browser/profile", bob_session.id),
         Some(&basic("alice")),
         None,
     );
-    assert_eq!(status, 500, "{body}");
-    assert!(store.get_session(&parent.id, "alice").unwrap().is_some());
-    assert!(store.get_session(&child.id, "alice").unwrap().is_some());
+    assert_eq!(status, 404);
+    let (status, _) = http_request(
+        port,
+        "DELETE",
+        &format!("/api/sessions/{}/browser/profile", alice_session.id),
+        None,
+        None,
+    );
+    assert_eq!(status, 401);
+    assert!(profile.exists());
+    // `plan` sessions cannot mutate the browser surface, including deletion.
+    let (status, body) = http_request(
+        port,
+        "DELETE",
+        &format!("/api/sessions/{}/browser/profile", plan_session.id),
+        Some(&basic("alice")),
+        None,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(profile.exists());
+    let (status, body) = http_request(
+        port,
+        "DELETE",
+        &format!("/api/sessions/{}/browser/profile", alice_session.id),
+        Some(&basic("alice")),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!base.join("browser").exists());
+    assert!(store
+        .get_session(&alice_session.id, "alice")
+        .unwrap()
+        .is_some());
+
+    // A planted symlink at browser/ is unlinked as a link, never followed.
+    let outside = fixture.dir.join("outside-profile-delete");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, base.join("browser")).unwrap();
+    let (status, body) = http_request(
+        port,
+        "DELETE",
+        &format!("/api/sessions/{}/browser/profile", alice_session.id),
+        Some(&basic("alice")),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
     assert_eq!(
         std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
         "untouched"
     );
-
-    // Once the symlink is removed the same DELETE succeeds and removes the
-    // whole tree and its profile directories.
-    std::fs::remove_file(base.join("browser")).unwrap();
-    let child_profile = base.join("browser").join(&child.id);
-    std::fs::create_dir_all(&child_profile).unwrap();
-    std::fs::write(child_profile.join("Cookies"), "secret").unwrap();
-    let (status, body) = http_request(
-        port,
-        "DELETE",
-        &format!("/api/sessions/{}", parent.id),
-        Some(&basic("alice")),
-        None,
-    );
-    assert_eq!(status, 204, "{body}");
-    assert!(store.get_session(&parent.id, "alice").unwrap().is_none());
-    assert!(store.get_session(&child.id, "alice").unwrap().is_none());
-    assert!(!child_profile.exists());
+    assert!(std::fs::symlink_metadata(base.join("browser")).is_err());
 
     let _ = app_handle.wipe_user_data("alice");
     shutdown.store(true, Ordering::Relaxed);

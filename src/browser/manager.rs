@@ -56,6 +56,11 @@ struct Inner {
     /// session deletion must not erase live reservations.
     in_flight_per_user: BTreeMap<String, usize>,
     in_flight_global: usize,
+    /// One drive lock per owner. Sessions of the same user share the single
+    /// browser profile/process (#105), so their CDP calls are serialized:
+    /// two sessions never drive that profile in parallel. Locks are only
+    /// taken outside `inner`.
+    owner_drive_locks: BTreeMap<String, Arc<Mutex<()>>>,
 }
 
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -115,6 +120,7 @@ impl BrowserManager {
                 contexts: BTreeMap::new(),
                 in_flight_per_user: BTreeMap::new(),
                 in_flight_global: 0,
+                owner_drive_locks: BTreeMap::new(),
             }),
             wait: DEFAULT_ENGINE_WAIT,
             clock: Arc::new(|| crate::db::now_ms().max(0) as u64),
@@ -148,6 +154,20 @@ impl BrowserManager {
 
     fn now(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// Per-owner drive lock, pruning entries no other caller still holds.
+    /// Always acquired without holding `inner`.
+    fn acquire_drive_lock(&self, username: &str) -> Arc<Mutex<()>> {
+        let mut inner = lock(&self.inner);
+        inner
+            .owner_drive_locks
+            .retain(|_, drive| Arc::strong_count(drive) > 1);
+        inner
+            .owner_drive_locks
+            .entry(username.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Test-only observation hook for manager-level concurrency tests. In CDP
@@ -612,21 +632,30 @@ impl BrowserManager {
         let outcome = match self.config.browser.engine {
             // Only the built-in engine needs a local #90 profile. The MCP
             // backend talks to an external server and must not start one.
-            BrowserEngine::Cdp => self.ensure_context(username, session_id).and_then(|_| {
-                let key = (username.to_string(), session_id.to_string());
-                let shared = {
-                    let inner = lock(&self.inner);
-                    inner
-                        .contexts
-                        .get(&key)
-                        .cloned()
-                        .ok_or(BROWSER_START_ERROR)?
-                };
-                // Map lock released: only this session's context is locked
-                // during the (potentially slow) CDP roundtrips.
-                let mut context = lock_context(&shared);
-                self.execute_cdp(&mut context, &call, cancel)
-            }),
+            //
+            // All sessions of one user share the single browser profile and
+            // process (#105): take the per-owner drive lock *before*
+            // `ensure_context` so setup CDP traffic (connect + enable) is
+            // serialized too, not just the caller's own commands.
+            BrowserEngine::Cdp => {
+                let drive_lock = self.acquire_drive_lock(username);
+                let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
+                self.ensure_context(username, session_id).and_then(|_| {
+                    let key = (username.to_string(), session_id.to_string());
+                    let shared = {
+                        let inner = lock(&self.inner);
+                        inner
+                            .contexts
+                            .get(&key)
+                            .cloned()
+                            .ok_or(BROWSER_START_ERROR)?
+                    };
+                    // Map lock released: only this session's context is locked
+                    // during the (potentially slow) CDP roundtrips.
+                    let mut context = lock_context(&shared);
+                    self.execute_cdp(&mut context, &call, cancel)
+                })
+            }
             BrowserEngine::Mcp => self.execute_mcp(
                 tool,
                 &call,
@@ -676,6 +705,8 @@ impl BrowserManager {
             let mut inner = lock(&self.inner);
             self.reserve(&mut inner, username)?;
         }
+        let drive_lock = self.acquire_drive_lock(username);
+        let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
         let outcome = self.ensure_context(username, session_id).and_then(|_| {
             let key = (username.to_string(), session_id.to_string());
             let shared = {
@@ -775,6 +806,8 @@ impl BrowserManager {
             let mut inner = lock(&self.inner);
             self.reserve(&mut inner, username)?;
         }
+        let drive_lock = self.acquire_drive_lock(username);
+        let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
         let outcome = self.ensure_context(username, session_id).and_then(|_| {
             let key = (username.to_string(), session_id.to_string());
             let shared = {
@@ -829,7 +862,14 @@ impl BrowserManager {
                 return;
             }
         }
-        let _ = self.ensure_context(username, session_id);
+        // Participate in per-owner serialization: a prewarm is a real start
+        // and must hold the drive lock so the idle reaper cannot stop the
+        // browser mid-setup.
+        let drive_lock = self.acquire_drive_lock(username);
+        {
+            let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = self.ensure_context(username, session_id);
+        }
         let mut inner = lock(&self.inner);
         self.release(&mut inner, username);
     }
@@ -840,7 +880,7 @@ impl BrowserManager {
         let ttl = self.config.browser.idle_ttl_ms();
         // Remove expired contexts under `inner`, then release it before any
         // `source.*` call (which takes the profile lifecycle lock).
-        let expired: Vec<Key> = {
+        let idle_owners: Vec<String> = {
             let mut inner = lock(&self.inner);
             let keys: Vec<Key> = inner
                 .contexts
@@ -853,10 +893,32 @@ impl BrowserManager {
             for key in &keys {
                 inner.contexts.remove(key);
             }
-            keys
+            // The profile is shared per owner (#105): stop the one browser
+            // only when no context of that owner remains. Otherwise another
+            // session would lose its live browser.
+            keys.iter()
+                .map(|key| key.0.clone())
+                .filter(|owner| !inner.contexts.keys().any(|(other, _)| other == owner))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
         };
-        for key in &expired {
-            let _ = self.source.stop(&key.0, &key.1);
+        for owner in &idle_owners {
+            // Serialize the stop decision with any in-flight drive/start of
+            // the same owner: a reserved call or prewarm may not have a
+            // context installed yet but is already using the shared browser.
+            // Without this lock the reaper could kill a freshly started
+            // browser mid-call.
+            let drive_lock = self.acquire_drive_lock(owner);
+            let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
+            let still_in_use = {
+                let inner = lock(&self.inner);
+                inner.contexts.keys().any(|(other, _)| other == owner)
+                    || inner.in_flight_per_user.get(owner).copied().unwrap_or(0) > 0
+            };
+            if !still_in_use {
+                let _ = self.source.stop(owner);
+            }
         }
         // In-flight reservations are untouched: only contexts were reaped.
     }
@@ -873,12 +935,20 @@ impl BrowserManager {
         // to their running calls and are released by those calls.
     }
 
+    /// Drop the session's in-memory context. The persistent browser profile
+    /// is shared per owner (#105) and is deliberately never removed here:
+    /// only [`Self::clear_owner_data`] (owner deletion) or a user wipe deletes
+    /// stored browser data.
     pub fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
         self.forget_session(username, session_id);
-        self.source.remove_session(username, session_id)
+        Ok(())
     }
 
     pub fn remove_user(&self, username: &str) -> Result<(), String> {
+        // Serialize with in-flight drives before dropping their CDP clients
+        // and the shared profile.
+        let drive_lock = self.acquire_drive_lock(username);
+        let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
         {
             let mut inner = lock(&self.inner);
             inner.contexts.retain(|(owner, _), _| owner != username);
@@ -886,11 +956,19 @@ impl BrowserManager {
         self.source.remove_user(username)
     }
 
+    /// Owner-initiated deletion of stored browser data (#105). Serialized
+    /// with in-flight calls of the same owner; every session context of that
+    /// owner is dropped because the shared profile/process is gone.
+    pub fn clear_owner_data(&self, username: &str) -> Result<(), String> {
+        self.remove_user(username)
+    }
+
     pub fn stop_all(&self) {
         {
             let mut inner = lock(&self.inner);
             inner.contexts.clear();
         }
+        // Shutdown terminates processes but keeps persistent profile data.
         self.source.stop_all();
     }
 

@@ -48,19 +48,31 @@ bleiben exklusiv dem Owner.
    Idle-TTL (`attachments.idleTtlSeconds`, Default 300) und Disconnect-Grace
    entfernen Tokens; Pending-Requests scheitern ohne Replay, alte Tokens nach
    `replaced` kehren nicht zurück.
-9. Das Browser-Sandbox-Profil (#90) ist **Secret-Material**: Der ephemere
-   Profilordner `<sandbox.dataDir>/<username>/browser/<sessionID>` ist `0700`,
-   gehört der dedizierten Sandbox-UID/GID des Benutzers und wird bei Idle-TTL,
-   Session-Löschung (inklusive Nachfahren, atomar aus derselben
-   DB-Transaktion; auch offline beim Retention-Prune archivierter Bäume),
-   dem Owner-Wipe-Hook `App::wipe_user_data` (`remove_user` plus
-   Sandbox-Basisbaum) und Server-Shutdown gelöscht; er liegt nie in einem
-   Workspace oder `sandbox.sharedFolders`. Ein User-Entfernen-Endpunkt
-   existiert noch nicht; jeder künftige Pfad MUSS `App::wipe_user_data` und
-   `policy_store::wipe_user_policy` aufrufen.
-   Sobald die Engine (#91) Cookies/Logins speichert, sind diese Inhalte wie
-   Passwörter zu behandeln (keine Saved Logins, keine Persistenz über das
-   Sessionende hinaus, keine Backups/Exports durch Hans). Der `--browser`-
+9. Das Browser-Sandbox-Profil (#90/#105) ist **Secret-Material** und pro
+   Benutzer **persistent**: Der Profilordner
+   `<sandbox.dataDir>/<username>/browser/profile` ist `0700`, gehört der
+   dedizierten Sandbox-UID/GID des Benutzers und wird von allen Sessions
+   dieses Benutzers geteilt (genau ein Browserprozess pro Benutzer,
+   Zugriffe serialisiert). Er überlebt Idle-TTL, Session-Löschung
+   (inklusive Nachfahren), Offline-Retention-Prune archivierter Bäume und
+   Server-Shutdown; ein Neustart verwendet ihn weiter. Gelöscht wird er nur
+   durch Owner-Löschung (`DELETE /api/sessions/:id/browser/profile`,
+   owner-only, fremde Session `404`) oder den Owner-Wipe-Hook
+   `App::wipe_user_data` (`remove_user` plus Sandbox-Basisbaum); ein
+   User-Entfernen-Endpunkt existiert noch nicht, jeder künftige Pfad MUSS
+   `App::wipe_user_data` und `policy_store::wipe_user_policy` aufrufen.
+   Ein per-User-Disk-Cap (512 MiB) wird vor jedem Start und erneut durch den
+   Idle-Reaper über den gesamten `browser/`-Baum geprüft (alloziierte Blöcke,
+   FD-relativer Walk ohne Symlink-Folgen); der Reaper stoppt einen laufenden
+   Browser, der ihn überschreitet. Über-Cap-Daten bleiben erhalten, werden
+   aber nie geöffnet. Ein laufender Browser kann den Cap zwischen
+   Reaper-Ticks (200-ms-Loop) weiter überschreiten. Beim ersten Start nach
+   einem Upgrade werden Alt-Verzeichnisse aus der Pre-#105-Session-Layout
+   unter `browser/` symlink-sicher entfernt (`profile/` bleibt unberührt);
+   Reste zählen weiter gegen den Cap und lassen sich über die Owner-Löschung
+   entfernen. Cookies/Logins sind wie Passwörter zu behandeln (keine Saved
+   Logins, keine Backups/Exports durch Hans); eine Verschlüsselung at rest
+   ist bewusst nicht Teil von #105. Der `--browser`-
    Helper leert die Umgebung auf feste Variablen plus explizit allowlistete
    Nicht-Secrets (`HANS_*`, Provider-Keys, Secret-/Auth-/Session-/Proxy-Namen
    werden schon in der Config und erneut im Helper abgewiesen), setzt
@@ -76,10 +88,12 @@ bleiben exklusiv dem Owner.
    `0710` mit reservierter Supplementary-GID `999`,
    die nur der Browser-Helper trägt, sodass `shell` es nicht durchqueren und
    sich nicht an den Socket hängen kann. **Restrisiko:** Browser-Prozesse
-   desselben Benutzers teilen UID/GID und damit die Durchquerung; ein
-   Browser-Prozess kann den CDP-Socket einer anderen Session desselben
-   Benutzers erreichen (Landlock vermittelt `AF_UNIX`-Connect nicht), was
-   als dokumentierte Grenze und im Root-Test festgehalten ist.
+   desselben Benutzers teilen UID/GID; da pro Benutzer nur ein
+   Browserprozess läuft, teilen alle Sessions dieses Benutzers ihn bewusst
+   (der Benutzer ist die Vertrauensgrenze), und es gibt keinen
+   Same-User-Sibling-Browserprozess mehr. Die Grenze zum `shell`-Pfad
+   bleibt das root-owned Elternverzeichnis plus Helper-only-Gruppe
+   (Landlock vermittelt `AF_UNIX`-Connect nicht).
 
  10. Die **Headless-Browser-Tools** (#91/#88) geben Seiteninhalte nur als
     **untrusted data** an das Modell zurück: Ergebnisse werden auf
@@ -125,8 +139,8 @@ bleiben exklusiv dem Owner.
 | `tests/attachment_http.rs::owner_only_foreign_404_grantee_403_and_sanitized_list`, `strict_attach_and_result_bodies`, `command_result_roundtrip_is_bounded_and_events_never_leak_payloads`, `replace_invalidates_old_token_and_pending_request`, `detach_fails_pending_and_old_token_cannot_retry`, `ttl_reaps_pending_request_and_emits_detached`, `disconnect_fails_pending_and_detaches_after_grace`, `attachment_routes_stay_owner_scoped_and_revoke_on_detach`, `config_block_is_strict_and_defaulted` | Attachments (#89) sind owner-/session-/surface-gebunden (fremd `404`, Grantee `403`), sanitized gelistet, strikt begrenzt; Replace/Detach/TTL/Disconnect invalidieren Tokens und Pending-Requests ohne Replay; Events/Listen leaken keine Capabilities/Args/Results/URLs/Credentials; die sichtbaren Browser-Surface-Routen (Frame-Produktion, Actions, Control-Takeover) verlangen ein aktives Attachment desselben Owners/Sessions und fail-closed ohne es, headless `browser_*`-Tools nicht; die Config ist strikt. |
 | `src/attachment.rs::replace_invalidates_old_and_fails_pending`, `command_result_roundtrip_at_most_once_and_caps`, `timeout_detach_disconnect_and_old_token_fail_without_replay`, `idle_ttl_expires_lazily_and_attachment_lookup_fails_closed` | Registry-Semantik: genau ein aktives Attachment pro Schlüssel, at-most-once Command/Result, Größen-Caps, Timeout/Disconnect/TTL ohne Replay, feste Attachment-Fehler. |
 | `src/config_browser.rs::*`, `tests/browser_sandbox.rs::browser_config_is_strict_and_wired_into_config`, `helper_browser_mode_fails_closed_for_bad_paths_and_env` | Strikte `browser`-Config (unbekannte Keys/Typen/Bereiche, Engine/Server, Binary/SocketDir-Pfade und Überlappungen), Secret-/Proxy-Env-Namen abgelehnt; Helper verweigert uid 0, Nicht-root, Symlink-/Pfad-/Env-Fehler ohne Exec. |
-| `src/browser_sandbox_tests.rs::session_id_and_socket_path_are_strictly_derived`, `symlink_profile_is_refused_without_touching_target`, `symlink_swapped_browser_parent_is_never_followed`, `stop_kills_whole_browser_process_group_including_children`, `binary_must_be_executable_by_sandbox_uid_and_gid`, `lifecycle_idle_reap_and_delete_cascade`, `concurrency_caps_release_after_stop_and_mark_failed`, `spawn_failure_cleans_profile_and_marks_failed`, `failed_and_unsupported_entries_age_out_after_ttl`, `local_runtime_with_allow_network_false_refuses_without_spawning`, `src/cgroup.rs::browser_group_does_not_overwrite_shell_limits`, `tests/browser_sandbox.rs::http_delete_session_removes_browser_profile_tree`, `browser_profile_gates_fail_closed_without_spawning`, `src/retention_sessions.rs::archived_only_blockers_and_tree_delete`, `src/config_browser.rs::cdp_rejects_shared_and_operator_paths_under_readonly_system_roots` | Session-/Socketpfad nur serverseitig aus validierter Session-ID abgeleitet, Symlink-Profil/-Eltern abgewiesen bzw. nie gefolgt, Idle-Reap/Caps/Stop/Owner-Wipe-Hook/HTTP-Session-Delete/Retention-Prune löschen Profile und ganze Prozessgruppen (inkl. Enkel); Binary-Zugriff für Ziel-UID geprüft; `allowNetwork=false`/`local`/Nicht-root ohne Spawn; Read-only-System-Root-Überlappungen bei aktiviertem CDP-Browser abgewiesen; Browser-cgroup überschreibt Shell-Limits nicht. |
-| `tests/isolation.rs::browser_profile_isolation` (nur root) | Echte Landlock/seccomp/UID-Drop-Isolation: getrennte UID/GID pro User, root-owned `0710`-Basis (Rename-Versuch abgewiesen), `0700`-Profile, `browser/`-Elternverzeichnis root-owned `0710`/GID `999` (same-UID-Shell ohne Gruppe abgewiesen), kein Zugriff auf existierende Workspace-/Shared-/Config-/DB-/Secret-/fremde-Profil-Dateien (Status `denied`, nicht ENOENT) oder `/proc`, Env-Scrub inkl. Wert-Prüfung ohne Secret-Marker, `HANS_BROWSER_SOCKET` exportiert, kein TCP-Listener, AF_UNIX-CDP-Socket funktioniert, `allowNetwork=false` sperrt `AF_INET`; same-user sibling `AF_UNIX`-Connect als dokumentiertes Restrisiko nachgewiesen; Prozessgruppe beendet und Profile gelöscht. |
+| `src/browser_sandbox_tests.rs::session_id_and_socket_path_are_strictly_derived`, `profile_is_shared_per_user_but_never_across_users`, `disk_cap_refuses_start_and_keeps_data`, `symlink_profile_is_refused_without_touching_target`, `symlink_swapped_browser_parent_is_never_followed`, `stop_kills_whole_browser_process_group_including_children`, `binary_must_be_executable_by_sandbox_uid_and_gid`, `lifecycle_idle_reap_and_delete_cascade`, `concurrency_caps_release_after_stop_and_mark_failed`, `spawn_failure_marks_failed_and_keeps_profile`, `failed_and_unsupported_entries_age_out_after_ttl`, `local_runtime_with_allow_network_false_refuses_without_spawning`, `src/cgroup.rs::browser_group_does_not_overwrite_shell_limits`, `tests/browser_sandbox.rs::http_delete_session_keeps_persistent_browser_profile`, `http_owner_browser_profile_delete_is_owner_scoped_and_symlink_safe`, `browser_profile_gates_fail_closed_without_spawning`, `src/retention_sessions.rs::archived_only_blockers_and_tree_delete`, `src/config_browser.rs::cdp_rejects_shared_and_operator_paths_under_readonly_system_roots` | Profilpfad nur serverseitig als `<user>/browser/profile` (nie aus Session-/Tool-Argument), Symlink-Profil/-Eltern abgewiesen bzw. nie gefolgt, Idle-Reap/Caps/Stop/HTTP-Session-Delete/Retention-Prune behalten persistente Daten (nur Prozessgruppen inkl. Enkel beendet), Owner-Delete-Endpunkt ist owner-scoped und symlink-sicher, User-Wipe löscht, Disk-Cap verweigert Start ohne Datenlöschung, zweite Session teilt Profil/Prozess, fremder User sieht nichts; Binary-Zugriff für Ziel-UID geprüft; `allowNetwork=false`/`local`/Nicht-root ohne Spawn; Read-only-System-Root-Überlappungen bei aktiviertem CDP-Browser abgewiesen; Browser-cgroup überschreibt Shell-Limits nicht. |
+| `tests/isolation.rs::browser_profile_isolation` (nur root) | Echte Landlock/seccomp/UID-Drop-Isolation: getrennte UID/GID pro User, root-owned `0710`-Basis (Rename-Versuch abgewiesen), `0700`-Profile, `browser/`-Elternverzeichnis root-owned `0710`/GID `999` (same-UID-Shell ohne Gruppe abgewiesen), kein Zugriff auf existierende Workspace-/Shared-/Config-/DB-/Secret-/fremde-Profil-Dateien (Status `denied`, nicht ENOENT) oder `/proc`, Env-Scrub inkl. Wert-Prüfung ohne Secret-Marker, `HANS_BROWSER_SOCKET` exportiert, kein TCP-Listener, AF_UNIX-CDP-Socket funktioniert, `allowNetwork=false` sperrt `AF_INET`; zweite Session desselben Users teilt Profil/Prozess; Shutdown beendet Prozessgruppen, behält Profile; Owner-Removal löscht sie. |
 | `src/browser/tools.rs::*`, `src/browser/config.rs::*`, `tests/browser_engine.rs::*`, `tests/browser_mcp.rs::*`, `tests/tear_pbt.rs::browser_url_policy_is_stable_under_generated_hosts_and_paths`, `websocket_frames_roundtrip_for_generated_payloads`, `src/gates.rs::browser_action_string_exposes_tool_and_target` | Headless-Tools (#91/#88): strikte Schemas/URL-Policy (nur `http`/`https`/`about:blank`, keine Userinfo/`file:`/`javascript:`/`data:`, Final-URL geprüft), Cap/Scrub/Untrusted-Prefix und feste Fehler; explizites `tabID` mit Isolation pro `(user, session)`, fremd/veraltet abgewiesen; Gates (disable/`allowNetwork`/Rolle/`plan`/halluzinierte Namen) und MCP-Server-Validierung; kein Seiteninhalt in DB/Audit/Events/Fehlern; CDP- und HTTP-MCP-Fake-Server ohne echten Browser/Node/Netz. |
 | `tests/browser_streaming.rs::frames_are_scrubbed_bounded_and_metadata_only`, `rate_limit_caps_capture_frequency_per_session`, `frame_route_is_owner_only_expiring_and_no_store`, `action_route_is_strict_whitelisted_and_owner_scoped`, `control_route_is_owner_only_and_plan_cannot_take_over`, `takeover_blocks_agents_and_allows_owner_actions`, `takeover_grace_and_stale_attachment_are_enforced`, `src/browser/{artifacts,control,actions,frame_config}::tests::*` | #92: Scrub vor Capture, Byte-/Dimensions-/FPS-Caps, TTL/Caps/FK-Cascade/User-Wipe/Rekey, Chiffre statt Klartext und Wrong-Key-Fehler, einheitliche `404` für fremde/abgelaufene/Grantee-Frames, Action-Whitelist ohne `evaluate`/CDP/URL, exklusiver Lease mit Konflikt, `release`, 30-s-Gnade mit injizierter Uhr, `plan`-Ablehnung und Marker-Secret-Freiheit in Events/Audit/DB/Frames; Fake-CDP über AF_UNIX ohne echten Browser oder TCP. |
 | `ui-blocks/src/browser.rs::tests::*` | Geteilte Rune-API-Helper bauen nur tokenfreie Frame-Pfade und strikte Action-/Control-Bodies und parsen metadaten-only Events; keine Image-Bytes oder Secrets im Wire-Helper. |
@@ -200,15 +214,18 @@ keine Allowlist, keinen Proxy, keine TLS-Inspektion und keine per-User-
 Network-Namespaces. Bei `false` startet kein Browser-Prozess. Der `local`-
 Modus und Nicht-root-Supervisoren ohne UID-Drop werden nicht als Fallback
 genutzt; Landlock ABI < 4 oder fehlender Helper sind fail-closed
-(`unsupported`). Profile sind `0700`/dedizierte UID, aber die
-Browser-Sessions desselben Benutzers teilen dessen dedizierte UID: Landlock
-vermittelt `AF_UNIX`-Connect nicht, und DAC-Owner-Rechte gelten für alle
-Prozesse derselben UID. Die Shell-Isolation hängt daher am root-owned
+(`unsupported`). Profile sind `0700`/dedizierte UID. Da pro Benutzer genau
+ein Browserprozess läuft (#105), teilen alle Sessions dieses Benutzers ihn
+bewusst; der Benutzer ist die Vertrauensgrenze, und es gibt keinen
+Same-User-Sibling-Browserprozess mehr. Landlock vermittelt
+`AF_UNIX`-Connect nicht, DAC-Owner-Rechte gelten für alle Prozesse derselben
+UID; die Shell-Isolation hängt daher am root-owned
 `browser/`-Elternverzeichnis (`0710`, GID `999`) und daran, dass nur der
-Browser-Helper die Supplementary-GID erhält; eine UID pro Browser-Session ist
-nicht Teil von #90. Sobald eine Engine Cookies/Logins speichert, liegt
-Credential-material im Profil und muss mit Session-/User-Löschung, Idle-TTL
-und ohne Backups/Exporte behandelt werden. Hans liefert keine
+Browser-Helper die Supplementary-GID erhält. Das persistente Profil enthält
+Credential-Material (Cookies/Logins): Es überlebt Idle-TTL, Session-Löschung,
+Retention-Prune und Shutdown, wird durch Owner-Delete/User-Wipe entfernt, ist
+pro Benutzer auf 512 MiB begrenzt und bewusst nicht at-rest verschlüsselt
+(#105). Hans liefert keine
 Browser-Binary und kein Auto-Install; SHA-256/Ed25519-Prüfung und
 CVE-Ownership für einen späteren Sidecar sind noch nicht implementiert.
 Netzwerk-, Profil- und Cleanup-Vertrag sind in `tests/isolation.rs` (root)
@@ -233,7 +250,7 @@ Audit und UI zeigen nur Benutzernamen, nie Nachrichteninhalte.
 | OpenTunnel-Relay (optional, #14) | Verbindungsmetadata wie Zeit und Volumen; TLS-Ciphertext | HTTP-Klartext, Basic Auth, Private Key, Session-Inhalte. TLS terminiert im Hans-Tunnel-Prozess. |
 | MCP-Server (Admin-konfiguriert) | Argumente der aufgerufenen Tools des freigegebenen Agenten; sandboxierte stdio-Server sehen nur Workspace/tmp und die per `sandboxEnv` freigegebenen Env-Werte des eigenen Benutzers | Fremde Sessions, Sandbox-Dateien anderer Benutzer — bei trusted stdio/HTTP nur sofern der Betreiber den Helfer nicht ausdrücklich anders konfiguriert |
 | MCP-Server (user-eigen, #103) | Argumente der aufgerufenen Tools des Owners; das konfigurierte HTTPS-Ziel sieht Pfad/Query der Owner-URL und ggf. das write-only Credential im Request | Fremde Owner-Server und -Credentials, fremde Sessions, Hans-Config/DB/Secrets; nur öffentliche HTTPS-Ziele (SSRF-gehärtet, IP-gepinnt) |
-| Browser-Prozess (#90-Grundlage; #91-Headless-Engine) | Nur sein eigenes ephemeres Profil (`HOME`/`TMPDIR`), der gepinnte Binary, System-Runtime read-only und die explizit allowlisteten Env-Namen; mit `sandbox.allowNetwork` zusätzlich Familien-only-Netz (Loopback/RFC1918/Metadata erreichbar); andere Sessions desselben Benutzers teilen UID/GID und sind daher nicht gegeneinander isoliert (dokumentiertes Restrisiko) | Fremde Benutzer-Profile, Workspaces, `sharedFolders`, Config, DB, Secrets, `/proc`; Pfade unterhalb der schreibgeschützten System-Roots (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`, ...) werden bei aktiviertem CDP-Browser für `sharedFolders`/`dataDir`/DB/Config abgewiesen; ohne `allowNetwork` gar kein Prozessstart |
+| Browser-Prozess (#90-Grundlage; #91-Headless-Engine; #105 persistent) | Nur sein eigenes persistentes Per-User-Profil (`HOME`/`TMPDIR`), der gepinnte Binary, System-Runtime read-only und die explizit allowlisteten Env-Namen; mit `sandbox.allowNetwork` zusätzlich Familien-only-Netz (Loopback/RFC1918/Metadata erreichbar); alle Sessions desselben Benutzers teilen bewusst Profil/Prozess (der Benutzer ist die Vertrauensgrenze) | Fremde Benutzer-Profile, Workspaces, `sharedFolders`, Config, DB, Secrets, `/proc`; Pfade unterhalb der schreibgeschützten System-Roots (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`, ...) werden bei aktiviertem CDP-Browser für `sharedFolders`/`dataDir`/DB/Config abgewiesen; ohne `allowNetwork` gar kein Prozessstart |
 | Hans-Betreiber | Konfiguration, Audit-Log, Master-Key | Klartext der Nachrichten ohne den jeweiligen Benutzer-Key |
 
 Vertrauenswürdige MCP-Prozesse (stdio ohne `sandbox: true` sowie HTTP)

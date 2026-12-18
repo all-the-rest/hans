@@ -792,48 +792,32 @@ fn route(
                     if session.username != username {
                         return forbidden(stream, cookie.as_deref());
                     }
-                    // Hold the exclusive browser lifecycle guard while
-                    // resolving, cleaning and deleting the tree: profiles are
-                    // credential-equivalent, so cleanup failure must fail
-                    // before any DB delete (retryable), and a concurrent
-                    // profile start or new descendant cannot leave an orphan.
+                    // Browser profile data is per user and persistent (#105):
+                    // deleting a session only drops its in-memory contexts.
                     // Compare-and-delete reruns if the tree changed meanwhile.
-                    let deleted_ids = app.browsers.with_exclusive_lifecycle(
-                        || -> Result<Vec<String>, HttpError> {
-                            for _ in 0..8 {
-                                let tree_ids = app
-                                    .store
-                                    .session_tree_ids(&session_id, &username)
-                                    .map_err(|e| HttpError::new(500, e))?;
-                                for tree_id in &tree_ids {
-                                    app.browser.forget_session(&username, tree_id);
-                                    app.browsers
-                                        .remove_session_exclusive(&username, tree_id)
-                                        .map_err(|error| {
-                                            HttpError::new(
-                                                500,
-                                                format!("browser profile cleanup failed: {error}"),
-                                            )
-                                        })?;
-                                }
-                                if let Some(deleted_ids) = app
-                                    .store
-                                    .delete_session_tree_if_unchanged(
-                                        &session_id,
-                                        &username,
-                                        &tree_ids,
-                                    )
-                                    .map_err(|e| HttpError::new(500, e))?
-                                {
-                                    return Ok(deleted_ids);
-                                }
+                    let deleted_ids = {
+                        let mut deleted = None;
+                        for _ in 0..8 {
+                            let tree_ids = app
+                                .store
+                                .session_tree_ids(&session_id, &username)
+                                .map_err(|e| HttpError::new(500, e))?;
+                            for tree_id in &tree_ids {
+                                app.browser.forget_session(&username, tree_id);
                             }
-                            Err(HttpError::new(
-                                500,
-                                "session tree changed during delete".to_string(),
-                            ))
-                        },
-                    )?;
+                            if let Some(deleted_ids) = app
+                                .store
+                                .delete_session_tree_if_unchanged(&session_id, &username, &tree_ids)
+                                .map_err(|e| HttpError::new(500, e))?
+                            {
+                                deleted = Some(deleted_ids);
+                                break;
+                            }
+                        }
+                        deleted.ok_or_else(|| {
+                            HttpError::new(500, "session tree changed during delete".to_string())
+                        })?
+                    };
                     // The DB tree is gone: drop every in-memory #92 artifact,
                     // lease and pump entry for the deleted ids. A recreated
                     // session with the same id starts clean at `agent`.

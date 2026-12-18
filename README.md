@@ -46,7 +46,8 @@ Leaving it enabled is a deliberate trust decision: the seccomp filter checks onl
 The strict `browser` config block is disabled by default and is shared by the
 sandbox profile (#90) and both headless tool backends (#88/#91); unknown keys,
 wrong types and out-of-range values fail startup even while disabled. #90
-supplies the per-session execution profile, helper mode and lifecycle; #91 adds
+supplies the per-user persistent execution profile, helper mode and lifecycle;
+#91 adds
 a small built-in CDP client speaking `AF_UNIX` to that profile, and #88 adds an
 external HTTP-MCP backend. There is **no browser binary and no Playwright/Node
 runtime** in the shipped image; the #92 visible surface (frames/takeover) is
@@ -68,21 +69,29 @@ implemented, sign-in handoff is not.
   and proxy names are rejected). `enabled: true` requires `sandbox.enabled:
   true` plus `binary` and `socketDir`. There is no auto-install,
   auto-download or discovery of a browser binary.
-- Each profile is keyed by `(username, sessionID)`, lives at
-  `<sandbox.dataDir>/<username>/browser/<sessionID>` (session IDs match
-  `^[A-Za-z0-9_-]{1,128}$`) and is owned by the user's dedicated sandbox
-  UID/GID with mode `0700`; the only CDP socket path is
+- There is exactly one persistent profile per user, shared by all of that
+  user's sessions: `<sandbox.dataDir>/<username>/browser/profile`, owned by
+  the user's dedicated sandbox UID/GID with mode `0700`. The path is a
+  server-side constant; session IDs are still validated
+  (`^[A-Za-z0-9_-]{1,128}$`) but never select it. The only CDP socket path is
   `<profile>/cdp.sock` (AF_UNIX, direct child, never TCP loopback and never a
-  caller-supplied path; it is always derived server-side from the validated
-  session ID). In root mode the per-user base is
+  caller-supplied path). In root mode the per-user base is
   root-owned `0710` (group = user GID) so the sandbox UID cannot rename or
-  replace `browser/`; cleanup uses FD-relative no-follow deletion and removes
-  stale profiles on retention prune too. Profiles are ephemeral and deleted on
-  idle expiry, session delete (including descendant sessions from the same DB
-  transaction), the `App::wipe_user_data` owner-wipe hook, offline retention
-  pruning of archived trees and server shutdown. Per-user/global concurrency
-  caps apply; same-user browser sessions share UID/GID and are therefore not
-  isolated from each other (documented residual).
+  replace `browser/`; cleanup uses FD-relative no-follow deletion.
+  Cookies/logins persist across idle expiry, session delete, retention prune
+  and server shutdown, and the next start reuses the same profile. Owner
+  deletion is `DELETE /api/sessions/:id/browser/profile`; `App::wipe_user_data`
+  removes everything on user wipe. A 512 MiB per-user disk cap is checked
+  before every start and re-checked by the idle reaper, which stops a browser
+  that grew past it (allocated blocks, symlink-safe walk; over-cap data is
+  kept, never opened, and a running browser can exceed the cap between reaper
+  ticks). Legacy pre-#105 session directories are pruned on first start
+  without touching `profile/` or following symlinks; leftovers count toward
+  the cap until owner deletion. Exactly one
+  browser process runs per user, with starts/stops serialized and CDP drives
+  serialized across that user's sessions. Per-user/global concurrency caps
+  apply. Sessions of one user deliberately share the profile/process (the
+  user is the trust boundary).
 - `hans sandbox-exec --browser` requires root plus dedicated non-zero
   `--uid`/`--gid >= 1000`, scrubs the environment to fixed `PATH`/`HOME`/
   `TMPDIR`/`USER`/`LANG`/`NO_COLOR` plus only explicitly allowlisted
@@ -91,8 +100,8 @@ implemented, sign-in handoff is not.
   secrets, `/proc` or `/dev/shm`), seccomp (`AF_UNIX` only unless
   `--allow-network`, then `AF_INET`/`AF_INET6`), dedicated limits without
   the short-command `RLIMIT_CPU` kill, optional sibling cgroup
-  `hans-browser-<uid>`, process-group termination on normal stop/reap/delete
-  and `PR_SET_PDEATHSIG` (direct browser process on server death; descendants
+  `hans-browser-<uid>`, process-group termination on stop/reap/shutdown
+  (stored profile data is kept) and `PR_SET_PDEATHSIG` (direct browser process on server death; descendants
   rely on normal process-group cleanup). Config validation rejects
   sharedFolders/dataDir/db/config overlapping the read-only system roots
   (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`, ...) while the CDP
@@ -110,11 +119,12 @@ implemented, sign-in handoff is not.
   the same family-only seccomp residual risk as `shell` (loopback, RFC1918,
   link-local and cloud-metadata destinations are reachable; no destination
   filter/allowlist/proxy/TLS inspection). With `false`, no browser process
-  starts at all. Profiles are credential-equivalent secret material once an
-  engine stores cookies/logins and stay outside workspaces and shared
-  folders. Browser processes of the same user share that user's UID;
-  isolation of the `shell` path relies on the root-owned parent and
-  helper-only traversal group. See [docs/browser-surface.md](docs/browser-surface.md)
+  starts at all. The persistent profile is credential-equivalent secret
+  material (cookies/logins), stays outside workspaces and shared folders, is
+  capped and owner-deletable, but is deliberately not encrypted at rest
+  (#105). Browser processes of the same user share that user's UID; isolation
+  of the `shell` path relies on the root-owned parent and helper-only
+  traversal group. See [docs/browser-surface.md](docs/browser-surface.md)
   and [docs/privacy.md](docs/privacy.md).
 
 ### Headless browser tools (#88/#91)
@@ -178,10 +188,16 @@ answer `404`):
   `{control: "agent"|"owner", leaseExpiresAt, updatedAt}`. PATCH accepts
   strict `{control, release?}`; only the session owner may take over, and
   `plan` sessions cannot. While `control=owner`, agent/subagent browser calls
-  fail with a fixed conflict. `release` returns control immediately; a
+  in **any session of that owner** fail with a fixed conflict (one browser per
+  owner, #105). `release` returns control immediately; a
   disconnected or replaced attachment starts a 30 s grace, after which the
   lazy check returns control to `agent`. The lease is in-memory only — a
   restart resets it to `agent`. Events (`browser.control`) carry ids/status.
+- `DELETE /api/sessions/:id/browser/profile` → `{deleted: true}`. Owner-only
+  (foreign session `404`, `plan` `403`): stops the owner's browser process and
+  removes all stored browser data for that owner (the profile is shared by all
+  their sessions). This is the only HTTP deletion path; session deletion keeps
+  the data.
 
 ### Session sharing and residual risk
 

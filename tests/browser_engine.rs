@@ -3,7 +3,6 @@
 //! registry is replaced only in this test binary by an injected source.
 
 use base64::Engine;
-use hans::browser::cdp::{encode_ws_frame, parse_ws_frame, websocket_accept, WsFrame};
 use hans::browser::engine::{EngineState, ProfileSource, ResolvedProfile};
 use hans::browser::manager::{
     BrowserManager, BROWSER_BUSY_ERROR, BROWSER_GATE_ERROR, BROWSER_START_ERROR, BROWSER_TAB_ERROR,
@@ -12,259 +11,17 @@ use hans::config::Config;
 use hans::mcp::McpManager;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
+#[path = "support/browser_engine_fakes.rs"]
+mod fakes;
+use fakes::{spawn_server, spawn_stalling_server, FakeState};
+
 const SECRET: &str = "s3cr3t-token-9f27";
-
-struct FakeState {
-    calls: Mutex<Vec<String>>,
-    nodes: Mutex<Vec<Value>>,
-    redirect_to_file: AtomicBool,
-}
-
-impl FakeState {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(Vec::new()),
-            nodes: Mutex::new(vec![
-                json!({"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": "Example page"}, "childIds": ["2"]}),
-                json!({"nodeId": "2", "role": {"value": "button"}, "name": {"value": "Submit"}}),
-            ]),
-            redirect_to_file: AtomicBool::new(false),
-        }
-    }
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-fn read_http_head(stream: &mut UnixStream) -> String {
-    let mut data = Vec::new();
-    let mut byte = [0u8; 1];
-    while !data.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte).unwrap_or(0) != 1 {
-            break;
-        }
-        data.push(byte[0]);
-        if data.len() > 16 * 1024 {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&data).into_owned()
-}
-
-fn send_frame(stream: &mut UnixStream, value: &Value) {
-    let frame = WsFrame {
-        fin: true,
-        opcode: 0x1,
-        payload: value.to_string().into_bytes(),
-    };
-    let _ = stream.write_all(&encode_ws_frame(&frame, None).unwrap());
-    let _ = stream.flush();
-}
-
-fn handle_conn(mut stream: UnixStream, state: Arc<FakeState>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let head = read_http_head(&mut stream);
-    let key = head
-        .lines()
-        .find_map(|line| {
-            line.split_once(':')
-                .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-                .map(|(_, value)| value.trim())
-        })
-        .unwrap_or("");
-    let accept = websocket_accept(key);
-    let response = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    if stream.write_all(response.as_bytes()).is_err() {
-        return;
-    }
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match parse_ws_frame(&buffer, false) {
-            Ok(Some((frame, used))) => {
-                buffer.drain(..used);
-                if frame.opcode == 0x8 {
-                    break;
-                }
-                if frame.opcode != 0x1 {
-                    continue;
-                }
-                let Ok(request) = serde_json::from_slice::<Value>(&frame.payload) else {
-                    continue;
-                };
-                let id = request.get("id").cloned().unwrap_or(Value::Null);
-                let method = request
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                state.calls.lock().unwrap().push(method.clone());
-                let result = match method.as_str() {
-                    "Target.createTarget" => {
-                        let n = state.calls.lock().unwrap().len();
-                        json!({"targetId": format!("target-{n}")})
-                    }
-                    "Target.attachToTarget" => json!({"sessionId": "flat-1"}),
-                    "Page.navigate" => {
-                        let url = request
-                            .pointer("/params/url")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if state.redirect_to_file.load(Ordering::Relaxed) {
-                            json!({"url": "file:///etc/passwd"})
-                        } else {
-                            json!({"url": url})
-                        }
-                    }
-                    "Accessibility.getFullAXTree" => {
-                        json!({"nodes": state.nodes.lock().unwrap().clone()})
-                    }
-                    "Runtime.evaluate" => {
-                        let expression = request
-                            .pointer("/params/expression")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if expression.contains("console.log") {
-                            send_frame(
-                                &mut stream,
-                                &json!({"method": "Runtime.consoleAPICalled", "params": {
-                                    "type": "log", "args": [{"value": "console marker"}]
-                                }}),
-                            );
-                        }
-                        json!({"result": {"type": "string", "value": expression}})
-                    }
-                    _ => json!({}),
-                };
-                send_frame(&mut stream, &json!({"id": id, "result": result}));
-                if method == "Page.navigate" {
-                    send_frame(
-                        &mut stream,
-                        &json!({"method": "Network.requestWillBeSent", "params": {"request": {
-                            "method": "GET", "url": "http://example.com/a"
-                        }}}),
-                    );
-                    send_frame(
-                        &mut stream,
-                        &json!({"method": "Network.responseReceived", "params": {"response": {
-                            "status": 200, "url": "http://example.com/a"
-                        }}}),
-                    );
-                }
-                continue;
-            }
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-        }
-    }
-}
-
-fn spawn_server(path: &Path, state: Arc<FakeState>) {
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let listener = UnixListener::bind(path).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let state = state.clone();
-            std::thread::spawn(move || handle_conn(stream, state));
-        }
-    });
-}
-
-/// A CDP peer that stalls the first `Target.createTarget` request so a call
-/// is held inside `execute_cdp` (several bounded CDP roundtrips) while other
-/// users must still be able to proceed.
-fn spawn_stalling_server(
-    path: &Path,
-    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
-    entered: Arc<AtomicBool>,
-) {
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let listener = UnixListener::bind(path).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let gate = gate.clone();
-            let entered = entered.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                let head = read_http_head(&mut stream);
-                let key = head
-                    .lines()
-                    .find_map(|line| {
-                        line.split_once(':')
-                            .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-                            .map(|(_, value)| value.trim())
-                    })
-                    .unwrap_or("");
-                let response = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                    websocket_accept(key)
-                );
-                if stream.write_all(response.as_bytes()).is_err() {
-                    return;
-                }
-                let mut buffer = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let mut stalled = false;
-                loop {
-                    match parse_ws_frame(&buffer, false) {
-                        Ok(Some((frame, used))) => {
-                            buffer.drain(..used);
-                            if frame.opcode == 0x8 {
-                                break;
-                            }
-                            if frame.opcode != 0x1 {
-                                continue;
-                            }
-                            let Ok(request) = serde_json::from_slice::<Value>(&frame.payload)
-                            else {
-                                continue;
-                            };
-                            let id = request.get("id").cloned().unwrap_or(Value::Null);
-                            let method = request
-                                .get("method")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            if method == "Target.createTarget" && !stalled {
-                                stalled = true;
-                                entered.store(true, Ordering::SeqCst);
-                                let (lock, condvar) = &*gate;
-                                let mut released = lock.lock().unwrap();
-                                while !*released {
-                                    released = condvar.wait(released).unwrap();
-                                }
-                                drop(released);
-                            }
-                            send_frame(&mut stream, &json!({"id": id, "result": {}}));
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(_) => break,
-                    }
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-                    }
-                }
-            });
-        }
-    });
-}
 
 struct FakeSource {
     /// CDP socket per (username, session_id).
@@ -338,16 +95,9 @@ impl ProfileSource for FakeSource {
         })
     }
     fn touch(&self, _username: &str, _session_id: &str) {}
-    fn stop(&self, _username: &str, _session_id: &str) -> Result<bool, String> {
+    fn stop(&self, _username: &str) -> Result<bool, String> {
         self.stops.fetch_add(1, Ordering::SeqCst);
         Ok(true)
-    }
-    fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
-        self.sockets
-            .lock()
-            .unwrap()
-            .remove(&(username.to_string(), session_id.to_string()));
-        Ok(())
     }
     fn remove_user(&self, username: &str) -> Result<(), String> {
         self.sockets
@@ -389,11 +139,44 @@ impl ProfileSource for BlockingSource {
     fn touch(&self, username: &str, session_id: &str) {
         self.inner.touch(username, session_id)
     }
-    fn stop(&self, username: &str, session_id: &str) -> Result<bool, String> {
-        self.inner.stop(username, session_id)
+    fn stop(&self, username: &str) -> Result<bool, String> {
+        self.inner.stop(username)
     }
-    fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
-        self.inner.remove_session(username, session_id)
+    fn remove_user(&self, username: &str) -> Result<(), String> {
+        self.inner.remove_user(username)
+    }
+    fn stop_all(&self) -> usize {
+        self.inner.stop_all()
+    }
+}
+
+/// Gates `ensure_ready` for one session only, so another session of the same
+/// owner can hold the shared browser while the idle reaper runs.
+struct SessionGateSource {
+    inner: Arc<FakeSource>,
+    gated_session: String,
+    entered: Arc<AtomicBool>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ProfileSource for SessionGateSource {
+    fn ensure_ready(
+        &self,
+        username: &str,
+        session_id: &str,
+        args: &[String],
+    ) -> Result<ResolvedProfile, String> {
+        if session_id == self.gated_session {
+            self.entered.store(true, Ordering::SeqCst);
+            wait_gate(&self.gate);
+        }
+        self.inner.ensure_ready(username, session_id, args)
+    }
+    fn touch(&self, username: &str, session_id: &str) {
+        self.inner.touch(username, session_id)
+    }
+    fn stop(&self, username: &str) -> Result<bool, String> {
+        self.inner.stop(username)
     }
     fn remove_user(&self, username: &str) -> Result<(), String> {
         self.inner.remove_user(username)
@@ -1081,8 +864,8 @@ fn open_gate(gate: &(Mutex<bool>, Condvar)) {
 }
 
 /// Holds both first calls inside `ensure_ready` until the test releases them
-/// in order. Both have therefore passed the empty-context check before either
-/// inserts, which is the interleaving that used to lose the first tab.
+/// in order. The per-owner drive lock must serialize them: only the first can
+/// be inside the source at a time.
 struct TwoCallGateSource {
     inner: Arc<FakeSource>,
     calls: AtomicUsize,
@@ -1115,11 +898,8 @@ impl ProfileSource for TwoCallGateSource {
     fn touch(&self, username: &str, session_id: &str) {
         self.inner.touch(username, session_id)
     }
-    fn stop(&self, username: &str, session_id: &str) -> Result<bool, String> {
-        self.inner.stop(username, session_id)
-    }
-    fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
-        self.inner.remove_session(username, session_id)
+    fn stop(&self, username: &str) -> Result<bool, String> {
+        self.inner.stop(username)
     }
     fn remove_user(&self, username: &str) -> Result<(), String> {
         self.inner.remove_user(username)
@@ -1130,7 +910,7 @@ impl ProfileSource for TwoCallGateSource {
 }
 
 #[test]
-fn concurrent_first_calls_share_one_context_and_both_tabs_survive() {
+fn concurrent_first_calls_are_serialized_and_share_one_context() {
     let dir = temp_dir("concurrent-first");
     let cfg = Arc::new(config(
         &dir,
@@ -1188,14 +968,24 @@ fn concurrent_first_calls_share_one_context_and_both_tabs_survive() {
     }
     assert!(first_entered.load(Ordering::SeqCst));
     let second_manager = manager.clone();
-    let second = std::thread::spawn(move || open(second_manager));
-    while !second_entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(second_entered.load(Ordering::SeqCst));
+    let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let result = open(second_manager);
+        let _ = second_done_tx.send(());
+        result
+    });
+    // The drive lock is held for the whole first call (including
+    // `ensure_context`), so the second call cannot proceed yet.
+    assert!(
+        second_done_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_err(),
+        "second call must wait for the per-owner drive lock"
+    );
 
-    // Let the first call install its context and tab completely; only then
-    // release the overlapping call, which must reuse that same context.
+    // Let the first call install its context and tab completely; the second
+    // call then reuses that context. Release both gates defensively in case
+    // the second call takes the slow path.
     open_gate(&first_gate);
     let first_tab = parse_result(&first.join().unwrap())["tabID"]
         .as_str()
@@ -1231,6 +1021,161 @@ fn concurrent_first_calls_share_one_context_and_both_tabs_survive() {
     }
 }
 
+/// Build a manager whose source gates `ensure_ready` for one session while
+/// another session of the same owner already has a live context.
+#[allow(clippy::type_complexity)]
+fn gated_manager(
+    name: &str,
+    browser: Value,
+    gated_session: &str,
+) -> (
+    Arc<BrowserManager>,
+    Arc<FakeSource>,
+    Arc<AtomicBool>,
+    Arc<(Mutex<bool>, Condvar)>,
+    Arc<AtomicU64>,
+    PathBuf,
+) {
+    let dir = temp_dir(name);
+    let cfg = Arc::new(config(&dir, browser, true));
+    let socket = dir.join("cdp.sock");
+    spawn_server(&socket, Arc::new(FakeState::new()));
+    let fake = Arc::new(FakeSource::new());
+    fake.add("alice", "ses_1", &socket);
+    fake.add("alice", gated_session, &socket);
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Arc::new(SessionGateSource {
+        inner: fake.clone(),
+        gated_session: gated_session.to_string(),
+        entered: entered.clone(),
+        gate: gate.clone(),
+    });
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let clock_now = clock.clone();
+    let mcp = Arc::new(McpManager::new(&cfg.mcp));
+    let manager = Arc::new(BrowserManager::with_test_source(
+        cfg,
+        mcp,
+        source,
+        Duration::from_millis(200),
+        Arc::new(move || clock_now.load(Ordering::Relaxed)),
+    ));
+    (manager, fake, entered, gate, clock, dir)
+}
+
+#[test]
+fn reap_idle_waits_for_another_sessions_start_before_stopping() {
+    let browser = json!({
+        "enabled": true, "engine": "cdp",
+        "maxConcurrentPerUser": 4, "maxConcurrentGlobal": 8,
+        "idleTTL": 1, "maxTextBytes": 4096
+    });
+    let (manager, source, entered, gate, clock, dir) =
+        gated_manager("reap-start-race", browser, "ses_2");
+    let cancel = Arc::new(AtomicBool::new(false));
+    manager
+        .call(
+            "browser_tabs",
+            &json!({}),
+            "alice",
+            "ses_1",
+            "general",
+            &["browser".to_string()],
+            None,
+            &cancel,
+        )
+        .unwrap();
+    let second = {
+        let manager = manager.clone();
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            manager.call(
+                "browser_tabs",
+                &json!({}),
+                "alice",
+                "ses_2",
+                "general",
+                &["browser".to_string()],
+                None,
+                &cancel,
+            )
+        })
+    };
+    wait_for_flag(&entered);
+    clock.store(1_000_000 + 5_000, Ordering::SeqCst);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reaper = {
+        let manager = manager.clone();
+        std::thread::spawn(move || {
+            manager.reap_idle(1_000_000 + 5_000);
+            let _ = sender.send(());
+        })
+    };
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(150)).is_err(),
+        "reaper must wait for the in-flight start instead of stopping the browser"
+    );
+    open_gate(&gate);
+    second.join().unwrap().unwrap();
+    assert!(receiver.recv_timeout(Duration::from_secs(2)).is_ok());
+    reaper.join().unwrap();
+    assert_eq!(
+        source.stops.load(Ordering::SeqCst),
+        0,
+        "the in-use browser must never be stopped"
+    );
+    assert!(manager.context_count() >= 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reap_idle_waits_for_prewarm_before_stopping() {
+    let browser = json!({
+        "enabled": true, "engine": "cdp", "prewarm": true,
+        "maxConcurrentPerUser": 4, "maxConcurrentGlobal": 8,
+        "idleTTL": 1, "maxTextBytes": 4096
+    });
+    let (manager, source, entered, gate, clock, dir) =
+        gated_manager("reap-prewarm", browser, "ses_2");
+    manager
+        .call(
+            "browser_tabs",
+            &json!({}),
+            "alice",
+            "ses_1",
+            "general",
+            &["browser".to_string()],
+            None,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    let prewarm = {
+        let manager = manager.clone();
+        std::thread::spawn(move || manager.prewarm("alice", "ses_2"))
+    };
+    wait_for_flag(&entered);
+    clock.store(1_000_000 + 5_000, Ordering::SeqCst);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reaper = {
+        let manager = manager.clone();
+        std::thread::spawn(move || {
+            manager.reap_idle(1_000_000 + 5_000);
+            let _ = sender.send(());
+        })
+    };
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(150)).is_err(),
+        "reaper must wait for the prewarm instead of stopping the browser"
+    );
+    open_gate(&gate);
+    prewarm.join().unwrap();
+    assert!(receiver.recv_timeout(Duration::from_secs(2)).is_ok());
+    reaper.join().unwrap();
+    assert_eq!(source.stops.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A source that stands in for `BrowserProfiles`' lifecycle lock. The manager
 /// must never hold its own `inner` lock while calling any of these methods.
 struct LifecycleSource {
@@ -1251,16 +1196,13 @@ impl ProfileSource for LifecycleSource {
     fn touch(&self, username: &str, session_id: &str) {
         self.inner.touch(username, session_id)
     }
-    fn stop(&self, username: &str, session_id: &str) -> Result<bool, String> {
+    fn stop(&self, username: &str) -> Result<bool, String> {
         self.entered.store(true, Ordering::SeqCst);
         let _lifecycle = self
             .lifecycle
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        self.inner.stop(username, session_id)
-    }
-    fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
-        self.inner.remove_session(username, session_id)
+        self.inner.stop(username)
     }
     fn remove_user(&self, username: &str) -> Result<(), String> {
         self.entered.store(true, Ordering::SeqCst);
