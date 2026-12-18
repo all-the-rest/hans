@@ -6,7 +6,7 @@ mod sharing {
 use base64::Engine;
 use hans::auth::hash_password;
 use hans::config::Config;
-use hans::db::Store;
+use hans::db::{NewMessage, Store};
 use hans::http::{bind, serve_listener, App};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -231,6 +231,50 @@ fn config_gates_fail_closed_on_the_same_database() {
 
     server.restart(on(true, true));
     assert_eq!(req!(server, "GET", format!("/api/sessions/{id}"), carol).0, 200, "public readable again");
+}
+
+#[test]
+fn run_pins_stay_private_in_shared_transcripts() {
+    let server = start("runpins", on(true, true));
+    let (alice, bob, carol) = (basic("alice"), basic("bob"), basic("carol"));
+    let id = create(server.port, &alice, "pinned transcript");
+    let metadata = json!({
+        "automation": {"id": "aut", "run": 1},
+        "runPins": {"mcpServers": ["secret-server"], "systemPrompt": "agent"},
+    });
+    server
+        .store
+        .add_message(
+            &id,
+            "alice",
+            NewMessage {
+                role: "user",
+                content: "automation prompt",
+                metadata: Some(&metadata),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // The owner keeps the run metadata.
+    let (_, body) = req!(server, "GET", format!("/api/sessions/{id}"), alice);
+    assert_eq!(
+        json_body(&body)["messages"][0]["metadata"]["runPins"]["systemPrompt"],
+        "agent"
+    );
+    // A named grantee and a public viewer see the automation link, never the pin.
+    assert_eq!(grant(server.port, &alice, &id, "bob").0, 200);
+    assert_eq!(
+        public_toggle(server.port, &alice, &id, "{\"public\":true}").0,
+        200
+    );
+    for viewer in [&bob, &carol] {
+        let (status, body) = req!(server, "GET", format!("/api/sessions/{id}"), viewer);
+        assert_eq!(status, 200);
+        let detail = json_body(&body);
+        let metadata = &detail["messages"][0]["metadata"];
+        assert!(metadata.get("runPins").is_none(), "{detail}");
+        assert_eq!(metadata["automation"]["id"], "aut");
+    }
 }
 
 #[test]

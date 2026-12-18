@@ -8,6 +8,7 @@
 
 use crate::mcp::McpManager;
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Maximum size of one stored subset (after de-duplication).
 pub const MAX_MCP_SERVERS: usize = 64;
@@ -20,12 +21,13 @@ pub fn parse_names(value: Option<&Value>) -> Result<Option<Vec<String>>, String>
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => {
+            let mut seen = HashSet::with_capacity(items.len());
             let mut names: Vec<String> = Vec::with_capacity(items.len());
             for item in items {
                 let Some(name) = item.as_str() else {
                     return Err("mcpServers must be an array of strings".to_string());
                 };
-                if !names.iter().any(|existing| existing == name) {
+                if seen.insert(name) {
                     names.push(name.to_string());
                 }
             }
@@ -35,6 +37,34 @@ pub fn parse_names(value: Option<&Value>) -> Result<Option<Vec<String>>, String>
             Ok(Some(names))
         }
         Some(_) => Err("mcpServers must be an array of strings".to_string()),
+    }
+}
+
+/// Like [`parse_names`] for a field that must be an array: `null` is rejected
+/// instead of meaning "no selection".
+pub fn parse_required_names(value: &Value) -> Result<Vec<String>, String> {
+    parse_names(Some(value))?.ok_or_else(|| "mcpServers must be an array of strings".to_string())
+}
+
+/// Effective MCP subset for one step: the session's stored subset is a hard
+/// cap and a run pin narrows further. `None` means "no stored restriction"
+/// (unrestricted within the agent allowlist), while an empty list means "no
+/// MCP servers". Intersection order follows the pin so a pinned run is
+/// deterministic; without a pin the session order is preserved.
+pub fn effective(pin: Option<&[String]>, session: Option<&[String]>) -> Option<Vec<String>> {
+    match (pin, session) {
+        (None, None) => None,
+        (Some(pin), None) => Some(pin.to_vec()),
+        (None, Some(session)) => Some(session.to_vec()),
+        (Some(pin), Some(session)) => {
+            let cap: HashSet<&str> = session.iter().map(String::as_str).collect();
+            Some(
+                pin.iter()
+                    .filter(|name| cap.contains(name.as_str()))
+                    .cloned()
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -111,6 +141,53 @@ mod tests {
         assert!(parse_names(Some(&json!(many)))
             .unwrap_err()
             .contains("too many"));
+    }
+
+    #[test]
+    fn effective_is_cap_intersect_pin_never_or() {
+        let names = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        // No stored restriction on either side stays unrestricted.
+        assert_eq!(effective(None, None), None);
+        assert_eq!(
+            effective(Some(&names(&["a", "b"])), None),
+            Some(names(&["a", "b"]))
+        );
+        assert_eq!(
+            effective(None, Some(&names(&["b", "c"]))),
+            Some(names(&["b", "c"]))
+        );
+        // Both sides present: only the intersection survives, never the union.
+        assert_eq!(
+            effective(Some(&names(&["a", "b"])), Some(&names(&["b", "c"]))),
+            Some(names(&["b"]))
+        );
+        // An empty stored subset is "no MCP servers", not "unrestricted":
+        // a non-empty pin cannot bring a server back.
+        assert_eq!(
+            effective(Some(&names(&["a"])), Some(&names(&[]))),
+            Some(Vec::new())
+        );
+        // An empty pin stays empty even with a non-empty session subset.
+        assert_eq!(
+            effective(Some(&names(&[])), Some(&names(&["a"]))),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn required_names_reject_null_and_bad_shapes() {
+        assert_eq!(
+            parse_required_names(&json!(["a"])).unwrap(),
+            vec!["a".to_string()]
+        );
+        for bad in [json!(null), json!("a"), json!([1]), json!({})] {
+            assert!(parse_required_names(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

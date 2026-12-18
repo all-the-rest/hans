@@ -682,6 +682,25 @@ impl Agent {
         }
     }
 
+    /// Effective MCP subset for a child session: the parent's stored subset
+    /// (read fresh, falling back to the turn snapshot) is a hard cap and the
+    /// run pin narrows it. Never `pin.or(parent)`: a pin must not widen the
+    /// parent cap.
+    fn child_mcp_subset(
+        &self,
+        parent: &Session,
+        username: &str,
+        pins: &crate::run_pins::RunPins,
+    ) -> Option<Vec<String>> {
+        let parent_subset = self
+            .store
+            .get_session(&parent.id, username)
+            .ok()
+            .flatten()
+            .map_or_else(|| parent.mcp_servers.clone(), |fresh| fresh.mcp_servers);
+        crate::mcp_subset::effective(pins.mcp_servers.as_deref(), parent_subset.as_deref())
+    }
+
     /// Silent subagent used by an automation's `send.to.subagent`: one child
     /// session per run, no parent-stream events, same owner and depth gates as
     /// the ordinary `task` path. #106: the child starts with the automation
@@ -702,15 +721,14 @@ impl Agent {
         if self.config.max_subagent_depth < 1 {
             return Err("subagent depth limit reached (agent.maxSubagentDepth = 0)".to_string());
         }
+        let child_mcp = self.child_mcp_subset(parent, username, pins);
         let child = self.store.create_agent_session_model_mcp(
             username,
             &title_from(prompt),
             spec.id,
             Some(&parent.id),
             None,
-            pins.mcp_servers
-                .as_deref()
-                .or(parent.mcp_servers.as_deref()),
+            child_mcp.as_deref(),
         )?;
         let Some(lock) = self.reserve(&child.id) else {
             return Err("subagent session is already running".to_string());
@@ -923,8 +941,10 @@ impl Agent {
                     return Err("client disconnected".to_string());
                 }
                 // Queued prompts / automation inbox land in the transcript
-                // (and stream) as this run finishes, before `done` (#57).
-                run_pins.absorb(self.drain_automation_inbox(session, username, emit)?);
+                // (and stream) as this run finishes, before `done` (#57). No
+                // step follows, so a delivered pin is not adopted here; the
+                // next run drains it again from its message.
+                self.drain_automation_inbox(session, username, emit)?;
                 emit(&json!({"type": "done", "steps": step}));
                 return Ok(assistant);
             }
@@ -1132,7 +1152,9 @@ impl Agent {
                         &session.id,
                         spec.id,
                         &context.permissions,
-                        session.mcp_servers.as_deref(),
+                        // Same effective subset that offered the tools: the
+                        // session subset caps the run pin, never the reverse.
+                        context.mcp_servers.as_deref(),
                         cancel,
                     )
                 } else if call.name.starts_with(crate::mcp::PREFIX) {
@@ -1149,7 +1171,7 @@ impl Agent {
                             username: username.to_string(),
                             session_id: Some(session.id.clone()),
                         }),
-                        session.mcp_servers.as_deref(),
+                        context.mcp_servers.as_deref(),
                     )
                 } else if !spec.tools.contains(&call.name.as_str()) {
                     // The model can hallucinate a tool that was not offered.
@@ -1226,7 +1248,9 @@ impl Agent {
         if !emit(&json!({"type": "assistant", "message": limit_message})) {
             return Err("client disconnected".to_string());
         }
-        run_pins.absorb(self.drain_automation_inbox(session, username, emit)?);
+        // No step follows the max-steps stop either: deliver pending inbox
+        // rows but do not adopt their pins in this run.
+        self.drain_automation_inbox(session, username, emit)?;
         emit(&json!({"type": "done", "steps": self.config.max_steps}));
         Ok(limit_message)
     }
@@ -1271,15 +1295,14 @@ impl Agent {
         } else {
             description.chars().take(80).collect()
         };
+        let child_mcp = self.child_mcp_subset(parent, username, pins);
         let child = self.store.create_agent_session_model_mcp(
             username,
             &title,
             spec.id,
             Some(&parent.id),
             None,
-            pins.mcp_servers
-                .as_deref()
-                .or(parent.mcp_servers.as_deref()),
+            child_mcp.as_deref(),
         )?;
         if !emit(&json!({
             "type": "subagent",

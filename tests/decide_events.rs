@@ -515,6 +515,40 @@ fn decide_validation_rejects_bad_shapes() {
 }
 
 #[test]
+fn decide_branches_cannot_override_run_options() {
+    let fixture = fixture(true);
+    let session = fixture
+        .store
+        .create_session("alice", "branch options")
+        .unwrap();
+    for key in ["mcpServers", "systemPrompt"] {
+        let mut action = decide_action();
+        action["branches"]["a"][key] = if key == "mcpServers" {
+            json!([])
+        } else {
+            json!("agent")
+        };
+        let error = fixture
+            .runtime
+            .create("alice", &session, &body(&session.id, action), None)
+            .unwrap_err();
+        assert!(
+            error.contains("inherit the top-level"),
+            "{key} must be rejected: {error}"
+        );
+    }
+    // The top-level options remain valid and are persisted for the run.
+    let mut action = decide_action();
+    action["mcpServers"] = json!([]);
+    action["systemPrompt"] = json!("agent");
+    let created = fixture
+        .runtime
+        .create("alice", &session, &body(&session.id, action), None)
+        .unwrap();
+    assert_eq!(created.action["systemPrompt"], json!("agent"));
+}
+
+#[test]
 fn decide_validation_rejects_without_provider_and_shell_on_event() {
     let fixture = fixture(false);
     let session = fixture.store.create_session("alice", "none").unwrap();

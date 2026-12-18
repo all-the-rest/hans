@@ -35,7 +35,7 @@ Stand: v0.11.1. Die frühere Fork-Entscheidung aus der ersten Runde ist **überh
 | 46 | Persistenter KV-Speicher (#67) | **`storage.enabled` eigenes Flag (Default aus); Automation-/Global-Namespaces, AEAD-AAD Owner+Namespace.** | Keine TTL/public KV-API; HTTP nur global cleanup; `hans keys rotate` erfasst `kv_store`. |
 | 97 | Config-Hot-Reload (#97 Phase 1) | **`mcp` und `toolGates` sind hot (seit #104 zusätzlich `models`: Katalog/Prompt-Guidance, Registry-Rebuild in place); alles andere ist restart-only und wird fail-closed abgelehnt. Kein Watcher/SIGHUP, kein Live-Reload von Rollen/Usern.** | Ein ungültiger oder restart-only-Reload lässt den letzten gültigen Snapshot stehen; Antwort/Audit/Event enthalten nur Generation, Top-Level-Keys und Outcome. MCP-Änderungen werden reconciled (unveränderte Server behalten Verbindung/Toggle, geänderte starten deaktiviert, entfernte verlieren Angebot und Call-Gate); der Agent löst Prompt/Tools pro Step neu auf. #12/#23/#19 (MCP außerhalb Code Mode) bleiben unangetastet; Manifest/Deltas sind Phase 2. Carve-out #103: persistierte user-eigene Server werden beim Start und durch `App::reconcile_user_servers()` nach API-Schreiben in die Owner-registry übernommen. Der `mcp.reconcile`-Schritt eines Config-Reloads wendet nur `mcp.*`-Einstellungen an; `App::reload_config` liest die User-Zeilen **vor** `mcp.reconcile` aus der DB (ein unlesbarer Row bricht den Reload ab, bevor Runtime mutiert wird) und wendet sie **nach** dem Operator-Reconcile an. Tools werden beim nächsten Step neu aufgelöst; `mcp.userServers.enabled` ist Teil des hot-Blocks, der globale Kill-Switch stoppt Verbindungen sofort. |
 | 104 | Per-Model-Prompt-Guidance (#104) | **Familien-Guidance (GPT/Claude/Kimi) wird pro Step aus der effektiven Modell-ID (Upstream-ID vor Katalog-Alias, case-insensitive Substring, längster Treffer) additiv unter den gemeinsamen Safety-Prompt gehängt; `models[i].promptGuidance` ersetzt sie pro Eintrag. Kein `# Your Model`-Identitätsblock.** | Unbekanntes Modell/`None` erhält byte-identisch den bisherigen Prompt; Safety-/Sandbox-/Subagent-Sätze bleiben in jeder Variante unverändert und Guidance kann weder Tools noch Rechte/Sandbox erweitern. Prompt-Guidance ist serverseitig und erscheint nicht in `/api/models`, `/api/me` oder Provider-Status. Änderungen an `models` sind hot; eine geänderte `promptGuidance` greift für das laufende Turn-Modell am nächsten Step, ein Modellwechsel am nächsten Turn. |
-| 106 | MCP-Subset und Prompt-Wahl (#106) | **Session-PATCH darf `mcpServers` nur verengen; Automationen wählen pro Lauf ein MCP-Subset (Default: keins) und `systemPrompt` (`default`/`agent`). Ein Lauf löst beides einmal auf und pinnt es.** | Kein Rücksetzen auf „kein Subset" (das wäre eine Erweiterung); unbekannte/stale/fremde Namen scheitern owner-scoped mit `400`, fremde Sessions bleiben `404`. `systemPrompt: "default"` lässt nur den Agent-spezifischen Prompt weg, nie den gemeinsamen Hans-/Safety-Prompt. Der Pin ist metadata-only in der Inbox-Zeile; der konsumierende Turn fixiert seine Tool-Definitionen beim ersten gepinnten Step, damit Config-Reload oder PATCH mitten im Lauf nichts ändern. Alte Zeilen ohne Pin behalten das Per-Step-Verhalten. |
+| 106 | MCP-Subset und Prompt-Wahl (#106) | **Session-PATCH darf `mcpServers` nur verengen; Automationen wählen pro Lauf ein MCP-Subset (Default: keins) und `systemPrompt` (`default`/`agent`). Ein Lauf löst beides einmal auf und pinnt es. Das effektive Subset ist `Pin ∩ Session-Subset` (Cap-Semantik).** | Kein Rücksetzen auf „kein Subset" (das wäre eine Erweiterung); unbekannte/stale/fremde Namen scheitern owner-scoped mit `400`, fremde Sessions bleiben `404` (bzw. `403`, wenn lesbar aber nicht eigen). `systemPrompt: "default"` lässt nur den Agent-spezifischen Prompt weg, nie den gemeinsamen Hans-/Safety-Prompt. Der Pin ist metadata-only in der Inbox-Zeile; der konsumierende Turn fixiert die MCP-Tool-Definitionen beim ersten gepinnten Step. Ein vor #106 gespeicherter Automation-Lauf nutzt ab dem nächsten Lauf die neuen Defaults (`[]`/`default`); nur bereits gequeuete Inbox-Zeilen ohne Pin behalten das Per-Step-Verhalten. |
 
 ## Begründungen
 
@@ -375,10 +375,34 @@ Der eigentliche Pin liegt auf der gelieferten Inbox-Nachricht: der Lauf
 löst Subset und Prompt-Modus einmal gegen die Live-Registry auf
 (zurückgezogene Server fallen heraus, nichts wird erweitert) und der
 konsumierende Turn fixiert seine MCP-Tool-Definitionen beim ersten
-gepinnten Step. Ein Config-Reload oder Session-PATCH mitten im Lauf kann
-damit weder Tools austauschen noch den Prompt wechseln; Subagenten-Kinder
-erben nur die Metadaten des Pins, nie die aufgelösten Definitionen.
-`plan` bleibt read-only und sieht auch mit Pin keine MCP-Tools.
+gepinnten Step. Ein Config-Reload kann sie damit nicht austauschen und der
+Prompt wechselt nicht; Subagenten-Kinder erben nur die Metadaten des Pins,
+nie die aufgelösten Definitionen. `plan` bleibt read-only und sieht auch
+mit Pin keine MCP-Tools.
+
+Das effektive Subset ist eine Schnittmenge, keine Vereinigung: das
+gespeicherte Session-Subset ist die harte Obergrenze, der Pin verengt
+darüber hinaus. Fehlt eine Seite, gilt die andere; ein gespeichertes `[]`
+bleibt `[]`, auch mit nicht-leerem Pin. Dieselbe Regel gilt für Kinder und
+Subagenten (`parent ∩ pin`, nie `pin.or(parent)`), Forks erben das
+gespeicherte Session-Subset. Der Wert wird pro Step einmal aufgelöst und
+sowohl für das Tool-Angebot als auch für die Dispatch-Gates (Browser und
+MCP) verwendet, damit Angebot und Aufruf nie auseinanderlaufen.
+
+Pin-Lebenszyklus: Ein Turn übernimmt den ersten Pin, den er aus der
+Inbox drainiert - beim Run-Start oder an einer Step-Grenze; ein mitten im
+Lauf gelieferter Pin gilt ab dem nächsten Step. Spätere Lieferungen
+ersetzen ihn nie, und die terminalen Drains (Erfolg oder Max-Steps)
+liefern nur noch Nachrichten, ohne einen Pin zu übernehmen, weil kein
+Step mehr folgt. Ein `decide`-Branch erbt die Top-Level-Optionen; eigene
+`mcpServers`/`systemPrompt` am Branch werden mit festem `400` abgelehnt.
+
+Migration (Owner-Entscheid: Default none): Eine vor #106 gespeicherte
+Automation hat keine Optionen gespeichert und nutzt beim nächsten Lauf die
+neuen Defaults - kein MCP-Tool und der Standard-Prompt statt des
+Agent-Prompts. Nur eine bereits vor dem Upgrade gequeuete Inbox-Zeile
+trägt keinen Pin und behält das alte Per-Step-Verhalten; ein Backfill gibt
+es nicht.
 
 
 ## Verworfene Alternativen

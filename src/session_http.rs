@@ -225,10 +225,19 @@ pub(crate) fn get_session(
     else {
         return Err(HttpError::new(404, "Not found"));
     };
-    let messages = app
+    let mut messages = app
         .store
         .list_readable_messages(session_id, username, public_allowed, grants_allowed, 1000)
         .map_err(|e| HttpError::new(500, e))?;
+    if session.username != username {
+        // Share grantees and public viewers may read the transcript but not
+        // the owner's automation run options.
+        for message in &mut messages {
+            if let Some(metadata) = message.metadata.as_mut() {
+                crate::run_pins::strip_metadata(metadata);
+            }
+        }
+    }
     let mut body = crate::models_http::session_value(app, &session);
     body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
     let goal = crate::goals::load(&app.store, &session.id).map_err(|e| HttpError::new(500, e))?;
@@ -290,14 +299,8 @@ pub(crate) fn patch_session(
     // accepted. Validation against the live registry happens below.
     let mcp_requested: Option<Vec<String>> = match object.get("mcpServers") {
         None => None,
-        Some(Value::Null) => {
-            return bad_request(stream, cookie, "mcpServers must be an array of strings");
-        }
-        Some(value) => match crate::mcp_subset::parse_names(Some(value)) {
-            Ok(Some(names)) => Some(names),
-            Ok(None) => {
-                return bad_request(stream, cookie, "mcpServers must be an array of strings");
-            }
+        Some(value) => match crate::mcp_subset::parse_required_names(value) {
+            Ok(names) => Some(names),
             Err(message) => return bad_request(stream, cookie, &message),
         },
     };
@@ -329,6 +332,11 @@ pub(crate) fn patch_session(
             return crate::models_http::unknown_model(stream, app, cookie, message, username);
         }
     };
+    // Never rewrite (or announce) an unchanged subset: a repeated value is a
+    // valid no-op, not a `session.updated` event.
+    let mcp_changed = mcp_requested
+        .as_ref()
+        .is_some_and(|names| session.mcp_servers.as_deref() != Some(names.as_slice()));
     // Changed-field names in deterministic order for the bus event.
     let mut fields: Vec<&str> = Vec::new();
     if title_present {
@@ -343,10 +351,20 @@ pub(crate) fn patch_session(
     if archived.is_some() {
         fields.push("archived");
     }
-    if mcp_requested.is_some() {
+    if mcp_changed {
         fields.push("mcpServers");
     }
     if fields.is_empty() {
+        if mcp_requested.is_some() {
+            // The only requested change was the value already stored: answer
+            // the current row without a write, audit row or bus event.
+            return json_response(
+                stream,
+                200,
+                &crate::models_http::session_value(app, &session),
+                cookie,
+            );
+        }
         return bad_request(stream, cookie, "title is required");
     }
     if let Some(id) = &requested {
@@ -360,28 +378,56 @@ pub(crate) fn patch_session(
             );
         }
     }
+    // Validate every other write before the CAS: a rejected request must
+    // not leave the subset written while it answers 400.
     if let Some(title) = &title {
         if title.trim().is_empty() {
             return bad_request(stream, cookie, "title is required");
         }
+    }
+    // The CAS runs before the other writes: a lost race must not leave a
+    // renamed/modelled row behind while the request answers 409.
+    if mcp_changed {
+        let names = mcp_requested.as_ref().expect("changed implies requested");
+        // Compare-and-swap against the row the narrowing check read: a
+        // concurrent widening/replacement loses with zero affected rows.
+        let updated = app
+            .store
+            .set_session_mcp_servers(session_id, username, session.mcp_servers.as_deref(), names)
+            .map_err(|e| HttpError::new(500, e))?;
+        if !updated {
+            // No event and no audit row for a write that did not happen.
+            return match app
+                .store
+                .get_session(session_id, username)
+                .map_err(|e| HttpError::new(500, e))?
+            {
+                Some(_) => Err(HttpError::new(409, "session changed concurrently")),
+                None => Err(HttpError::new(404, "Not found")),
+            };
+        }
+    }
+    if let Some(title) = &title {
         app.store
             .rename_session(session_id, username, title.trim())
             .map_err(|e| HttpError::new(500, e))?;
     }
     if let Some(id) = &requested {
-        app.store
+        if !app
+            .store
             .set_session_model(session_id, username, id)
-            .map_err(|e| HttpError::new(500, e))?;
+            .map_err(|e| HttpError::new(500, e))?
+        {
+            return Err(HttpError::new(404, "Not found"));
+        }
     }
-    if pinned.is_some() || archived.is_some() {
-        app.store
+    if (pinned.is_some() || archived.is_some())
+        && !app
+            .store
             .set_session_flags(session_id, username, pinned, archived)
-            .map_err(|e| HttpError::new(500, e))?;
-    }
-    if let Some(names) = &mcp_requested {
-        app.store
-            .set_session_mcp_servers(session_id, username, names)
-            .map_err(|e| HttpError::new(500, e))?;
+            .map_err(|e| HttpError::new(500, e))?
+    {
+        return Err(HttpError::new(404, "Not found"));
     }
     app.store
         .audit_best_effort(username, "session.update", session_id, ip);
@@ -400,10 +446,12 @@ pub(crate) fn patch_session(
     if let Some(value) = archived {
         updated_data["archived"] = json!(value);
     }
-    if let Some(names) = &mcp_requested {
-        // Metadata only: names the owner may already see in the session
-        // payload, never config content, URLs or credentials.
-        updated_data["mcpServers"] = json!(names);
+    if mcp_changed {
+        if let Some(names) = &mcp_requested {
+            // Metadata only: names the owner may already see in the session
+            // payload, never config content, URLs or credentials.
+            updated_data["mcpServers"] = json!(names);
+        }
     }
     app.events
         .publish(username, "session.updated", updated_data);

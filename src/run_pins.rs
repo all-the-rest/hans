@@ -2,13 +2,21 @@
 //!
 //! An automation run resolves its MCP subset and prompt choice once and stores
 //! that metadata on the delivered inbox message. The consuming agent turn
-//! absorbs the first pin it sees and then never refreshes it: config reloads
-//! and session PATCHes during the run cannot change the offered tools. Normal
-//! turns carry no pin and keep the per-step refresh.
+//! adopts the first pin it drains and then never refreshes it: config reloads
+//! and session PATCHes during the run cannot widen or replace the offered
+//! tools. A pin delivered mid-run applies from the next step; later deliveries
+//! never replace an adopted pin, and the terminal drains adopt nothing because
+//! no step follows. Normal turns carry no pin and keep the per-step refresh.
+//!
+//! Set semantics: the session's stored subset is a hard cap and the pin
+//! narrows further ([`crate::mcp_subset::effective`]). Child and subagent
+//! sessions store that intersection, so a child never widens its parent.
 
 use crate::config::Config;
+use crate::db::Session;
 use crate::mcp::McpManager;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// Metadata key of the stored pin inside one inbox message.
 pub const METADATA_KEY: &str = "runPins";
@@ -104,21 +112,32 @@ impl RunPins {
     }
 
     /// Read a stored pin. `None` for rows written before #106 (no key). A
-    /// present but malformed pin fails closed: no MCP servers, default prompt.
+    /// present but malformed pin fails closed as a whole: no MCP servers and
+    /// the default prompt, never a partial list and never "all MCPs".
     pub fn from_metadata(metadata: Option<&Value>) -> Option<Self> {
         let raw = metadata?.get(METADATA_KEY)?;
         let object = raw.as_object();
         let mut mcp_servers: Vec<String> = Vec::new();
-        if let Some(items) = object
-            .and_then(|object| object.get("mcpServers"))
-            .and_then(Value::as_array)
-        {
-            for item in items {
-                let Some(name) = item.as_str() else { break };
-                if !mcp_servers.iter().any(|existing| existing == name) {
-                    mcp_servers.push(name.to_string());
+        match object.and_then(|object| object.get("mcpServers")) {
+            Some(Value::Array(items)) => {
+                let mut seen = HashSet::with_capacity(items.len());
+                let mut well_formed = true;
+                for item in items {
+                    match item.as_str() {
+                        Some(name) if seen.insert(name) => mcp_servers.push(name.to_string()),
+                        Some(_) => {}
+                        None => {
+                            well_formed = false;
+                            break;
+                        }
+                    }
+                }
+                if !well_formed {
+                    mcp_servers.clear();
                 }
             }
+            // Missing or not an array: no servers (fail closed).
+            _ => mcp_servers.clear(),
         }
         mcp_servers.truncate(crate::mcp_subset::MAX_MCP_SERVERS);
         let system_prompt = object
@@ -130,6 +149,57 @@ impl RunPins {
             system_prompt: Some(system_prompt),
             tools: None,
         })
+    }
+
+    /// Strict parse and owner-scoped validation of the #106 options on one
+    /// automation action at create/update time. Unlike [`from_action`] this
+    /// rejects unknown or stale names instead of dropping them. Absent fields
+    /// default to no MCP servers and the standard prompt; an explicit `null`
+    /// is rejected exactly like the session PATCH.
+    pub fn from_action_options(
+        action: &Value,
+        mcp: &McpManager,
+        config: &Config,
+        session: &Session,
+    ) -> Result<Self, String> {
+        let mcp_servers = match action.get("mcpServers") {
+            None => Vec::new(),
+            Some(value) => crate::mcp_subset::parse_required_names(value)?,
+        };
+        let permissions = config.permissions_for_user(&session.username);
+        crate::mcp_subset::validate_selection(mcp, &permissions, &session.username, &mcp_servers)?;
+        let system_prompt = match action.get("systemPrompt") {
+            None => SystemPromptMode::Default,
+            Some(value) => SystemPromptMode::parse(value)?,
+        };
+        Ok(Self::new(mcp_servers, system_prompt))
+    }
+
+    /// Persist the effective options on the stored action so create/read/update
+    /// responses always show the complete values (like `notify`).
+    pub fn normalize_action(&self, action: &mut Value) {
+        if let Some(object) = action.as_object_mut() {
+            object.insert(
+                "mcpServers".to_string(),
+                json!(self.mcp_servers.clone().unwrap_or_default()),
+            );
+            object.insert(
+                "systemPrompt".to_string(),
+                json!(self
+                    .system_prompt
+                    .unwrap_or(SystemPromptMode::Default)
+                    .as_str()),
+            );
+        }
+    }
+}
+
+/// Remove the pin from one message metadata object. Used before a session
+/// transcript is shown to a viewer who is not its owner (share grant or
+/// public): the automation link stays, the run options stay private.
+pub fn strip_metadata(metadata: &mut Value) {
+    if let Some(object) = metadata.as_object_mut() {
+        object.remove(METADATA_KEY);
     }
 }
 
@@ -183,12 +253,61 @@ mod tests {
             json!("all"),
             json!({"mcpServers": "a", "systemPrompt": "other"}),
             json!({"mcpServers": [1, "a"], "systemPrompt": 7}),
+            // A partially valid list is malformed as a whole: never keep "a".
+            json!({"mcpServers": ["a", 1], "systemPrompt": 7}),
         ] {
             let mut metadata = json!({});
             metadata[METADATA_KEY] = raw.clone();
             let pins = RunPins::from_metadata(Some(&metadata)).unwrap();
             assert_eq!(pins.mcp_servers, Some(Vec::new()), "{raw}");
             assert_eq!(pins.system_prompt, Some(SystemPromptMode::Default), "{raw}");
+        }
+        // A valid prompt beside a malformed server list is kept: it cannot widen.
+        let mut metadata = json!({});
+        metadata[METADATA_KEY] = json!({"mcpServers": ["a", 1], "systemPrompt": "agent"});
+        let pins = RunPins::from_metadata(Some(&metadata)).unwrap();
+        assert_eq!(pins.mcp_servers, Some(Vec::new()));
+        assert_eq!(pins.system_prompt, Some(SystemPromptMode::Agent));
+    }
+
+    #[test]
+    fn action_options_reject_null_and_bad_shapes_with_defaults() {
+        let config = crate::config::validate_config(
+            &json!({
+                "secret": "0123456789abcdef0123456789abcdef",
+                "db": "/tmp/hans-run-pins-unit.sqlite",
+                "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
+                "provider": {"type": "none"},
+            }),
+            "unit",
+        )
+        .unwrap();
+        let mcp = crate::mcp::McpManager::empty();
+        let session = crate::db::Store::open(&std::env::temp_dir().join(format!(
+            "hans-run-pins-{}-{}.sqlite",
+            std::process::id(),
+            crate::db::now_ms()
+        )))
+        .unwrap()
+        .create_session("alice", "pins")
+        .unwrap();
+        // Absent options mean no MCP servers and the standard prompt.
+        let pins =
+            RunPins::from_action_options(&json!({"type": "prompt"}), &mcp, &config, &session)
+                .unwrap();
+        assert_eq!(pins.mcp_servers, Some(Vec::new()));
+        assert_eq!(pins.system_prompt, Some(SystemPromptMode::Default));
+        // Explicit null is not "absent": reject it like the session PATCH.
+        for bad in [
+            json!({"type": "prompt", "mcpServers": null}),
+            json!({"type": "prompt", "systemPrompt": null}),
+            json!({"type": "prompt", "mcpServers": "a"}),
+            json!({"type": "prompt", "systemPrompt": "other"}),
+        ] {
+            assert!(
+                RunPins::from_action_options(&bad, &mcp, &config, &session).is_err(),
+                "{bad}"
+            );
         }
     }
 

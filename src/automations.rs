@@ -32,6 +32,9 @@ mod scheduler_impl;
 #[path = "automations_prompt.rs"]
 mod prompt_impl;
 
+#[path = "automation_shell.rs"]
+mod shell_impl;
+
 pub use scheduler_impl::spawn_scheduler;
 
 const MAX_NAME_BYTES: usize = 200;
@@ -481,8 +484,7 @@ fn prepare_with_mode(
         .ok_or_else(|| "action must be an object".to_string())?;
     let action_type = string_field(action, "type")?.to_string();
     authorize_action_with_models(action, config, &session.username, session, models)?;
-    let run_options =
-        crate::automation_code::parse_action_run_options(action, mcp, config, session)?;
+    let run_options = crate::run_pins::RunPins::from_action_options(action, mcp, config, session)?;
     if !(mode.trigger_unchanged && mode.action_unchanged) {
         crate::automation_events::validate_event_prepare(
             mcp,
@@ -493,7 +495,7 @@ fn prepare_with_mode(
         )?;
     }
     let mut action = action.clone();
-    crate::automation_code::normalize_action_run_options(&mut action, &run_options);
+    run_options.normalize_action(&mut action);
     // Persist the effective rule (default destination `same`) so create,
     // read and update responses always show the complete `notify` object.
     if let Some(rule) = parse_notify(&action, &action_type)? {
