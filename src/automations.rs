@@ -37,7 +37,6 @@ pub use scheduler_impl::spawn_scheduler;
 const MAX_NAME_BYTES: usize = 200;
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_CODE_BYTES: usize = 64 * 1024;
-const MAX_COMMAND_BYTES: usize = 8 * 1024;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const DISABLED_RETRY_MS: i64 = 60 * 60 * 1000;
 const MAX_SLEEP_SECS: u64 = 30;
@@ -241,7 +240,7 @@ impl AutomationRuntime {
             .map_err(|retry| format!("rate limited; retry in {retry} ms"))
     }
 
-    fn count_tool_call(&self, username: &str) -> Result<(), String> {
+    pub(crate) fn count_tool_call(&self, username: &str) -> Result<(), String> {
         self.limiter
             .check(
                 &format!("tools:{username}"),
@@ -322,26 +321,6 @@ pub(crate) fn scan_code_source(source: &str) -> Result<bool, String> {
     Ok(source.contains("subagent"))
 }
 
-fn shell_policy(command: &str) -> Result<(), String> {
-    if command.is_empty() || command.len() > MAX_COMMAND_BYTES {
-        return Err(format!(
-            "shell command must be 1..{MAX_COMMAND_BYTES} bytes"
-        ));
-    }
-    if command.contains(['\0', '\n', '\r']) {
-        return Err("shell command must be a single line without NUL bytes".to_string());
-    }
-    for denied in ["sudo", "chown", "mount ", "setuid"] {
-        if command
-            .split_whitespace()
-            .any(|word| word == denied.trim_end())
-        {
-            return Err(format!("shell command is not authorized: {denied}"));
-        }
-    }
-    Ok(())
-}
-
 /// One-time authorization against existing agent gates. No `save` of an
 /// "always" permission is performed: a denied action stays denied.
 pub fn authorize_action(
@@ -395,7 +374,7 @@ pub(crate) fn authorize_action_with_models(
         }
         "shell" => {
             let command = string_field(action, "command")?;
-            shell_policy(command)?;
+            crate::automation_code::shell_policy(command)?;
             if !spec.tools.contains(&"shell") {
                 return Err(format!("the {} agent has no shell permission", spec.id));
             }
@@ -502,6 +481,8 @@ fn prepare_with_mode(
         .ok_or_else(|| "action must be an object".to_string())?;
     let action_type = string_field(action, "type")?.to_string();
     authorize_action_with_models(action, config, &session.username, session, models)?;
+    let run_options =
+        crate::automation_code::parse_action_run_options(action, mcp, config, session)?;
     if !(mode.trigger_unchanged && mode.action_unchanged) {
         crate::automation_events::validate_event_prepare(
             mcp,
@@ -512,6 +493,7 @@ fn prepare_with_mode(
         )?;
     }
     let mut action = action.clone();
+    crate::automation_code::normalize_action_run_options(&mut action, &run_options);
     // Persist the effective rule (default destination `same`) so create,
     // read and update responses always show the complete `notify` object.
     if let Some(rule) = parse_notify(&action, &action_type)? {
@@ -1126,6 +1108,15 @@ impl AutomationRuntime {
         // Effective notification rule: the top-level action's rule, possibly
         // overridden by the decide branch that actually runs.
         *notify_out = parse_notify(&automation.action, kind).ok().flatten();
+        // #106: resolve this run's MCP subset and prompt choice exactly once;
+        // every delivered prompt and child run below reuses this value, so a
+        // config reload or session PATCH mid-run cannot change it.
+        let pins = crate::run_pins::from_action(
+            &automation.action,
+            &self.mcp,
+            &self.config,
+            &automation.username,
+        );
         if let Some(expires) = automation.expires_at {
             if expires <= now {
                 return Ok(ActionResult::paused("automation expired"));
@@ -1149,9 +1140,11 @@ impl AutomationRuntime {
         let stored_is_event =
             crate::mcp_event_store::event_trigger_parts(&automation.trigger).is_some();
         match kind {
-            "prompt" => self.execute_prompt(automation, now, run, event, notify_out.as_ref()),
-            "code" => self.execute_code(automation, now, run, event),
-            "decide" => self.execute_decide(automation, now, run, event, notify_out),
+            "prompt" => {
+                self.execute_prompt(automation, now, run, event, notify_out.as_ref(), &pins)
+            }
+            "code" => self.execute_code(automation, now, run, event, &pins),
+            "decide" => self.execute_decide(automation, now, run, event, notify_out, &pins),
             "shell" => {
                 if event.is_some() || stored_is_event {
                     return Err("shell actions cannot run from event triggers".to_string());
@@ -1162,43 +1155,13 @@ impl AutomationRuntime {
         }
     }
 
-    pub(crate) fn execute_shell(&self, automation: &Automation) -> Result<ActionResult, String> {
-        let command = automation
-            .action
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "stored shell action has no command".to_string())?;
-        shell_policy(command)?;
-        self.count_tool_call(&automation.username)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let value = crate::tools::execute_tool_value(
-            &self.sandbox,
-            &automation.username,
-            "shell",
-            &json!({"command": command}),
-            &cancel,
-        )?;
-        let code = value.get("code").and_then(Value::as_i64).unwrap_or(1);
-        let mut output = String::new();
-        if let Some(stdout) = value.get("stdout").and_then(Value::as_str) {
-            output.push_str(stdout);
-        }
-        if let Some(stderr) = value.get("stderr").and_then(Value::as_str) {
-            if !stderr.is_empty() {
-                output.push_str("\n[stderr]\n");
-                output.push_str(stderr);
-            }
-        }
-        output.push_str(&format!("\n[exit code {code}]"));
-        Ok(ActionResult::ok(Some(truncate(&output))))
-    }
-
     pub(crate) fn execute_code(
         &self,
         automation: &Automation,
         now: i64,
         run: i64,
         event: Option<&Value>,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<ActionResult, String> {
         let source = automation
             .action
@@ -1322,7 +1285,7 @@ impl AutomationRuntime {
                 result.done = true;
             }
             if let Some(send) = object.get("send").filter(|value| value.is_object()) {
-                self.deliver_send(automation, send, &mut result)?;
+                self.deliver_send(automation, send, &mut result, pins)?;
             }
             if result.output.is_none() {
                 result.output = Some(truncate(&value.to_string()));
@@ -1338,6 +1301,7 @@ impl AutomationRuntime {
         automation: &Automation,
         send: &Value,
         result: &mut ActionResult,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<(), String> {
         let prompt = send
             .get("prompt")
@@ -1373,9 +1337,13 @@ impl AutomationRuntime {
             {
                 return Err("subagent send requires can_spawn and depth >= 1".to_string());
             }
-            let child_id =
-                self.agent
-                    .automation_subagent(&parent, &automation.username, agent_id, prompt)?;
+            let child_id = self.agent.automation_subagent(
+                &parent,
+                &automation.username,
+                agent_id,
+                prompt,
+                pins,
+            )?;
             result.output = Some(truncate(&format!("sent to subagent {child_id}")));
         } else {
             let target = automation.session_id.clone();
@@ -1386,7 +1354,7 @@ impl AutomationRuntime {
             {
                 return Err(format!("session not found: {target}"));
             }
-            let metadata = json!({
+            let mut metadata = json!({
                 "automation": {
                     "id": automation.id,
                     "name": automation.name,
@@ -1395,6 +1363,7 @@ impl AutomationRuntime {
                     "late": false,
                 }
             });
+            pins.attach(&mut metadata);
             let id = format!("msg_aut_{}_{}", automation.id, automation.run_count);
             if self.store.enqueue_inbox(
                 &id,

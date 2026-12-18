@@ -136,6 +136,47 @@ Audit actions (detail is the server name only — never URL, description
 or credential): `mcp.server.create`, `mcp.server.test`,
 `mcp.server.reconnect`, `mcp.server.delete`.
 
+## Session and automation MCP subsets (#106)
+
+A session can be narrowed to a subset of MCP servers at any time, not just at
+creation. `PATCH /api/sessions/:id` accepts `mcpServers` beside
+`title`/`model`/`pinned`/`archived`:
+
+- Array of strings, de-duplicated in first-seen order, at most 64 entries;
+  `null` and other shapes are a fixed `400`.
+- **Narrowing only.** A stored subset can never be widened or cleared back to
+  "no subset"; a session without one starts from everything its owner may use.
+  An empty array is the valid narrowing to *no MCP servers*.
+- Every name is validated owner-scoped exactly like creation: an operator
+  server must exist and pass the owner role's `permission`, an own user server
+  must exist under the owner key. Unknown, foreign or stale names fail closed
+  with `400` (`unknown MCP server: …`, `MCP server not permitted: …`).
+- Foreign sessions keep the session contract: `404` when invisible, `403`
+  when readable but not owned.
+- The write publishes `session.updated` with `fields: ["mcpServers"]` and the
+  name array only (never URL, credential or config content). The next model
+  step of that session resolves the new subset; subagent children and forks
+  inherit the stored value.
+
+Automation actions accept two optional run options (on the top-level action;
+a `decide` action's chosen branch inherits them):
+
+| Field | Values | Default |
+| --- | --- | --- |
+| `mcpServers` | subset of servers the automation owner may use (operator with permission or own user server), max 64 | `[]` (no MCP servers) |
+| `systemPrompt` | `"default"` (standard Hans prompt) or `"agent"` (plus the target agent's prompt), any other value `400` | `"default"` |
+
+Validation runs in `prepare` with strict types and owner scope; effective values
+are persisted on the action like `notify`. At run start the subset is resolved
+once against the live registry (revoked/deleted names drop out, never widen)
+and pinned on the delivered inbox message together with the prompt choice. The
+consuming turn keeps that pin for its whole run: its MCP tool definitions are
+captured on the first pinned step and reused, so a config reload or session
+PATCH mid-run changes nothing. Rows written before #106 carry no pin and keep
+the old per-step behaviour. `plan` still sees no MCP tool, pin or not; the
+`decide` provider call itself has no tools and no Hans system prompt, so the
+options only affect the prompts/branches it delivers.
+
 ## User-owned servers (#103)
 
 `mcp.userServers.enabled` (code default `true`) is the global kill switch.

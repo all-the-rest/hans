@@ -1,15 +1,22 @@
-//! Per-step context resolution (issue #97, Phase 1).
+//! Per-step context resolution (issue #97, Phase 1; #106 run pins).
 //!
 //! Every model step re-reads the current config snapshot and the live MCP
 //! manager instead of reusing the definitions captured at the start of the
 //! turn. Built from fields shared with `Agent`, so `agent.rs` stays under the
 //! repository size ceiling. The call gate is never cached here: it keeps
 //! checking live at dispatch time (#63).
+//!
+//! #106: a turn that consumed an automation pin fixes its MCP subset (and its
+//! prompt choice) for the whole run. The first pinned step also captures the
+//! tool definitions; later config reloads or session PATCHes cannot change
+//! them. Unpinned turns keep the per-step refresh, and re-read the session row
+//! so a PATCH is visible at the next step.
 
 use super::{prompt_impl, Agent};
 use crate::agents;
 use crate::db::Session;
 use crate::goals::Goal;
+use crate::run_pins::{RunPins, SystemPromptMode};
 use serde_json::{json, Value};
 
 /// The provider request for one step. Only definitions and metadata — never
@@ -32,6 +39,28 @@ impl Agent {
         goal: Option<&Goal>,
         model_id: Option<&str>,
     ) -> StepContext {
+        self.context_for_step_with_pins(
+            session,
+            username,
+            depth,
+            goal,
+            model_id,
+            &mut RunPins::default(),
+        )
+    }
+
+    /// #106 variant: `pins` carries an automation's fixed MCP subset, prompt
+    /// choice and (after the first call) the captured tool definitions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn context_for_step_with_pins(
+        &self,
+        session: &Session,
+        username: &str,
+        depth: u32,
+        goal: Option<&Goal>,
+        model_id: Option<&str>,
+        pins: &mut RunPins,
+    ) -> StepContext {
         let snapshot = self.config_store.current();
         let config = snapshot.config.as_ref();
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
@@ -45,7 +74,8 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
-        let mut prompt = prompt_impl::system_prompt(
+        let prompt_mode = pins.system_prompt.unwrap_or(SystemPromptMode::Agent);
+        let mut prompt = prompt_impl::system_prompt_mode(
             spec,
             username,
             depth,
@@ -53,6 +83,7 @@ impl Agent {
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
             &model_guidance,
+            prompt_mode.includes_agent_prompt(),
         );
         let custom =
             crate::policy_store::effective_instructions(&self.store, username, &session.agent);
@@ -70,15 +101,37 @@ impl Agent {
         // reading it from the snapshot keeps one source of truth per step.
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
-        let mut tools = crate::tools::tool_definitions_for_agent(spec, can_spawn);
-        tools.extend(crate::browser::turn_tool_definitions(
-            self,
-            spec,
-            username,
-            &session.id,
-            &permissions,
-            session.mcp_servers.as_deref(),
-        ));
+        let tools = match &pins.tools {
+            // Fixed for the run: a reload or PATCH after this point is not
+            // applied to an already-pinned turn.
+            Some(tools) => tools.clone(),
+            None => {
+                let mcp_servers = match &pins.mcp_servers {
+                    Some(pinned) => Some(pinned.clone()),
+                    // Unpinned: the session row may have changed since the
+                    // turn started, so read it fresh instead of the snapshot.
+                    None => self
+                        .store
+                        .get_session(&session.id, username)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| session.mcp_servers.clone(), |fresh| fresh.mcp_servers),
+                };
+                let mut tools = crate::tools::tool_definitions_for_agent(spec, can_spawn);
+                tools.extend(crate::browser::turn_tool_definitions(
+                    self,
+                    spec,
+                    username,
+                    &session.id,
+                    &permissions,
+                    mcp_servers.as_deref(),
+                ));
+                if pins.is_pinned() {
+                    pins.tools = Some(tools.clone());
+                }
+                tools
+            }
+        };
         StepContext {
             system_message,
             tools,

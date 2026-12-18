@@ -379,6 +379,7 @@ impl Agent {
         depth: u32,
         cancel: &Arc<AtomicBool>,
         events: &Arc<Mutex<Vec<Value>>>,
+        pins: &crate::run_pins::RunPins,
     ) -> crate::codemode::CodeHooks {
         let handle = self.clone();
         let session_id = session.id.clone();
@@ -514,6 +515,7 @@ impl Agent {
                 events.clone(),
                 session.clone(),
             );
+            let pins = pins.metadata_only();
             Arc::new(move |args: &Value| -> Result<String, String> {
                 rate_limit("task")?;
                 if !spec.can_spawn {
@@ -526,7 +528,7 @@ impl Agent {
                     ));
                 }
                 let mut emit = queued_emit(events.clone());
-                handle.run_subagent(&session, &username, args, &mut emit, &cancel, depth)
+                handle.run_subagent(&session, &username, args, &mut emit, &cancel, depth, &pins)
             })
         };
 
@@ -682,13 +684,15 @@ impl Agent {
 
     /// Silent subagent used by an automation's `send.to.subagent`: one child
     /// session per run, no parent-stream events, same owner and depth gates as
-    /// the ordinary `task` path.
+    /// the ordinary `task` path. #106: the child starts with the automation
+    /// run's pinned MCP subset and prompt choice, not the parent's.
     pub fn automation_subagent(
         &self,
         parent: &Session,
         username: &str,
         agent_id: &str,
         prompt: &str,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<String, String> {
         let spec = agents::find(agent_id).ok_or_else(|| format!("unknown agent: {agent_id}"))?;
         let parent_spec = agents::find(&parent.agent).unwrap_or_else(agents::default_agent);
@@ -704,14 +708,26 @@ impl Agent {
             spec.id,
             Some(&parent.id),
             None,
-            parent.mcp_servers.as_deref(),
+            pins.mcp_servers
+                .as_deref()
+                .or(parent.mcp_servers.as_deref()),
         )?;
         let Some(lock) = self.reserve(&child.id) else {
             return Err("subagent session is already running".to_string());
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let job_id = self.job_begin(&child, username, 1);
-        let result = self.run_unlocked(&child, username, prompt, &mut |_| true, &cancel, 1, None);
+        let child_pins = pins.metadata_only();
+        let result = self.run_unlocked(
+            &child,
+            username,
+            prompt,
+            &mut |_| true,
+            &cancel,
+            1,
+            None,
+            &child_pins,
+        );
         self.job_finish(&job_id, &result);
         self.release(&child.id, lock);
         result
@@ -750,7 +766,16 @@ impl Agent {
             },
         };
         let job_id = self.job_begin(session, username, 0);
-        let result = self.run_unlocked(session, username, text, emit, cancel, 0, model_override);
+        let result = self.run_unlocked(
+            session,
+            username,
+            text,
+            emit,
+            cancel,
+            0,
+            model_override,
+            &crate::run_pins::RunPins::default(),
+        );
         self.job_finish(&job_id, &result);
         if owned {
             self.release(&session.id, token);
@@ -817,7 +842,11 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
         depth: u32,
         model_override: Option<String>,
+        run_pins: &crate::run_pins::RunPins,
     ) -> Result<Message, String> {
+        // Tools always resolve inside this run: a caller hands over the pin's
+        // metadata only, never definitions captured for another agent.
+        let mut run_pins = run_pins.metadata_only();
         let content = text.trim();
         if content.is_empty() {
             return Err("message must not be empty".to_string());
@@ -846,7 +875,7 @@ impl Agent {
         if !emit(&json!({"type": "user", "message": user_message})) {
             return Err("client disconnected".to_string());
         }
-        self.drain_automation_inbox(session, username, emit)?;
+        run_pins.absorb(self.drain_automation_inbox(session, username, emit)?);
 
         // The agent choice stays fixed for the session (#78); only the
         // resolved capabilities are refreshed from the snapshot per step.
@@ -861,16 +890,17 @@ impl Agent {
             if !emit(&json!({"type": "step", "step": step})) {
                 return Err("client disconnected".to_string());
             }
-            self.drain_automation_inbox(session, username, emit)?;
+            run_pins.absorb(self.drain_automation_inbox(session, username, emit)?);
             // #97: a reload between steps is visible on this step. Hans has
             // no in-turn retry path; every new step resolves again from the
             // same snapshot+manager policy.
-            let context = self.context_for_step(
+            let context = self.context_for_step_with_pins(
                 session,
                 username,
                 depth,
                 goal.as_ref(),
                 effective_model.as_deref(),
+                &mut run_pins,
             );
             let mut messages = vec![context.system_message.clone()];
             messages.extend(self.build_history(session, username)?);
@@ -894,7 +924,7 @@ impl Agent {
                 }
                 // Queued prompts / automation inbox land in the transcript
                 // (and stream) as this run finishes, before `done` (#57).
-                self.drain_automation_inbox(session, username, emit)?;
+                run_pins.absorb(self.drain_automation_inbox(session, username, emit)?);
                 emit(&json!({"type": "done", "steps": step}));
                 return Ok(assistant);
             }
@@ -971,7 +1001,15 @@ impl Agent {
                             self.config.max_subagent_depth
                         ))
                     } else {
-                        self.run_subagent(session, username, &call.arguments, emit, cancel, depth)
+                        self.run_subagent(
+                            session,
+                            username,
+                            &call.arguments,
+                            emit,
+                            cancel,
+                            depth,
+                            &run_pins,
+                        )
                     }
                 } else if call.name == "code" {
                     // Code Mode is session-bound too: its globals for session
@@ -989,8 +1027,8 @@ impl Agent {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let events = Arc::new(Mutex::new(Vec::new()));
-                        let hooks =
-                            self.code_hooks(session, username, spec, depth, cancel, &events);
+                        let hooks = self
+                            .code_hooks(session, username, spec, depth, cancel, &events, &run_pins);
                         let result = crate::codemode::run(
                             &self.sandbox,
                             username,
@@ -1188,7 +1226,7 @@ impl Agent {
         if !emit(&json!({"type": "assistant", "message": limit_message})) {
             return Err("client disconnected".to_string());
         }
-        self.drain_automation_inbox(session, username, emit)?;
+        run_pins.absorb(self.drain_automation_inbox(session, username, emit)?);
         emit(&json!({"type": "done", "steps": self.config.max_steps}));
         Ok(limit_message)
     }
@@ -1205,6 +1243,7 @@ impl Agent {
         emit: &mut dyn FnMut(&Value) -> bool,
         cancel: &Arc<AtomicBool>,
         depth: u32,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<String, String> {
         let description = args
             .get("description")
@@ -1238,7 +1277,9 @@ impl Agent {
             spec.id,
             Some(&parent.id),
             None,
-            parent.mcp_servers.as_deref(),
+            pins.mcp_servers
+                .as_deref()
+                .or(parent.mcp_servers.as_deref()),
         )?;
         if !emit(&json!({
             "type": "subagent",
@@ -1289,6 +1330,7 @@ impl Agent {
         // its own session id from a second connected client.
         self.register_turn(&child.id, cancel);
         let job_id = self.job_begin(&child, username, depth + 1);
+        let child_pins = pins.metadata_only();
         let result = self.run_unlocked(
             &child,
             username,
@@ -1297,6 +1339,7 @@ impl Agent {
             cancel,
             depth + 1,
             None,
+            &child_pins,
         );
         self.job_finish(&job_id, &result);
         self.end_turn(&child.id, cancel);

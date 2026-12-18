@@ -53,6 +53,7 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
         depth: u32,
         model_override: Option<String>,
+        pins: &crate::run_pins::RunPins,
     ) -> Result<Message, String> {
         if text.trim().is_empty() {
             return Err("message must not be empty".to_string());
@@ -69,8 +70,16 @@ impl Agent {
             return Err("session is paused".to_string());
         }
         self.publish_event(username, "run.started", json!({"sessionId": session.id}));
-        let result =
-            self.run_turn_inner(session, username, text, emit, cancel, depth, model_override);
+        let result = self.run_turn_inner(
+            session,
+            username,
+            text,
+            emit,
+            cancel,
+            depth,
+            model_override,
+            pins,
+        );
         match result {
             Ok(message) => {
                 self.publish_event(

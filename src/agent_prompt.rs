@@ -18,7 +18,12 @@ Rules:
 - Answer in the language the user writes in.
 - If a task needs network access, check the sandbox policy stated below; if it is disabled, explain that instead of claiming success. Credentials are never injected into the sandbox.";
 
-pub(super) fn system_prompt(
+/// #106: `include_agent_prompt = false` is the automation `systemPrompt:
+/// "default"` choice. The standard Hans prompt (and every sandbox/goal
+/// sentence) stays; only the target agent's own prompt is omitted. The result
+/// is never empty.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn system_prompt_mode(
     spec: &AgentSpec,
     username: &str,
     depth: u32,
@@ -26,6 +31,7 @@ pub(super) fn system_prompt(
     allow_network: bool,
     shared_folders: &[PathBuf],
     model_guidance: &str,
+    include_agent_prompt: bool,
 ) -> String {
     let base = if shared_folders.is_empty() {
         SYSTEM_PROMPT.to_string()
@@ -35,7 +41,11 @@ pub(super) fn system_prompt(
             "Other users' private workspaces stay unreachable, but the configured shared folders are shared with all sandbox users;",
         )
     };
-    let mut prompt = format!("{base}\n\n{}", spec.prompt);
+    let mut prompt = if include_agent_prompt {
+        format!("{base}\n\n{}", spec.prompt)
+    } else {
+        base
+    };
     if !model_guidance.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(model_guidance);
@@ -101,12 +111,26 @@ mod tests {
     fn model_guidance_lands_between_agent_prompt_and_sandbox_block() {
         let spec = agents::find("general").unwrap();
         let guidance = crate::prompt_variants::builtin_guidance("gpt-6.3-astra");
-        let prompt = system_prompt(spec, "alice", 0, 2, false, &[], guidance);
+        let prompt = system_prompt_mode(spec, "alice", 0, 2, false, &[], guidance, true);
         let agent_at = prompt.find(spec.prompt).unwrap();
         let guidance_at = prompt.find(guidance).unwrap();
         let sandbox_at = prompt.find("Sandbox user: alice").unwrap();
         assert!(agent_at < guidance_at && guidance_at < sandbox_at);
         assert!(prompt.contains("Model guidance (GPT family):"));
+    }
+
+    #[test]
+    fn default_prompt_mode_is_never_empty_and_omits_only_the_agent_prompt() {
+        let spec = agents::find("general").unwrap();
+        let prompt = system_prompt_mode(spec, "alice", 0, 2, false, &[], "", false);
+        assert!(
+            !prompt.trim().is_empty(),
+            "the default prompt is never empty"
+        );
+        assert!(prompt.starts_with("You are Hans, a coding agent."));
+        assert!(!prompt.contains(spec.prompt));
+        assert!(prompt.contains("Sandbox user: alice"));
+        assert!(prompt.contains("No shared folders are configured"));
     }
 
     #[test]
@@ -116,7 +140,8 @@ mod tests {
             let guidance = crate::prompt_variants::builtin_guidance(model);
             assert!(!guidance.is_empty());
             for allow_network in [false, true] {
-                let prompt = system_prompt(spec, "bob", 1, 2, allow_network, &[], guidance);
+                let prompt =
+                    system_prompt_mode(spec, "bob", 1, 2, allow_network, &[], guidance, true);
                 assert!(
                     prompt.contains("Rules:\n- Address files with paths relative to the workspace")
                 );
@@ -134,7 +159,7 @@ mod tests {
             }
         }
         let plan = agents::find("plan").unwrap();
-        let prompt = system_prompt(plan, "alice", 0, 2, false, &[], "");
+        let prompt = system_prompt_mode(plan, "alice", 0, 2, false, &[], "", true);
         assert!(prompt.contains("You cannot delegate to further subagents."));
         assert!(!prompt.contains("Model guidance ("));
         assert!(prompt.contains(&format!("{}\n\nSandbox user: alice", plan.prompt)));

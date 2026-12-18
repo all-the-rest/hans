@@ -92,6 +92,7 @@ fn plan_hooks_deny_save_and_invoke_function() {
         0,
         &cancel,
         &Arc::new(Mutex::new(Vec::new())),
+        &crate::run_pins::RunPins::default(),
     );
     let save_err = (hooks.save_function)(&json!({"name": "x", "source": "return 1"})).unwrap_err();
     assert!(

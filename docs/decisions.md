@@ -35,6 +35,7 @@ Stand: v0.11.1. Die frühere Fork-Entscheidung aus der ersten Runde ist **überh
 | 46 | Persistenter KV-Speicher (#67) | **`storage.enabled` eigenes Flag (Default aus); Automation-/Global-Namespaces, AEAD-AAD Owner+Namespace.** | Keine TTL/public KV-API; HTTP nur global cleanup; `hans keys rotate` erfasst `kv_store`. |
 | 97 | Config-Hot-Reload (#97 Phase 1) | **`mcp` und `toolGates` sind hot (seit #104 zusätzlich `models`: Katalog/Prompt-Guidance, Registry-Rebuild in place); alles andere ist restart-only und wird fail-closed abgelehnt. Kein Watcher/SIGHUP, kein Live-Reload von Rollen/Usern.** | Ein ungültiger oder restart-only-Reload lässt den letzten gültigen Snapshot stehen; Antwort/Audit/Event enthalten nur Generation, Top-Level-Keys und Outcome. MCP-Änderungen werden reconciled (unveränderte Server behalten Verbindung/Toggle, geänderte starten deaktiviert, entfernte verlieren Angebot und Call-Gate); der Agent löst Prompt/Tools pro Step neu auf. #12/#23/#19 (MCP außerhalb Code Mode) bleiben unangetastet; Manifest/Deltas sind Phase 2. Carve-out #103: persistierte user-eigene Server werden beim Start und durch `App::reconcile_user_servers()` nach API-Schreiben in die Owner-registry übernommen. Der `mcp.reconcile`-Schritt eines Config-Reloads wendet nur `mcp.*`-Einstellungen an; `App::reload_config` liest die User-Zeilen **vor** `mcp.reconcile` aus der DB (ein unlesbarer Row bricht den Reload ab, bevor Runtime mutiert wird) und wendet sie **nach** dem Operator-Reconcile an. Tools werden beim nächsten Step neu aufgelöst; `mcp.userServers.enabled` ist Teil des hot-Blocks, der globale Kill-Switch stoppt Verbindungen sofort. |
 | 104 | Per-Model-Prompt-Guidance (#104) | **Familien-Guidance (GPT/Claude/Kimi) wird pro Step aus der effektiven Modell-ID (Upstream-ID vor Katalog-Alias, case-insensitive Substring, längster Treffer) additiv unter den gemeinsamen Safety-Prompt gehängt; `models[i].promptGuidance` ersetzt sie pro Eintrag. Kein `# Your Model`-Identitätsblock.** | Unbekanntes Modell/`None` erhält byte-identisch den bisherigen Prompt; Safety-/Sandbox-/Subagent-Sätze bleiben in jeder Variante unverändert und Guidance kann weder Tools noch Rechte/Sandbox erweitern. Prompt-Guidance ist serverseitig und erscheint nicht in `/api/models`, `/api/me` oder Provider-Status. Änderungen an `models` sind hot; eine geänderte `promptGuidance` greift für das laufende Turn-Modell am nächsten Step, ein Modellwechsel am nächsten Turn. |
+| 106 | MCP-Subset und Prompt-Wahl (#106) | **Session-PATCH darf `mcpServers` nur verengen; Automationen wählen pro Lauf ein MCP-Subset (Default: keins) und `systemPrompt` (`default`/`agent`). Ein Lauf löst beides einmal auf und pinnt es.** | Kein Rücksetzen auf „kein Subset" (das wäre eine Erweiterung); unbekannte/stale/fremde Namen scheitern owner-scoped mit `400`, fremde Sessions bleiben `404`. `systemPrompt: "default"` lässt nur den Agent-spezifischen Prompt weg, nie den gemeinsamen Hans-/Safety-Prompt. Der Pin ist metadata-only in der Inbox-Zeile; der konsumierende Turn fixiert seine Tool-Definitionen beim ersten gepinnten Step, damit Config-Reload oder PATCH mitten im Lauf nichts ändern. Alte Zeilen ohne Pin behalten das Per-Step-Verhalten. |
 
 ## Begründungen
 
@@ -350,6 +351,34 @@ Store erzwungen (harte Fehler, kein Truncate), Key-Charset fix
 bei Bedarf), keine öffentliche KV-API; HTTP dient nur dem Aufräumen des
 globalen Namespaces. AEAD-AAD `hans1:<username>:<namespace>` bindet
 Werte an Owner *und* Namespace; `hans keys rotate` erfasst die Spalte.
+
+### 106. MCP-Subset pro Session und pro Automation-Lauf
+
+Die Session-Auswahl war bisher nur bei Erstellung setzbar. Ein PATCH ist
+nützlich, aber jede spätere Änderung ist eine Erweiterungsgefahr: dürfte
+man `mcpServers` wieder auf `null` setzen oder Namen hinzufügen, könnte ein
+Client die ursprüngliche, vom Owner bewusst verengte Auswahl aufweiten.
+Deshalb ist der PATCH strikt verengend (leeres Array = keine MCP-Server
+ist erlaubt), jeder Name wird owner-scoped gegen Live-Registry und
+Rollenrechte geprüft, und fremde Sessions bleiben einheitlich `404`.
+Das Event trägt nur Session-ID, Feldname und Server-Namen.
+
+Automationen laufen ohne interaktiven Nutzer. Zwei Defaults sind dort
+bewusst restriktiv bzw. stabil: `mcpServers` ist standardmäßig leer (ein
+Lauf bekommt nicht automatisch alles, was der Owner dürfte), und
+`systemPrompt` ist standardmäßig `default`, also der gemeinsame
+Hans-/Safety-Prompt ohne den Agent-spezifischen Zusatz — nie ein leerer
+Prompt. Beides wird bei `prepare` validiert und auf der Action
+persistiert.
+
+Der eigentliche Pin liegt auf der gelieferten Inbox-Nachricht: der Lauf
+löst Subset und Prompt-Modus einmal gegen die Live-Registry auf
+(zurückgezogene Server fallen heraus, nichts wird erweitert) und der
+konsumierende Turn fixiert seine MCP-Tool-Definitionen beim ersten
+gepinnten Step. Ein Config-Reload oder Session-PATCH mitten im Lauf kann
+damit weder Tools austauschen noch den Prompt wechseln; Subagenten-Kinder
+erben nur die Metadaten des Pins, nie die aufgelösten Definitionen.
+`plan` bleibt read-only und sieht auch mit Pin keine MCP-Tools.
 
 
 ## Verworfene Alternativen

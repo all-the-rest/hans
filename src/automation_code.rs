@@ -2,9 +2,12 @@
 //! bounds, identifiers and schedule calculation.
 
 use crate::automation_store::Automation;
+use crate::config::Config;
 use crate::cron::{self, Trigger, Tz};
-use crate::db::{now_ms, Store};
+use crate::db::{now_ms, Session, Store};
+use crate::mcp::McpManager;
 use crate::ratelimit::RateLimiter;
+use crate::run_pins::SystemPromptMode;
 use crate::sandbox::Sandbox;
 use psychoscript::{Failure, HostResult, HostValue};
 use serde_json::{json, Value};
@@ -194,6 +197,72 @@ pub(crate) fn code_invoke_function(context: &FunctionContext, args: Vec<HostValu
     }
 }
 
+pub(crate) const MAX_COMMAND_BYTES: usize = 8 * 1024;
+
+/// Fixed shell policy shared by creation-time validation and every run.
+pub(crate) fn shell_policy(command: &str) -> Result<(), String> {
+    if command.is_empty() || command.len() > MAX_COMMAND_BYTES {
+        return Err(format!(
+            "shell command must be 1..{MAX_COMMAND_BYTES} bytes"
+        ));
+    }
+    if command.contains(['\0', '\n', '\r']) {
+        return Err("shell command must be a single line without NUL bytes".to_string());
+    }
+    for denied in ["sudo", "chown", "mount ", "setuid"] {
+        if command
+            .split_whitespace()
+            .any(|word| word == denied.trim_end())
+        {
+            return Err(format!("shell command is not authorized: {denied}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct ActionRunOptions {
+    /// Effective subset: absent means no MCP servers for this automation.
+    pub(crate) mcp_servers: Vec<String>,
+    pub(crate) system_prompt: SystemPromptMode,
+}
+
+/// Strict parse of the #106 run options on one automation action. Names are
+/// checked against the live registry with the owner's permissions; foreign
+/// user-server names are unknown. Defaults: no MCP servers, standard prompt.
+pub(crate) fn parse_action_run_options(
+    action: &Value,
+    mcp: &McpManager,
+    config: &Config,
+    session: &Session,
+) -> Result<ActionRunOptions, String> {
+    let mcp_servers = match action.get("mcpServers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => crate::mcp_subset::parse_names(Some(value))?.unwrap_or_default(),
+    };
+    let permissions = config.permissions_for_user(&session.username);
+    crate::mcp_subset::validate_selection(mcp, &permissions, &session.username, &mcp_servers)?;
+    let system_prompt = match action.get("systemPrompt") {
+        None | Some(Value::Null) => SystemPromptMode::Default,
+        Some(value) => SystemPromptMode::parse(value)?,
+    };
+    Ok(ActionRunOptions {
+        mcp_servers,
+        system_prompt,
+    })
+}
+
+/// Persist the effective #106 options on the stored action so create/read/
+/// update responses always show the complete values (like `notify`).
+pub(crate) fn normalize_action_run_options(action: &mut Value, options: &ActionRunOptions) {
+    if let Some(object) = action.as_object_mut() {
+        object.insert("mcpServers".to_string(), json!(options.mcp_servers));
+        object.insert(
+            "systemPrompt".to_string(),
+            json!(options.system_prompt.as_str()),
+        );
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ActionResult {
     pub(crate) outcome: &'static str,
@@ -282,5 +351,40 @@ pub fn next_due(automation: &Automation, now: i64) -> Option<i64> {
                 .filter(|due| automation.expires_at.is_none_or(|expires| *due <= expires))
         }
         Trigger::Event { .. } => None,
+    }
+}
+
+impl crate::automations::AutomationRuntime {
+    /// Run one stored `shell` action. Kept beside the other automation
+    /// execution helpers (ratchet), with the same policy as creation time.
+    pub(crate) fn execute_shell(&self, automation: &Automation) -> Result<ActionResult, String> {
+        let command = automation
+            .action
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "stored shell action has no command".to_string())?;
+        shell_policy(command)?;
+        self.count_tool_call(&automation.username)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let value = crate::tools::execute_tool_value(
+            &self.sandbox,
+            &automation.username,
+            "shell",
+            &json!({"command": command}),
+            &cancel,
+        )?;
+        let code = value.get("code").and_then(Value::as_i64).unwrap_or(1);
+        let mut output = String::new();
+        if let Some(stdout) = value.get("stdout").and_then(Value::as_str) {
+            output.push_str(stdout);
+        }
+        if let Some(stderr) = value.get("stderr").and_then(Value::as_str) {
+            if !stderr.is_empty() {
+                output.push_str("\n[stderr]\n");
+                output.push_str(stderr);
+            }
+        }
+        output.push_str(&format!("\n[exit code {code}]"));
+        Ok(ActionResult::ok(Some(truncate(&output))))
     }
 }
