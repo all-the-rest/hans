@@ -74,7 +74,13 @@ are still validated at the start boundary (`^[A-Za-z0-9_-]{1,128}$`, path
 separators, `..`, dots and overlong IDs rejected) but no longer select the
 profile path. The CDP socket is always `<profile>/cdp.sock`, a direct child of
 the profile and at most 107 bytes for `AF_UNIX`; it is never TCP loopback,
-never discovered and never a caller-supplied path. The profile is persistent,
+never discovered and never a caller-supplied path. After `connect` and before
+any WebSocket handshake byte is written, the root server reads
+`SO_PEERCRED` and rejects a peer whose UID is not the profile's sandbox UID:
+the profile directory belongs to that UID, so a compromised browser could
+otherwise turn `cdp.sock` into a symlink to another user's CDP socket or a
+root-accessible `AF_UNIX` socket. The rejection message is fixed and never
+echoes the path or the observed credentials. The profile is persistent,
 owned by the user's dedicated sandbox UID/GID, mode `0700`, with `tmp/` inside.
 An existing profile is adopted after validating that it is a real directory
 with the expected owner (mode and ownership are repaired), never deleted and

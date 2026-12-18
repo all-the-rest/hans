@@ -463,6 +463,31 @@ und Rechtepfade sowie UI gebraucht, während ein per-Session-Feld dieselbe
 Persona pro Companion abbildet, sobald der Client pro Companion eine Session
 anlegt.
 
+### 109. Warum der CDP-Client die Peer-UID statt des Socket-Pfads prüft
+
+Das Profilverzeichnis gehört der Sandbox-UID und ist für sie schreibbar; der
+Browser darf dort Symlinks anlegen. Der Pfad `<profile>/cdp.sock` ist deshalb
+keine Vertrauensgrenze: Ein kompromittierter Browser könnte ihn auf den
+CDP-Socket eines anderen Benutzers oder auf einen beliebigen, für root
+erreichbaren `AF_UNIX`-Socket zeigen lassen, und der Root-Server würde dem
+folgen (Confused Deputy, Cross-User-Browser-Steuerung; mit den persistenten
+Cookies aus #105 zusätzlich Inhaltszugriff). Nach `connect` und vor dem ersten
+WebSocket-Byte liest der Client deshalb `SO_PEERCRED` und weist jede Peer-UID
+ab, die nicht der erwarteten UID aus dem Profil-Snapshot (Sandbox-UID des
+Benutzers) entspricht. Die Fehlermeldung ist fest und enthält weder Pfad noch
+beobachtete Credentials; der Manager mappt sie ohnehin auf
+`BROWSER_START_ERROR`.
+
+Die PID wird bewusst nicht zusätzlich geprüft: Der gespeicherte `pid` ist der
+gespawnte Helferprozess, nicht zwingend der CDP-Server (Kinder,
+Prozessgruppe), und PIDs sind wiederverwendbar. UID-Gleichheit ist die
+eigentliche Grenze - Prozesse derselben UID sind dieselbe Vertrauensdomäne,
+und die Sandbox-UID ist pro Benutzer dediziert. `None` (Prüfung überspringen)
+existiert nur als Test-Seam für injizierte `ProfileSource`;
+`SandboxProfileSource` setzt immer `Some(uid)`. Die Kernel-Grenze über echte
+UIDs hinweg kann nur ein Root-Lauf prüfen (`tests/isolation.rs::
+browser_profile_isolation`, `uid_isolation`).
+
 ## Verworfene Alternativen
 
 | Alternative | Warum verworfen |

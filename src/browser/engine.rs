@@ -24,6 +24,10 @@ const MAX_EVENT_LINE_BYTES: usize = 4096;
 pub struct ResolvedProfile {
     /// `AF_UNIX` socket supplied by the profile registry; never caller input.
     pub socket_path: PathBuf,
+    /// Owner the CDP peer must present via `SO_PEERCRED` before the
+    /// WebSocket handshake is written. Production always carries the
+    /// profile's sandbox UID; `None` exists only for test seams.
+    pub peer_uid: Option<u32>,
     pub state: EngineState,
 }
 
@@ -68,6 +72,10 @@ impl ProfileSource for SandboxProfileSource {
             if matches!(existing.state, EngineState::Ready | EngineState::Starting) {
                 return Ok(ResolvedProfile {
                     socket_path: existing.socket_path,
+                    // The owner of the profile directory and of the CDP
+                    // process: the root server must never talk to a peer
+                    // outside this UID.
+                    peer_uid: Some(existing.uid),
                     state: existing.state,
                 });
             }
@@ -75,6 +83,7 @@ impl ProfileSource for SandboxProfileSource {
         let profile = self.profiles.start_with_args(username, session_id, args)?;
         Ok(ResolvedProfile {
             socket_path: profile.socket_path,
+            peer_uid: Some(profile.uid),
             state: profile.state,
         })
     }

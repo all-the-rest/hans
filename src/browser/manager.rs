@@ -322,6 +322,7 @@ impl BrowserManager {
                         let callback = context.buffers.callback();
                         match crate::browser::cdp::CdpClient::connect(
                             &resolved.socket_path,
+                            resolved.peer_uid,
                             CDP_TIMEOUT,
                             callback,
                         ) {
