@@ -56,6 +56,7 @@ pub fn agent_code_hook(
     spec: &crate::agents::AgentSpec,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     rate_limit: RateLimitHook,
+    session_servers: Option<&[String]>,
 ) -> Option<BrowserHook> {
     BrowserManager::code_hook(
         agent.browser.clone(),
@@ -64,6 +65,7 @@ pub fn agent_code_hook(
         spec.id,
         cancel.clone(),
         rate_limit,
+        session_servers,
     )
 }
 

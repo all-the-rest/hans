@@ -585,7 +585,9 @@ impl BrowserManager {
 
     /// Dispatch the same validated call to the configured external MCP server.
     /// `McpManager` supplies the signed principal/session headers and applies
-    /// its own tool policy before the request leaves Hans.
+    /// its own tool policy before the request leaves Hans. The session subset
+    /// stays a hard cap here too: with no stored subset (`None`) the backend is
+    /// reachable, an empty or excluding subset denies it like any MCP server.
     #[allow(clippy::too_many_arguments)]
     fn execute_mcp(
         &self,
@@ -605,12 +607,6 @@ impl BrowserManager {
             .as_deref()
             .ok_or(BROWSER_GATE_ERROR)?;
         let full_name = format!("mcp__{server}__{tool}");
-        let mut selected = session_servers
-            .map(|servers| servers.to_vec())
-            .unwrap_or_default();
-        if !selected.iter().any(|name| name == server) {
-            selected.push(server.to_string());
-        }
         self.mcp.call_internal(
             agent,
             &full_name,
@@ -621,7 +617,7 @@ impl BrowserManager {
                 username: username.to_string(),
                 session_id: Some(session_id.to_string()),
             }),
-            Some(&selected),
+            session_servers,
         )
     }
 
@@ -1034,6 +1030,7 @@ impl BrowserManager {
         agent: &'static str,
         cancel: Arc<AtomicBool>,
         rate_limit: RateLimitHook,
+        session_servers: Option<&[String]>,
     ) -> Option<BrowserHook> {
         let manager = manager?;
         // No browser_* globals when the surface is gated off: otherwise
@@ -1041,6 +1038,9 @@ impl BrowserManager {
         if !manager.available(&username, agent) {
             return None;
         }
+        // Own the subset for the 'static hook; the same hard cap as chat
+        // dispatch applies, never a force-added backend server.
+        let session_servers = session_servers.map(<[String]>::to_vec);
         Some(Arc::new(move |tool: &str, args: &Value| {
             rate_limit(tool)?;
             let permissions = manager.config.permissions_for_user(&username);
@@ -1051,7 +1051,7 @@ impl BrowserManager {
                 &session_id,
                 agent,
                 &permissions,
-                None,
+                session_servers.as_deref(),
                 &cancel,
             )
         }))

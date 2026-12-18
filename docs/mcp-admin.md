@@ -143,7 +143,9 @@ creation. `PATCH /api/sessions/:id` accepts `mcpServers` beside
 `title`/`model`/`pinned`/`archived`:
 
 - Array of strings, de-duplicated in first-seen order, at most 64 entries;
-  `null` and other shapes are a fixed `400`.
+  `null` and other shapes are a fixed `400`. (Session *creation* still
+  accepts `null` as absent, meaning no selection; PATCH rejects it because
+  clearing a stored selection would widen.)
 - **Narrowing only.** A stored subset can never be widened or cleared back to
   "no subset"; a session without one starts from everything its owner may use.
   An empty array is the valid narrowing to *no MCP servers*.
@@ -167,9 +169,14 @@ The **effective** subset of one step is the intersection of the stored session
 subset and the run pin (`pin ∩ session`), with an absent side meaning "no
 restriction": no pin and no stored subset is unrestricted within the agent
 allowlist, an empty stored subset stays empty even with a non-empty pin, and a
-pin can never bring back a server the session dropped. The same value is used
-to offer tools and to gate dispatch (browser and MCP calls). Child/subagent
-sessions store `parent ∩ pin` - never `pin` alone and never the union.
+pin can never bring back a server the session dropped. The same value gates
+dispatch for both browser and MCP calls: once a pin is adopted the offer is
+fixed while dispatch re-resolves each step, so dispatch never exceeds the
+offer (the offer may be wider). Child/subagent
+sessions store `parent ∩ pin` - never `pin` alone and never the union. The
+`systemPrompt` pin applies only to the delivered turn: a child inherits the
+MCP subset but never the prompt mode, so `"default"` never strips a child
+agent's own prompt.
 
 Automation actions accept two optional run options (on the top-level action
 only; a `decide` action's chosen branch inherits them and may not carry its
@@ -190,7 +197,8 @@ the session subset (never widens it), so a session PATCH that narrows can still
 tighten dispatch mid-run. A pin delivered while the turn is already running
 applies from the next step; the first pin wins, later deliveries never replace
 it, and the terminal drains (success or max steps) deliver messages but adopt
-nothing because no step follows.
+nothing because no step follows - their row is claimed, so such a pin is lost
+for later runs instead of being deferred.
 
 **Migration:** an automation created before #106 has no stored options, so its
 next run uses the new defaults (`[]` and `"default"`) - it no longer offers MCP

@@ -950,6 +950,39 @@ fn update_validation_skips_create_time_checks_for_unchanged_trigger() {
     .is_err());
 }
 
+#[test]
+fn renaming_an_automation_does_not_revalidate_stale_mcp_options() {
+    let store = store();
+    let session = store.create_session("alice", "root").unwrap();
+    let config = validate_config(&minimal_config(), "unit").unwrap();
+    let mcp = crate::mcp::McpManager::new(&config.mcp);
+    let body = json!({
+        "sessionId": session.id,
+        "name": "renamed",
+        "trigger": {"type": "every", "seconds": 60},
+        "action": {
+            "type": "prompt", "prompt": "hello",
+            "mcpServers": ["gone"], "systemPrompt": "default"
+        },
+        "tz": "UTC",
+        "args": {},
+        "runNow": false
+    });
+    // The unchanged action is kept verbatim: a server that disappeared since
+    // the automation was stored must not block a rename (run time drops it).
+    let prepared = crate::automations::prepare_update_with_models(
+        &body, &session, &store, &config, &mcp, None, true, true,
+    )
+    .unwrap();
+    assert_eq!(prepared.name, "renamed");
+    assert_eq!(prepared.action["mcpServers"], json!(["gone"]));
+    // A changed action is validated strictly and rejects the stale name.
+    assert!(crate::automations::prepare_update_with_models(
+        &body, &session, &store, &config, &mcp, None, true, false
+    )
+    .is_err());
+}
+
 #[tear_pbt::test]
 fn notify_parser_is_strict_under_generated_values() {
     property(

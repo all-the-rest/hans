@@ -107,6 +107,40 @@ pub fn resolve_for_owner(
         .collect()
 }
 
+/// Whether a requested session subset differs from the stored one. Compared
+/// as sets, so a permutation of the same names is no change. `None` (no cap)
+/// differs from an empty stored list: `[]` narrows to "no MCP servers".
+pub fn changed(stored: Option<&[String]>, requested: &[String]) -> bool {
+    let Some(stored) = stored else {
+        return true;
+    };
+    let stored: HashSet<&str> = stored.iter().map(String::as_str).collect();
+    let requested: HashSet<&str> = requested.iter().map(String::as_str).collect();
+    stored != requested
+}
+
+/// What a fresh session read produced for the per-step MCP cap.
+pub enum SessionRead {
+    /// The row exists: use its stored selection (possibly `None` = no cap).
+    Stored(Option<Vec<String>>),
+    /// The row is gone: fall back to the turn snapshot.
+    Missing,
+    /// The read failed: fail closed, never fall back to a possibly wider
+    /// snapshot.
+    Failed,
+}
+
+/// Session cap for one step from a fresh read. A failed read returns an empty
+/// restriction (no MCP servers), so a narrowing PATCH can never be undone by a
+/// transient read error; only a missing row keeps the turn snapshot.
+pub fn cap_after_read(read: SessionRead, snapshot: Option<Vec<String>>) -> Option<Vec<String>> {
+    match read {
+        SessionRead::Stored(stored) => stored,
+        SessionRead::Missing => snapshot,
+        SessionRead::Failed => Some(Vec::new()),
+    }
+}
+
 /// A session subset may only narrow what is already stored. A session without
 /// a stored subset starts from "everything permitted", so any validated list is
 /// a narrowing; a stored list can never be widened or cleared.
@@ -197,5 +231,50 @@ mod tests {
         ensure_narrowing(Some(&current), &["a".to_string()]).unwrap();
         ensure_narrowing(Some(&current), &[]).unwrap();
         assert!(ensure_narrowing(Some(&current), &["c".to_string()]).is_err());
+    }
+
+    #[test]
+    fn change_detection_is_set_based_but_none_differs_from_empty() {
+        let names = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        // A permutation is the same selection: no event, no write.
+        assert!(!changed(Some(&names(&["a", "b"])), &names(&["b", "a"])));
+        assert!(!changed(Some(&names(&["a", "a"])), &names(&["a"])));
+        assert!(changed(Some(&names(&["a"])), &names(&["a", "b"])));
+        assert!(changed(Some(&names(&[])), &names(&["a"])));
+        // No stored cap is not the same as an empty stored list: setting `[]`
+        // narrows from "everything" and must be announced.
+        assert!(changed(None, &names(&[])));
+        assert!(changed(None, &names(&["a"])));
+    }
+
+    #[test]
+    fn a_failed_session_read_fails_closed_instead_of_reusing_the_snapshot() {
+        let names = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        // The fresh row wins over the (possibly older, wider) snapshot.
+        assert_eq!(
+            cap_after_read(SessionRead::Stored(Some(Vec::new())), Some(names(&["a"]))),
+            Some(Vec::new())
+        );
+        // A vanished row keeps the turn snapshot.
+        assert_eq!(
+            cap_after_read(SessionRead::Missing, Some(names(&["a"]))),
+            Some(names(&["a"]))
+        );
+        // A failed read denies everything instead of falling back.
+        assert_eq!(
+            cap_after_read(SessionRead::Failed, Some(names(&["a"]))),
+            Some(Vec::new())
+        );
+        assert_eq!(cap_after_read(SessionRead::Failed, None), Some(Vec::new()));
     }
 }

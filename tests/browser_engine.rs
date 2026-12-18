@@ -726,6 +726,7 @@ fn code_mode_browser_globals_are_only_offered_when_gates_pass() {
             agent,
             Arc::new(AtomicBool::new(false)),
             Arc::new(|_tool: &str| Ok(())),
+            None,
         )
     };
     let fx = fixture(enabled(), true);

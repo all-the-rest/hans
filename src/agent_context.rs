@@ -13,7 +13,8 @@
 //! so a PATCH is visible at the next step.
 //!
 //! One effective MCP subset is resolved per step (session cap ∩ pin) and
-//! carried in [`StepContext`], so offering and dispatch can never disagree.
+//! carried in [`StepContext`]. The offer is frozen once a pin is adopted while
+//! dispatch keeps resolving, so dispatch never exceeds the offer.
 //!
 //! #108: the session row also carries the owner-provided system prompt. It is
 //! re-read every step like the MCP subset (a PATCH applies at the next step),
@@ -81,10 +82,10 @@ impl Agent {
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
         // The session row may have changed since the turn started, so read it
         // fresh instead of the snapshot: a PATCH is visible at the next step.
-        let fresh = self.store.get_session(&session.id, username).ok().flatten();
+        let fresh = self.store.get_session(&session.id, username);
         let session_prompt = match &fresh {
-            Some(fresh) => fresh.system_prompt.as_deref(),
-            None => session.system_prompt.as_deref(),
+            Ok(Some(fresh)) => fresh.system_prompt.as_deref(),
+            _ => session.system_prompt.as_deref(),
         };
         let model_guidance = model_id
             .and_then(|id| self.models.as_ref()?.identity(id))
@@ -127,9 +128,13 @@ impl Agent {
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
         // The stored subset is a hard cap: the pin narrows it further, and an
-        // empty stored list stays empty.
-        let session_subset =
-            fresh.map_or_else(|| session.mcp_servers.clone(), |fresh| fresh.mcp_servers);
+        // empty stored list stays empty. A failed read fails closed.
+        let read = match &fresh {
+            Ok(Some(fresh)) => crate::mcp_subset::SessionRead::Stored(fresh.mcp_servers.clone()),
+            Ok(None) => crate::mcp_subset::SessionRead::Missing,
+            Err(_) => crate::mcp_subset::SessionRead::Failed,
+        };
+        let session_subset = crate::mcp_subset::cap_after_read(read, session.mcp_servers.clone());
         let mcp_servers =
             crate::mcp_subset::effective(pins.mcp_servers.as_deref(), session_subset.as_deref());
         let tools = match &pins.tools {

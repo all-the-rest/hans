@@ -392,6 +392,7 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
         events: &Arc<Mutex<Vec<Value>>>,
         pins: &crate::run_pins::RunPins,
+        mcp_servers: Option<&[String]>,
     ) -> crate::codemode::CodeHooks {
         let handle = self.clone();
         let session_id = session.id.clone();
@@ -527,7 +528,7 @@ impl Agent {
                 events.clone(),
                 session.clone(),
             );
-            let pins = pins.metadata_only();
+            let pins = pins.for_child();
             Arc::new(move |args: &Value| -> Result<String, String> {
                 rate_limit("task")?;
                 if !spec.can_spawn {
@@ -689,34 +690,22 @@ impl Agent {
             storage,
             gate: Some(gate_hook),
             browser: crate::browser::agent_code_hook(
-                self, session, &username, spec, cancel, rate_limit,
+                self,
+                session,
+                &username,
+                spec,
+                cancel,
+                rate_limit,
+                mcp_servers,
             ),
         }
-    }
-
-    /// Effective MCP subset for a child session: the parent's stored subset
-    /// (read fresh, falling back to the turn snapshot) is a hard cap and the
-    /// run pin narrows it. Never `pin.or(parent)`: a pin must not widen the
-    /// parent cap.
-    fn child_mcp_subset(
-        &self,
-        parent: &Session,
-        username: &str,
-        pins: &crate::run_pins::RunPins,
-    ) -> Option<Vec<String>> {
-        let parent_subset = self
-            .store
-            .get_session(&parent.id, username)
-            .ok()
-            .flatten()
-            .map_or_else(|| parent.mcp_servers.clone(), |fresh| fresh.mcp_servers);
-        crate::mcp_subset::effective(pins.mcp_servers.as_deref(), parent_subset.as_deref())
     }
 
     /// Silent subagent used by an automation's `send.to.subagent`: one child
     /// session per run, no parent-stream events, same owner and depth gates as
     /// the ordinary `task` path. #106: the child starts with the automation
-    /// run's pinned MCP subset and prompt choice, not the parent's.
+    /// run's pinned MCP subset, not the parent's; the prompt choice stays with
+    /// the delivered turn so the child keeps its own agent prompt.
     pub fn automation_subagent(
         &self,
         parent: &Session,
@@ -747,7 +736,7 @@ impl Agent {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let job_id = self.job_begin(&child, username, 1);
-        let child_pins = pins.metadata_only();
+        let child_pins = pins.for_child();
         let result = self.run_unlocked(
             &child,
             username,
@@ -955,7 +944,8 @@ impl Agent {
                 // Queued prompts / automation inbox land in the transcript
                 // (and stream) as this run finishes, before `done` (#57). No
                 // step follows, so a delivered pin is not adopted here; the
-                // next run drains it again from its message.
+                // row is claimed, so that pin is lost for later runs, not
+                // deferred.
                 self.drain_automation_inbox(session, username, emit)?;
                 emit(&json!({"type": "done", "steps": step}));
                 return Ok(assistant);
@@ -1059,8 +1049,16 @@ impl Agent {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let events = Arc::new(Mutex::new(Vec::new()));
-                        let hooks = self
-                            .code_hooks(session, username, spec, depth, cancel, &events, &run_pins);
+                        let hooks = self.code_hooks(
+                            session,
+                            username,
+                            spec,
+                            depth,
+                            cancel,
+                            &events,
+                            &run_pins,
+                            context.mcp_servers.as_deref(),
+                        );
                         let result = crate::codemode::run(
                             &self.sandbox,
                             username,
@@ -1263,7 +1261,8 @@ impl Agent {
             return Err("client disconnected".to_string());
         }
         // No step follows the max-steps stop either: deliver pending inbox
-        // rows but do not adopt their pins in this run.
+        // rows but do not adopt their pins in this run (claimed rows, so the
+        // pins are lost rather than deferred).
         self.drain_automation_inbox(session, username, emit)?;
         emit(&json!({"type": "done", "steps": self.config.max_steps}));
         Ok(limit_message)
@@ -1367,7 +1366,7 @@ impl Agent {
         // its own session id from a second connected client.
         self.register_turn(&child.id, cancel);
         let job_id = self.job_begin(&child, username, depth + 1);
-        let child_pins = pins.metadata_only();
+        let child_pins = pins.for_child();
         let result = self.run_unlocked(
             &child,
             username,
