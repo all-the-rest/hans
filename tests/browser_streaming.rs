@@ -214,11 +214,8 @@ impl ProfileSource for FakeSource {
         })
     }
     fn touch(&self, _username: &str, _session_id: &str) {}
-    fn stop(&self, _username: &str, _session_id: &str) -> Result<bool, String> {
+    fn stop(&self, _username: &str) -> Result<bool, String> {
         Ok(true)
-    }
-    fn remove_session(&self, _username: &str, _session_id: &str) -> Result<(), String> {
-        Ok(())
     }
     fn remove_user(&self, _username: &str) -> Result<(), String> {
         Ok(())

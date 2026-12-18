@@ -65,14 +65,19 @@ profile directory from the validated server-side session ID and is never
 accepted as a caller-supplied path. `hans doctor`
 reports a sanitized `browser` summary (no paths or env values).
 
-**Profile and socket path binding.** A profile is keyed by `(username,
-session_id)` and lives at `<sandbox.dataDir>/<username>/browser/<sessionID>`
-with `<sessionID>` matching `^[A-Za-z0-9_-]{1,128}$` (path separators,
-`..`, dots and overlong IDs are rejected). The CDP socket is always
-`<profile>/cdp.sock`, a direct child of the profile and at most 107 bytes for
-`AF_UNIX`; it is never TCP loopback, never discovered and never a caller-supplied
-path: the path is always derived server-side from the validated session ID. The profile is ephemeral, owned by the user's dedicated sandbox
-UID/GID, mode `0700`, with `tmp/` inside. In root/supervisor deployments the
+**Profile and socket path binding.** There is exactly one persistent browser
+profile per user, shared by all sessions of that user:
+`<sandbox.dataDir>/<username>/browser/profile`. The path is a server-side
+constant and is never derived from a session ID or tool argument; session IDs
+are still validated at the start boundary (`^[A-Za-z0-9_-]{1,128}$`, path
+separators, `..`, dots and overlong IDs rejected) but no longer select the
+profile path. The CDP socket is always `<profile>/cdp.sock`, a direct child of
+the profile and at most 107 bytes for `AF_UNIX`; it is never TCP loopback,
+never discovered and never a caller-supplied path. The profile is persistent,
+owned by the user's dedicated sandbox UID/GID, mode `0700`, with `tmp/` inside.
+An existing profile is adopted after validating that it is a real directory
+with the expected owner (mode and ownership are repaired), never deleted and
+recreated; a planted symlink or foreign owner is refused. In root/supervisor deployments the
 per-user sandbox base is root-owned `0710` (group = user GID) before root
 recursively hands workspace/tmp to the user UID (FD-relative, never following
 symlinks), so a same-UID process cannot rename or replace its `browser/` entry;
@@ -83,28 +88,41 @@ user-owned directory is refused, never adopted), and the profile path is
 verified against the opened directory's device/inode and canonical path.
 Only the browser helper adds that group (shell
 commands run with an empty supplementary group list), so a same-UID `shell`
-process cannot traverse the parent or connect to another session's CDP
-socket. Cleanup uses directory-FD-relative `*at`/`O_NOFOLLOW` deletion (a
-planted symlink is unlinked as a link, never followed). Profile directories
-are deleted (and processes terminated on normal stop/reap/delete) on
-idle TTL expiry, session stop, `DELETE /api/sessions/:id` including all
-descendant sessions, `App::wipe_user_data` (the owner-wipe hook that calls
+process cannot traverse the parent or connect to the CDP socket. Cleanup uses
+directory-FD-relative `*at`/`O_NOFOLLOW` deletion (a planted symlink is
+unlinked as a link, never followed).
+
+Persistent profile data survives idle TTL expiry, session stop,
+`DELETE /api/sessions/:id` (including all descendants), offline retention
+pruning of archived session trees and server shutdown: those paths terminate
+the browser process at most and keep cookies/logins for the next start, which
+reuses the same directory. Only owner-initiated deletion removes it:
+`DELETE /api/sessions/:id/browser/profile` (owner-only; a foreign session is a
+uniform `404`) and `App::wipe_user_data` (the owner-wipe hook that calls
 `remove_user` before removing the sandbox base tree; no user-removal HTTP
-route exists yet) and server shutdown. `DELETE /api/sessions/:id` holds the
-exclusive browser lifecycle guard, resolves the session tree, removes each
-browser profile and deletes the tree only if its exact ID set is unchanged
-inside one `IMMEDIATE` transaction (retrying cleanup if a descendant
-appeared meanwhile): profiles are credential-equivalent secret material, so
-a cleanup failure returns `500` before any DB row is deleted and the delete
-remains retryable instead of reporting `204` with an orphaned profile. Child
+route exists yet). A per-user disk cap (512 MiB, matching the helper's
+per-file `RLIMIT_FSIZE`) is measured over the whole `browser/` tree (allocated
+blocks via an FD-relative walk that never follows symlinks) and checked before
+every start; the idle reaper re-checks it and stops a running browser that
+exceeds it. Over-cap data is kept but never opened. A running browser can
+still grow past the cap between reaper ticks (the server loop runs every
+200 ms). On the first start after an upgrade, legacy pre-#105 per-session
+directories under `browser/` are removed through the same no-follow deletion
+(never touching `profile/` and never following symlinks); leftovers still
+count toward the cap and can be removed with the owner deletion endpoint. A per-user
+lifecycle lock serializes start/stop/reap/deletion for one user, and the
+browser manager's per-owner drive lock serializes CDP use across sessions of
+that user, so exactly one browser process runs per user. `DELETE
+/api/sessions/:id` no longer holds an exclusive browser lifecycle guard or
+removes profiles; it still resolves the session tree and deletes it only if its
+exact ID set is unchanged inside one `IMMEDIATE` transaction (retrying if a
+descendant appeared meanwhile). Child
 session creation validates the parent and inserts the child in one
 `IMMEDIATE` transaction, so a concurrent parent-tree delete cannot leave an
 orphan descendant after the loop.
 Per-user base setup (`Sandbox::ensure`) and profile-directory
 creation are serialized so concurrent first starts for the same user cannot
-observe a half-secured root-owned base/parent. Offline retention pruning of
-archived session trees also removes stale profile directories for every
-deleted session ID. The
+observe a half-secured root-owned base/parent. The
 in-process registry exposes `starting`/`ready`/`failed`/`unsupported` states,
 a deterministic idle reaper (`browser.sandbox.idleTTL`, default 300 s,
 which also ages out failed/unsupported entries) and per-user/global
@@ -161,26 +179,28 @@ profile or spawning when the browser is disabled, `browser.sandbox` is
 disabled/missing its paths, the runtime is `local` (no `local` fallback even
 with `allowNetwork: true`), Landlock is unavailable or ABI < 4, the helper is
 missing, or the supervisor is not root / lacks a per-user UID resolver. Status
-then reports `unsupported` with a fixed sanitized reason and no process or
-`browser/` directory is left behind.
+then reports `unsupported` with a fixed sanitized reason and no process is
+spawned or new profile created; a pre-existing stored profile is kept, never
+deleted.
 
 **Residual risk and honesty.** `sandbox.allowNetwork` remains a family-only
 seccomp decision: with it enabled, a browser process could reach loopback,
 RFC1918, link-local and cloud-metadata endpoints and upload data; there is no
 destination/port/URL allowlist, proxy, TLS inspection or per-user network
 namespace. With it disabled, no browser process starts at all. The `local`
-runtime is never used for browsers. Once #91 stores cookies/logins, the
-profile is credential-equivalent secret material and must stay ephemeral and
-outside workspaces/shared folders; #90 already enforces `0700`, dedicated
-UID, ephemeral deletion and Landlock/secret-env isolation, but there is no
-saved-login feature. Browser processes of the same user share that user's
+runtime is never used for browsers. The persistent profile holds
+credential-equivalent secret material (cookies/logins) and stays outside
+workspaces/shared folders; it is protected by `0700`, the dedicated UID, the
+root-owned `browser/` parent and Landlock/secret-env isolation, capped at
+512 MiB per user, deletable by its owner and removed on user wipe, but it is
+**not encrypted at rest** (out of scope for #105) and no saved-password
+feature exists. Browser processes of the same user share that user's
 dedicated UID: Landlock does not mediate `AF_UNIX` connect and DAC owner
 rights remain, so isolation against the sandboxed `shell` path relies on the
 root-owned `browser/` parent plus the helper-only supplementary traversal
-group, while same-user sibling browser processes remain within that user's
-trust boundary: they can traverse `browser/` and connect to a sibling
-session's `cdp.sock` (Landlock does not mediate `AF_UNIX` connect). This
-sibling-session residual is covered explicitly by the root test. No browser binary is shipped, installed or downloaded by Hans;
+group. Because exactly one browser process runs per user, sessions of that
+user share it by design (the user is the trust boundary) and there is no
+same-user sibling browser process left to probe. No browser binary is shipped, installed or downloaded by Hans;
 SHA-256/Ed25519 verification and CVE ownership for any future shipped sidecar
 are not implemented and must be documented when such a sidecar exists.
 
@@ -188,16 +208,18 @@ are not implemented and must be documented when such a sidecar exists.
 engine/server pairing, binary/socketDir path and overlap validation and
 secret/proxy env rejection; `tests/browser_sandbox.rs` covers config wiring,
 production fail-closed gates (`allowNetwork=false`, local/non-root/no-root
-resolver), helper argument/path/env fail-closed behavior and HTTP session
-delete cascade cleanup; `src/browser_sandbox_tests.rs` uses an injected fake
-spawner for lazy start, state transitions, idle reaping, caps, process-group
-kill/profile deletion, stale symlink refusal and user/session cleanup; the
-root-guarded `tests/isolation.rs::browser_profile_isolation` runs a fake
+resolver), helper argument/path/env fail-closed behavior, persistent profile
+survival across session deletion, owner-scoped profile deletion and user wipe;
+`src/browser_sandbox_tests.rs` uses an injected fake spawner for lazy start,
+state transitions, idle reaping, caps, process-group kill, profile persistence
+and reuse across reap/stop/session delete/shutdown, second-session sharing,
+cross-user separation, the disk cap, stale symlink refusal and user cleanup;
+the root-guarded `tests/isolation.rs::browser_profile_isolation` runs a fake
 Python browser under real Landlock/seccomp/UID drops to check dedicated
 UIDs/GIDs, `0700` profiles, parent `0710`/reserved-group shell denial,
 workspace/shared/config/db/secret/other-profile/`/proc` denials, env scrubbing,
-no TCP listener, AF_UNIX CDP socket, network-family gating and process-group
-cleanup. Root-guarded
+no TCP listener, AF_UNIX CDP socket, network-family gating, one process per
+user and profile retention on shutdown. Root-guarded
 `tests/isolation.rs::concurrent_sandbox_ensure_first_start_is_serialized_per_user`
 exercises concurrent production `Sandbox::ensure` first starts. These root
 tests are skipped on unprivileged runs like `uid_isolation`.
@@ -331,10 +353,10 @@ The issue itself names the gate: the **workspace-model decision on the
 OpenChat side (OpenChat #66)** — per-user Landlock directories versus
 shared folders — decides where a browser profile could live, which UID
 owns it, and whether any folder an agent can reach may hold logged-in
-browser state. #90 already pins the ephemeral profile under the per-user
-sandbox base outside workspaces/shared folders, so the headless tools inherit
-that conservative placement; the product decision for any *visible* surface
-is still outstanding. The remaining triggers are listed under
+browser state. #90 already pins the persistent per-user profile under the
+per-user sandbox base outside workspaces/shared folders, so the headless tools
+inherit that conservative placement; the product decision for any *visible*
+surface is still outstanding. The remaining triggers are listed under
 [Future triggers](#future-triggers-all-must-hold-before-implementation).
 
 Recommendation rationale, tied to Hans' stated guarantees:
@@ -413,9 +435,11 @@ egress for that user/session).
 - **Profile scope:** Per-user profiles preserve logins across sessions
   but let any session (including a prompt-injected one) of that user
   drive already-authenticated sites. Per-session ephemeral profiles
-  are safer and deletable at session end, at the cost of re-sign-in per
-  session. Default must be ephemeral/per-session unless the workspace
-  decision and a retention design say otherwise.
+  would be safer and deletable at session end, at the cost of re-sign-in per
+  session. #105 chose the per-user persistent profile with exactly one
+  browser process per user, owner deletion, a disk cap and documented
+  non-encryption at rest; the prompt-injection trade-off remains accepted
+  and documented rather than silently assumed.
 - **Resource cost:** High relative to Hans today. A browser tree costs
   hundreds of MiB RAM idle per concurrent profile plus renderer CPU,
   seconds of startup, and growing on-disk cache/profile state. Requires
@@ -427,7 +451,8 @@ egress for that user/session).
   storage) even if no password is ever stored. It must be treated as a
   secret: never in the workspace, never via file tools, encrypted or
   at minimum `0700`/dedicated-UID with documented backup exposure,
-  deleted with the session/user, and covered by key rotation if
+  removed only by owner deletion or user wipe (never by session
+  deletion), and covered by key rotation if
   encrypted. Sign-in itself follows the handoff rules below.
 
 ### (b) CDP attach to an operator-provided browser
@@ -462,13 +487,15 @@ connector: Hans never starts, installs, or discovers a browser.
 - **Isolation:** Per-session profiles, dedicated UID and a root-owned parent
   keep the built-in engine inside the existing per-user Landlock/UID model;
   the headless tools add explicit `tabID` scoping and fixed fail-closed gates.
-- **Resource cost:** One short-lived browser tree per active session, bounded
-  by per-user/global concurrency caps and idle TTL; no browser binary is
+- **Resource cost:** One browser tree per active user, bounded by
+  per-user/global concurrency caps and idle TTL; no browser binary is
   shipped (the operator pins it and #90 validates it).
-- **Credential handling:** No sign-in handoff and no saved-login path: profiles
-  are ephemeral. Page text is untrusted, capped and scrubbed before the model
-  sees it, and never persisted in transcript/audit/events/errors. The honest
-  limits: no owner takeover, no sign-in form and no screenshot artifacts.
+- **Credential handling:** No sign-in handoff and no saved-password path:
+  the per-user profile persists cookies/logins (capped, owner-deletable,
+  not encrypted at rest). Page text is untrusted, capped and scrubbed before
+  the model sees it, and never persisted in transcript/audit/events/errors.
+  The honest limits: no owner takeover, no sign-in form and no screenshot
+  artifacts.
 - **Verdict:** This is the shipped v0.9.0 reality — headless tools (#88/#91),
   no visible surface (#92/#66 deferred).
 
@@ -525,8 +552,10 @@ work from improvising it:
   design (where the secret lives, rotation coverage, deletion) — that
   design is a prerequisite, not a checkbox. Note that a persistent
   browser profile is de-facto saved login (cookies/tokens) regardless
-  of password storage; choosing per-session ephemeral profiles avoids
-  most of this question.
+  of password storage; Hans' headless profile is persistent per user
+  (#105) with owner deletion and a disk cap, so a sign-in handoff
+  design must start from that reality plus an explicit at-rest
+  encryption decision rather than assume ephemerality.
 - Out of scope regardless: controlling the owner's own desktop or
   browser, password-manager integrations, cloud computer provisioning,
   MFA/passkey mediation.
@@ -573,10 +602,11 @@ These bind any browser/takeover/sign-in work, whenever it is unblocked:
    is accepted in writing next to `sandbox.allowNetwork`.
 4. **Profile isolation & lifecycle design:** per-user vs per-session
    scope, dedicated UID/filesystem placement, concurrency and idle
-   caps, disk/resource limits, deletion and backup guidance. (#90
-   implements the per-session ephemeral profile, dedicated UID/GID,
-   Landlock/seccomp/limits, idle reaper and deletion hooks; backup
-   guidance and engine-side cookie/login behavior remain for #91/#66.)
+   caps, disk/resource limits, deletion and backup guidance. (#90/#105
+   implement the persistent per-user profile, dedicated UID/GID,
+   Landlock/seccomp/limits, idle reaper, owner deletion and user wipe;
+   at-rest encryption, backup guidance and engine-side sign-in behavior
+   remain for #91/#66.)
 5. **Artifact store design:** caps, encryption/key-rotation coverage,
    retention/TTL, session-deletion cascade, form-value scrubbing.
 6. **Takeover state design:** state machine, lease/return/disconnect

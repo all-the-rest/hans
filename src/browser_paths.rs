@@ -5,7 +5,6 @@
 //! Binary access checks verify execute/traverse permissions for the dropped
 //! sandbox UID/GID before the helper spawns.
 
-use crate::browser_sandbox::valid_session_id;
 use crate::sandbox::BROWSER_TRAVERSAL_GID;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -31,28 +30,6 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, String> {
             "cannot open browser directory {} without following symlinks: {error}",
             path.display()
         ))
-    }
-}
-
-pub(crate) fn open_browser_parent_at(base_fd: i32) -> Result<Option<i32>, String> {
-    let name = CString::new("browser").map_err(|_| "invalid browser parent name")?;
-    let fd = unsafe {
-        libc::openat(
-            base_fd,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd >= 0 {
-        return Ok(Some(fd));
-    }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENOENT) => Ok(None),
-        Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err(
-            "browser directory is not a real directory (refusing to follow symlinks)".to_string(),
-        ),
-        _ => Err(format!("cannot open browser directory: {error}")),
     }
 }
 
@@ -154,29 +131,6 @@ pub(crate) fn remove_entry_at(parent_fd: i32, name: &CStr) -> Result<bool, Strin
         return Err(format!("cannot remove browser entry: {error}"));
     }
     Ok(true)
-}
-
-/// Remove one profile directory below `<base>/browser` using FD-relative,
-/// no-follow deletion. Returns whether an entry existed.
-pub(crate) fn remove_profile_in_base(base: &Path, session_id: &str) -> Result<bool, String> {
-    if !valid_session_id(session_id) {
-        return Err("invalid browser session id".to_string());
-    }
-    let Some(base_fd) = open_dir_nofollow(base)? else {
-        return Ok(false);
-    };
-    let result = (|| {
-        let Some(browser_fd) = open_browser_parent_at(base_fd)? else {
-            return Ok(false);
-        };
-        let name =
-            CString::new(session_id).map_err(|_| "invalid browser session id".to_string())?;
-        let removed = remove_entry_at(browser_fd, &name);
-        unsafe { libc::close(browser_fd) };
-        removed
-    })();
-    unsafe { libc::close(base_fd) };
-    result
 }
 
 /// Delete the whole `<base>/browser` tree safely through the base directory

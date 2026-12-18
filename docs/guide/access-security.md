@@ -184,9 +184,10 @@ variables plus dynamic-loader/interpreter hook names (`LD_*`, `PYTHON*`,
 `NO_COLOR=1` and `HANS_BROWSER_SOCKET=<profile>/cdp.sock` are set by the
 helper.
 
-Each profile is keyed by `(username, sessionID)` at
-`<sandbox.dataDir>/<username>/browser/<sessionID>` (sessionID
-`^[A-Za-z0-9_-]{1,128}$`); in root mode the per-user base is locked down
+There is exactly one persistent profile per user, shared by all of that
+user's sessions, at `<sandbox.dataDir>/<username>/browser/profile`; session
+IDs are still validated (`^[A-Za-z0-9_-]{1,128}$`) but never select the path.
+In root mode the per-user base is locked down
 and made root-owned `0710` (group = user GID) before any recursive chown, so
 the sandbox UID cannot rename `browser/` or swap entries during migration; the
 recursive handover is FD-relative (`*at`/`O_NOFOLLOW`) and never follows
@@ -195,13 +196,23 @@ root:999/mode `0710` (otherwise browser startup refuses it), the profile
 itself is owned by the user's dedicated sandbox UID/GID and mode `0700`, its
 path is verified against the opened directory device/inode and canonical path,
 and cleanup uses FD-relative `O_NOFOLLOW` deletion; the only CDP socket is
-`<profile>/cdp.sock` (AF_UNIX, never TCP loopback or a tool-supplied path). Profiles are ephemeral: idle TTL, session
+`<profile>/cdp.sock` (AF_UNIX, never TCP loopback or a tool-supplied path).
+Profiles persist: idle TTL, session
 delete (including descendant sessions atomically from the same DB
-transaction), the owner-wipe hook `App::wipe_user_data`, offline retention
-pruning of archived trees and server shutdown stop the process group and
-delete the directory. Per-user/global concurrency caps apply; same-user
-browser sessions share UID/GID and can reach each other's CDP socket
-(documented #90 residual). `hans doctor` shows a sanitized `browser` summary (no paths/secrets).
+transaction), offline retention pruning of archived trees and server shutdown
+stop the process group at most and keep the data; the next start reuses it.
+The owner can delete it with `DELETE /api/sessions/:id/browser/profile`
+(owner-only, foreign session `404`), and the owner-wipe hook
+`App::wipe_user_data` removes it on user wipe. A 512 MiB per-user disk cap is
+checked before every start and re-checked by the idle reaper, which stops a
+browser that grew past it (symlink-safe allocated-block walk; over-cap data is
+kept but never opened, and a running browser can exceed the cap between reaper
+ticks). Legacy pre-#105 session directories are pruned on first start without
+touching `profile/` or following symlinks. Exactly
+one browser process runs per user with serialized CDP access. Per-user/global
+concurrency caps apply; sessions of one user deliberately share the profile
+and process (the user is the trust boundary). `hans doctor` shows a sanitized
+`browser` summary (no paths/secrets).
 
 The `hans sandbox-exec --browser` helper refuses to run without root and
 dedicated `--uid`/`--gid >= 1000`; it applies Landlock (ABI ≥ 4, writable only
@@ -214,14 +225,16 @@ enabled), re-checks executable access after UID drop, seccomp
 dedicated limits without the short-command `RLIMIT_CPU` kill, optional sibling
 cgroup `hans-browser-<uid>`, `PR_SET_PDEATHSIG` (direct browser process on
 server death; descendants rely on process-group cleanup), and a process
-group killed on normal stop/reap/delete. TCP bind
+group killed on stop/reap/shutdown or owner deletion (the stored profile
+data is not deleted by the first three). TCP bind
 is denied even with network access, so CDP cannot listen on TCP. In root
 deployments the shared `browser/` parent is root-owned mode `0710` with
 reserved GID `999` granted only to the browser helper; sandboxed `shell`
 processes have no supplementary groups and cannot traverse it to attach to a
-CDP socket. Same-user sibling browser processes also receive GID `999` and
-remain within that user's trust boundary; the root isolation test records
-that documented residual (`AF_UNIX` connect is not mediated by Landlock).
+CDP socket. Since exactly one browser process runs per user (#105), all
+sessions of that user share it deliberately; there is no same-user sibling
+browser process left to probe (`AF_UNIX` connect is not mediated by
+Landlock, and the user is the trust boundary).
 
 Network gates: an explicit `sandbox.allowNetwork: false` (the code default is
 now `true` as of 2026-12-17) starts **no browser process** and causes no page
@@ -232,9 +245,11 @@ helper/UID resolver, Landlock < 4 or a disabled/missing sandbox block report
 risk as `shell`: loopback, RFC1918, link-local and cloud-metadata endpoints are
 reachable; there is no destination, port or URL allowlist/proxy/TLS inspection.
 Profiles are secret material once an engine stores cookies/logins (never in a
-workspace or `sharedFolders`, deleted with the session/user). Same-user
-browser sessions share the user's dedicated UID; the shell isolation relies on
-the root-owned parent and helper-only traversal group. Details and test map:
+workspace or `sharedFolders`; persistent per user and removed only by owner
+deletion or user wipe, not by session deletion). Since exactly one browser
+process runs per user, all sessions of that user share it deliberately; the
+shell isolation relies on the root-owned parent and helper-only traversal
+group. Details and test map:
 [docs/browser-surface.md](../../browser-surface.md),
 [docs/privacy.md](../../privacy.md), [docs/architecture.md](../../architecture.md).
 

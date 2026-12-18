@@ -268,8 +268,24 @@ impl BrowserControl {
 
     /// Agent/subagent driving gate. Every chat and Code Mode `browser_*`
     /// call passes this; the conflict is fixed and cannot be overridden by
-    /// the model or by a client header.
+    /// the model or by a client header. Since #105 there is one browser per
+    /// owner, so an active takeover by the owner blocks agents in *all* of
+    /// that owner's sessions, not only the leased one.
     pub fn authorize_agent(&self, owner: &str, session_id: &str) -> Result<(), ControlError> {
+        let owner_sessions: Vec<String> = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner
+                .records
+                .keys()
+                .filter(|(record_owner, _)| record_owner == owner)
+                .map(|(_, session)| session.clone())
+                .collect()
+        };
+        for session in owner_sessions {
+            if self.view(owner, &session).control == ControlState::Owner {
+                return Err(ControlError::Conflict);
+            }
+        }
         // A subagent uses its own child session id, so resolve the ancestor
         // chain outside the control lock: any parent lease blocks the child.
         let mut current = session_id.to_string();
@@ -442,6 +458,26 @@ mod tests {
             .iter()
             .all(|event| event["type"] == "browser.control"));
         assert!(serde_json::to_string(&events).unwrap().contains("att_1"));
+    }
+
+    #[test]
+    fn owner_takeover_blocks_agents_in_sibling_sessions() {
+        let (control, _, _, _) = fixture();
+        control
+            .takeover("alice", "ses_1", "att_1", "general")
+            .unwrap();
+        // The browser is per owner (#105): a sibling session of the same
+        // owner cannot drive it while the owner holds takeover.
+        assert_eq!(
+            control.authorize_agent("alice", "ses_2").unwrap_err(),
+            ControlError::Conflict
+        );
+        // Another owner is unaffected.
+        assert!(control.authorize_agent("bob", "ses_2").is_ok());
+        // Owner authorization stays per session/attachment.
+        assert!(control.authorize_owner("alice", "ses_1", "att_1").is_ok());
+        control.release("alice", "ses_1");
+        assert!(control.authorize_agent("alice", "ses_2").is_ok());
     }
 
     #[test]

@@ -40,8 +40,9 @@ pub trait ProfileSource: Send + Sync {
         args: &[String],
     ) -> Result<ResolvedProfile, String>;
     fn touch(&self, username: &str, session_id: &str);
-    fn stop(&self, username: &str, session_id: &str) -> Result<bool, String>;
-    fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String>;
+    /// Terminate the owner's shared browser process. Stored profile data is
+    /// kept on disk.
+    fn stop(&self, username: &str) -> Result<bool, String>;
     fn remove_user(&self, username: &str) -> Result<(), String>;
     fn stop_all(&self) -> usize;
 }
@@ -63,7 +64,7 @@ impl ProfileSource for SandboxProfileSource {
         // into a failed context. Ready/Starting entries were already gated
         // by #90 when created; Failed/Unsupported go through start_with_args
         // so its fail-closed checks and cleanup still run.
-        if let Some(existing) = self.profiles.profile(username, session_id) {
+        if let Some(existing) = self.profiles.profile(username) {
             if matches!(existing.state, EngineState::Ready | EngineState::Starting) {
                 return Ok(ResolvedProfile {
                     socket_path: existing.socket_path,
@@ -80,11 +81,8 @@ impl ProfileSource for SandboxProfileSource {
     fn touch(&self, username: &str, session_id: &str) {
         self.profiles.touch(username, session_id);
     }
-    fn stop(&self, username: &str, session_id: &str) -> Result<bool, String> {
-        self.profiles.stop(username, session_id)
-    }
-    fn remove_session(&self, username: &str, session_id: &str) -> Result<(), String> {
-        self.profiles.remove_session(username, session_id)
+    fn stop(&self, username: &str) -> Result<bool, String> {
+        self.profiles.stop(username)
     }
     fn remove_user(&self, username: &str) -> Result<(), String> {
         self.profiles.remove_user(username)

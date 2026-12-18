@@ -116,6 +116,37 @@ pub(crate) fn handle(
             _ => method_not_allowed(stream, cookie),
         };
     }
+    if action == "browser/profile" {
+        return match request.method.as_str() {
+            // Owner deletion of the persistent per-user browser data (#105):
+            // stops the one browser process and removes the shared profile.
+            "DELETE" => {
+                let session = app
+                    .store
+                    .get_session(session_id, username)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| HttpError::new(404, "Not found"))?;
+                if session.agent == "plan" {
+                    return json_response(
+                        stream,
+                        403,
+                        &json!({"_tag": "ForbiddenError", "message": ERR_PLAN}),
+                        cookie,
+                    );
+                }
+                if app.browser.clear_owner_data(username).is_err() {
+                    app.store
+                        .audit_best_effort(username, "browser.profile", "delete-failed", ip);
+                    return Err(HttpError::new(500, "browser data cleanup failed"));
+                }
+                app.store
+                    .audit_best_effort(username, "browser.profile", "deleted", ip);
+                json_response(stream, 200, &json!({"deleted": true}), cookie)
+            }
+            _ => method_not_allowed(stream, cookie),
+        };
+    }
     let Some(raw_frame) = action.strip_prefix("browser/frames/") else {
         return not_found(stream, cookie);
     };
