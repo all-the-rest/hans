@@ -150,19 +150,30 @@ impl Store {
 
     /// Set the stored MCP subset for an owned session (#106, narrowing PATCH).
     /// The caller has already validated every name against the owner's live
-    /// permissions. Returns `false` for foreign/unknown sessions.
+    /// permissions. `expected` is the value the narrowing check ran against:
+    /// the UPDATE is a compare-and-swap, so a concurrent change between read
+    /// and write affects zero rows instead of overwriting blindly. Returns
+    /// `false` for foreign/unknown sessions or a lost race.
     pub fn set_session_mcp_servers(
         &self,
         id: &str,
         username: &str,
+        expected: Option<&[String]>,
         servers: &[String],
     ) -> Result<bool, String> {
         let text = serde_json::to_string(servers).map_err(|error| error.to_string())?;
+        let expected = expected
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| error.to_string())?;
         let changes = self
             .lock()
             .execute(
-                "UPDATE sessions SET mcp_servers = ?1, updated_at = ?2 WHERE id = ?3 AND username = ?4",
-                params![text, now_ms(), id, username],
+                // `IS` is SQLite's NULL-safe equality, so "no stored subset"
+                // matches exactly NULL and a stored `[]` only matches `[]`.
+                "UPDATE sessions SET mcp_servers = ?1, updated_at = ?2 \
+                 WHERE id = ?3 AND username = ?4 AND mcp_servers IS ?5",
+                params![text, now_ms(), id, username, expected],
             )
             .map_err(|e| e.to_string())?;
         Ok(changes > 0)

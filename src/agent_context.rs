@@ -11,6 +11,9 @@
 //! tool definitions; later config reloads or session PATCHes cannot change
 //! them. Unpinned turns keep the per-step refresh, and re-read the session row
 //! so a PATCH is visible at the next step.
+//!
+//! One effective MCP subset is resolved per step (session cap ∩ pin) and
+//! carried in [`StepContext`], so offering and dispatch can never disagree.
 
 use super::{prompt_impl, Agent};
 use crate::agents;
@@ -26,6 +29,10 @@ pub struct StepContext {
     pub system_message: Value,
     pub tools: Vec<Value>,
     pub permissions: Vec<String>,
+    /// Effective MCP subset for this step (session cap ∩ run pin); `None`
+    /// means no stored restriction. Used both to offer tools and to gate
+    /// dispatch in `agent.rs`.
+    pub mcp_servers: Option<Vec<String>>,
 }
 
 impl Agent {
@@ -101,22 +108,22 @@ impl Agent {
         // reading it from the snapshot keeps one source of truth per step.
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
+        // The session row may have changed since the turn started, so read it
+        // fresh instead of the snapshot. The stored subset is a hard cap: the
+        // pin narrows it further, and an empty stored list stays empty.
+        let session_subset = self
+            .store
+            .get_session(&session.id, username)
+            .ok()
+            .flatten()
+            .map_or_else(|| session.mcp_servers.clone(), |fresh| fresh.mcp_servers);
+        let mcp_servers =
+            crate::mcp_subset::effective(pins.mcp_servers.as_deref(), session_subset.as_deref());
         let tools = match &pins.tools {
             // Fixed for the run: a reload or PATCH after this point is not
             // applied to an already-pinned turn.
             Some(tools) => tools.clone(),
             None => {
-                let mcp_servers = match &pins.mcp_servers {
-                    Some(pinned) => Some(pinned.clone()),
-                    // Unpinned: the session row may have changed since the
-                    // turn started, so read it fresh instead of the snapshot.
-                    None => self
-                        .store
-                        .get_session(&session.id, username)
-                        .ok()
-                        .flatten()
-                        .map_or_else(|| session.mcp_servers.clone(), |fresh| fresh.mcp_servers),
-                };
                 let mut tools = crate::tools::tool_definitions_for_agent(spec, can_spawn);
                 tools.extend(crate::browser::turn_tool_definitions(
                     self,
@@ -136,6 +143,7 @@ impl Agent {
             system_message,
             tools,
             permissions,
+            mcp_servers,
         }
     }
 }

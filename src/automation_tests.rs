@@ -278,7 +278,10 @@ fn action_run_options_are_strict_owner_scoped_and_defaulted() {
         json!({"type": "prompt", "prompt": "hi", "mcpServers": "secret"}),
         json!({"type": "prompt", "prompt": "hi", "mcpServers": [1]}),
         json!({"type": "prompt", "prompt": "hi", "mcpServers": ["nope"]}),
+        // Explicit null is rejected like the session PATCH, not "absent".
+        json!({"type": "prompt", "prompt": "hi", "mcpServers": null}),
         json!({"type": "prompt", "prompt": "hi", "systemPrompt": "other"}),
+        json!({"type": "prompt", "prompt": "hi", "systemPrompt": null}),
         json!({"type": "prompt", "prompt": "hi", "systemPrompt": 1}),
     ] {
         body["action"] = bad.clone();
@@ -323,6 +326,26 @@ fn run_pins_resolve_once_and_drop_revoked_servers() {
         pins.system_prompt,
         Some(crate::run_pins::SystemPromptMode::Default)
     );
+}
+
+#[test]
+fn legacy_actions_upgrade_to_the_new_run_defaults() {
+    // Owner decision (default none): a stored action without the #106
+    // fields gets the new defaults on its next run - the empty MCP subset
+    // and the standard prompt - even though it was created before #106.
+    // Only an inbox row queued before the upgrade carries no pin and keeps
+    // the old per-step behavior.
+    let config = validate_config(&minimal_config(), "unit").unwrap();
+    let mcp = crate::mcp::McpManager::empty();
+    let legacy = json!({"type": "prompt", "prompt": "old"});
+    let pins = crate::run_pins::from_action(&legacy, &mcp, &config, "alice");
+    assert_eq!(pins.mcp_servers, Some(Vec::new()));
+    assert_eq!(
+        pins.system_prompt,
+        Some(crate::run_pins::SystemPromptMode::Default)
+    );
+    let queued = json!({"automation": {"id": "aut", "run": 1}});
+    assert!(crate::run_pins::RunPins::from_metadata(Some(&queued)).is_none());
 }
 
 #[test]

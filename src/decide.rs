@@ -79,6 +79,14 @@ pub(crate) fn validate_decide(
         if branch.get("type").and_then(Value::as_str) == Some("decide") {
             return Err("nested decide action is not supported".to_string());
         }
+        // Branch actions inherit the decide action's run options; accepting
+        // them here would silently ignore a per-branch value.
+        if branch.get("mcpServers").is_some() || branch.get("systemPrompt").is_some() {
+            return Err(
+                "branch actions inherit the top-level mcpServers and systemPrompt; remove them from the branch"
+                    .to_string(),
+            );
+        }
         authorize_action(branch, config, username, session)?;
     }
     match action.get("fallback") {

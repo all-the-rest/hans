@@ -430,15 +430,19 @@ A session's MCP selection is no longer fixed at creation: `PATCH
 64) and can only **narrow** the stored selection (a session with no stored
 subset starts from everything permitted; clearing back to "no subset" is
 refused). Every name is checked owner-scoped against the live registry and the
-owner's permissions, so unknown/stale names fail closed with `400`; foreign
-sessions stay `404`. A session without a subset keeps the legacy behaviour
-(agent allowlist + role permission). The change takes effect at the next step
-and publishes a metadata-only `session.updated` event (`fields:
-["mcpServers"]`, server names only). Automations get optional `mcpServers`
-(a subset, default **none**) and `systemPrompt` (`"default"` = the standard
-Hans prompt, `"agent"` = plus the target agent's prompt); one automation run
-resolves both once and pins them on its delivered prompt, so config reloads or
-session PATCHes mid-run cannot change the offered tools.
+owner's permissions, so unknown/stale names fail closed with `400`; a foreign
+session answers `404` when invisible and `403` when readable but not owned. A
+session without a subset keeps the legacy behaviour (agent allowlist + role
+permission). The change takes effect at the next step and publishes a
+metadata-only `session.updated` event (`fields: ["mcpServers"]`, server names
+only) only when the value actually changes. The effective subset of a step is
+`pin ∩ session`: the session is the hard cap and an automation pin narrows it
+further. Automations get optional `mcpServers` (a subset, default **none**)
+and `systemPrompt` (`"default"` = the standard Hans prompt, `"agent"` = plus
+the target agent's prompt); one automation run resolves both once and pins
+them on its delivered prompt, so config reloads cannot change the offered
+tools and a narrowing session PATCH can only tighten them. Automations stored
+before #106 use the new defaults on their next run.
 
 ```json
 "mcp": {

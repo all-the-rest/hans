@@ -74,23 +74,34 @@ metadata event is published.
 
 ### Run options: `mcpServers` and `systemPrompt` (#106)
 
-Any top-level action may carry two optional run options (a `decide` action's
-chosen branch inherits them):
+Any top-level action may carry two optional run options:
 
 | Field | Values | Default |
 |---|---|---|
 | `mcpServers` | array of server names the automation owner may use (an operator server with the role permission, or one of the owner's own user servers), de-duplicated, max 64 | `[]` — no MCP servers |
 | `systemPrompt` | `"default"` (the standard Hans prompt) or `"agent"` (plus the target agent's prompt); anything else is a `400` | `"default"` |
 
+A `decide` action's chosen branch **inherits** these top-level options. A
+branch carrying its own `mcpServers` or `systemPrompt` is rejected with a
+fixed `400` instead of being silently ignored.
+
 They are validated at create/update time, persisted on the action, and
 resolved **once** at the start of each run against the live MCP registry:
 revoked or deleted servers drop out (never widen). The resolved subset and
-prompt choice are pinned on the delivered prompt; the consuming turn keeps
-them for its whole run, so a config reload or a session `mcpServers` PATCH in
-the middle of the run changes neither the offered tools nor the prompt. A
-`decide` action's provider call itself still has no tools and no Hans system
-prompt; the options apply to the prompts and branches it delivers. `plan`
-still sees no MCP tool.
+prompt choice are pinned on the delivered prompt in the inbox message's
+`metadata.runPins` (`{mcpServers, systemPrompt}`); only the session owner
+sees that metadata, share grantees and public viewers do not. The consuming
+turn keeps them: its MCP tool definitions are captured on the first pinned
+step, so a config reload cannot swap them. The pin is intersected with the
+session's own stored subset (the session is the hard cap, the pin narrows
+further); a pin delivered mid-run applies from the next step and later pins
+never replace it. A `decide` action's provider call itself still has no tools
+and no Hans system prompt; the options apply to the prompts and branches it
+delivers. `plan` still sees no MCP tool.
+
+Automations created before #106 have no stored options: their next run uses
+the defaults above (no MCP tools, standard prompt). An inbox message already
+queued before the upgrade carries no pin and keeps the old behaviour.
 
 Authorization notes: `code` and `shell` actions require the producing
 session's agent to have the `shell` tool — a `plan` session cannot create

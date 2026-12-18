@@ -668,10 +668,17 @@ fn session_patch_narrows_mcp_selection_with_owner_scope_and_metadata_event() {
             Some(&value.to_string()),
         )
     };
-    // Duplicates are de-duplicated, then the selection narrows to nothing.
+    // Drop the `session.created` event from the subscribe-before-create setup.
+    while sub.rx.try_recv().is_ok() {}
+    // Duplicates are de-duplicated; the value is unchanged, so no event.
     let (status, body) = patch(json!({"mcpServers": ["fake", "fake"]}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["mcpServers"], json!(["fake"]));
+    assert!(
+        sub.rx.try_recv().is_err(),
+        "an unchanged subset must not publish an event"
+    );
+    // Then the selection narrows to nothing.
     let (status, body) = patch(json!({"mcpServers": []}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["mcpServers"], json!([]));
@@ -730,9 +737,21 @@ fn session_patch_narrows_mcp_selection_with_owner_scope_and_metadata_event() {
             ));
         }
     }
-    assert!(seen.contains(&(id.clone(), json!(["fake"]))), "{seen:?}");
     assert!(seen.contains(&(id.clone(), json!([]))), "{seen:?}");
     assert!(seen.contains(&(plain.clone(), json!(["fake"]))), "{seen:?}");
+    // Repeating the stored value is a valid no-op: no new `session.updated`.
+    let (status, _) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{plain}"),
+        &alice(),
+        Some(&json!({"mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 200);
+    assert!(
+        sub.rx.try_recv().is_err(),
+        "an unchanged subset must not publish an event"
+    );
     // A server that disappeared after selection is stale: the same name now
     // fails closed instead of silently keeping a dead entry.
     assert!(server.app.mcp.remove_server("fake"));
@@ -750,6 +769,32 @@ fn session_patch_narrows_mcp_selection_with_owner_scope_and_metadata_event() {
             .is_some_and(|message| message.contains("unknown MCP server")),
         "{body}"
     );
+}
+
+#[test]
+fn rejected_session_patch_does_not_write_the_mcp_subset() {
+    let server = start("selreject", vec![read_tool()], json!([]));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "keep", "mcpServers": ["fake"]}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    // The empty title is rejected before the CAS: nothing is written.
+    let (status, body) = request(
+        server.port,
+        "PATCH",
+        &format!("/api/sessions/{id}"),
+        &alice(),
+        Some(&json!({"title": "   ", "mcpServers": []}).to_string()),
+    );
+    assert_eq!(status, 400, "{body}");
+    let stored = server.app.store.get_session(&id, "alice").unwrap().unwrap();
+    assert_eq!(stored.mcp_servers, Some(vec!["fake".to_string()]));
+    assert_eq!(stored.title, "keep");
 }
 
 #[test]
@@ -771,7 +816,7 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     server
         .app
         .store
-        .set_session_mcp_servers(&session.id, "alice", &[])
+        .set_session_mcp_servers(&session.id, "alice", None, &[])
         .unwrap();
     let narrowed = server
         .app
@@ -782,7 +827,7 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     server
         .app
         .store
-        .set_session_mcp_servers(&session.id, "alice", &["fake".to_string()])
+        .set_session_mcp_servers(&session.id, "alice", Some(&[]), &["fake".to_string()])
         .unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
     let pinned = server
@@ -842,4 +887,129 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
         "{:?}",
         tool_names(&plan_context.tools)
     );
+}
+
+#[test]
+fn session_mcp_write_is_a_compare_and_swap() {
+    let server = start("mcpcas", vec![read_tool()], json!([]));
+    let session = server
+        .app
+        .store
+        .create_agent_session("alice", "cas", "general", None)
+        .unwrap();
+    assert!(server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", None, &["fake".to_string()])
+        .unwrap());
+    // The expected value is stale now: a blind overwrite would lose the race.
+    assert!(!server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", None, &[])
+        .unwrap());
+    assert_eq!(
+        server
+            .app
+            .store
+            .get_session(&session.id, "alice")
+            .unwrap()
+            .unwrap()
+            .mcp_servers,
+        Some(vec!["fake".to_string()])
+    );
+    // With the current value the narrowing write succeeds.
+    assert!(server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", Some(&["fake".to_string()]), &[])
+        .unwrap());
+}
+
+fn call_fake(server: &TestServer, subset: Option<&[String]>) -> Result<String, String> {
+    let permissions = server.app.config.permissions_for_user("alice");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    server.app.mcp.call(
+        "general",
+        "mcp__fake__readtool",
+        &json!({"input": "x"}),
+        &cancel,
+        &permissions,
+        Some(&hans::mcp::McpPrincipal {
+            username: "alice".to_string(),
+            session_id: None,
+        }),
+        subset,
+    )
+}
+
+#[test]
+fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
+    let server = start("capgate", vec![read_tool()], json!([]));
+    let session = server
+        .app
+        .store
+        .create_agent_session("alice", "cap", "general", None)
+        .unwrap();
+    server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", None, &["fake".to_string()])
+        .unwrap();
+
+    // 1. An empty pin with a non-empty session subset offers and allows nothing.
+    let mut pins = RunPins::new(vec![], SystemPromptMode::Default);
+    let context = server
+        .app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert_eq!(context.mcp_servers, Some(Vec::new()));
+    assert!(!has_mcp_tool(&context.tools, "mcp__fake__readtool"));
+    assert!(call_fake(&server, context.mcp_servers.as_deref())
+        .unwrap_err()
+        .contains("not selected"));
+
+    // 2. A pin outside the session subset is pinned out, never unioned in.
+    let mut pins = RunPins::new(vec!["other".to_string()], SystemPromptMode::Default);
+    let context = server
+        .app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert_eq!(context.mcp_servers, Some(Vec::new()));
+    assert!(!has_mcp_tool(&context.tools, "mcp__fake__readtool"));
+    assert!(call_fake(&server, context.mcp_servers.as_deref())
+        .unwrap_err()
+        .contains("not selected"));
+
+    // 3. A non-empty pin cannot revive a server from an empty stored subset.
+    server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", Some(&["fake".to_string()]), &[])
+        .unwrap();
+    let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
+    let context = server
+        .app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert_eq!(context.mcp_servers, Some(Vec::new()));
+    assert!(!has_mcp_tool(&context.tools, "mcp__fake__readtool"));
+    assert!(call_fake(&server, context.mcp_servers.as_deref())
+        .unwrap_err()
+        .contains("not selected"));
+
+    // 4. Both sides allow the server: the effective set carries it and the
+    // same value is what dispatch receives.
+    server
+        .app
+        .store
+        .set_session_mcp_servers(&session.id, "alice", Some(&[]), &["fake".to_string()])
+        .unwrap();
+    let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Agent);
+    let context = server
+        .app
+        .agent
+        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    assert_eq!(context.mcp_servers, Some(vec!["fake".to_string()]));
+    assert!(has_mcp_tool(&context.tools, "mcp__fake__readtool"));
 }

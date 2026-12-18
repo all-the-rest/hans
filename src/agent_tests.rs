@@ -124,6 +124,146 @@ fn plan_hooks_deny_save_and_invoke_function() {
 }
 
 #[test]
+fn inbox_pins_are_adopted_once_and_never_replaced() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-agent-pins-{}-{}",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
+    let input = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "db": dir.join("hans.db"),
+        "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 33001, "commandTimeoutMs": 5000, "codeTimeoutMs": 5000, "codeMaxOutputBytes": 65536, "codeMaxHeapBytes": 33554432},
+        "provider": {"type": "fake", "script": []},
+        "agent": {"maxSteps": 2, "historyMessages": 10},
+        "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
+        "automations": {"enabled": true},
+    });
+    let config = crate::config::validate_config(&input, "agent-pins-test").unwrap();
+    let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
+    let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
+    let sandbox = Arc::new(
+        crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
+    );
+    let agent = Agent::new(
+        store.clone(),
+        sandbox,
+        Arc::new(crate::provider::FakeProvider::new(&config.provider)),
+        config.agent.clone(),
+        Arc::new(config.clone()),
+        config.limits.clone(),
+        Arc::new(crate::ratelimit::RateLimiter::new()),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+    );
+    let session = store.create_session("alice", "pins").unwrap();
+    let mut emit = |_: &Value| true;
+    let metadata = |servers: Value, prompt: &str| {
+        json!({
+            "automation": {"id": "aut", "run": 1},
+            "runPins": {"mcpServers": servers, "systemPrompt": prompt},
+        })
+    };
+    store
+        .enqueue_inbox(
+            "msg_aut_1",
+            "alice",
+            &session.id,
+            "aut",
+            "one",
+            &metadata(json!(["a"]), "agent"),
+        )
+        .unwrap();
+    let mut pins = agent
+        .drain_automation_inbox(&session, "alice", &mut emit)
+        .unwrap();
+    assert_eq!(pins.mcp_servers, Some(vec!["a".to_string()]));
+    assert_eq!(
+        pins.system_prompt,
+        Some(crate::run_pins::SystemPromptMode::Agent)
+    );
+    // A later delivery in the same run never replaces an adopted pin.
+    store
+        .enqueue_inbox(
+            "msg_aut_2",
+            "alice",
+            &session.id,
+            "aut",
+            "two",
+            &metadata(json!(["b"]), "default"),
+        )
+        .unwrap();
+    pins.absorb(
+        agent
+            .drain_automation_inbox(&session, "alice", &mut emit)
+            .unwrap(),
+    );
+    assert_eq!(pins.mcp_servers, Some(vec!["a".to_string()]));
+    assert_eq!(
+        pins.system_prompt,
+        Some(crate::run_pins::SystemPromptMode::Agent)
+    );
+    // A legacy row without runPins cannot clear the adopted pin either.
+    store
+        .enqueue_inbox(
+            "msg_aut_3",
+            "alice",
+            &session.id,
+            "aut",
+            "three",
+            &json!({"automation": {"id": "aut", "run": 2}}),
+        )
+        .unwrap();
+    pins.absorb(
+        agent
+            .drain_automation_inbox(&session, "alice", &mut emit)
+            .unwrap(),
+    );
+    assert_eq!(pins.mcp_servers, Some(vec!["a".to_string()]));
+    assert_eq!(
+        pins.system_prompt,
+        Some(crate::run_pins::SystemPromptMode::Agent)
+    );
+    // Child sessions store `parent ∩ pin`: never the union, never the pin
+    // alone, and an empty parent subset stays empty.
+    store
+        .set_session_mcp_servers(
+            &session.id,
+            "alice",
+            None,
+            &["a".to_string(), "b".to_string()],
+        )
+        .unwrap();
+    let pin = crate::run_pins::RunPins::new(
+        vec!["b".to_string(), "c".to_string()],
+        crate::run_pins::SystemPromptMode::Default,
+    );
+    assert_eq!(
+        agent.child_mcp_subset(&session, "alice", &pin),
+        Some(vec!["b".to_string()])
+    );
+    assert_eq!(
+        agent.child_mcp_subset(&session, "alice", &crate::run_pins::RunPins::default()),
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
+    store
+        .set_session_mcp_servers(
+            &session.id,
+            "alice",
+            Some(&["a".to_string(), "b".to_string()]),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        agent.child_mcp_subset(&session, "alice", &pin),
+        Some(Vec::new())
+    );
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn agent_gate_allows_headless_browser_tools_without_attachment() {
     let dir = std::env::temp_dir().join(format!(
         "hans-agent-attach-gate-{}-{}",

@@ -151,15 +151,29 @@ creation. `PATCH /api/sessions/:id` accepts `mcpServers` beside
   server must exist and pass the owner role's `permission`, an own user server
   must exist under the owner key. Unknown, foreign or stale names fail closed
   with `400` (`unknown MCP server: …`, `MCP server not permitted: …`).
-- Foreign sessions keep the session contract: `404` when invisible, `403`
-  when readable but not owned.
-- The write publishes `session.updated` with `fields: ["mcpServers"]` and the
-  name array only (never URL, credential or config content). The next model
-  step of that session resolves the new subset; subagent children and forks
-  inherit the stored value.
+- A foreign session answers `404` when it is not visible to the caller and
+  `403` when it is readable through a grant or public share but not owned;
+  with sharing disabled it stays `404`.
+- The write is a compare-and-swap against the row the narrowing check read:
+  a concurrent change answers `409` (or `404` if the row vanished) instead of
+  overwriting blindly. Repeating the stored value is a no-op - no write, no
+  audit row, no event.
+- A real change publishes `session.updated` with `fields: ["mcpServers"]` and
+  the name array only (never URL, credential or config content). The next model
+  step of that session resolves the new subset; forks inherit the stored value
+  and subagent children store the effective intersection below.
 
-Automation actions accept two optional run options (on the top-level action;
-a `decide` action's chosen branch inherits them):
+The **effective** subset of one step is the intersection of the stored session
+subset and the run pin (`pin ∩ session`), with an absent side meaning "no
+restriction": no pin and no stored subset is unrestricted within the agent
+allowlist, an empty stored subset stays empty even with a non-empty pin, and a
+pin can never bring back a server the session dropped. The same value is used
+to offer tools and to gate dispatch (browser and MCP calls). Child/subagent
+sessions store `parent ∩ pin` - never `pin` alone and never the union.
+
+Automation actions accept two optional run options (on the top-level action
+only; a `decide` action's chosen branch inherits them and may not carry its
+own - a branch with `mcpServers` or `systemPrompt` is a fixed `400`):
 
 | Field | Values | Default |
 | --- | --- | --- |
@@ -170,12 +184,23 @@ Validation runs in `prepare` with strict types and owner scope; effective values
 are persisted on the action like `notify`. At run start the subset is resolved
 once against the live registry (revoked/deleted names drop out, never widen)
 and pinned on the delivered inbox message together with the prompt choice. The
-consuming turn keeps that pin for its whole run: its MCP tool definitions are
-captured on the first pinned step and reused, so a config reload or session
-PATCH mid-run changes nothing. Rows written before #106 carry no pin and keep
-the old per-step behaviour. `plan` still sees no MCP tool, pin or not; the
-`decide` provider call itself has no tools and no Hans system prompt, so the
-options only affect the prompts/branches it delivers.
+consuming turn keeps that pin: its MCP tool definitions are captured on the
+first pinned step and reused, so a config reload cannot swap them. The pin narrows
+the session subset (never widens it), so a session PATCH that narrows can still
+tighten dispatch mid-run. A pin delivered while the turn is already running
+applies from the next step; the first pin wins, later deliveries never replace
+it, and the terminal drains (success or max steps) deliver messages but adopt
+nothing because no step follows.
+
+**Migration:** an automation created before #106 has no stored options, so its
+next run uses the new defaults (`[]` and `"default"`) - it no longer offers MCP
+tools and no longer includes the agent-specific prompt. An inbox row already
+queued before the upgrade carries no `runPins` and keeps the old per-step
+behaviour. There is no automatic backfill. `plan` still sees no MCP tool, pin or
+not; `systemPrompt` only selects prompt text and never changes tool policy, so
+`plan` stays read-only in either mode. The `decide` provider call itself has no
+tools and no Hans system prompt, so the options only affect the
+prompts/branches it delivers.
 
 ## User-owned servers (#103)
 
