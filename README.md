@@ -23,7 +23,7 @@ Multi-user agent harness: **one server, one shared SQLite database, many users**
 - **Agents and subagents:** sessions run as `general`, `build` or `plan`; `plan` is read-only and cannot delegate. An agent can delegate a self-contained task with the `task` tool. The subagent gets its own session (visible to the user, with its own history and agent policy) and its final answer is returned as the tool result. Depth is capped by `agent.maxSubagentDepth`.
 - **Code Mode:** model-written programs run in a **psychoscript** VM with no direct filesystem, network, process or timer access. The only way out is the schema-described host functions `shell`, `read_file`, `write_file`, `edit_file`, `list_files`, `glob`, `grep`; `shell` obeys the sandbox's network policy.
 - **No per-user containers:** one Hans container hosts all users. Running 100 containers is explicitly out of scope.
-- **Encryption at rest:** session titles, message content and tool-call payloads are stored with ChaCha20-Poly1305 under a per-user key derived from the master key. Each ciphertext is bound to its owner, so a copied row fails to decrypt. `hans keys rotate` re-encrypts the whole database.
+- **Encryption at rest:** session titles, the per-session system prompt, message content and tool-call payloads are stored with ChaCha20-Poly1305 under a per-user key derived from the master key. Each ciphertext is bound to its owner, so a copied row fails to decrypt. `hans keys rotate` re-encrypts the whole database.
 - **Abuse limits and audit:** per-address login limits, per-user message and tool-call budgets (HTTP `429` with `Retry-After`), and an append-only audit log that records logins, session changes and tool executions without message text. Admins read it at `GET /api/audit`.
 - **SSO adapter:** trusted reverse proxies (Authentik, Keycloak, oauth2-proxy) can pass the authenticated username in one of several configurable headers. Only configured proxy addresses are accepted; exactly one configured name must appear exactly once; password login can be disabled. No anonymous access and no built-in IdP.
 - **Per-user cgroups:** optional cgroup v2 limits (`memory.max`, `pids.max`) per sandbox UID when the supervisor delegates a writable subtree.
@@ -664,7 +664,7 @@ Psychoscript programs can persist structured values per user (the `localStorage`
 
 ### Encryption at rest
 
-`encryption.key` is a base64 32-byte master key (`hans keys generate`). Per-user keys are derived with HKDF-SHA256, and message content, tool-call payloads and session titles are sealed with ChaCha20-Poly1305 using the username as associated data. Without an explicit key the master key is derived from `config.secret`; this is encrypted at rest too, but rotating `secret` then makes old rows unreadable, so an explicit key is recommended.
+`encryption.key` is a base64 32-byte master key (`hans keys generate`). Per-user keys are derived with HKDF-SHA256, and message content, tool-call payloads, session titles and the per-session system prompt are sealed with ChaCha20-Poly1305 using the username as associated data. Without an explicit key the master key is derived from `config.secret`; this is encrypted at rest too, but rotating `secret` then makes old rows unreadable, so an explicit key is recommended.
 
 ```sh
 hans keys generate                         # print a key; put it in encryption.key
@@ -864,10 +864,10 @@ DELETE /api/admin/providers/:modelId/key admin only; revoke key -> model unconfi
 GET    /api/audit                        admin only, ?limit=1..1000
 GET    /api/agents                       agent registry, default id
 GET    /api/sessions                     ?archived=true|false, ?search=, ?parentID=
-POST   /api/sessions                     { "title": "optional", "agent": "general" }
-GET    /api/sessions/:id                 session + messages (agent, parentId, pinned, archived, paused, pausedAt, forkOf)
+POST   /api/sessions                     { "title": "optional", "agent": "general", "systemPrompt"? }
+GET    /api/sessions/:id                 session + messages (agent, parentId, pinned, archived, paused, pausedAt, forkOf, systemPrompt)
 GET    /api/sessions/:id/children        subagent sessions of this session
-PATCH  /api/sessions/:id                 { "title"?, "model"?, "pinned"?, "archived"? }
+PATCH  /api/sessions/:id                 { "title"?, "model"?, "pinned"?, "archived"?, "systemPrompt"? }
 DELETE /api/sessions/:id                 also deletes subagent sessions
 POST   /api/sessions/:id/fork            { "beforeMessageId": 123 } -> new session
 POST   /api/sessions/:id/pause           owner only, no arguments -> session (paused gate, see below)
@@ -887,6 +887,8 @@ POST   /api/sessions/:id/attachments/:id/result   { requestID, ok, result|error 
 The SSE stream emits `user`, `step`, `assistant`, `tool_call`, `tool_result`, `subagent`, `ui`, `done`, and `error` events. Ownership is checked before every session route. The UI is bundled into the binary.
 
 Compaction (#54): `POST .../compact` (owner-only) summarizes every provider-visible message older than the newest `historyMessages` rows with exactly one provider call on the session's effective model; the sealed summary (max 16 KiB, transcript input capped at 100k chars) is stored durably and later turns see it plus rows after its boundary — originals are never rewritten. A repeated `idempotencyKey` returns the stored record (200, no new call); a busy session answers `409 Conflict`; nothing older than the keep window answers `400`. `GET .../context` reports the latest persisted assistant usage in one read — consumer shape `{input, output, reasoning, cache:{read, write}}` with absent fields meaning not reported (never invented zeroes), plus `streaming` (mirrors `active`); extra fields are additive. `/compact` answers the outcome shape `{status, id, summary}` on success (`status:"compacted"`, 201; idempotent replay 200) and `{status, error}` on failure (`"conflict"`, `"nothing_to_compact"`, `"error"`).
+
+Session system prompt (#108): a session may carry one optional owner-provided instruction text, set at create or with `PATCH .../{"systemPrompt":"..."}` (owner-only; foreign `404`, readable non-owner `403`). It is capped at 16 KiB (UTF-8 bytes), sealed at rest with the owner key, injected into the system prompt on every step after the owner custom instructions and before the goal, and is labelled as owner-provided instructions that never override the sandbox rules, tool policy or the base prompt. It applies in every agent mode, including automation `systemPrompt:"default"`, because it is the owner's layer rather than the agent-specific part; it never grants tools (`plan` stays read-only). Subagents do not inherit it (each session row carries its own). On create, absent/`null` mean none; on PATCH, absent means unchanged, `null` is a fixed `400`, and an empty string clears it. A changed value publishes `session.updated` with `fields:["systemPrompt"]` only (never the content) and writes a content-free `session.update` audit row; an unchanged value is a 200 no-op without event or audit.
 
 Fork/pin/archive (#55): `POST .../fork {"beforeMessageId":N}` (integer or string id) creates a new owned session (`branchOf`/`branchBefore` markers, also exposed as `forkOf`/`forkBeforeMessageId`, title suffixed ` (fork)`, no parent) containing copies of every source message older than the boundary, re-encrypted for the owner; the source is never modified and subagent children keep pointing at the source (they are not copied or re-parented). Unknown boundary answers `400`. `pinned`/`archived` are booleans PATCHable next to `title`/`model` (strict types, unknown keys rejected; an empty body keeps the `title is required` contract). `GET /api/sessions?archived=true|false` filters (absent = all readable, invalid = `400`); archived sessions stay addressable by id.
 

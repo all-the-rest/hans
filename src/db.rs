@@ -121,6 +121,11 @@ pub struct Session {
     /// (agent allowlist + role permission only).
     #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<String>>,
+    /// Owner-provided system prompt for this session (#108), sealed at rest
+    /// like the title. `None` = no prompt; it is an instruction layer only
+    /// and never changes the agent's tool policy.
+    #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub paused: bool,
     #[serde(rename = "pausedAt")]
     pub paused_at: Option<i64>,
@@ -155,6 +160,7 @@ type SessionRow = (
     Option<i64>,
     Option<i64>,
     Option<String>,
+    Option<String>,
 );
 
 /// Owner OR public OR explicit grant. A granted/public ancestor also exposes
@@ -172,7 +178,7 @@ const READABLE_SQL: &str = "WITH RECURSIVE visible(id) AS (
 
 #[rustfmt::skip]
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?))
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -417,6 +423,10 @@ impl Store {
                 "archived_at",
                 "ALTER TABLE sessions ADD COLUMN archived_at INTEGER",
             ),
+            (
+                "system_prompt",
+                "ALTER TABLE sessions ADD COLUMN system_prompt TEXT",
+            ),
         ] {
             let exists: bool = conn
                 .query_row(
@@ -529,11 +539,15 @@ impl Store {
             fork_before_message_id,
             paused_at,
             mcp_servers,
+            system_prompt,
         ) = row;
         Ok(Session {
             id,
             username: owner.clone(),
             title: self.crypto.decrypt(&owner, &title)?,
+            system_prompt: system_prompt
+                .map(|text| self.crypto.decrypt(&owner, &text))
+                .transpose()?,
             agent,
             parent_id,
             shared_public: shared_public != 0,
@@ -586,7 +600,7 @@ impl Store {
         let raw: Vec<SessionRow> = {
             let conn = self.lock();
             let mut statement = conn
-                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
+                .prepare("SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers, system_prompt FROM sessions WHERE username = ?1 ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(params![username], session_row)
@@ -614,7 +628,7 @@ impl Store {
         let raw: Option<SessionRow> = self
             .lock()
             .query_row(
-                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE id = ?1 AND username = ?2",
+                "SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers, system_prompt FROM sessions WHERE id = ?1 AND username = ?2",
                 params![id, username],
                 session_row,
             )
@@ -634,7 +648,7 @@ impl Store {
         grants_allowed: bool,
     ) -> Result<Option<Session>, String> {
         let sql = format!(
-            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers, system_prompt FROM sessions WHERE id = ?4 AND id IN (SELECT id FROM visible)"
         );
         let raw: Option<SessionRow> = self
             .lock()
@@ -655,7 +669,7 @@ impl Store {
         grants_allowed: bool,
     ) -> Result<Vec<Session>, String> {
         let sql = format!(
-            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
+            "{READABLE_SQL} SELECT id, username, title, agent, parent_id, shared_public, created_at, updated_at, model, pinned, archived, fork_of, fork_before_message_id, paused_at, mcp_servers, system_prompt FROM sessions WHERE id IN (SELECT id FROM visible) ORDER BY updated_at DESC"
         );
         let raw: Vec<SessionRow> = {
             let conn = self.lock();
@@ -1311,24 +1325,33 @@ impl Store {
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let sessions: Vec<(String, String, String)> = {
+        let sessions: Vec<(String, String, String, Option<String>)> = {
             let mut statement = transaction
-                .prepare("SELECT id, username, title FROM sessions")
+                .prepare("SELECT id, username, title, system_prompt FROM sessions")
                 .map_err(|e| e.to_string())?;
             let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
             rows
         };
-        for (id, username, title) in &sessions {
+        for (id, username, title, system_prompt) in &sessions {
             let plaintext = old.decrypt(username, title)?;
             let sealed = new.encrypt(username, &plaintext)?;
+            let sealed_prompt = system_prompt
+                .as_deref()
+                .map(|text| {
+                    old.decrypt(username, text)
+                        .and_then(|plain| new.encrypt(username, &plain))
+                })
+                .transpose()?;
             transaction
                 .execute(
-                    "UPDATE sessions SET title = ?1 WHERE id = ?2",
-                    params![sealed, id],
+                    "UPDATE sessions SET title = ?1, system_prompt = ?2 WHERE id = ?3",
+                    params![sealed, sealed_prompt, id],
                 )
                 .map_err(|e| e.to_string())?;
         }
