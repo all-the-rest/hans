@@ -111,8 +111,9 @@ fn rate_limit(app: &App, username: &str, scope: &str, max: u32) -> Result<(), Re
     }
 }
 
-/// Owner-routed event: action, server name and status only.
-fn publish(app: &App, username: &str, action: &str, name: &str, status: &str) {
+/// Owner-routed event: action, server name and status only. Shared with the
+/// #93 proposal apply path, which must write the same per-resource trail.
+pub(crate) fn publish(app: &App, username: &str, action: &str, name: &str, status: &str) {
     app.events.publish(
         username,
         "mcp.user_server",
@@ -136,8 +137,9 @@ fn reconcile_after_write(app: &App) -> Option<crate::mcp::user_servers::RetiredS
 }
 
 /// Sanitized inventory entry: persisted metadata plus runtime status. The URL
-/// and credential live only sealed in the store and never appear here.
-fn info_json(app: &App, username: &str, info: &UserServerInfo) -> Value {
+/// and credential live only sealed in the store and never appear here. Shared
+/// with the #93 proposal apply path for the same event status.
+pub(crate) fn info_json(app: &App, username: &str, info: &UserServerInfo) -> Value {
     let runtime = app.mcp.user_server_info(username, &info.name);
     // A persisted disable is the truth for offering: the runtime entry keeps
     // its own toggle state, which reconcile replaces on the next write.

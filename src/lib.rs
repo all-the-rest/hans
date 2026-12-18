@@ -80,6 +80,8 @@ pub(crate) mod mcp_http_shared;
 pub mod mcp_policy_gate;
 pub mod mcp_policy_http;
 pub mod mcp_policy_store;
+pub mod mcp_proposal_http;
+pub mod mcp_proposals;
 pub mod mcp_schema;
 pub mod mcp_subset;
 pub mod models;

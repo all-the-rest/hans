@@ -320,8 +320,8 @@ fn line_diff_shows_changes_with_three_context_lines() {
 fn app_tools_are_offered_to_general_and_build_but_not_plan() {
     assert_eq!(
         tool_definitions().len(),
-        13,
-        "10 original schemas plus 2 app tools plus question"
+        14,
+        "10 original schemas plus 2 app tools plus question plus mcp_config_propose"
     );
     for id in ["general", "build"] {
         let spec = find(id).unwrap();
@@ -329,7 +329,7 @@ fn app_tools_are_offered_to_general_and_build_but_not_plan() {
             .into_iter()
             .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
             .collect();
-        assert_eq!(names.len(), 13, "{id} sees every schema");
+        assert_eq!(names.len(), 14, "{id} sees every schema");
         for name in APP_TOOL_NAMES {
             assert_eq!(names.iter().filter(|offered| *offered == *name).count(), 1);
         }

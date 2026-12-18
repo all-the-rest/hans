@@ -202,6 +202,85 @@ not; `systemPrompt` only selects prompt text and never changes tool policy, so
 tools and no Hans system prompt, so the options only affect the
 prompts/branches it delivers.
 
+## Agent-proposed configuration changes (#93, Phase 1)
+
+`mcp_config_propose` lets an agent PREPARE a typed MCP configuration change;
+it never writes. The tool is offered to `general` and `build` only - `plan`
+never gets it, and the dispatch repeats that check. The owner (or an admin
+for the shared operator configuration) confirms the proposal explicitly
+through the HTTP API; only then is it applied through the same validated
+write paths the admin and user-server routes use.
+
+A proposal carries `target` (`operator` = the shared `hans.json`
+configuration, `user` = the caller's own `user_mcp_servers` rows), `action`
+(`create`/`delete` for operator, `create`/`update`/`delete` for user), the
+server `name` and - depending on the action - `url`, `description` and
+`enabled`. **Credentials are never part of a proposal**: an `auth` object (or
+any unknown key) is rejected with a fixed error that never echoes the key,
+because credentials stay write-only through the separate form
+(`PUT /api/mcp/user-servers/:name/credential`, #103). A `null` description is treated as absent (unchanged); clearing a
+description stays with the #103 `PATCH`. Operator-target proposals require
+the `admin` role at propose time
+and again at approve time; user-target proposals are owner-only and answer
+like the #103 routes while `mcp.userServers.enabled` is the global switch.
+
+At propose time the tool reads the current state (operator config root under
+the shared config write lock, or the owner's row), builds the hypothetical
+new state, and validates it: operator proposals must pass the FULL
+`validate_config`, user proposals the same store and SSRF-egress validators
+as the #103 API. The diff is computed against that state and reduced to
+field paths/names only. A proposal is:
+
+- **in-memory only** (decision for Phase 1: no DB schema),
+- identified by a server-generated random id and a **SHA-256 content hash**
+  over the typed content plus `(owner, session)`,
+- bound to `(owner, session, hash)`, and
+- **short-lived**: 10 minutes (`410` after that); an expired entry stays as
+  a tombstone for a further 10-minute grace window so the `410` remains
+  observable after a `list`, and is only then reaped (`404`); at most 32
+  entries per owner.
+
+The stored values never leave the registry except into the apply path: the
+API view contains only `id`, `hash`, `target`, `action`, `name`, `fields`,
+`status`, `sessionId`, `createdAt` and `expiresAt`.
+
+| Route | Effect |
+|---|---|
+| `GET /api/mcp/config-proposals` | Own active proposals only (`{data: [...]}`). A foreign proposal never appears. |
+| `GET /api/mcp/config-proposals/:id` | One own active proposal; a foreign, unknown or expired id is the same `404` (an expired tombstone still answers the confirmation routes with `410`). |
+| `POST /api/mcp/config-proposals/:id/approve` | Body `{"hash": "<64 hex>"}`. Applies exactly once; repeats answer `200` with `status: "applied"` (also past the TTL while the entry is retained). |
+| `POST /api/mcp/config-proposals/:id/deny` | Explicit no-op: removes the proposal, changes no configuration; on an already applied proposal it answers `200 applied` and removes nothing. |
+
+The confirmation checks in this order: **state, then expiry, then hash**. A
+missing/malformed hash body is a fixed `400`. An already-`applied` proposal
+answers `200` with `status: "applied"` even past the TTL (a differing hash
+there is still `409`). A pending proposal past its TTL answers `410` while
+the tombstone is retained, and `404` once the grace window is over and it has
+been reaped. A hash that differs from the stored one is `409` and does not
+consume the proposal; a conflicting in-flight confirmation is `409`.
+Approving re-checks the live state first - if it drifted (server
+created/deleted meanwhile, row gone), the proposal is discarded with a fixed
+`409` (`proposal no longer applies`).
+Operator proposals apply under the shared config write lock through
+`mcp_admin`'s create/delete core (full validation, 0600 atomic write, policy
+seed, runtime registration). User proposals apply through `user_mcp_store`
+and the owner reconcile; a failed reconcile never fails the confirmation (the
+persisted row is the truth and the runtime converges later).
+
+Confirmations are rate-limited per user (10/min, login-limiter pattern,
+`429` with `Retry-After`); the tool itself uses the per-user tool-call limit
+plus its own 10/min proposal bucket. Audit actions are
+`mcp.config_proposal.propose|approve|deny` with the proposal id, server name
+and outcome only - never a value, URL, description or credential. Applying a
+proposal never bypasses the per-resource trail: a user-target approval writes
+the same `mcp.user_server.create|update|delete` audit row and
+`mcp.user_server` event (`{action, name, status}`) as the #103 routes, and an
+operator-target approval writes `mcp.server.create|delete` (server name
+only). The owner-routed `mcp.config_proposal` event carries
+`{action, id, target, status}`. There is no pairing code in Phase 1;
+cross-device pairing, if ever needed, belongs to a device UI channel, never
+the chat transcript.
+
 ## User-owned servers (#103)
 
 `mcp.userServers.enabled` (code default `true`) is the global kill switch.

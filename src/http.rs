@@ -295,6 +295,32 @@ fn route(
                 crate::search_http::handle(app, &request.method, &payload, &username),
             )
         }
+        _ if path == "/api/mcp/config-proposals"
+            || path.starts_with("/api/mcp/config-proposals/") =>
+        {
+            // #93 agent-proposed configuration changes: the confirmation
+            // surface. Method checks run before body parsing; `429` goes
+            // through `send_rate_limited` for the Retry-After header.
+            if let Some(reply) = crate::mcp_proposal_http::precheck_method(path, &request.method) {
+                json_response(stream, reply.status, &reply.body, cookie.as_deref())
+            } else {
+                let payload = request.json()?;
+                let reply = crate::mcp_proposal_http::handle(
+                    app,
+                    path,
+                    &request.method,
+                    &payload,
+                    &username,
+                    ip_text.as_deref(),
+                );
+                match reply.retry_after_ms {
+                    Some(retry_after_ms) => {
+                        send_rate_limited(stream, retry_after_ms, cookie.as_deref())
+                    }
+                    None => json_response(stream, reply.status, &reply.body, cookie.as_deref()),
+                }
+            }
+        }
         _ if path == "/api/mcp/user-servers" || path.starts_with("/api/mcp/user-servers/") => {
             // #103 owner-scoped user servers: every authenticated user, never
             // admin-only. The kill switch and the method check run BEFORE

@@ -29,7 +29,7 @@ itself more rights. `GET /api/agents` lists the registry and the default.
 
 | Agent | Tools | Spawn (`task`) | Use for |
 |---|---|---|---|
-| `general` (default) | shell, read_file, write_file, edit_file, list_files, glob, grep, code, rename_session, ui (+ app_bundle, document) | yes | general work |
+| `general` (default) | shell, read_file, write_file, edit_file, list_files, glob, grep, code, rename_session, ui, mcp_config_propose (+ app_bundle, document) | yes | general work |
 | `build` | same full set as `general` | yes | implementation: edit, run, verify |
 | `plan` | read_file, list_files, glob, grep only | **no** | inspect and propose, never modify |
 
