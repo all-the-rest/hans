@@ -925,8 +925,10 @@ fn disk_cap_refuses_start_and_keeps_data() {
         BrowserProfileState::Failed
     );
     assert!(profile.join("Cache").exists(), "over-cap data is kept");
-    // Raising the cap lets the same stored profile start again.
-    profiles.set_disk_cap_bytes_for_test(4096);
+    // Raising the cap lets the same stored profile start again. Usage counts
+    // allocated blocks including directory overhead (4 KiB per directory on
+    // ext4), so the cap needs a margin above the tiny tree, not an exact size.
+    profiles.set_disk_cap_bytes_for_test(1024 * 1024);
     let started = profiles.start("alice", "ses_2").unwrap();
     assert_eq!(started.state, BrowserProfileState::Ready);
     profiles.stop_all();
@@ -942,10 +944,13 @@ fn idle_reaper_stops_browser_over_disk_cap_and_keeps_data() {
         Arc::new(|| 10),
         Arc::new(spawn_fake_browser),
     );
-    profiles.set_disk_cap_bytes_for_test(1024);
     let started = profiles.start("alice", "ses_1").unwrap();
     let pid = started.pid.unwrap() as i32;
     std::fs::write(started.profile_dir.join("Cache"), vec![0u8; 4096]).unwrap();
+    // Lower the cap only after the browser runs: allocated blocks include
+    // directory overhead, so a tiny cap could otherwise refuse the first
+    // start before the Cache file exists.
+    profiles.set_disk_cap_bytes_for_test(1024);
     // The TTL is far away: the cap alone stops the running process.
     assert_eq!(profiles.reap_idle(profiles.now()), 1);
     let snapshot = profiles.profile("alice").unwrap();
