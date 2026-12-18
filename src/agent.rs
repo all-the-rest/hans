@@ -162,7 +162,7 @@ impl Agent {
 
     /// The in-memory proposal registry (#93); the HTTP surface confirms
     /// proposals through this same instance.
-    pub(crate) fn mcp_proposals(&self) -> &Arc<crate::mcp_proposals::McpProposalRegistry> {
+    pub(crate) fn mcp_proposals(&self) -> &crate::mcp_proposals::McpProposalRegistry {
         &self.proposals
     }
 
@@ -963,7 +963,7 @@ impl Agent {
                     "type": "tool_call",
                     "id": call.id,
                     "name": call.name,
-                    "arguments": call.arguments,
+                    "arguments": crate::mcp_proposals::echo_arguments(&call.name, &call.arguments),
                 })) {
                     return Err("client disconnected".to_string());
                 }

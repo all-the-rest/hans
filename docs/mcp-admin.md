@@ -242,44 +242,79 @@ field paths/names only. A proposal is:
 - **in-memory only** (decision for Phase 1: no DB schema),
 - identified by a server-generated random id and a **SHA-256 content hash**
   over the typed content plus `(owner, session)`,
-- bound to `(owner, session, hash)`, and
+- bound to `(owner, hash)`: the session id is part of the hashed content, so
+  any session of the same owner can confirm it while a foreign owner never
+  can (the hash is not derived from the caller of the confirmation), and
 - **short-lived**: 10 minutes (`410` after that); an expired entry stays as
   a tombstone for a further 10-minute grace window so the `410` remains
-  observable after a `list`, and is only then reaped (`404`); at most 32
-  entries per owner.
+  observable, and is reaped (`404`) deterministically on the next registry
+  access after TTL + grace. Every entry point that can observe it reaps
+  (`propose`, `list`, `get`, `claim`, `deny`), and a confirmation itself
+  reaps, so the answer never depends on whether an unrelated request ran
+  first. An applied proposal is
+  idempotent for the same window: a repeat approve answers `200` until the
+  tombstone is reaped and `404` afterwards. At most 32 entries per owner.
 
-The stored values never leave the registry except into the apply path: the
-API view contains only `id`, `hash`, `target`, `action`, `name`, `fields`,
-`status`, `sessionId`, `createdAt` and `expiresAt`.
+The API view for the owner contains `id`, `hash`, `target`, `action`, `name`,
+`fields`, `values`, `status`, `sessionId`, `createdAt` and `expiresAt`.
+`values` is the sanitized display of the proposed values (`url`,
+`description`, `enabled` - only the ones set) so the owner is not approving
+blind: a proposal never carries a credential, the URL has passed the write
+path's validation (no userinfo, controls or whitespace) and the description is
+control-free. The content hash is deliberately shown as well: approval
+repeats it and it is a non-secret integrity fingerprint, not a credential.
+Audit rows and events never carry any of these values.
 
 | Route | Effect |
 |---|---|
-| `GET /api/mcp/config-proposals` | Own active proposals only (`{data: [...]}`). A foreign proposal never appears. |
-| `GET /api/mcp/config-proposals/:id` | One own active proposal; a foreign, unknown or expired id is the same `404` (an expired tombstone still answers the confirmation routes with `410`). |
-| `POST /api/mcp/config-proposals/:id/approve` | Body `{"hash": "<64 hex>"}`. Applies exactly once; repeats answer `200` with `status: "applied"` (also past the TTL while the entry is retained). |
+| `GET /api/mcp/config-proposals` | Own active proposals only (`{data: [...]}`). A foreign proposal never appears. With `mcp.userServers.enabled: false` it answers the fixed `403 UserServersDisabled`, like every #103 route. |
+| `GET /api/mcp/config-proposals/:id` | One own active proposal; a foreign, unknown or expired id is the same `404` (an expired tombstone still answers the confirmation routes with `410`). Same `403` while the user-server kill switch is off. |
+| `POST /api/mcp/config-proposals/:id/approve` | Body `{"hash": "<64 hex>"}`. Applies exactly once; repeats answer `200` with `status: "applied"` until the tombstone is reaped at TTL + grace. |
 | `POST /api/mcp/config-proposals/:id/deny` | Explicit no-op: removes the proposal, changes no configuration; on an already applied proposal it answers `200 applied` and removes nothing. |
 
 The confirmation checks in this order: **state, then expiry, then hash**. A
-missing/malformed hash body is a fixed `400`. An already-`applied` proposal
-answers `200` with `status: "applied"` even past the TTL (a differing hash
-there is still `409`). A pending proposal past its TTL answers `410` while
-the tombstone is retained, and `404` once the grace window is over and it has
+missing/malformed hash body (wrong shape, length, non-hex or an extra key) is
+a fixed `400`, before the proposal is even looked up. An already-`applied`
+proposal answers `200` with `status: "applied"` until the tombstone is reaped
+(a differing hash there is still `409`). A pending proposal past its TTL
+answers `410` while the tombstone is retained - even with a wrong hash, the
+expiry is checked first - and `404` once the grace window is over and it has
 been reaped. A hash that differs from the stored one is `409` and does not
 consume the proposal; a conflicting in-flight confirmation is `409`.
-Approving re-checks the live state first - if it drifted (server
-created/deleted meanwhile, row gone), the proposal is discarded with a fixed
-`409` (`proposal no longer applies`).
+
+A confirmation that panics while applying never records an outcome: the entry
+stays `applying` and the next approve/deny recovers it to pending after 60
+seconds (far below the 10-minute TTL), so the entry is never blocked for the
+whole TTL. The mutex itself is poison-recovered.
+
+Approving re-checks the live state first. Each proposal stores a fingerprint
+of the state it was computed against (the operator config entry, or the user
+row's `updated_at`): a same-named server recreated after a delete proposal, a
+row changed through the #103 routes, or a server created/deleted meanwhile is
+drift, and the proposal is discarded with a fixed `409` (`proposal no longer
+applies`). A user update therefore never overwrites a newer row, and an
+operator delete never removes a recreated same-named server. An operator
+delete whose root entry is already gone is the same clean `409`, never a
+`500` left pending. Transient store/config errors (database error, quota
+race) answer `500` and leave the proposal pending for a retry; only genuine
+gone/changed outcomes answer `409`.
+
 Operator proposals apply under the shared config write lock through
 `mcp_admin`'s create/delete core (full validation, 0600 atomic write, policy
-seed, runtime registration). User proposals apply through `user_mcp_store`
-and the owner reconcile; a failed reconcile never fails the confirmation (the
-persisted row is the truth and the runtime converges later).
+seed, runtime registration); a retry after a partial create (config written,
+runtime registration missing) converges by registering the already-persisted
+server instead of answering `500` on the duplicate until it is denied. User
+proposals apply through `user_mcp_store` and the owner reconcile; a failed
+reconcile never fails the confirmation (the persisted row is the truth and
+the runtime converges later).
 
 Confirmations are rate-limited per user (10/min, login-limiter pattern,
 `429` with `Retry-After`); the tool itself uses the per-user tool-call limit
 plus its own 10/min proposal bucket. Audit actions are
-`mcp.config_proposal.propose|approve|deny` with the proposal id, server name
-and outcome only - never a value, URL, description or credential. Applying a
+`mcp.config_proposal.propose|approve|deny`: a propose row is
+`{id}:{target}:{action}:{changed field paths}` (no server name), approve/deny
+rows are `{id}:{server name}:{applied|stale|expired|denied}`. They never carry
+a value, URL, description or credential. Applying a
 proposal never bypasses the per-resource trail: a user-target approval writes
 the same `mcp.user_server.create|update|delete` audit row and
 `mcp.user_server` event (`{action, name, status}`) as the #103 routes, and an

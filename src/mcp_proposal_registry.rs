@@ -1,0 +1,267 @@
+//! The in-memory proposal registry state machine (#93), split from
+//! `mcp_proposals.rs` to keep both files reviewable.
+//!
+//! Entries are keyed by the unguessable id and every operation re-checks the
+//! owner. Expiry is handled lazily: every access reaps entries whose TTL and
+//! grace window are over, and `claim`/`deny` also do it themselves so a
+//! confirmation never depends on whether an unrelated list/get ran first.
+
+use super::{
+    McpProposal, ProposalState, ProposalTarget, APPLY_STUCK_MS, MAX_ENTRIES_PER_OWNER,
+    PROPOSAL_GRACE_MS,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// Outcome of [`McpProposalRegistry::claim`].
+pub(crate) enum Claim {
+    /// The caller now owns the apply; it must call `finish`.
+    Pending(Box<McpProposal>),
+    /// Already applied (idempotent repeat); carries the sanitized view.
+    Applied(Value),
+    HashMismatch,
+    /// Another confirmation is applying right now.
+    Busy,
+    /// Expired, but still retained as a tombstone; carries the server name
+    /// for the audit detail.
+    Expired(String),
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Deny {
+    /// The proposal was dropped; carries its target and name for the
+    /// metadata event and audit.
+    Denied(ProposalTarget, String),
+    /// Already applied: deny is a no-op, the application stays.
+    Applied,
+    Busy,
+    /// Expired, but still retained as a tombstone; carries the server name.
+    Expired(String),
+    NotFound,
+}
+
+/// What `finish` records after an apply attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Finish {
+    Applied,
+    /// The apply did not happen; the proposal stays pending for a retry.
+    Retry,
+}
+
+#[derive(Default)]
+struct Inner {
+    entries: BTreeMap<String, McpProposal>,
+}
+
+pub(crate) struct McpProposalRegistry {
+    inner: Mutex<Inner>,
+}
+
+impl McpProposalRegistry {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic elsewhere must not wedge the registry: the guard is
+        // recovered and a stuck `Applying` entry is reset by timeout.
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Remove entries whose grace window is over. Called on each access, so
+    /// expiry needs no background task; expired entries inside the grace
+    /// window stay as tombstones so `410` remains observable.
+    fn reap(inner: &mut Inner, now: i64) {
+        inner
+            .entries
+            .retain(|_, entry| entry.expires_at + PROPOSAL_GRACE_MS > now);
+    }
+
+    /// A confirmation that panicked mid-apply never called `finish`; after
+    /// [`APPLY_STUCK_MS`] the entry is claimable again instead of blocking
+    /// approve/deny until the TTL. A completed apply is unaffected.
+    fn recover_stuck(inner: &mut Inner, now: i64) {
+        for entry in inner.entries.values_mut() {
+            if entry.state == ProposalState::Applying
+                && entry
+                    .applying_at
+                    .is_some_and(|claimed_at| now - claimed_at >= APPLY_STUCK_MS)
+            {
+                entry.state = ProposalState::Pending;
+                entry.applying_at = None;
+            }
+        }
+    }
+
+    fn active(entry: &McpProposal, now: i64) -> bool {
+        entry.expires_at > now
+    }
+
+    /// Register a fresh proposal. The id is random; a duplicate is
+    /// practically impossible but still fails closed.
+    pub fn propose(&self, proposal: McpProposal, now: i64) -> Result<(), &'static str> {
+        let mut inner = self.lock();
+        Self::reap(&mut inner, now);
+        let own = inner
+            .entries
+            .values()
+            .filter(|entry| entry.owner == proposal.owner)
+            .count();
+        if own >= MAX_ENTRIES_PER_OWNER {
+            return Err("too many pending MCP configuration proposals");
+        }
+        if inner.entries.contains_key(&proposal.id) {
+            return Err("MCP configuration proposal could not be created");
+        }
+        inner.entries.insert(proposal.id.clone(), proposal);
+        Ok(())
+    }
+
+    /// The owner's active proposals, newest first. Foreign entries never
+    /// appear; expired tombstones are hidden but not reaped.
+    pub fn list(&self, owner: &str, now: i64) -> Vec<Value> {
+        let mut inner = self.lock();
+        Self::reap(&mut inner, now);
+        let mut views: Vec<(i64, Value)> = inner
+            .entries
+            .values()
+            .filter(|entry| entry.owner == owner && Self::active(entry, now))
+            .map(|entry| (entry.created_at, entry.view()))
+            .collect();
+        views.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1["id"].as_str().cmp(&a.1["id"].as_str()))
+        });
+        views.into_iter().map(|(_, view)| view).collect()
+    }
+
+    /// One own active proposal; a foreign, unknown or expired id is `None`.
+    pub fn get(&self, owner: &str, id: &str, now: i64) -> Option<Value> {
+        let mut inner = self.lock();
+        Self::reap(&mut inner, now);
+        inner
+            .entries
+            .get(id)
+            .filter(|entry| entry.owner == owner && Self::active(entry, now))
+            .map(McpProposal::view)
+    }
+
+    /// Atomically move a pending proposal into `Applying`. Exactly one caller
+    /// can win, so an approved change applies at most once.
+    ///
+    /// Precedence: owner -> state -> expiry -> hash. An applied repeat stays
+    /// idempotent until the tombstone is reaped at TTL + grace (a differing
+    /// hash is still a mismatch), an in-flight apply is never expired out
+    /// from under itself, and only a pending entry can answer `Expired`.
+    pub fn claim(&self, owner: &str, id: &str, hash: &str, now: i64) -> Claim {
+        let mut inner = self.lock();
+        // Deterministic regardless of earlier accesses: reap and recover here.
+        Self::reap(&mut inner, now);
+        Self::recover_stuck(&mut inner, now);
+        // Owner first: a foreign id must look unknown even when it expired.
+        let Some(entry) = inner.entries.get(id) else {
+            return Claim::NotFound;
+        };
+        if entry.owner != owner {
+            return Claim::NotFound;
+        }
+        match entry.state {
+            ProposalState::Applied => {
+                return if entry.hash == hash {
+                    Claim::Applied(entry.view())
+                } else {
+                    Claim::HashMismatch
+                };
+            }
+            ProposalState::Applying => return Claim::Busy,
+            ProposalState::Pending => {}
+        }
+        let expires_at = entry.expires_at;
+        if expires_at <= now {
+            if expires_at + PROPOSAL_GRACE_MS <= now {
+                inner.entries.remove(id);
+                return Claim::NotFound;
+            }
+            return Claim::Expired(entry.name.clone());
+        }
+        if entry.hash != hash {
+            return Claim::HashMismatch;
+        }
+        let entry = inner.entries.get_mut(id).expect("checked above");
+        entry.state = ProposalState::Applying;
+        entry.applying_at = Some(now);
+        Claim::Pending(Box::new(entry.clone()))
+    }
+
+    /// Record the outcome of a [`Claim::Pending`]. Unknown ids are ignored
+    /// (expiry may have reaped the entry meanwhile).
+    pub fn finish(&self, id: &str, outcome: Finish) {
+        let mut inner = self.lock();
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.state = match outcome {
+                Finish::Applied => ProposalState::Applied,
+                Finish::Retry => ProposalState::Pending,
+            };
+            entry.applying_at = None;
+        }
+    }
+
+    /// Drop a proposal that can no longer apply (state drifted since it was
+    /// created).
+    pub fn discard(&self, id: &str) {
+        self.lock().entries.remove(id);
+    }
+
+    /// Explicit no-op: the proposal is removed, no configuration changes.
+    pub fn deny(&self, owner: &str, id: &str, now: i64) -> Deny {
+        let mut inner = self.lock();
+        Self::reap(&mut inner, now);
+        Self::recover_stuck(&mut inner, now);
+        // Owner first: a foreign id must look unknown even when it expired.
+        let Some(entry) = inner.entries.get(id) else {
+            return Deny::NotFound;
+        };
+        if entry.owner != owner {
+            return Deny::NotFound;
+        }
+        match entry.state {
+            ProposalState::Applied => return Deny::Applied,
+            ProposalState::Applying => return Deny::Busy,
+            ProposalState::Pending => {}
+        }
+        let expires_at = entry.expires_at;
+        if expires_at <= now {
+            if expires_at + PROPOSAL_GRACE_MS <= now {
+                inner.entries.remove(id);
+                return Deny::NotFound;
+            }
+            return Deny::Expired(entry.name.clone());
+        }
+        let target = entry.target;
+        let name = entry.name.clone();
+        inner.entries.remove(id);
+        Deny::Denied(target, name)
+    }
+
+    #[cfg(test)]
+    pub fn force_expire(&self, id: &str) {
+        self.force_expire_at(id, 0);
+    }
+
+    #[cfg(test)]
+    pub fn force_expire_at(&self, id: &str, expires_at: i64) {
+        if let Some(entry) = self.lock().entries.get_mut(id) {
+            entry.expires_at = expires_at;
+        }
+    }
+}
+
+impl Default for McpProposalRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}

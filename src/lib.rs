@@ -60,6 +60,7 @@ pub(crate) mod http_io;
 pub mod http_path;
 pub mod jobs;
 pub mod jobs_http;
+pub(crate) mod json_diff;
 pub mod kv_store;
 #[cfg(test)]
 #[path = "kv_tests.rs"]
