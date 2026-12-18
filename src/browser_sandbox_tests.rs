@@ -82,7 +82,10 @@ fn fixture(
 fn spawn_fake_browser(launch: &TestLaunch) -> Result<Box<dyn BrowserProcess>, String> {
     assert!(!launch.username.is_empty());
     assert!(valid_session_id(&launch.session_id));
-    assert!(launch.uid != 0 && launch.gid != 0);
+    // The test spawner runs in-process: the launch IDs are the real ones,
+    // including root under `sudo cargo test`.
+    let (current_uid, current_gid) = current_ids();
+    assert_eq!((launch.uid, launch.gid), (current_uid, current_gid));
     assert_eq!(
         launch.socket_path.parent(),
         Some(launch.profile_dir.as_path())
@@ -1237,6 +1240,34 @@ fn reap_does_not_block_on_a_busy_owner_lock() {
     // The skipped tick left the entry in place, so a later tick reaps it.
     assert_eq!(profiles.reap_idle(5000), 1);
     wait_dead(pid);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn production_profile_source_maps_the_profile_uid_to_the_expected_peer_uid() {
+    let (dir, config, sandbox) = fixture("source-peer-uid", 2, 4, 300, true);
+    let profiles = Arc::new(BrowserProfiles::new_for_test(
+        config,
+        sandbox,
+        Arc::new(|| 10),
+        Arc::new(spawn_fake_browser),
+    ));
+    let source = crate::browser::engine::SandboxProfileSource {
+        profiles: profiles.clone(),
+    };
+    let first = source.ensure_ready("alice", "ses_1", &[]).unwrap();
+    assert_eq!(
+        first.expected_peer_uid,
+        profiles.profile("alice").unwrap().uid,
+        "the production source must always carry the profile's sandbox UID"
+    );
+    // A ready profile is reused without a second start; the UID stays bound.
+    let second = source.ensure_ready("alice", "ses_2", &[]).unwrap();
+    assert_eq!(second.expected_peer_uid, first.expected_peer_uid);
+    assert_eq!(
+        profiles.profile("alice").unwrap().state,
+        BrowserProfileState::Ready
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -488,11 +488,26 @@ Die PID wird bewusst nicht zusätzlich geprüft: Der gespeicherte `pid` ist der
 gespawnte Helferprozess, nicht zwingend der CDP-Server (Kinder,
 Prozessgruppe), und PIDs sind wiederverwendbar. UID-Gleichheit ist die
 eigentliche Grenze - Prozesse derselben UID sind dieselbe Vertrauensdomäne,
-und die Sandbox-UID ist pro Benutzer dediziert. `None` (Prüfung überspringen)
-existiert nur als Test-Seam für injizierte `ProfileSource`;
-`SandboxProfileSource` setzt immer `Some(uid)`. Die Kernel-Grenze über echte
-UIDs hinweg kann nur ein Root-Lauf prüfen (`tests/isolation.rs::
-browser_profile_isolation`, `uid_isolation`).
+und die Sandbox-UID ist pro Benutzer dediziert. `ResolvedProfile::
+expected_peer_uid` ist deshalb ein Pflichtfeld (`u32`), das
+`SandboxProfileSource` immer aus der Sandbox-UID des Profils bildet; ein
+überspringbarer `None`-Pfad existiert nur noch in der reinen Akzeptanzregel
+`peer_uid_allowed` für ihren Property-Test, nicht im Verbindungspfad. Vor
+`connect` prüft der Client zusätzlich per `lstat`, dass der Pfad ein echter
+Socket der erwarteten UID ist (kein Symlink): Das verhindert das Kontaktieren
+eines gepflanzten fremden Sockets, ist aber Defense-in-Depth, weil der Pfad
+zwischen Prüfung und `connect` getauscht werden kann - `SO_PEERCRED` bleibt
+nach dem Verbindungsaufbau verbindlich. Der `connect` selbst ist blockierend
+ohne eigenes Timeout; ein Socket mit vollem Backlog kann den Root-Thread vor
+der Credential-Prüfung aufhalten (bekanntes Restrisiko, nicht durch die
+UID-Prüfung abgedeckt).
+
+Die Kernel-Grenze über echte UIDs hinweg ist weiterhin nicht durch Tests
+verifiziert: `tests/isolation.rs::browser_profile_isolation` prüft nur die
+Profildatei-Isolation und `uid_isolation` nur die Shell-Sandbox; keine der
+beiden übt `SO_PEERCRED` aus. Eine Root-only-Cross-UID-Verifikation fehlt
+weiterhin (nur ein Root-Lauf könnte einen Socket als Sandbox-UID binden und
+die Ablehnung durch den Client prüfen).
 
 ## Verworfene Alternativen
 
