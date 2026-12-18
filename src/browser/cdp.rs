@@ -407,9 +407,26 @@ fn reader_loop(mut stream: UnixStream, state: Arc<ReaderState>) {
 }
 
 /// Pure acceptance rule for the peer-owner check, kept separate so it can be
-/// property-tested: `None` is the test-seam skip, `Some` must match exactly.
+/// property-tested. `None` (skip) exists only in this rule's property test;
+/// every connection path passes a mandatory expected UID.
 fn peer_uid_allowed(peer_uid: u32, expected_uid: Option<u32>) -> bool {
     expected_uid.is_none_or(|expected| peer_uid == expected)
+}
+
+/// Reject a `cdp.sock` that is not a real socket of the expected owner before
+/// connecting to it. `lstat` (never following links) keeps a symlink planted
+/// by the profile owner from making the root server contact a foreign socket
+/// at all. This is defense in depth, not the trust boundary: the path can be
+/// swapped between this check and `connect`, so `SO_PEERCRED` below remains
+/// authoritative. The error text is fixed and never echoes the path.
+fn check_socket_path(path: &Path, expected_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| "browser CDP socket unavailable".to_string())?;
+    if !metadata.file_type().is_socket() || metadata.uid() != expected_uid {
+        return Err("browser CDP socket rejected".to_string());
+    }
+    Ok(())
 }
 
 /// Enforce the expected owner of a connected `AF_UNIX` peer via
@@ -418,10 +435,7 @@ fn peer_uid_allowed(peer_uid: u32, expected_uid: Option<u32>) -> bool {
 /// boundary: a compromised browser could point `cdp.sock` at another user's
 /// CDP socket or a root-accessible `AF_UNIX` socket. The error text is fixed
 /// and never echoes the path or the observed credentials.
-fn check_peer_uid(stream: &UnixStream, expected_uid: Option<u32>) -> Result<(), String> {
-    let Some(expected_uid) = expected_uid else {
-        return Ok(());
-    };
+fn check_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), String> {
     let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: `stream` owns a live AF_UNIX fd; `credentials` and `len` are
@@ -454,10 +468,17 @@ pub struct CdpClient {
 impl CdpClient {
     pub fn connect(
         path: &Path,
-        expected_uid: Option<u32>,
+        expected_uid: u32,
         timeout: Duration,
         on_event: EventCallback,
     ) -> Result<Self, String> {
+        // Pre-connect check: never even contact a socket that lstat says is
+        // not the expected owner's socket (for example a planted symlink).
+        // The connect itself is blocking and has no timeout of its own: a
+        // socket with a full backlog can still stall this thread before
+        // SO_PEERCRED runs. A non-blocking connect + poll would close that,
+        // but it needs raw socket setup and is not exercised by tests here.
+        check_socket_path(path, expected_uid)?;
         let mut stream = UnixStream::connect(path)
             .map_err(|error| format!("browser CDP socket unavailable: {error}"))?;
         check_peer_uid(&stream, expected_uid)?;
@@ -657,6 +678,16 @@ mod tests {
         std::env::temp_dir().join(format!("{name}-{}", std::process::id()))
     }
 
+    /// A non-blocking listener lets a rejection test prove that no
+    /// connection was made at all, without a server thread that could block
+    /// forever in `accept`.
+    fn no_pending_connection(listener: &std::os::unix::net::UnixListener) {
+        match listener.accept() {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(_) => panic!("the client must not contact a rejected socket"),
+        }
+    }
+
     #[test]
     fn peer_uid_is_accepted_iff_it_matches_the_expected_uid() {
         use std::os::unix::net::UnixListener;
@@ -668,53 +699,62 @@ mod tests {
         let client = UnixStream::connect(&path).unwrap();
         let (_server, _) = listener.accept().unwrap();
         let uid = current_uid();
-        check_peer_uid(&client, Some(uid)).expect("the current uid must be accepted");
-        check_peer_uid(&client, None).expect("None skips the check");
+        check_peer_uid(&client, uid).expect("the current uid must be accepted");
         assert_eq!(
-            check_peer_uid(&client, Some(uid.wrapping_add(1))),
+            check_peer_uid(&client, uid.wrapping_add(1)),
             Err("browser CDP peer rejected".to_string())
         );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn connect_rejects_a_foreign_peer_before_the_handshake() {
+    fn connect_rejects_a_foreign_owned_socket_before_contacting_it() {
         use std::os::unix::net::UnixListener;
         let dir = socket_dir("hans-cdp-reject");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("cdp.sock");
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut received = Vec::new();
-            let mut chunk = [0u8; 64];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => received.extend_from_slice(&chunk[..n]),
-                    Err(_) => break,
-                }
-            }
-            received
-        });
+        listener.set_nonblocking(true).unwrap();
         let outcome = CdpClient::connect(
             &path,
-            Some(current_uid().wrapping_add(1)),
+            current_uid().wrapping_add(1),
             Duration::from_millis(500),
             Arc::new(|_| {}),
         );
         match outcome {
-            Err(error) => assert_eq!(error, "browser CDP peer rejected"),
-            Ok(_) => panic!("a foreign peer must be rejected"),
+            Err(error) => assert_eq!(error, "browser CDP socket rejected"),
+            Ok(_) => panic!("a foreign-owned socket must be rejected"),
         }
-        assert!(
-            server.join().unwrap().is_empty(),
-            "no handshake byte may reach a foreign peer"
+        no_pending_connection(&listener);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn connect_rejects_a_symlinked_socket_before_contacting_it() {
+        use std::os::unix::net::UnixListener;
+        let dir = socket_dir("hans-cdp-symlink");
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("foreign.sock");
+        let path = dir.join("cdp.sock");
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&target).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // Same UID as the client: SO_PEERCRED alone would accept this peer.
+        // Only the pre-connect lstat check rejects the planted symlink.
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let outcome = CdpClient::connect(
+            &path,
+            current_uid(),
+            Duration::from_millis(500),
+            Arc::new(|_| {}),
         );
+        match outcome {
+            Err(error) => assert_eq!(error, "browser CDP socket rejected"),
+            Ok(_) => panic!("a symlinked socket must be rejected"),
+        }
+        no_pending_connection(&listener);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -824,7 +864,7 @@ mod tests {
         });
         let client = CdpClient::connect(
             &path,
-            Some(current_uid()),
+            current_uid(),
             Duration::from_millis(500),
             Arc::new(|_| {}),
         )

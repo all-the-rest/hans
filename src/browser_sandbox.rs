@@ -789,14 +789,11 @@ impl BrowserProfiles {
                 }
                 #[cfg(test)]
                 Backend::Test(_) => {
-                    let (current_uid, current_gid) = current_ids();
-                    // The injected spawner runs without a real UID drop; keep
-                    // the launch shape non-root even when tests run as root.
-                    let (uid, gid) = if current_uid == 0 {
-                        (20000, 20000)
-                    } else {
-                        (current_uid, current_gid)
-                    };
+                    // The injected spawner runs in-process without a UID
+                    // drop, so the profile's UID must be the real process
+                    // UID: a CDP connection through this profile is checked
+                    // against it (SO_PEERCRED and the pre-connect lstat).
+                    let (uid, gid) = current_ids();
                     let Some(binary) = self.config.sandbox.binary.clone() else {
                         let message = unavailable("browser.sandbox.binary is not configured");
                         inner.profiles.insert(

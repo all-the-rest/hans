@@ -268,8 +268,10 @@ impl BrowserManager {
     }
 
     fn record_failure(&self, inner: &mut Inner, key: &Key, error: &str) {
+        // Only a policy/sandbox capability gap is sticky (Unsupported).
+        // Generic "unavailable" text is not: a CDP socket or peer-credential
+        // error is transient and must stay retryable (Failed).
         let state = if error.starts_with(BROWSER_UNAVAILABLE_PREFIX)
-            || error.contains("unavailable")
             || error.contains("allowNetwork")
             || error.contains("sandbox")
         {
@@ -342,7 +344,7 @@ impl BrowserManager {
                         let callback = context.buffers.callback();
                         match crate::browser::cdp::CdpClient::connect(
                             &resolved.socket_path,
-                            resolved.peer_uid,
+                            resolved.expected_peer_uid,
                             CDP_TIMEOUT,
                             callback,
                         ) {
@@ -1203,6 +1205,37 @@ mod tests {
             manager.context_count(),
             0,
             "the profile TTL must not stop the process under a Ready context"
+        );
+    }
+
+    #[test]
+    fn transient_cdp_errors_stay_retryable_but_capability_gaps_are_sticky() {
+        let (manager, _source) = manager_with(json!({}));
+        let key = ("alice".to_string(), "ses_1".to_string());
+        let mut inner = manager.inner.lock().unwrap();
+        let mut state_after = |error: &str| {
+            manager.record_failure(&mut inner, &key, error);
+            let context = inner.contexts.get(&key).unwrap().clone();
+            let state = context.lock().unwrap().state;
+            state
+        };
+        // A peer-credential read failure is transient: retry, don't stick.
+        assert_eq!(
+            state_after("browser CDP peer credentials unavailable"),
+            EngineState::Failed
+        );
+        assert_eq!(
+            state_after("browser CDP socket unavailable: connection refused"),
+            EngineState::Failed
+        );
+        // A sandbox/policy gap would fail identically on retry.
+        assert_eq!(
+            state_after("browser sandbox unavailable: local runtime"),
+            EngineState::Unsupported
+        );
+        assert_eq!(
+            state_after("sandbox.allowNetwork is false"),
+            EngineState::Unsupported
         );
     }
 

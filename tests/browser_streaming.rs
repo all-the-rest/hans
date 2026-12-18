@@ -210,7 +210,7 @@ impl ProfileSource for FakeSource {
             .push((username.to_string(), session_id.to_string()));
         Ok(ResolvedProfile {
             socket_path: self.socket.clone(),
-            peer_uid: Some(unsafe { libc::geteuid() }),
+            expected_peer_uid: unsafe { libc::geteuid() },
             state: EngineState::Ready,
         })
     }
