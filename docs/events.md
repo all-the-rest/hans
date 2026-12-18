@@ -6,6 +6,19 @@ It complements the per-turn SSE stream of `POST /api/sessions/:id/messages`:
 a second client, an automation delivery, or a subagent finishing in another
 session produces events here even when no turn stream is attached.
 
+## Delivery model
+
+Hans keeps **one event stream per user**: a bounded in-memory ring per owner,
+fanned out to every open connection of that owner. A client may hold several
+concurrent SSE connections (up to 8 per owner) - for example one per device or
+browser tab - each authenticated on its own request and with an independent
+lifecycle: closing one connection never affects another. Every connection is
+owner-scoped, so it only ever sees events of sessions its user is authorized
+for. A reconnecting client passes `?since=<seq>` to replay what it missed from
+the ring; when the ring no longer covers the gap the connection receives a
+single `resync_required` event instead. A slow or full subscriber is dropped
+rather than blocking the server, and the client reconnects with `since`.
+
 ## Envelope
 
 Every frame is one JSON envelope (also the SSE `id:` value is its `seq`):
