@@ -12,6 +12,137 @@ fn due_label(item: &crate::automation_store::Automation) -> String {
     }
 }
 
+fn short(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn stamp(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .map(|value| value.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// Detail view in every chat client: the automation, a short code preview and
+/// the counters/events its runs emitted next to it (#120).
+fn stats_note(
+    runtime: &crate::automations::AutomationRuntime,
+    username: &str,
+    id: &str,
+) -> Result<String, String> {
+    let item = runtime
+        .store
+        .get_automation(id, username)?
+        .ok_or_else(|| "automation not found".to_string())?;
+    let mut lines = vec![format!(
+        "{} [{}] {} runs={} outcome={}",
+        item.id,
+        item.status,
+        item.name,
+        item.run_count,
+        item.last_outcome.as_deref().unwrap_or("-")
+    )];
+    if let Some(source) = item
+        .action
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+    {
+        lines.push(format!("code:\n{}", short(source, 600)));
+    }
+    let counters = runtime.store.automation_counter_totals(username, id)?;
+    lines.push("counters:".to_string());
+    if counters.is_empty() {
+        lines.push("  (none)".to_string());
+    }
+    for counter in counters {
+        lines.push(format!(
+            "  {} = {} (updated {})",
+            counter.name,
+            counter.total,
+            stamp(counter.updated_at)
+        ));
+    }
+    let summary = runtime
+        .store
+        .automation_event_summary(username, id, false)?;
+    lines.push(format!("events: {}", summary.total));
+    for (kind, name, count) in summary.by_name {
+        lines.push(format!("  {kind} {name} x{count}"));
+    }
+    lines.push("recent:".to_string());
+    let rows = runtime
+        .store
+        .list_automation_events(username, id, 5, None, None, None)?;
+    if rows.is_empty() {
+        lines.push("  (none)".to_string());
+    }
+    for row in rows {
+        lines.push(event_line(&row));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Escape control characters so untrusted text (log messages derived from
+/// mail, files or tool output) cannot carry ANSI sequences to the terminal.
+fn control_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_debug().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+fn event_line(row: &crate::automation_observability_store::AutomationEvent) -> String {
+    let mut line = format!(
+        "  #{} {} {} {} run={}",
+        row.id,
+        stamp(row.created_at),
+        row.kind,
+        row.name,
+        row.run_index
+            .map(|run| run.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+    if let Some(message) = &row.message {
+        // `fields` is JSON-escaped already; the raw message is not.
+        line.push_str(&format!(" message={}", short(&control_safe(message), 200)));
+    }
+    if row
+        .fields
+        .as_object()
+        .is_some_and(|fields| !fields.is_empty())
+    {
+        line.push_str(&format!(" fields={}", short(&row.fields.to_string(), 200)));
+    }
+    line
+}
+
+fn observability_events_note(
+    runtime: &crate::automations::AutomationRuntime,
+    username: &str,
+    id: &str,
+) -> Result<String, String> {
+    if runtime.store.get_automation(id, username)?.is_none() {
+        return Err("automation not found".to_string());
+    }
+    let rows = runtime
+        .store
+        .list_automation_events(username, id, 20, None, None, None)?;
+    if rows.is_empty() {
+        return Ok(format!("{id}: no events"));
+    }
+    let mut lines = vec![format!("{id} events (newest first):")];
+    lines.extend(rows.iter().map(event_line));
+    Ok(lines.join("\n"))
+}
+
 /// Slash-command implementation. No client change is needed: clients already
 /// route a leading `/` to the command API.
 pub fn command(ctx: &mut CommandContext<'_>, args: &str) -> Result<(), String> {
@@ -51,8 +182,23 @@ pub fn command(ctx: &mut CommandContext<'_>, args: &str) -> Result<(), String> {
             let item = runtime.create(ctx.username, ctx.session, &body, None)?;
             ctx.note(&format!("created {} (status {})", item.id, item.status))
         }
+        "stats" => {
+            if rest.is_empty() {
+                return Err("/automation stats needs an id".to_string());
+            }
+            let id = rest.split_whitespace().next().unwrap_or("");
+            let text = stats_note(runtime, ctx.username, id)?;
+            ctx.note(&text)
+        }
         "events" => {
-            let server = rest.split_whitespace().next().unwrap_or("");
+            let first = rest.split_whitespace().next().unwrap_or("");
+            // An owned automation id selects the structured run events (#120);
+            // any other argument keeps the MCP event-subscription note.
+            if !first.is_empty() && runtime.store.get_automation(first, ctx.username)?.is_some() {
+                let text = observability_events_note(runtime, ctx.username, first)?;
+                return ctx.note(&text);
+            }
+            let server = first;
             let text = crate::automation_events::events_note(runtime, ctx.username, ctx.session, server)?;
             ctx.note(&text)
         }
@@ -113,7 +259,59 @@ pub fn command(ctx: &mut CommandContext<'_>, args: &str) -> Result<(), String> {
             ctx.note(&format!("{action} {id}"))
         }
         other => Err(format!(
-            "unknown /automation action: {other} (use list|create|events|status|pause|resume|run|delete)"
+            "unknown /automation action: {other} (use list|create|stats|events|status|pause|resume|run|delete)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation_observability_store::AutomationEvent;
+    use serde_json::json;
+
+    fn row(message: Option<&str>, fields: Value) -> AutomationEvent {
+        AutomationEvent {
+            id: 7,
+            automation_id: "aut_test".to_string(),
+            run_index: Some(3),
+            kind: "log".to_string(),
+            name: "info".to_string(),
+            level: Some("info".to_string()),
+            message: message.map(str::to_string),
+            fields,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn event_line_escapes_control_characters_in_messages() {
+        let line = event_line(&row(Some("ok \u{1b}[31mred\nnext\ttab"), json!({})));
+        assert!(
+            !line.contains('\u{1b}'),
+            "ANSI escape must not survive: {line:?}"
+        );
+        assert!(
+            !line.contains('\n'),
+            "newline must not break the line: {line:?}"
+        );
+        assert!(line.contains("red"), "{line}");
+        assert!(line.contains("\\u{1b}[31m"), "escaped visibly: {line}");
+        // Plain unicode text is not mangled.
+        let plain = event_line(&row(Some("grüße ✓"), json!({})));
+        assert!(plain.contains("grüße ✓"), "{plain}");
+    }
+
+    #[test]
+    fn event_line_renders_metadata_fields_and_bounds() {
+        let line = event_line(&row(Some(&"x".repeat(1000)), json!({"decision": "spam"})));
+        assert!(line.contains("#7"), "{line}");
+        assert!(line.contains("run=3"), "{line}");
+        assert!(line.contains("info"), "{line}");
+        assert!(line.contains("fields={\"decision\":\"spam\"}"), "{line}");
+        assert!(line.contains('…'), "long message is shortened: {line}");
+        let no_fields = event_line(&row(None, json!({})));
+        assert!(!no_fields.contains("fields="), "{no_fields}");
+        assert!(!no_fields.contains("message="), "{no_fields}");
     }
 }

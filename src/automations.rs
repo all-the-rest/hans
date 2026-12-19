@@ -14,6 +14,9 @@ use crate::automation_code::{
     CODE_GLOBALS, MAX_OUTPUT_BYTES,
 };
 use crate::automation_notify::{notify_matches, parse_notify, NotifyRule};
+use crate::automation_observability::{
+    observability_call, ObservabilityConfig, ObservabilityContext, OBSERVABILITY_GLOBALS,
+};
 use crate::automation_store::{Automation, NewAutomation};
 use crate::config::Config;
 use crate::cron::{self, Trigger, Tz};
@@ -57,6 +60,8 @@ pub struct AutomationConfig {
     pub code_timeout_ms: u64,
     /// Newest runs kept per automation in the history table (#61).
     pub history_max_per_automation: u32,
+    /// Structured `log`/`event`/`counter` emissions from Code Mode (#120).
+    pub observability: ObservabilityConfig,
 }
 
 impl Default for AutomationConfig {
@@ -69,6 +74,7 @@ impl Default for AutomationConfig {
             tick_secs: 5,
             code_timeout_ms: 30_000,
             history_max_per_automation: 100,
+            observability: ObservabilityConfig::default(),
         }
     }
 }
@@ -151,6 +157,7 @@ pub fn parse_config(root: &Value) -> Result<AutomationConfig, String> {
         tick_secs,
         code_timeout_ms,
         history_max_per_automation,
+        observability: crate::automation_observability::parse_config(input)?,
     })
 }
 
@@ -1222,6 +1229,17 @@ impl AutomationRuntime {
             tool_calls_per_minute: self.config.limits.tool_calls_per_minute,
             cancel: Arc::new(AtomicBool::new(false)),
         });
+        let observability_context = Arc::new(ObservabilityContext {
+            store: self.store.clone(),
+            events: self.events.clone(),
+            username: automation.username.clone(),
+            automation_id: automation.id.clone(),
+            run_index: run,
+            config: self.automation_config().observability.clone(),
+            limiter: self.limiter.clone(),
+            tool_calls_per_minute: self.config.limits.tool_calls_per_minute,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
         let state = automation.state.clone();
         let mut args = automation.args.clone();
         if let Some(payload) = event {
@@ -1264,6 +1282,16 @@ impl AutomationRuntime {
                         name,
                         HostValue::Function(HostFunction::new(move |values, _call| {
                             automation_storage_call(&storage_context, name, values)
+                        })),
+                    ));
+                }
+                for name in OBSERVABILITY_GLOBALS {
+                    let observability_context = observability_context.clone();
+                    let name = *name;
+                    globals.push((
+                        name,
+                        HostValue::Function(HostFunction::new(move |values, _call| {
+                            observability_call(&observability_context, name, values)
                         })),
                     ));
                 }

@@ -319,6 +319,14 @@ pub fn handle(
             Err(message) if message == "automation not found" => Ok(not_found()),
             Err(message) => Ok(error(400, &message)),
         },
+        // Structured observability (#120): owner-scoped reads of the
+        // counters/events emitted by the automation's Code Mode runs.
+        (Some("stats"), "GET") => {
+            crate::automation_observability_http::stats(app, id, username, query)
+        }
+        (Some("events"), "GET") => {
+            crate::automation_observability_http::events(app, id, username, query)
+        }
         _ => Ok(not_found()),
     }
 }

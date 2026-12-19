@@ -15,6 +15,12 @@ pub mod automation_events;
 pub mod automation_history;
 pub mod automation_http;
 mod automation_notify;
+pub mod automation_observability;
+pub mod automation_observability_http;
+pub mod automation_observability_store;
+#[cfg(test)]
+#[path = "automation_observability_tests.rs"]
+pub mod automation_observability_tests;
 pub mod automation_slash;
 pub mod automation_store;
 #[cfg(test)]

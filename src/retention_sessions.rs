@@ -404,6 +404,13 @@ pub fn prune_archived_sessions(
             .map_err(|error| error.to_string())?;
             crate::mcp_event_store::delete_automation_event_rows_tx(&tx, &automation_id)?;
             crate::kv_store::delete_namespace_tx(&tx, &automation_owner, &automation_id)?;
+            // #120 review: sealed observability rows and counter aggregates
+            // belong to the automation too; pruning alone would keep them.
+            crate::automation_observability_store::delete_automation_tx(
+                &tx,
+                &automation_owner,
+                &automation_id,
+            )?;
             tx.execute(
                 "DELETE FROM automations WHERE id = ?1 AND username = ?2",
                 params![automation_id, automation_owner],
@@ -566,6 +573,24 @@ mod tests {
             .execute(
                 "INSERT INTO automation_runs (username, automation_id, run_index, trigger_kind, action_type, started_at, finished_at, outcome, created_at)
                  VALUES ('alice', 'a_tree', 1, 'cron', 'prompt', ?1, ?1, 'done', ?1)",
+                params![old],
+            )
+            .unwrap();
+        // Observability rows of the same automation (#120 review): sealed free
+        // text plus a counter aggregate must die with the tree.
+        store
+            .lock()
+            .execute(
+                "INSERT INTO automation_events (username, automation_id, run_index, kind, name, level, message, fields, created_at)
+                 VALUES ('alice', 'a_tree', 1, 'log', 'info', 'info', ?1, NULL, ?2)",
+                params![store.crypto().encrypt("alice", "sealed log").unwrap(), old],
+            )
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO automation_counters (username, automation_id, name, day_start, total, updated_at)
+                 VALUES ('alice', 'a_tree', 'mail.decision', 0, 3, ?1)",
                 params![old],
             )
             .unwrap();
@@ -742,6 +767,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(runs_left, 0);
+        let events_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_events WHERE automation_id = 'a_tree'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            events_left, 0,
+            "sealed observability events die with the tree"
+        );
+        let counters_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_counters WHERE automation_id = 'a_tree'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(counters_left, 0, "counter aggregates die with the tree");
         let audit_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM audit_log WHERE action = 'retention.sessions'",

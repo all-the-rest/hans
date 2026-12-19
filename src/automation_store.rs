@@ -801,6 +801,13 @@ impl Store {
             // same transaction (#67); the owner's `global` namespace and
             // foreign rows are untouched.
             crate::kv_store::delete_namespace_tx(&transaction, username, id)?;
+            // Observability events and counter aggregates belong to the
+            // automation row too (#120).
+            crate::automation_observability_store::delete_automation_tx(
+                &transaction,
+                username,
+                id,
+            )?;
         }
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(changes == 1)
@@ -849,6 +856,11 @@ impl Store {
                 .map_err(|error| error.to_string())?;
             crate::mcp_event_store::delete_automation_event_rows_tx(&transaction, id)?;
             crate::kv_store::delete_namespace_tx(&transaction, username, id)?;
+            crate::automation_observability_store::delete_automation_tx(
+                &transaction,
+                username,
+                id,
+            )?;
         }
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(changes == 1)

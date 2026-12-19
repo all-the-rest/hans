@@ -157,7 +157,10 @@ that is absent, delisted, or unsupported at either point is a terminal
   agent may use (allowlist+permission gate; the HTTP endpoint uses the
   same gate over "allowlisted for any configured agent" since it has no
   agent context); others show a generic `events: permission denied` with
-  no protocol metadata.
+  no protocol metadata. When the argument is an owned automation id
+  instead of a server name, the command shows that automation's structured
+  run events (the #120 observability records) rather than MCP event
+  subscriptions.
 
 Subscription statuses: `connecting`, `active`, `reconnecting`,
 `unavailable`, `gap`, `error`, stored next to the automation in
