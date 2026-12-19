@@ -263,8 +263,9 @@ fn would_widen_allowlist(list: &Value, name: &str) -> bool {
 }
 
 /// Whether stripping `name` would widen a provider/model allowlist somewhere
-/// in this subtree. Only lists under `providers`/`models` are restrictions:
-/// an empty `sharing.allowedUsers` grants nothing.
+/// in this subtree. Only lists under `providers`, `models` or the legacy root
+/// `provider` block are restrictions: an empty `sharing.allowedUsers` grants
+/// nothing.
 fn widens_allowlist(value: &Value, name: &str, restricted: bool) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, child)| {
@@ -274,7 +275,7 @@ fn widens_allowlist(value: &Value, name: &str, restricted: bool) -> bool {
                 widens_allowlist(
                     child,
                     name,
-                    restricted || key == "providers" || key == "models",
+                    restricted || key == "providers" || key == "models" || key == "provider",
                 )
             }
         }),
@@ -331,6 +332,8 @@ mod tests {
             json!({"providers": {"p": {"allowedUsers": ["carol", "dave"]}}})
         ));
         assert!(!widens(json!({"providers": {"p": {"allowedUsers": []}}})));
+        // The legacy root provider block is parsed and enforced the same way.
+        assert!(widens(json!({"provider": {"allowedUsers": ["carol"]}})));
         // Sharing is not a restriction: an empty list grants nothing.
         assert!(!widens(json!({"sharing": {"allowedUsers": ["carol"]}})));
     }
