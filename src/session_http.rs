@@ -23,20 +23,11 @@ pub const PATCH_PER_MINUTE: u32 = 30;
 /// audit row and publishes an event, so it gets the same bound as PATCH.
 pub const CREATE_PER_MINUTE: u32 = 30;
 
-/// At most one audit row per user and action per minute for rate-limited
-/// requests, mirroring the login path: a rejected request must not grow the
-/// audit table (each insert takes the store lock).
-fn audit_rate_limited(app: &App, username: &str, action: &str, ip: Option<&str>) {
-    let key = format!("audit-rate-limited:{action}:{username}");
-    if app
-        .limiter
-        .check(&key, 1, 60_000, crate::db::now_ms().max(0) as u64)
-        .is_ok()
-    {
-        app.store
-            .audit_best_effort(username, action, "rate-limited", ip);
-    }
-}
+/// Per-user bucket for `POST /api/sessions/:id/fork` (#129): a fork inserts a
+/// session, re-seals the prompt and re-encrypts every copied message in one
+/// transaction, audits and publishes. Lower than create/PATCH because one
+/// request copies a whole transcript.
+pub const FORK_PER_MINUTE: u32 = 10;
 
 fn bad_request(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> HandlerResult {
     json_response(
@@ -159,7 +150,13 @@ pub(crate) fn create_session(
         60_000,
         crate::db::now_ms().max(0) as u64,
     ) {
-        audit_rate_limited(app, username, "session.create", ip);
+        crate::http_io::audit_rate_limited(
+            app,
+            &format!("session.create:{username}"),
+            username,
+            "session.create",
+            ip,
+        );
         return send_rate_limited(stream, retry_after_ms, cookie);
     }
     let title = body.get("title").and_then(Value::as_str).unwrap_or("");
@@ -316,7 +313,13 @@ pub(crate) fn patch_session(
         60_000,
         crate::db::now_ms().max(0) as u64,
     ) {
-        audit_rate_limited(app, username, "session.update", ip);
+        crate::http_io::audit_rate_limited(
+            app,
+            &format!("session.update:{username}"),
+            username,
+            "session.update",
+            ip,
+        );
         return send_rate_limited(stream, retry_after_ms, cookie);
     }
     let Some(object) = body.as_object() else {
@@ -558,6 +561,21 @@ pub(crate) fn fork_session(
 ) -> HandlerResult {
     if let Err(error) = owned_session(app, session_id, username, public_allowed, grants_allowed) {
         return send_scope_error(stream, cookie, error);
+    }
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("session_fork:{username}"),
+        FORK_PER_MINUTE,
+        60_000,
+        crate::db::now_ms().max(0) as u64,
+    ) {
+        crate::http_io::audit_rate_limited(
+            app,
+            &format!("session.fork:{username}"),
+            username,
+            "session.fork",
+            ip,
+        );
+        return send_rate_limited(stream, retry_after_ms, cookie);
     }
     let Some(object) = body.as_object() else {
         return bad_request(stream, cookie, "beforeMessageId is required");

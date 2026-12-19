@@ -17,8 +17,8 @@ use std::time::Duration;
 const UI: &str = include_str!("../assets/ui.html");
 
 use crate::http_io::{
-    cookie_for, forbidden, origin_allowed, prepare_cors, public_user, read_request,
-    response_headers, send_error, share_body,
+    audit_rate_limited, cookie_for, forbidden, origin_allowed, prepare_cors, public_user,
+    read_request, response_headers, send_error, share_body,
 };
 pub(crate) use crate::http_io::{
     cors_headers, json_response, send_rate_limited, HttpError, Request,
@@ -98,22 +98,13 @@ fn route(
         Err(AuthError::RateLimited { retry_after_ms }) => {
             // One audit row per address per minute; otherwise an attacker can
             // grow the audit table with rejected requests.
-            let key = format!(
-                "audit-rate-limited:{}",
-                ip_text.as_deref().unwrap_or("unknown")
+            audit_rate_limited(
+                app,
+                ip_text.as_deref().unwrap_or("unknown"),
+                attempted.as_deref().unwrap_or("-"),
+                "login",
+                ip_text.as_deref(),
             );
-            if app
-                .limiter
-                .check(&key, 1, 60_000, now_ms().max(0) as u64)
-                .is_ok()
-            {
-                app.store.audit_best_effort(
-                    attempted.as_deref().unwrap_or("-"),
-                    "login",
-                    "rate-limited",
-                    ip_text.as_deref(),
-                );
-            }
             return send_rate_limited(stream, retry_after_ms, None);
         }
         Err(AuthError::Unauthorized) => {
@@ -995,10 +986,11 @@ fn route(
                         60_000,
                         now_ms().max(0) as u64,
                     ) {
-                        app.store.audit_best_effort(
+                        audit_rate_limited(
+                            app,
+                            &format!("message:{username}"),
                             &username,
                             "message",
-                            "rate-limited",
                             ip_text.as_deref(),
                         );
                         return send_rate_limited(stream, retry_after_ms, cookie.as_deref());
@@ -1135,10 +1127,11 @@ fn route(
                         60_000,
                         now_ms().max(0) as u64,
                     ) {
-                        app.store.audit_best_effort(
+                        audit_rate_limited(
+                            app,
+                            &format!("command:{username}"),
                             &username,
                             "command",
-                            "rate-limited",
                             ip_text.as_deref(),
                         );
                         return send_rate_limited(stream, retry_after_ms, cookie.as_deref());

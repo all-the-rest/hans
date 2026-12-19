@@ -278,6 +278,30 @@ pub(crate) fn rate_limited_body() -> Value {
     json!({"_tag": "RateLimited", "message": "too many requests"})
 }
 
+/// At most one audit row per dedupe key and minute for a rate-limited
+/// request, shared by the login path and the message/command/browser/
+/// attachment/session routes: a rejected request must not grow the audit
+/// table (each insert takes the store lock). `key` names the bucket scope
+/// (the address for login, the action plus user elsewhere); `actor` and
+/// `action` are the values a served request would audit.
+pub(crate) fn audit_rate_limited(
+    app: &App,
+    key: &str,
+    actor: &str,
+    action: &str,
+    ip: Option<&str>,
+) {
+    let key = format!("audit-rate-limited:{key}");
+    if app
+        .limiter
+        .check(&key, 1, 60_000, crate::db::now_ms().max(0) as u64)
+        .is_ok()
+    {
+        app.store
+            .audit_best_effort(actor, action, "rate-limited", ip);
+    }
+}
+
 pub(crate) fn send_rate_limited(
     stream: &mut TcpStream,
     retry_after_ms: u64,
