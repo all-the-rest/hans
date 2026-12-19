@@ -1142,8 +1142,8 @@ impl AutomationRuntime {
                 return Ok(ActionResult::paused("automation expired"));
             }
         }
-        if self.config.user(&automation.username).is_none() {
-            return Err("user not found".to_string());
+        if let Some(reason) = self.config.automation_owner_gate(&automation.username)? {
+            return Ok(ActionResult::paused(reason));
         }
         // Every action type needs the producing session: `shell` has no
         // per-action check, and a deleted owner session must pause the job

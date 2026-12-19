@@ -6,12 +6,15 @@
 //! schemas (live and approved copies) are sealed at rest with the operator
 //! owner's key (AEAD AAD = the operator username stored on the server row);
 //! tool names, enabled/mode/pending flags and classifications are plain
-//! columns, like other stores. The operator owner is the first `admin` in
-//! the operator config (see [`operator_owner`]); with several admins the
-//! state is shared operator state sealed to that first admin, and every
-//! admin may mutate it (mutations decrypt with the row's owner, never the
-//! caller's). All mutation routes are admin-only, so a non-admin can never
-//! approve, enable or run a tool.
+//! columns, like other stores. The operator owner is the first enabled
+//! `admin` in the operator config (see [`operator_owner`]); with several
+//! admins the state is shared operator state sealed to that first admin, and
+//! every admin may mutate it (mutations decrypt with the row's owner, never
+//! the caller's). All mutation routes are admin-only, so a non-admin can
+//! never approve, enable or run a tool. Deleting the operator owner hands the
+//! rows to the successor (`mcp_operator_handover`) instead of treating them as
+//! the departing admin's tenant data: global policy is re-sealed, never
+//! wiped or stranded.
 //!
 //! Snapshot lifecycle: the first successful `tools/list` for a server with
 //! no recorded server row bootstraps the approved snapshot (operator
@@ -39,10 +42,17 @@ pub const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 pub const MAX_TOOLS_PER_SERVER: usize = 256;
 
 /// The operator owner every server-global row is sealed to: the first
-/// configured `admin`, else the first configured user, else a fixed
-/// pseudo-owner (sealing still works; admin routes stay fail-closed).
+/// enabled `admin`, else the first configured admin, else the first user,
+/// else a fixed pseudo-owner (sealing still works; admin routes stay
+/// fail-closed). Disabled admins are skipped because their credentials are
+/// revoked and the operator state must stay reachable.
 pub fn operator_owner(config: &Config) -> String {
-    let users = config.user_list();
+    operator_owner_from(&config.user_list())
+}
+
+/// Same selection rule over an explicit list: used by delete, which must
+/// compute the successor owner from the post-delete user set before wiping.
+pub fn operator_owner_from(users: &[crate::config::User]) -> String {
     users
         .iter()
         .find(|user| user.role == "admin" && !user.disabled)

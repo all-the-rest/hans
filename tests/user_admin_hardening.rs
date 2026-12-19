@@ -1,0 +1,199 @@
+//! Security regression tests for user provisioning (#131): field updates,
+//! cookie binding, last-admin protection, residual-name refusal and rename
+//! semantics.
+
+mod support;
+
+use serde_json::{json, Value};
+use support::*;
+
+#[test]
+fn patch_fields_bind_cookies_and_protect_the_last_admin() {
+    let server = start(
+        "patch",
+        json!([
+            user("alice", "alice-password", "admin"),
+            user("carol", "carol-pw", "user")
+        ]),
+        json!({"sharing": {"enabled": true, "allowedUsers": ["carol"]}}),
+    );
+    let port = server.port;
+    // externalId set, clear and idempotent retry.
+    let (status, body) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"externalId": "ext-1"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["user"]["externalId"], "ext-1");
+    let (status, body) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"externalId": null}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(json_body(&body)["user"]["externalId"].is_null());
+    let (status, _) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"externalId": "ext-1"}).to_string()),
+    );
+    assert_eq!(status, 200);
+    let (status, body) = admin(
+        port,
+        "POST",
+        "/api/admin/users",
+        Some(&json!({"username": "dave", "externalId": "ext-1"}).to_string()),
+    );
+    assert_eq!(status, 200, "an existing externalId is an idempotent retry");
+    assert_eq!(json_body(&body)["user"]["username"], "carol");
+    assert_eq!(json_body(&body)["created"], false);
+    // Role changes are validated, and the last enabled admin stays protected.
+    let (status, _) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"role": "nope"}).to_string()),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/alice",
+        Some(&json!({"role": "user"}).to_string()),
+    );
+    assert_eq!(status, 409);
+    // A password change revokes the cookie issued for the old hash.
+    let (status, _, headers) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&basic("carol", "carol-pw")),
+        None,
+    );
+    assert_eq!(status, 200);
+    let cookie = cookie_from(&headers);
+    let (status, _) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"password": "carol-new"}).to_string()),
+    );
+    assert_eq!(status, 200);
+    let (status, _, _) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&format!("Cookie: {cookie}")),
+        None,
+    );
+    assert_eq!(status, 401, "password change must revoke old cookies");
+    let (status, _, _) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&basic("carol", "carol-pw")),
+        None,
+    );
+    assert_eq!(status, 401);
+    let (status, _, _) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&basic("carol", "carol-new")),
+        None,
+    );
+    assert_eq!(status, 200);
+    // Rename rewrites the sharing allowlist instead of failing validation.
+    let (status, body) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"username": "carol4"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(server.dir.join("hans.json")).unwrap())
+            .unwrap();
+    assert_eq!(written["sharing"]["allowedUsers"], json!(["carol4"]));
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn rename_refuses_residual_state_and_recreate_gets_a_fresh_identity() {
+    let server = start(
+        "rename",
+        json!([user("alice", "alice-password", "admin")]),
+        json!({}),
+    );
+    let port = server.port;
+    let (status, _) = admin(
+        port,
+        "POST",
+        "/api/admin/users",
+        Some(&json!({"username": "carol", "password": "carol-pw"}).to_string()),
+    );
+    assert_eq!(status, 201);
+    // Residual non-session state (e.g. a sandbox UID) blocks the rename.
+    db(&server.dir)
+        .execute(
+            "INSERT INTO sandbox_uids (username, uid, created_at) VALUES ('carol', 4242, 1)",
+            [],
+        )
+        .unwrap();
+    let (status, _) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"username": "carol2"}).to_string()),
+    );
+    assert_eq!(status, 409, "rename must not strand owned data");
+    // Delete releases the name (and wipes more than sessions).
+    let (status, _) = admin(port, "DELETE", "/api/admin/users/carol", None);
+    assert_eq!(status, 200);
+    let uids: i64 = db(&server.dir)
+        .query_row(
+            "SELECT COUNT(*) FROM sandbox_uids WHERE username = 'carol'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(uids, 0, "delete must wipe non-session rows too");
+    // A re-create is a fresh identity.
+    let (status, _) = admin(
+        port,
+        "POST",
+        "/api/admin/users",
+        Some(&json!({"username": "carol", "password": "carol-pw"}).to_string()),
+    );
+    assert_eq!(status, 201);
+    // A clean identity can be renamed; its old cookie dies with the rename.
+    let (status, _, headers) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&basic("carol", "carol-pw")),
+        None,
+    );
+    assert_eq!(status, 200);
+    let cookie = cookie_from(&headers);
+    let (status, body) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"username": "carol3"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, _) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&format!("Cookie: {cookie}")),
+        None,
+    );
+    assert_eq!(status, 401);
+    let _ = std::fs::remove_dir_all(&server.dir);
+}

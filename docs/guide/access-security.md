@@ -87,9 +87,10 @@ Rules (all fail-closed):
 4. In `header` mode password login is off unless `allowBasicAuth` is
    `true`. Forwarded users must already exist in `hans.json` unless
    `autoCreateUsers` is explicitly `true`; implicit creation is **off by
-   default** (breaking change for deployments that relied on it). Prefer
-   explicit provisioning through `POST /api/admin/users`. There is no
-   anonymous access.
+   default**, preserving the existing fail-closed behavior (unknown
+   principals were already rejected). Forks or deployments that relied on
+   implicit creation must opt in. Prefer explicit provisioning through
+   `POST /api/admin/users`. There is no anonymous access.
 5. A disabled user is rejected on every path (Basic, SSO header and an
    already-issued cookie) until an admin enables them again.
 

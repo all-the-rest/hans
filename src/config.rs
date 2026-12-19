@@ -249,10 +249,12 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub db: PathBuf,
-    /// Users as parsed from the operator file at load time. Runtime lookups
-    /// go through `runtime_users` so admin-API provisioning applies live.
-    pub users: Vec<User>,
-    /// Live view of `users`, shared by every clone of this config.
+    /// Users as parsed from the operator file at load time (seed of the live
+    /// directory). Use `user_list`/`user`/`active_user` for runtime lookups:
+    /// admin-API provisioning changes the directory without touching this
+    /// snapshot field.
+    pub(crate) initial_users: Vec<User>,
+    /// Live view of the users, shared by every clone of this config.
     pub runtime_users: crate::user_directory::UserDirectory,
     /// Role name -> granted permissions. Built-ins: `user` = [], `admin` = ["*"].
     pub permissions: BTreeMap<String, Vec<String>>,
@@ -312,6 +314,18 @@ impl Config {
 
     pub fn user_by_external_id(&self, external_id: &str) -> Option<User> {
         self.runtime_users.by_external_id(external_id)
+    }
+
+    /// Gate for background automation runs: `Ok(None)` for an enabled owner,
+    /// `Ok(Some(reason))` to pause for a disabled one, `Err` for a vanished
+    /// owner. Disabled accounts keep their automations and data, but must not
+    /// keep running shell/prompt actions in the background.
+    pub fn automation_owner_gate(&self, username: &str) -> Result<Option<&'static str>, String> {
+        match (self.active_user(username), self.user(username)) {
+            (Some(_), _) => Ok(None),
+            (None, Some(_)) => Ok(Some("owner is disabled")),
+            (None, None) => Err("user not found".to_string()),
+        }
     }
 
     pub fn user_list(&self) -> Vec<User> {
@@ -1223,7 +1237,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         port: port as u16,
         db,
         runtime_users: crate::user_directory::UserDirectory::new(&users),
-        users,
+        initial_users: users,
         permissions,
         sandbox: SandboxConfig {
             runtime,

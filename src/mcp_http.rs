@@ -65,7 +65,7 @@ fn scrub(app: &App, text: &str) -> String {
 
 fn is_admin(app: &App, username: &str) -> bool {
     app.config
-        .user(username)
+        .active_user(username)
         .map(|user| user.role == "admin")
         .unwrap_or(false)
 }

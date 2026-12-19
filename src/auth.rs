@@ -99,9 +99,23 @@ fn hmac(secret: &str, payload: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Per-user cookie binding: a short digest of the current password hash.
+///
+/// A cookie carries this value and is only accepted while it still matches
+/// the account's current hash. Re-creating a deleted name (fresh scrypt salt
+/// even for the same password) or changing the password therefore revokes
+/// every cookie issued under the old identity, instead of reviving a
+/// 30-day token that only names the account.
+pub fn user_fingerprint(password_hash: &str) -> String {
+    use sha2::Digest;
+    let digest = Sha256::digest(password_hash.as_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..12])
+}
+
 pub fn sign_cookie(
     secret: &str,
     username: &str,
+    fingerprint: &str,
     expires: i64,
     now_ms: i64,
 ) -> Result<String, String> {
@@ -109,17 +123,20 @@ pub fn sign_cookie(
         return Err("expired".to_string());
     }
     let name = URL_SAFE_NO_PAD.encode(username.as_bytes());
-    let payload = format!("{name}.{expires}");
+    let payload = format!("{name}.{fingerprint}.{expires}");
     let mac = URL_SAFE_NO_PAD.encode(hmac(secret, &payload));
     Ok(format!("{payload}.{mac}"))
 }
 
-pub fn verify_cookie(secret: &str, token: &str, now_ms: i64) -> Option<String> {
+/// Verify the signature and expiry, returning `(username, fingerprint)`.
+/// Callers must compare the fingerprint with [`user_fingerprint`] of the
+/// currently stored hash before trusting the identity.
+pub fn verify_cookie(secret: &str, token: &str, now_ms: i64) -> Option<(String, String)> {
     let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
+    if parts.len() != 4 {
         return None;
     }
-    let expires = parts[1].parse::<i64>().ok()?;
+    let expires = parts[2].parse::<i64>().ok()?;
     if expires
         .checked_mul(1000)
         .map(|millis| millis <= now_ms)
@@ -128,9 +145,10 @@ pub fn verify_cookie(secret: &str, token: &str, now_ms: i64) -> Option<String> {
         return None;
     }
     let username = String::from_utf8(URL_SAFE_NO_PAD.decode(parts[0]).ok()?).ok()?;
-    let expected = sign_cookie(secret, &username, expires, now_ms).ok()?;
+    let fingerprint = parts[1].to_string();
+    let expected = sign_cookie(secret, &username, &fingerprint, expires, now_ms).ok()?;
     if constant_time_eq(expected.as_bytes(), token.as_bytes()) {
-        Some(username)
+        Some((username, fingerprint))
     } else {
         None
     }
@@ -242,14 +260,21 @@ pub fn authenticate_with(
     if config.sso.mode == "header" && sso::trusted_proxy(&config.sso.trusted_proxies, peer) {
         match sso::header_user_from(headers, &config.sso.headers) {
             sso::Match::Single(name) => {
+                let mut counted = false;
                 if sso::valid_forwarded_username(name) {
                     let mut user = config.active_user(name);
-                    if user.is_none()
-                        && config.sso.auto_create_users
-                        && config.user(name).is_none()
-                        && auto_create.map(|create| create(name)).unwrap_or(false)
+                    if user.is_none() && config.sso.auto_create_users && config.user(name).is_none()
                     {
-                        user = config.active_user(name);
+                        if let Some(create) = auto_create {
+                            // Provisioning costs scrypt plus an fsync'd config
+                            // write, so an unknown principal is charged to the
+                            // per-address login bucket *before* the work.
+                            login_attempt(&client, config, limiter, now_ms)?;
+                            counted = true;
+                            if create(name) {
+                                user = config.active_user(name);
+                            }
+                        }
                     }
                     if let Some(user) = user {
                         // A successful SSO request carries no credential to guess:
@@ -264,8 +289,11 @@ pub fn authenticate_with(
                     }
                 }
                 // Rejected forwarded identities are counted, so a compromised or
-                // misconfigured proxy cannot spray unknown usernames.
-                login_attempt(&client, config, limiter, now_ms)?;
+                // misconfigured proxy cannot spray unknown usernames. A failed
+                // auto-create was already charged above.
+                if !counted {
+                    login_attempt(&client, config, limiter, now_ms)?;
+                }
                 return Err(AuthError::Unauthorized);
             }
             sso::Match::Ambiguous => {
@@ -294,9 +322,14 @@ pub fn authenticate_with(
         }
         let user = verify_user(config, &username, &password).ok_or(AuthError::Unauthorized)?;
         let expires = now_ms / 1000 + COOKIE_TTL_SECONDS;
+        let fingerprint = config
+            .active_user(&user)
+            .map(|record| user_fingerprint(&record.password_hash))
+            .unwrap_or_default();
         return Ok(Auth {
             username: user,
-            issue_cookie: sign_cookie(&config.secret, &username, expires, now_ms).ok(),
+            issue_cookie: sign_cookie(&config.secret, &username, &fingerprint, expires, now_ms)
+                .ok(),
             via: "password",
         });
     }
@@ -307,16 +340,20 @@ pub fn authenticate_with(
         .map(|(_, value)| value.as_str())
     {
         if let Some(token) = cookie_value(cookie_header, COOKIE_NAME) {
-            if let Some(username) = verify_cookie(&config.secret, token, now_ms) {
+            if let Some((username, fingerprint)) = verify_cookie(&config.secret, token, now_ms) {
                 // Disabled accounts fail here on every request, so a cookie
                 // issued before the disable is revoked immediately even
-                // though the signature itself stays valid.
-                if config.active_user(&username).is_some() {
-                    return Ok(Auth {
-                        username,
-                        issue_cookie: None,
-                        via: "cookie",
-                    });
+                // though the signature itself stays valid. The fingerprint
+                // binds the token to the current password hash: a renamed,
+                // re-created or password-changed account cannot revive it.
+                if let Some(user) = config.active_user(&username) {
+                    if user_fingerprint(&user.password_hash) == fingerprint {
+                        return Ok(Auth {
+                            username,
+                            issue_cookie: None,
+                            via: "cookie",
+                        });
+                    }
                 }
             }
         }
@@ -348,14 +385,24 @@ mod tests {
     #[test]
     fn cookies_round_trip_and_reject_tampering() {
         let now = 1_700_000_000_000;
-        let token = sign_cookie("0123456789abcdef", "alice", now / 1000 + 60, now).unwrap();
+        let fingerprint = user_fingerprint("scrypt$16384$salt$hash");
+        let token = sign_cookie(
+            "0123456789abcdef",
+            "alice",
+            &fingerprint,
+            now / 1000 + 60,
+            now,
+        )
+        .unwrap();
         assert_eq!(
-            verify_cookie("0123456789abcdef", &token, now).as_deref(),
-            Some("alice")
+            verify_cookie("0123456789abcdef", &token, now),
+            Some(("alice".to_string(), fingerprint.clone()))
         );
         assert!(verify_cookie("0123456789abcdef", &(token.clone() + "x"), now).is_none());
         assert!(verify_cookie("fedcba9876543210", &token, now).is_none());
         assert!(verify_cookie("0123456789abcdef", &token, now + 61_000).is_none());
+        // A different account state (new hash) yields a different binding.
+        assert_ne!(fingerprint, user_fingerprint("scrypt$16384$other$hash"));
     }
 
     #[test]

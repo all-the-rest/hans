@@ -196,7 +196,7 @@ fn workspace_bindings(config: &Config) -> Vec<Value> {
         Err(_) => return Vec::new(),
     };
     let mut out = Vec::new();
-    for user in &config.users {
+    for user in config.user_list() {
         let base = config.sandbox.data_dir.join(&user.username);
         let binding = store.workspace_binding(&user.username).ok().flatten();
         match (std::fs::symlink_metadata(&base), binding) {
@@ -362,7 +362,11 @@ fn storage_report(config: &Config) -> Value {
         ),
     });
     report["candidates14d"] = candidates;
-    let user_names: Vec<String> = config.users.iter().map(|u| u.username.clone()).collect();
+    let user_names: Vec<String> = config
+        .user_list()
+        .iter()
+        .map(|u| u.username.clone())
+        .collect();
     if !user_names.is_empty() {
         let placeholders = user_names
             .iter()
@@ -486,7 +490,7 @@ fn doctor(config: &Config) -> Value {
         "storage": storage_report(config),
         "retention": config.retention.summary_json(),
         "retentionHonesty": hans::retention_cli::HONESTY_NOTE,
-        "users": config.users.iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
+        "users": config.user_list().iter().map(|user| json!({"username": user.username, "role": user.role})).collect::<Vec<_>>(),
         "sandbox": sandbox_report,
         "browser": browser,
         "provider": {"type": config.provider.kind, "model": config.provider.model,
@@ -1073,7 +1077,7 @@ fn main() {
     };
     let host = config.host.clone();
     let port = config.port;
-    let users = config.users.len();
+    let users = config.user_list().len();
     let provider = config.provider.kind.clone();
     let source = config.source.clone();
     let mut warn = |message: &str| eprintln!("{message}");

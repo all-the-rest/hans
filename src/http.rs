@@ -199,7 +199,7 @@ fn route(
         "/api/audit" if request.method == "GET" => {
             let is_admin = app
                 .config
-                .user(&username)
+                .active_user(&username)
                 .map(|user| user.role == "admin")
                 .unwrap_or(false);
             if !is_admin {
