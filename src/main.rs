@@ -149,7 +149,8 @@ fn write_init_config(file: &Path, password: &str, force: bool) -> Result<(), Str
             "mode": "off",
             "headers": ["X-Forwarded-User"],
             "trustedProxies": [],
-            "allowBasicAuth": false
+            "allowBasicAuth": false,
+            "autoCreateUsers": false
         },
         "update": {
             "enabled": true,
@@ -497,6 +498,7 @@ fn doctor(config: &Config) -> Value {
             "headers": config.sso.headers,
             "trustedProxies": config.sso.trusted_proxies.len(),
             "allowBasicAuth": config.sso.allow_basic,
+            "autoCreateUsers": config.sso.auto_create_users,
         },
         "limits": {
             "loginPerMinute": config.limits.login_per_minute,

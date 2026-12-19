@@ -42,12 +42,13 @@ pub const MAX_TOOLS_PER_SERVER: usize = 256;
 /// configured `admin`, else the first configured user, else a fixed
 /// pseudo-owner (sealing still works; admin routes stay fail-closed).
 pub fn operator_owner(config: &Config) -> String {
-    config
-        .users
+    let users = config.user_list();
+    users
         .iter()
-        .find(|user| user.role == "admin")
+        .find(|user| user.role == "admin" && !user.disabled)
+        .or_else(|| users.iter().find(|user| user.role == "admin"))
+        .or_else(|| users.first())
         .map(|user| user.username.clone())
-        .or_else(|| config.users.first().map(|user| user.username.clone()))
         .unwrap_or_else(|| "__operator__".to_string())
 }
 

@@ -587,9 +587,14 @@ are additive, and `users[].role` must name a defined role.
 },
 "users": [
   { "username": "admin", "passwordHash": "scrypt$...", "role": "admin" },
-  { "username": "dana", "passwordHash": "scrypt$...", "role": "search-user" }
+  { "username": "dana", "passwordHash": "scrypt$...", "role": "search-user",
+    "externalId": "bff-account-42", "disabled": false }
 ]
 ```
+
+`externalId` is optional but unique when present (the provisioning idempotency
+key); `disabled` keeps the account and its data but rejects every login and
+cookie immediately. At least one enabled admin must remain.
 
 An MCP server with an optional `permission` (for example `"mcp:search"`) is
 offered and callable only when the session owner's role holds that exact
@@ -611,8 +616,8 @@ config file (or passwords) either.
 fail-closed: on a read/parse/validation error the last valid snapshot stays
 active and the endpoint answers `400` with a fixed reason. Only `mcp` (servers,
 allowlists, timeout), `models` (catalogue entries and per-model
-`promptGuidance`) and `toolGates` are hot in this phase; any other changed
-top-level key — including `providers`, `secret`, `db`, `host`, `port`, `users`, `roles`,
+`promptGuidance`), `toolGates` and `users` are hot in this phase; any other changed
+top-level key — including `providers`, `sso`, `secret`, `db`, `host`, `port`, `roles`,
 `sandbox`, browser/socket config, `sso` and encryption — yields `409` with
 `changedKeys` and requires a restart. The snapshot is never partially swapped.
 Successful responses are `200 {"generation": N, "changedKeys": [...],
@@ -715,11 +720,14 @@ Limits are token buckets in memory, keyed by client address (logins) or username
   "mode": "header",
   "headers": ["X-Forwarded-User", "Remote-User"],
   "trustedProxies": ["10.0.0.0/8", "fd00::/8"],
-  "allowBasicAuth": false
+  "allowBasicAuth": false,
+  "autoCreateUsers": false
 }
 ```
 
-Authentik, Keycloak and oauth2-proxy can terminate OIDC and forward the username under one of several configured names. `sso.headers` is a non-empty list of distinct HTTP header names; the legacy `sso.header` string is still supported and means a single name. Specifying both `header` and `headers` is a configuration error — there is no silent precedence. A name is honored only when the TCP peer is inside `trustedProxies` **and exactly one configured name appears exactly once** in the request: two different aliases or a repeated header (including a case variant) are rejected with `401` before any Basic/cookie fallback, even with `allowBasicAuth: true`. Headers outside the configured list are ignored; there is no anonymous access. In `header` mode password login is off unless `allowBasicAuth` is `true`; forwarded users must already exist in `hans.json`. Hans deliberately does not implement an IdP itself.
+Authentik, Keycloak and oauth2-proxy can terminate OIDC and forward the username under one of several configured names. `sso.headers` is a non-empty list of distinct HTTP header names; the legacy `sso.header` string is still supported and means a single name. Specifying both `header` and `headers` is a configuration error — there is no silent precedence. A name is honored only when the TCP peer is inside `trustedProxies` **and exactly one configured name appears exactly once** in the request: two different aliases or a repeated header (including a case variant) are rejected with `401` before any Basic/cookie fallback, even with `allowBasicAuth: true`. Headers outside the configured list are ignored; there is no anonymous access. In `header` mode password login is off unless `allowBasicAuth` is `true`.
+
+Forwarded users must already exist in `hans.json` unless `sso.autoCreateUsers` is explicitly set to `true`. Implicit creation is **off by default** (a deliberate breaking change): it leaves orphan users behind after the upstream account disappears and cannot express disable-before-delete. Deployments that relied on it must either opt in or, preferably, provision users through the admin API below. Hans deliberately does not implement an IdP itself.
 
 ### Per-user cgroups (optional)
 
@@ -792,7 +800,8 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "mode": "off",
     "headers": ["X-Forwarded-User"],
     "trustedProxies": [],
-    "allowBasicAuth": false
+    "allowBasicAuth": false,
+    "autoCreateUsers": false
   },
   "update": {
     "enabled": true,
@@ -878,6 +887,8 @@ Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthr
 
 Provider status and runtime keys: `GET /api/me` reports sanitized per-model status (`kind`, `hasApiKey`, `configured`, `default`, never key material or base URLs, plus cached OpenCode reachability). Admins can rotate/revoke a model's API key without editing files or restarting: `PUT /api/admin/providers/{modelId}/key` with `{"apiKey": "..."}` (strict body, rate-limited, persisted `0600` to the config file and applied live) and `DELETE .../key` (model becomes unconfigured), and probe all providers incl. live OpenCode reachability/version via `GET /api/admin/providers/status`. Hans onboarding is API-key-only (no OAuth). Details and threat notes: `docs/providers.md`.
 
+User provisioning (admin only): `POST /api/admin/users` accepts `{"username", "externalId"?, "role"?, "password"?, "disabled"?}`. `externalId` is a stable upstream account id and the idempotency key: a retry with an existing id returns that user (`200`, `created: false`) instead of a duplicate; a fresh create is `201`. Omitting `password` creates an SSO-only account with an unguessable random hash (never returned). `PATCH /api/admin/users/{name}` renames (`username`), changes `role`/`externalId`/`password`, or toggles `disabled`; `POST .../{name}/disable|enable` are the explicit toggles. Disable fails every authentication path immediately (Basic, SSO header and already-issued cookies) and keeps all data; `DELETE` wipes the user's runtime/DB data first and then removes the account (no "owns data" conflict). Unknown users are `404` for admins and non-admins always get `403`; the last enabled admin can be neither disabled, demoted nor deleted. Every mutation is audited with actor, action and target only, and the config file is written atomically `0600`. Rename changes the principal name only: owner-keyed rows (including sealed content bound to the old name) are not migrated. Wipe the old identity before renaming if its data should not outlive it, and never reuse the old name for a different person.
+
 ## Web UI and API
 
 The single-page UI at `/` uses HTTP Basic auth (the browser prompts) and then a signed, HttpOnly session cookie.
@@ -888,6 +899,13 @@ GET    /api/me                           includes sanitized providers status
 GET    /api/admin/providers/status       admin only; actively probes OpenCode providers
 PUT    /api/admin/providers/:modelId/key admin only; set/rotate a model API key (live, persisted 0600)
 DELETE /api/admin/providers/:modelId/key admin only; revoke key -> model unconfigured
+GET    /api/admin/users                  admin only; sanitized user list
+POST   /api/admin/users                  admin only; create (idempotent by externalId)
+GET    /api/admin/users/:name            admin only
+PATCH  /api/admin/users/:name            admin only; rename/role/externalId/password/disabled
+DELETE /api/admin/users/:name            admin only; cascade wipe, then delete
+POST   /api/admin/users/:name/disable    admin only; revoke credentials, keep data
+POST   /api/admin/users/:name/enable     admin only
 GET    /api/audit                        admin only, ?limit=1..1000
 GET    /api/agents                       agent registry, default id
 GET    /api/sessions                     ?archived=true|false, ?search=, ?parentID=

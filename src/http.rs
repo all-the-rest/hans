@@ -1,6 +1,6 @@
 use crate::agents;
 pub use crate::app::App;
-use crate::auth::{authenticate, parse_basic, AuthError};
+use crate::auth::{authenticate_with, parse_basic, AuthError};
 use crate::db::now_ms;
 use crate::http_path::decode_segment;
 use crate::VERSION;
@@ -84,7 +84,16 @@ fn route(
         .header("authorization")
         .and_then(parse_basic)
         .map(|(username, _)| username);
-    let auth = match authenticate(&request.headers, &app.config, peer, &app.limiter, now_ms()) {
+    let auto_create =
+        |name: &str| crate::users_admin::provision_sso_user(app, name, ip_text.as_deref()).is_ok();
+    let auth = match authenticate_with(
+        &request.headers,
+        &app.config,
+        peer,
+        &app.limiter,
+        now_ms(),
+        Some(&auto_create),
+    ) {
         Ok(auth) => auth,
         Err(AuthError::RateLimited { retry_after_ms }) => {
             // One audit row per address per minute; otherwise an attacker can
@@ -1281,6 +1290,16 @@ fn route(
             cookie.as_deref(),
             ip_text.as_deref(),
         ),
+        _ if path == "/api/admin/users" || path.starts_with("/api/admin/users/") => {
+            crate::users_http::handle_request(
+                app,
+                request,
+                stream,
+                &username,
+                cookie.as_deref(),
+                ip_text.as_deref(),
+            )
+        }
         _ if path.starts_with("/api/admin/providers") => crate::admin_providers::handle_request(
             app,
             request,

@@ -39,6 +39,12 @@ pub struct User {
     pub username: String,
     pub password_hash: String,
     pub role: String,
+    /// Stable identity of the upstream account (e.g. a BFF account id).
+    /// Optional, but unique across users when present: provisioning retries
+    /// with the same id must return the existing user instead of duplicating.
+    pub external_id: Option<String>,
+    /// Disabled users keep their data but fail every authentication path.
+    pub disabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +110,11 @@ pub struct SsoConfig {
     pub headers: Vec<String>,
     pub trusted_proxies: Vec<IpNet>,
     pub allow_basic: bool,
+    /// Create an unknown forwarded principal on first request. Off by
+    /// default: implicit creation leaves users behind after the upstream
+    /// account disappears, so deployments should provision explicitly (or
+    /// opt in deliberately).
+    pub auto_create_users: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -238,7 +249,11 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub db: PathBuf,
+    /// Users as parsed from the operator file at load time. Runtime lookups
+    /// go through `runtime_users` so admin-API provisioning applies live.
     pub users: Vec<User>,
+    /// Live view of `users`, shared by every clone of this config.
+    pub runtime_users: crate::user_directory::UserDirectory,
     /// Role name -> granted permissions. Built-ins: `user` = [], `admin` = ["*"].
     pub permissions: BTreeMap<String, Vec<String>>,
     pub sandbox: SandboxConfig,
@@ -282,14 +297,31 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn user(&self, username: &str) -> Option<&User> {
-        self.users.iter().find(|user| user.username == username)
+    /// Current record for `username`, including disabled users: callers that
+    /// authenticate must check `disabled` themselves (see `active_user`).
+    pub fn user(&self, username: &str) -> Option<User> {
+        self.runtime_users.get(username)
     }
 
-    /// Permissions of the session owner's role. Unknown users get none; the
-    /// caller must treat this as the only source of MCP grants.
+    /// Like [`Self::user`] but only enabled accounts: every authentication
+    /// path uses this so a disabled cookie or SSO principal is rejected on
+    /// the very next request.
+    pub fn active_user(&self, username: &str) -> Option<User> {
+        self.user(username).filter(|user| !user.disabled)
+    }
+
+    pub fn user_by_external_id(&self, external_id: &str) -> Option<User> {
+        self.runtime_users.by_external_id(external_id)
+    }
+
+    pub fn user_list(&self) -> Vec<User> {
+        self.runtime_users.all()
+    }
+
+    /// Permissions of the session owner's role. Unknown and disabled users
+    /// get none; the caller must treat this as the only source of MCP grants.
     pub fn permissions_for_user(&self, username: &str) -> Vec<String> {
-        self.user(username)
+        self.active_user(username)
             .and_then(|user| self.permissions.get(&user.role))
             .cloned()
             .unwrap_or_default()
@@ -300,7 +332,7 @@ impl Config {
     pub fn can_share_with(&self, owner: &str, target: &str) -> bool {
         self.sharing.enabled
             && owner != target
-            && self.user(target).is_some()
+            && self.active_user(target).is_some()
             && self.sharing.allowed_users.iter().any(|name| name == target)
     }
 }
@@ -479,6 +511,12 @@ pub fn valid_username(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+/// External account ids (BFF account ids) are opaque but bounded and must
+/// not carry control characters into logs or audit rows.
+pub fn valid_external_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.trim() == id && !id.chars().any(char::is_control)
+}
+
 /// Role names use the same lexical rule as usernames: a short, unambigous
 /// identifier that cannot smuggle in separators or whitespace.
 fn valid_role_name(name: &str) -> bool {
@@ -577,10 +615,31 @@ fn parse_user(
             "users[{index}].role must name a configured role: {role}"
         ));
     }
+    let external_id = match object.get("externalId") {
+        None => None,
+        Some(value) => {
+            let id = value
+                .as_str()
+                .ok_or_else(|| format!("users[{index}].externalId must be a non-empty string"))?;
+            if !valid_external_id(id) {
+                return fail(format!(
+                    "users[{index}].externalId must be 1..=128 trimmed characters without control characters"
+                ));
+            }
+            Some(id.to_string())
+        }
+    };
+    let disabled = match object.get("disabled") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return fail(format!("users[{index}].disabled must be a boolean")),
+    };
     Ok(User {
         username: username.to_string(),
         password_hash: password_hash.to_string(),
         role,
+        external_id,
+        disabled,
     })
 }
 
@@ -660,13 +719,25 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         users.push(parse_user(value, index, &permissions)?);
     }
     let mut seen = std::collections::HashSet::new();
+    let mut seen_external = std::collections::HashSet::new();
     for user in &users {
         if !seen.insert(user.username.clone()) {
             return fail(format!("duplicate username: {}", user.username));
         }
+        if let Some(external) = &user.external_id {
+            if !seen_external.insert(external.clone()) {
+                return fail(format!("duplicate externalId: {external}"));
+            }
+        }
     }
     if !users.iter().any(|user| user.role == "admin") {
         users[0].role = "admin".to_string();
+    }
+    if !users
+        .iter()
+        .any(|user| user.role == "admin" && !user.disabled)
+    {
+        return fail("config.users must contain at least one enabled admin");
     }
 
     // Strict shapes: an absent key is fail-closed, but a present key with the
@@ -1023,6 +1094,11 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         .and_then(|s| s.get("allowBasicAuth"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let auto_create_users = match sso_input.and_then(|s| s.get("autoCreateUsers")) {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return fail("sso.autoCreateUsers must be a boolean"),
+    };
 
     let update_input = root.get("update").and_then(Value::as_object);
     let update_enabled = update_input
@@ -1146,6 +1222,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         host,
         port: port as u16,
         db,
+        runtime_users: crate::user_directory::UserDirectory::new(&users),
         users,
         permissions,
         sandbox: SandboxConfig {
@@ -1185,6 +1262,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
             headers: sso_headers,
             trusted_proxies,
             allow_basic,
+            auto_create_users,
         },
         update: UpdateConfig {
             enabled: update_enabled,

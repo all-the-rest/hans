@@ -84,9 +84,9 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
 }
 
 pub fn verify_user(config: &Config, username: &str, password: &str) -> Option<String> {
-    let user = config.user(username)?;
+    let user = config.active_user(username)?;
     if verify_password(password, &user.password_hash) {
-        Some(user.username.clone())
+        Some(user.username)
     } else {
         None
     }
@@ -204,6 +204,11 @@ fn login_attempt(
         .map_err(|retry_after_ms| AuthError::RateLimited { retry_after_ms })
 }
 
+/// Optional hook used by the HTTP layer to provision an unknown SSO principal
+/// when `sso.autoCreateUsers` is enabled. It must persist the user (or return
+/// false) and must never be called without a trusted proxy match.
+pub type AutoCreateFn<'a> = &'a dyn Fn(&str) -> bool;
+
 /// Authenticate a request. SSO proxy headers are checked first (only from a
 /// trusted peer), then Basic auth, then the signed cookie. Basic attempts
 /// (successful and failed), requests without valid credentials and rejected
@@ -216,6 +221,20 @@ pub fn authenticate(
     limiter: &RateLimiter,
     now_ms: i64,
 ) -> Result<Auth, AuthError> {
+    authenticate_with(headers, config, peer, limiter, now_ms, None)
+}
+
+/// [`authenticate`] with an optional explicit-provisioning hook. Implicit SSO
+/// user creation is off unless both `sso.autoCreateUsers` and the hook are
+/// present; an unknown principal is rejected otherwise.
+pub fn authenticate_with(
+    headers: &[(String, String)],
+    config: &Config,
+    peer: Option<IpAddr>,
+    limiter: &RateLimiter,
+    now_ms: i64,
+    auto_create: Option<AutoCreateFn<'_>>,
+) -> Result<Auth, AuthError> {
     let client = peer
         .map(|address| address.to_string())
         .unwrap_or_else(|| "unknown".to_string());
@@ -224,13 +243,21 @@ pub fn authenticate(
         match sso::header_user_from(headers, &config.sso.headers) {
             sso::Match::Single(name) => {
                 if sso::valid_forwarded_username(name) {
-                    if let Some(user) = config.user(name) {
+                    let mut user = config.active_user(name);
+                    if user.is_none()
+                        && config.sso.auto_create_users
+                        && config.user(name).is_none()
+                        && auto_create.map(|create| create(name)).unwrap_or(false)
+                    {
+                        user = config.active_user(name);
+                    }
+                    if let Some(user) = user {
                         // A successful SSO request carries no credential to guess:
                         // the proxy already authenticated the user. Counting these
                         // against the per-address login bucket would throttle normal
                         // traffic behind a shared proxy address.
                         return Ok(Auth {
-                            username: user.username.clone(),
+                            username: user.username,
                             issue_cookie: None,
                             via: "sso",
                         });
@@ -281,7 +308,10 @@ pub fn authenticate(
     {
         if let Some(token) = cookie_value(cookie_header, COOKIE_NAME) {
             if let Some(username) = verify_cookie(&config.secret, token, now_ms) {
-                if config.user(&username).is_some() {
+                // Disabled accounts fail here on every request, so a cookie
+                // issued before the disable is revoked immediately even
+                // though the signature itself stays valid.
+                if config.active_user(&username).is_some() {
                     return Ok(Auth {
                         username,
                         issue_cookie: None,

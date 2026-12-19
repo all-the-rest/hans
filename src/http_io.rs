@@ -341,8 +341,8 @@ pub(crate) fn send_error(
 pub(crate) fn public_user(config: &Config, username: &str) -> Value {
     let role = config
         .user(username)
-        .map(|user| user.role.as_str())
-        .unwrap_or("user");
+        .map(|user| user.role)
+        .unwrap_or_else(|| "user".to_string());
     json!({"username": username, "role": role})
 }
 
