@@ -260,7 +260,11 @@ zuletzt vergebene Sequenz ist (Heuristik für einen Neustart). Ein veraltetes
 `since` nicht oberhalb der neuen `next_seq` (innerhalb des behaltenen Rings)
 ist von einem gültigen Cursor nicht zu unterscheiden und setzt den Stream still
 in der neuen Generation fort; Details und die Dedupe-Regel pro Generation
-stehen in `docs/events.md`.
+stehen in `docs/events.md`. Eine Epoche im Envelope-Id (`evt_<epoch>_<seq>`)
+wurde verworfen: `Last-Event-ID` transportiert die numerische Sequenz und ein
+Epochen-Präfix würde durch alle Clients rippeln, deshalb bleibt `evt_<seq>`
+der Vertrag und der Dedupe-Reset pro Verbindungsgeneration die dokumentierte
+Regel.
 
 Provider-/Modellkonfiguration hat zwei exklusive Formen: das alte
 `provider`-Objekt (mit `HANS_*`-Env-Overrides) oder `providers`/`models`

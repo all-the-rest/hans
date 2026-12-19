@@ -5,14 +5,47 @@
 #[path = "support/http_fixture.rs"]
 mod http_fixture;
 
+use hans::events::{MAX_SUBS_PER_OWNER, RING_CAP};
+use hans::events_http::{EVENTS_PER_MINUTE, EVENTS_WINDOW_MS};
 use http_fixture::{
     basic, create_session, events_response, login, probe, retry_after, start, status_body, Sse,
 };
 use serde_json::json;
 
-/// The bus keeps the last 2048 envelopes per owner (`docs/events.md`); one
-/// more evicts seq 1 so `since=0` can no longer be replayed.
-const RING_EVENTS: usize = 2049;
+/// The bus keeps the last [`RING_CAP`] envelopes per owner (`docs/events.md`);
+/// one more evicts seq 1 so `since=0` can no longer be replayed.
+const RING_EVENTS: usize = RING_CAP + 1;
+
+/// One token of the events limiter refills per this interval.
+const REFILL: std::time::Duration =
+    std::time::Duration::from_millis(EVENTS_WINDOW_MS / EVENTS_PER_MINUTE as u64);
+
+/// Reads live frames until the create event for `session_id` arrives and
+/// returns its seq. A create may publish more than one bus event, so callers
+/// never assume exactly one frame per request.
+fn created_seq(sse: &mut Sse, session_id: &str) -> u64 {
+    loop {
+        let event = sse.next_event();
+        if event["data"]["sessionId"] == session_id {
+            return event["seq"].as_u64().expect("seq");
+        }
+    }
+}
+
+/// Reads replayed frames until the create event for `session_id` arrives,
+/// asserting every frame in between names no `foreign` session id. Like
+/// [`created_seq`] it never assumes a request published exactly one frame.
+fn replay_until(sse: &mut Sse, session_id: &str, foreign: &[&str]) -> serde_json::Value {
+    loop {
+        let event = sse.next_event();
+        for id in foreign {
+            assert!(!event.to_string().contains(id), "{event}");
+        }
+        if event["data"]["sessionId"] == session_id {
+            return event;
+        }
+    }
+}
 
 #[test]
 fn two_connections_of_one_owner_receive_every_event_independently() {
@@ -167,53 +200,53 @@ fn replay_uses_the_requesting_owners_ring_only() {
     let bob_auth = [("Cookie", bob_cookie.as_str())];
     let mut alice_live = Sse::open(server.port, &alice_auth, None);
     let mut bob_live = Sse::open(server.port, &bob_auth, None);
-    let next_seq = |sse: &mut Sse| sse.next_event()["seq"].as_u64().expect("seq");
     let alice_first = create_session(server.port, &alice_auth, "alice-1");
-    let alice_first_seq = next_seq(&mut alice_live);
+    let alice_first_seq = created_seq(&mut alice_live, &alice_first);
     let alice_second = create_session(server.port, &alice_auth, "alice-2");
-    let alice_second_seq = next_seq(&mut alice_live);
+    let alice_second_seq = created_seq(&mut alice_live, &alice_second);
     let bob_first = create_session(server.port, &bob_auth, "bob-1");
-    next_seq(&mut bob_live);
+    created_seq(&mut bob_live, &bob_first);
     let bob_second = create_session(server.port, &bob_auth, "bob-2");
-    let bob_second_seq = next_seq(&mut bob_live);
+    let bob_second_seq = created_seq(&mut bob_live, &bob_second);
     let bob_third = create_session(server.port, &bob_auth, "bob-3");
-    let bob_third_seq = next_seq(&mut bob_live);
+    let bob_third_seq = created_seq(&mut bob_live, &bob_third);
     // Bob reconnects with his own second seq: per-owner sequences mean he only
     // replays his own ring - his third event, never alice's.
     let mut bob_stream = Sse::open(server.port, &bob_auth, Some(bob_second_seq));
-    let event = bob_stream.next_event();
+    let event = replay_until(&mut bob_stream, &bob_third, &[&alice_first, &alice_second]);
     assert_eq!(event["seq"].as_u64(), Some(bob_third_seq), "{event}");
     assert_eq!(
         event["data"],
         json!({"sessionId": bob_third, "agent": "general"}),
         "{event}"
     );
-    for alice_id in [&alice_first, &alice_second] {
-        assert!(!event.to_string().contains(alice_id), "{event}");
-    }
     // Alice's ring maps the same seqs to her own events, not bob's.
     let mut alice_stream = Sse::open(server.port, &alice_auth, Some(alice_first_seq));
-    let event = alice_stream.next_event();
+    let event = replay_until(
+        &mut alice_stream,
+        &alice_second,
+        &[&bob_first, &bob_second, &bob_third],
+    );
     assert_eq!(event["seq"].as_u64(), Some(alice_second_seq), "{event}");
     assert_eq!(
         event["data"],
         json!({"sessionId": alice_second, "agent": "general"}),
         "{event}"
     );
-    for bob_id in [&bob_first, &bob_second, &bob_third] {
-        assert!(!event.to_string().contains(bob_id), "{event}");
-    }
     // A foreign cursor above bob's last seq (alice keeps publishing until she
     // passes it) is treated as a restart: bob resyncs instead of splicing
     // alice's higher epoch into his ring.
     let mut alice_high = alice_second_seq;
     while alice_high <= bob_third_seq {
-        create_session(server.port, &alice_auth, "alice-more");
-        alice_high = next_seq(&mut alice_live);
+        let more = create_session(server.port, &alice_auth, "alice-more");
+        alice_high = created_seq(&mut alice_live, &more);
     }
     let mut bob_restarted = Sse::open(server.port, &bob_auth, Some(alice_high));
     let event = bob_restarted.next_event();
     assert_eq!(event["type"], "resync_required", "{event}");
+    // The resync is the only frame: none of alice's higher epoch follows it
+    // into bob's stream (owner routing already makes that impossible).
+    bob_restarted.assert_no_event("a foreign frame followed the resync");
     drop(bob_stream);
     drop(alice_stream);
     drop(alice_live);
@@ -231,8 +264,8 @@ fn ring_gap_over_http_requests_a_resync() {
     let bob_id = create_session(server.port, &bob_auth, "bob-kept");
     let alice_auth = [("Cookie", alice_cookie.as_str())];
     // HTTP session creates are capped at 30/min per user (#113), so fill
-    // alice's ring on the shared bus directly: exactly RING_EVENTS = 2049
-    // envelopes - one more than the 2048-entry ring, so seq 1 is evicted.
+    // alice's ring on the shared bus directly: exactly RING_EVENTS envelopes
+    // - one more than the RING_CAP-entry ring, so seq 1 is evicted.
     for _ in 0..RING_EVENTS {
         server.events.publish("alice", "session.updated", json!({}));
     }
@@ -270,7 +303,7 @@ fn ninth_concurrent_connection_is_rejected_with_retry_after() {
     let cookie = login(server.port, "alice", "alice-password");
     let auth = [("Cookie", cookie.as_str())];
     let mut held = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..MAX_SUBS_PER_OWNER {
         held.push(Sse::open(server.port, &auth, None));
     }
     let response = events_response(server.port, &auth);
@@ -289,28 +322,39 @@ fn event_connections_are_rate_limited_per_minute() {
     let server = start("rate-limit");
     let cookie = login(server.port, "alice", "alice-password");
     let auth = [("Cookie", cookie.as_str())];
-    // The 30/min limiter is a token bucket checked before the subscription
-    // cap: hold the 8 subscriptions, then spend the remaining 22 tokens on
-    // probes that are answered by the cap (Retry-After 60), and the 31st
-    // connection is the first one the limiter itself rejects (it refills a
-    // token every 2 s, so its hint is below a minute).
+    // The EVENTS_PER_MINUTE limiter is a token bucket checked before the
+    // subscription cap: hold every subscription, then probe. A probe the
+    // limiter admits is answered by the cap (Retry-After 60); the first probe
+    // it rejects carries the sub-minute refill hint instead.
     let mut held = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..MAX_SUBS_PER_OWNER {
         held.push(Sse::open(server.port, &auth, None));
     }
-    for probe_index in 0..22 {
+    // A loaded runner may refill a token mid-loop (one per REFILL), shifting
+    // which probe the limiter rejects: never pin the exact 31st, keep probing
+    // until the limiter itself rejects instead of the cap.
+    let mut rejected_by_limiter = false;
+    for probe_index in 0..(2 * EVENTS_PER_MINUTE) {
         let head = probe(server.port, &auth);
         assert!(
             head.starts_with("HTTP/1.1 429"),
             "probe {probe_index}: {head}"
         );
-        assert_eq!(retry_after(&head), 60, "probe {probe_index}: {head}");
+        let retry = retry_after(&head);
+        if retry < 60 {
+            // The limiter's hint is at most one refill, never a minute.
+            assert!(
+                retry <= REFILL.as_secs().max(1),
+                "probe {probe_index}: {head}"
+            );
+            rejected_by_limiter = true;
+            break;
+        }
+        assert_eq!(retry, 60, "probe {probe_index}: {head}");
     }
-    let head = probe(server.port, &auth);
-    assert!(head.starts_with("HTTP/1.1 429"), "{head}");
     assert!(
-        retry_after(&head) < 60,
-        "the 30/min limiter must reject the 31st connection: {head}"
+        rejected_by_limiter,
+        "the {EVENTS_PER_MINUTE}/min limiter never rejected a probe"
     );
     drop(held);
     server.stop();

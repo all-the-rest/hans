@@ -667,7 +667,12 @@ mod tests {
         assert!(!plaintext.is_empty());
         // Event metadata cannot carry bytes, URLs or page content.
         let sub = events.subscribe("alice", Some(0));
-        let event = sub.rx.recv().unwrap();
+        // Timeout instead of a bare recv: a lost event fails the test instead
+        // of hanging the suite.
+        let event = sub
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("browser.frame event");
         assert_eq!(event["type"], "browser.frame");
         let text = event.to_string();
         assert!(!text.contains("frame-marker"));

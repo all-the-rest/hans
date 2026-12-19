@@ -347,7 +347,12 @@ mod tests {
             "alice",
         );
         assert_eq!(response.status, 200);
-        let event = alice.rx.recv().unwrap();
+        // Timeout instead of a bare recv: a lost event fails the test instead
+        // of hanging the suite.
+        let event = alice
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("notification.read event");
         assert_eq!(event["type"], "notification.read");
         assert_eq!(
             event["data"]["notificationIds"],
