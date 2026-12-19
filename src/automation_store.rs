@@ -46,6 +46,25 @@ fn parse_json(value: Option<String>, fallback: Value) -> Result<Value, String> {
     }
 }
 
+/// Owner-scoped existence probe for the `automations` table. Lives here, next
+/// to the table it owns, so other modules (observability reads and writes) do
+/// not query `automations` directly. Works on a `Connection` and therefore
+/// also inside an open transaction.
+pub(crate) fn automation_exists_conn(
+    conn: &Connection,
+    id: &str,
+    username: &str,
+) -> Result<bool, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM automations WHERE id=?1 AND username=?2)",
+            params![id, username],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(exists == 1)
+}
+
 /// Schema creation is idempotent and runs on every `Store::open`.
 pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -765,6 +784,11 @@ impl Store {
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changes == 1)
+    }
+
+    /// Owner-scoped 404 probe shared by every observability read route.
+    pub fn automation_exists(&self, id: &str, username: &str) -> Result<bool, String> {
+        automation_exists_conn(&self.lock(), id, username)
     }
 
     pub fn delete_automation(&self, id: &str, username: &str) -> Result<bool, String> {

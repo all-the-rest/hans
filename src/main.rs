@@ -308,6 +308,8 @@ fn storage_report(config: &Config) -> Value {
         "session_compactions",
         "automations",
         "automation_runs",
+        "automation_events",
+        "automation_counters",
         "mcp_event_inbox",
         "mcp_tools",
         "custom_rules",

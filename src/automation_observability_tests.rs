@@ -28,6 +28,19 @@ fn store() -> (PathBuf, Arc<Store>) {
     ));
     let store =
         Arc::new(Store::open_with_crypto(&path, crate::crypto::Crypto::new([7u8; 32])).unwrap());
+    // Writes re-check the owner row inside their transaction (emit-after-delete
+    // guard), so the fixtures these unit tests emit for must exist.
+    for (id, owner) in [("aut_observability_test", "alice"), ("aut_other", "alice")] {
+        store
+            .lock()
+            .execute(
+                "INSERT INTO automations
+                   (id, username, session_id, next_due_at, created_at, updated_at)
+                 VALUES (?1, ?2, 'ses_observability', 0, 0, 0)",
+                rusqlite::params![id, owner],
+            )
+            .unwrap();
+    }
     (path, store)
 }
 
@@ -406,3 +419,6 @@ fn owner_scope_and_filters_isolate_events() {
         .iter()
         .all(|counter| counter.name != "one"));
 }
+
+#[path = "automation_observability_more_tests.rs"]
+mod more;

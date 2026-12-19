@@ -34,6 +34,14 @@ throws `ToolError: observability is disabled`.
   large fixed maximum instead of overflowing.
 - A `decide` action does not emit anything automatically; its script calls
   `event()` explicitly when it wants a decision on the record.
+- Only automation code actions get these globals. Chat Code Mode runs have
+  no automation id or run index to scope rows to, so `log`/`event`/`counter`
+  are not defined there (decision: no chat-side observability globals).
+- Emissions are rate limited in their own bucket, separate from the shared
+  tool bucket: a chatty script can be dropped but never starves a later
+  `shell`/`invoke_function` call in the same run. A write re-checks that the
+  automation still exists inside its transaction, so deleting an automation
+  is final even for a run that was already claimed.
 
 Example:
 

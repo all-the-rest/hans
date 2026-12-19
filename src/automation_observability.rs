@@ -220,12 +220,14 @@ pub struct ObservabilityContext {
 }
 
 impl ObservabilityContext {
-    /// Consume one token of the shared automation bucket. Over the limit the
-    /// emission is dropped, not raised.
+    /// Consume one token of the owner's observability bucket. Over the limit
+    /// the emission is dropped, not raised. Emissions use their own bucket
+    /// (not the shared `tools:<owner>` one) so a chatty script can never
+    /// starve a later `shell`/`invoke_function` call in the same run.
     fn rate_limited(&self) -> bool {
         self.limiter
             .check(
-                &format!("tools:{}", self.username),
+                &format!("tools:{}:observability", self.username),
                 self.tool_calls_per_minute,
                 60_000,
                 now_ms().max(0) as u64,
