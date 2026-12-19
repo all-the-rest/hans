@@ -82,10 +82,10 @@ fn fixture(
 fn spawn_fake_browser(launch: &TestLaunch) -> Result<Box<dyn BrowserProcess>, String> {
     assert!(!launch.username.is_empty());
     assert!(valid_session_id(&launch.session_id));
-    // The test spawner runs in-process: the launch IDs are the real ones,
-    // including root under `sudo cargo test`.
-    let (current_uid, current_gid) = current_ids();
-    assert_eq!((launch.uid, launch.gid), (current_uid, current_gid));
+    // The test spawner runs in-process: the launch shape is simulated as a
+    // dedicated non-root UID/GID even when the suite runs as root.
+    assert_eq!((launch.uid, launch.gid), test_launch_ids());
+    assert_ne!(launch.uid, 0, "the test shape must never be root");
     assert_eq!(
         launch.socket_path.parent(),
         Some(launch.profile_dir.as_path())

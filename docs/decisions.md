@@ -524,24 +524,38 @@ Prozessgruppe), und PIDs sind wiederverwendbar. UID-Gleichheit ist die
 eigentliche Grenze - Prozesse derselben UID sind dieselbe Vertrauensdomäne,
 und die Sandbox-UID ist pro Benutzer dediziert. `ResolvedProfile::
 expected_peer_uid` ist deshalb ein Pflichtfeld (`u32`), das
-`SandboxProfileSource` immer aus der Sandbox-UID des Profils bildet; ein
-überspringbarer `None`-Pfad existiert nur noch in der reinen Akzeptanzregel
-`peer_uid_allowed` für ihren Property-Test, nicht im Verbindungspfad. Vor
+`SandboxProfileSource` immer aus der Sandbox-UID des Profils bildet;
+`peer_uid_allowed` nimmt ebenfalls nur noch eine Pflicht-`u32`, und die
+historische `None`-Skip-Form lebt allein in einem `#[cfg(test)]`-Wrapper des
+Property-Tests - kein Produktionspfad kann die Prüfung überspringen. Vor
 `connect` prüft der Client zusätzlich per `lstat`, dass der Pfad ein echter
 Socket der erwarteten UID ist (kein Symlink): Das verhindert das Kontaktieren
 eines gepflanzten fremden Sockets, ist aber Defense-in-Depth, weil der Pfad
-zwischen Prüfung und `connect` getauscht werden kann - `SO_PEERCRED` bleibt
-nach dem Verbindungsaufbau verbindlich. Der `connect` selbst ist blockierend
-ohne eigenes Timeout; ein Socket mit vollem Backlog kann den Root-Thread vor
-der Credential-Prüfung aufhalten (bekanntes Restrisiko, nicht durch die
-UID-Prüfung abgedeckt).
+zwischen Prüfung und `connect` getauscht werden kann - ein so ersetzter fremder
+Socket wird zwar noch kontaktiert, aber `SO_PEERCRED` bleibt nach dem
+Verbindungsaufbau verbindlich und weist ihn vor dem ersten WebSocket-Byte ab.
+Ein `lstat`-Fehler nennt den OS-Grund (`ENOENT`/`EACCES`), aber nie den Pfad;
+nur ein vorhandener, falsch typisierter oder fremd besessener Socket erhält den
+festen `rejected`-Text. Der `connect` selbst ist blockierend ohne eigenes
+Timeout; ein Socket mit vollem Backlog kann den Thread, der den
+Per-Owner-Drive-Lock hält, vor der Credential-Prüfung aufhalten (bekanntes,
+dokumentiertes Restrisiko, nicht durch die UID-Prüfung abgedeckt; ein
+Non-Blocking-Connect mit `poll` vor `SO_PEERCRED` ist der geplante Follow-up).
 
-Die Kernel-Grenze über echte UIDs hinweg ist weiterhin nicht durch Tests
-verifiziert: `tests/isolation.rs::browser_profile_isolation` prüft nur die
-Profildatei-Isolation und `uid_isolation` nur die Shell-Sandbox; keine der
-beiden übt `SO_PEERCRED` aus. Eine Root-only-Cross-UID-Verifikation fehlt
-weiterhin (nur ein Root-Lauf könnte einen Socket als Sandbox-UID binden und
-die Ablehnung durch den Client prüfen).
+Die Kernel-Grenze über echte UIDs hinweg ist weiterhin nicht auf
+unprivilegierten Hosts verifiziert: `tests/isolation.rs::browser_profile_isolation`
+prüft nur die Profildatei-Isolation und
+`uid_isolation_applies_when_root` nur die Shell-Sandbox; keine der beiden übt
+`SO_PEERCRED` aus. `src/browser/cdp/` enthält deshalb Tests ohne `#[ignore]`:
+einen root-gated Cross-UID-Ablehnungstest (auf die Sandbox-UID umgehängter
+Root-Listener, bestandene `lstat`-Prüfung, kein einziges Byte) und einen
+prozessübergreifenden Akzeptanztest, der als Root einen zweiten Prozess unter
+der Sandbox-UID startet (unprivilegiert unter der aktuellen UID) und den
+Handshake beantwortet. Auf unprivilegierten Hosts läuft der Akzeptanztest in
+der Same-UID-Form, der Ablehnungstest kehrt sofort zurück (Skip); die
+Cross-UID-Verifikation bleibt einem expliziten Root-Lauf vorbehalten
+(`sudo cargo test --lib browser::cdp`, z. B. im Root-Container) - kein
+CI-Job führt die Rust-Suite als Root aus.
 
 ## Verworfene Alternativen
 

@@ -204,11 +204,14 @@ itself is owned by the user's dedicated sandbox UID/GID and mode `0700`, its
 path is verified against the opened directory device/inode and canonical path,
 and cleanup uses FD-relative `O_NOFOLLOW` deletion; the only CDP socket is
 `<profile>/cdp.sock` (AF_UNIX, never TCP loopback or a tool-supplied path).
-After connecting and before sending the WebSocket handshake, the root server
+Before connecting, the root server `lstat`s the path and refuses anything
+that is not a real socket of the profile's sandbox UID (a symlink is never
+followed); the path can still be swapped between that check and `connect`,
+so after connecting and before sending the WebSocket handshake, the server
 checks `SO_PEERCRED` and rejects a peer whose UID is not the profile's
-sandbox UID, so a browser-planted symlink to a foreign or privileged socket
-fails closed without exchanging data (fixed error text, no path or
-credentials echoed).
+sandbox UID - a raced foreign peer is contacted but receives zero bytes, so
+a browser-planted symlink to a foreign or privileged socket fails closed
+without exchanging data (fixed error text, no path or credentials echoed).
 Profiles persist: idle TTL, session
 delete (including descendant sessions atomically from the same DB
 transaction), offline retention pruning of archived trees and server shutdown

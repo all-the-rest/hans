@@ -396,6 +396,14 @@ fn current_ids() -> (u32, u32) {
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
+/// Simulated launch shape of the in-process test spawner: always a dedicated
+/// non-root UID/GID, regardless of the privileges the suite runs with, so
+/// `sudo cargo test` does not collapse the shape to root (0/0).
+#[cfg(test)]
+fn test_launch_ids() -> (u32, u32) {
+    (20000, 20000)
+}
+
 impl BrowserProfiles {
     pub fn new(config: Arc<Config>, sandbox: Arc<Sandbox>) -> Self {
         Self {
@@ -790,10 +798,9 @@ impl BrowserProfiles {
                 #[cfg(test)]
                 Backend::Test(_) => {
                     // The injected spawner runs in-process without a UID
-                    // drop, so the profile's UID must be the real process
-                    // UID: a CDP connection through this profile is checked
-                    // against it (SO_PEERCRED and the pre-connect lstat).
-                    let (uid, gid) = current_ids();
+                    // drop. Report the simulated dedicated non-root shape
+                    // anyway, so tests keep covering it under `sudo`.
+                    let (uid, gid) = test_launch_ids();
                     let Some(binary) = self.config.sandbox.binary.clone() else {
                         let message = unavailable("browser.sandbox.binary is not configured");
                         inner.profiles.insert(

@@ -76,10 +76,12 @@ profile path. The CDP socket is always `<profile>/cdp.sock`, a direct child of
 the profile and at most 107 bytes for `AF_UNIX`; it is never TCP loopback,
 never discovered and never a caller-supplied path. Before `connect`, the
 root server `lstat`s the path and refuses anything that is not a real socket
-of the profile's sandbox UID (a planted symlink is never followed or
-contacted); after `connect` and
-before any WebSocket handshake byte is written, it reads `SO_PEERCRED` and
-rejects a peer whose UID is not that sandbox UID:
+of the profile's sandbox UID; a planted symlink is never followed. The path
+can still be swapped between that check and `connect`, so a raced replacement
+may be contacted - but after `connect`, and before any WebSocket handshake
+byte is written, the server reads `SO_PEERCRED` and
+rejects a peer whose UID is not that sandbox UID, so the raced peer receives
+zero bytes:
 the profile directory belongs to that UID, so a compromised browser could
 otherwise turn `cdp.sock` into a symlink to another user's CDP socket or a
 root-accessible `AF_UNIX` socket. The rejection message is fixed and never
@@ -244,7 +246,7 @@ no TCP listener, AF_UNIX CDP socket, network-family gating, one process per
 user and profile retention on shutdown. Root-guarded
 `tests/isolation.rs::concurrent_sandbox_ensure_first_start_is_serialized_per_user`
 exercises concurrent production `Sandbox::ensure` first starts. These root
-tests are skipped on unprivileged runs like `uid_isolation`.
+tests are skipped on unprivileged runs like `uid_isolation_applies_when_root`.
 
 ## Implemented headless tool surface (#88/#91)
 
