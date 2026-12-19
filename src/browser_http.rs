@@ -135,18 +135,24 @@ pub(crate) fn handle(
                         cookie,
                     );
                 }
-                if app.browser.clear_owner_data(username).is_err() {
+                // Owner cleanup does not depend on the tree removal: a failed
+                // deletion must not leave a stale Owner lease blocking agents
+                // until its grace expires. Removing the control records first
+                // also means a takeover that commits during the deletion is a
+                // new owner intent, not something a later cleanup silently
+                // discards.
+                app.browser_control.remove_user(username);
+                app.browser_frames.remove_user(username);
+                let removal = app.browser.clear_owner_data(username);
+                // After the drive-locked deletion: the artifact generation
+                // rejects a frame captured before it, so nothing captured for
+                // the deleted profile can survive here.
+                let _ = app.browser_artifacts.remove_user(username);
+                if removal.is_err() {
                     app.store
                         .audit_best_effort(username, "browser.profile", "delete-failed", ip);
                     return Err(HttpError::new(500, "browser data cleanup failed"));
                 }
-                // The stored profile is gone, so owner-bound leases, frame
-                // artifacts and pump rate-limit entries must not outlive it
-                // (a stale Owner lease would keep blocking agents until the
-                // grace expires). Same in-memory cleanup as the user wipe.
-                app.browser_control.remove_user(username);
-                let _ = app.browser_artifacts.remove_user(username);
-                app.browser_frames.remove_user(username);
                 app.store
                     .audit_best_effort(username, "browser.profile", "deleted", ip);
                 json_response(stream, 200, &json!({"deleted": true}), cookie)

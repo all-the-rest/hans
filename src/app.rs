@@ -106,6 +106,7 @@ impl App {
             mcp.clone(),
             browsers.clone(),
             browser_control.clone(),
+            store.clone(),
         );
         let agent_store = store.clone();
         let browser_frames = Arc::new(crate::browser::frames::FramePump::new(

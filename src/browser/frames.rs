@@ -119,7 +119,12 @@ impl FramePump {
         if active.id != attachment_id {
             return Ok(None);
         }
-        let captured = self.manager.capture_frame(owner, session_id, &agent)?;
+        // Read the artifact generation before the capture: a profile delete
+        // that runs meanwhile bumps it and the insert below is rejected.
+        let generation = self.artifacts.owner_generation(owner);
+        let captured = self
+            .manager
+            .capture_frame(owner, session_id, &agent, &active.id)?;
         let meta = self.artifacts.insert_frame(
             owner,
             session_id,
@@ -128,6 +133,7 @@ impl FramePump {
             &captured.jpeg,
             captured.width,
             captured.height,
+            generation,
         )?;
         Ok(Some(meta))
     }

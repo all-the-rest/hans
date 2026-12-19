@@ -10,9 +10,13 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, String> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| format!("browser path contains a NUL byte: {}", path.display()))?;
+pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, std::io::Error> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("browser path contains a NUL byte: {}", path.display()),
+        )
+    })?;
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
@@ -26,10 +30,7 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, String> {
     if error.raw_os_error() == Some(libc::ENOENT) {
         Ok(None)
     } else {
-        Err(format!(
-            "cannot open browser directory {} without following symlinks: {error}",
-            path.display()
-        ))
+        Err(error)
     }
 }
 
@@ -37,58 +38,78 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, String> {
 /// removal. The directory is re-enumerated per batch, so a huge or hostile
 /// directory never buffers every name.
 const REMOVE_NAME_BATCH: usize = 128;
-/// Safety bound for the re-enumerate-and-remove loop. A directory can only need
-/// more passes if entries are recreated concurrently.
-const MAX_REMOVE_PASSES: usize = 65_536;
+
+/// One fresh FD-relative directory enumeration. `openat(".")` creates a new
+/// open file description, so the stream never shares (or disturbs) the
+/// caller's directory offset. Read errors are reported explicitly instead of
+/// ending the enumeration silently; `Drop` always closes the stream.
+pub(crate) struct DirNames {
+    directory: *mut libc::DIR,
+}
+
+impl DirNames {
+    pub(crate) fn open(dir_fd: i32) -> Result<Self, String> {
+        let dup = unsafe {
+            libc::openat(
+                dir_fd,
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dup < 0 {
+            return Err(format!(
+                "cannot reopen browser directory fd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let directory = unsafe { libc::fdopendir(dup) };
+        if directory.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(format!("cannot enumerate browser directory: {error}"));
+        }
+        Ok(Self { directory })
+    }
+
+    /// Next direct entry name, or `None` at the end of the stream.
+    pub(crate) fn next_name(&mut self) -> Result<Option<CString>, String> {
+        loop {
+            unsafe { *libc::__errno_location() = 0 };
+            let entry = unsafe { libc::readdir(self.directory) };
+            if entry.is_null() {
+                let errno = std::io::Error::last_os_error();
+                if errno.raw_os_error().unwrap_or(0) == 0 {
+                    return Ok(None);
+                }
+                return Err(format!("cannot read browser directory entry: {errno}"));
+            }
+            let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            return CString::new(bytes)
+                .map(Some)
+                .map_err(|_| "browser directory contains an invalid entry name".to_string());
+        }
+    }
+}
+
+impl Drop for DirNames {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.directory) };
+    }
+}
 
 /// Read at most `limit` direct entry names from an open directory FD.
 fn read_name_batch(dir_fd: i32, limit: usize) -> Result<Vec<CString>, String> {
-    // A fresh open file description per batch: `dup` would share the directory
-    // offset with the caller, so later batches would start where the previous
-    // one stopped instead of re-enumerating from the beginning.
-    let dup = unsafe {
-        libc::openat(
-            dir_fd,
-            c".".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if dup < 0 {
-        return Err(format!(
-            "cannot reopen browser directory fd: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let directory = unsafe { libc::fdopendir(dup) };
-    if directory.is_null() {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::close(dup) };
-        return Err(format!("cannot enumerate browser directory: {error}"));
-    }
+    let mut stream = DirNames::open(dir_fd)?;
     let mut names: Vec<CString> = Vec::with_capacity(limit);
-    let collect: Result<(), String> = (|| loop {
-        if names.len() >= limit {
-            return Ok(());
+    while names.len() < limit {
+        match stream.next_name()? {
+            Some(name) => names.push(name),
+            None => break,
         }
-        unsafe { *libc::__errno_location() = 0 };
-        let entry = unsafe { libc::readdir(directory) };
-        if entry.is_null() {
-            let errno = std::io::Error::last_os_error();
-            if errno.raw_os_error().unwrap_or(0) == 0 {
-                return Ok(());
-            }
-            return Err(format!("cannot read browser directory entry: {errno}"));
-        }
-        let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        let name = CString::new(bytes)
-            .map_err(|_| "browser directory contains an invalid entry name".to_string())?;
-        names.push(name);
-    })();
-    unsafe { libc::closedir(directory) };
-    collect?;
+    }
     Ok(names)
 }
 
@@ -96,9 +117,11 @@ fn read_name_batch(dir_fd: i32, limit: usize) -> Result<Vec<CString>, String> {
 /// with `O_NOFOLLOW`; intermediate path components are never re-resolved.
 /// Names are removed in bounded batches: deleting while a `readdir` stream is
 /// open can skip entries, so each batch is followed by a fresh enumeration
-/// until the directory is empty.
+/// until the directory is empty. Callers run this under the owner/lifecycle
+/// serialization, so no concurrent writer can keep recreating entries; a
+/// write error (including a hostile entry) still aborts instead of looping.
 pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
-    for _ in 0..MAX_REMOVE_PASSES {
+    loop {
         let names = read_name_batch(dir_fd, REMOVE_NAME_BATCH)?;
         if names.is_empty() {
             return Ok(());
@@ -107,7 +130,6 @@ pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
             remove_entry_at(dir_fd, &name)?;
         }
     }
-    Err("browser directory kept changing during removal".to_string())
 }
 
 /// Delete one direct child entry without following symlinks. Directories are
@@ -170,7 +192,13 @@ pub(crate) fn remove_entry_at(parent_fd: i32, name: &CStr) -> Result<bool, Strin
 /// Delete the whole `<base>/browser` tree safely through the base directory
 /// FD (a planted symlink at `browser` is unlinked as a link, never followed).
 pub(crate) fn remove_browser_tree_in_base(base: &Path) -> Result<bool, String> {
-    let Some(base_fd) = open_dir_nofollow(base)? else {
+    let Some(base_fd) = open_dir_nofollow(base).map_err(|error| {
+        format!(
+            "cannot open browser directory {} without following symlinks: {error}",
+            base.display()
+        )
+    })?
+    else {
         return Ok(false);
     };
     let name = CString::new("browser").map_err(|_| "invalid browser parent name")?;

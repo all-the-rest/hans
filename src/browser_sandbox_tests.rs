@@ -1105,12 +1105,16 @@ fn tree_disk_usage_counts_directory_blocks_and_is_bounded() {
     assert!(crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 3, 100).is_ok());
     let error =
         crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 2, 100).unwrap_err();
+    assert!(!error.is_transient(), "a depth error is not retryable");
+    let error = error.to_string();
     assert!(error.contains("depth"), "{error}");
     assert!(error.contains("delete stored browser data"), "{error}");
 
     // Entries: a, b, file, c.
     assert!(crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 4).is_ok());
     let error = crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 3).unwrap_err();
+    assert!(!error.is_transient(), "a budget error is not retryable");
+    let error = error.to_string();
     assert!(error.contains("budget"), "{error}");
     assert!(error.contains("delete stored browser data"), "{error}");
     let _ = std::fs::remove_dir_all(dir);
@@ -1190,10 +1194,9 @@ fn transient_disk_walk_error_is_retried_before_failing_a_healthy_browser() {
     let walk_calls = calls.clone();
     *profiles.walk.lock().unwrap() = Some(Arc::new(move |_| {
         if walk_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Err(
-                "cannot read browser directory entry: Too many open files (os error 24)"
-                    .to_string(),
-            )
+            Err(WalkError::transient(
+                "cannot read browser directory entry: Too many open files (os error 24)",
+            ))
         } else {
             Ok(4096)
         }
@@ -1204,6 +1207,35 @@ fn transient_disk_walk_error_is_retried_before_failing_a_healthy_browser() {
     assert_eq!(
         profiles.profile("alice").unwrap().state,
         BrowserProfileState::Ready
+    );
+    profiles.stop_all();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn permanent_disk_walk_error_is_not_retried() {
+    let (dir, config, sandbox) = fixture("walk-perm", 2, 8, 300, true);
+    let profiles = BrowserProfiles::new_for_test(
+        config,
+        sandbox,
+        Arc::new(|| 10),
+        Arc::new(spawn_fake_browser),
+    );
+    profiles.start("alice", "ses_1").unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let walk_calls = calls.clone();
+    *profiles.walk.lock().unwrap() = Some(Arc::new(move |_| {
+        walk_calls.fetch_add(1, Ordering::SeqCst);
+        Err(WalkError::permanent(
+            "browser profile tree exceeds the walk entry budget",
+        ))
+    }));
+    // A permanent error repeats identically: no retry, fail closed at once.
+    assert_eq!(profiles.reap_idle(10), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        profiles.profile("alice").unwrap().state,
+        BrowserProfileState::Failed
     );
     profiles.stop_all();
     let _ = std::fs::remove_dir_all(dir);

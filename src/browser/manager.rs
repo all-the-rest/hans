@@ -39,6 +39,8 @@ const MAX_RESULT_URLS: usize = 64;
 
 pub type BrowserHook = Arc<dyn Fn(&str, &Value) -> Result<String, String> + Send + Sync>;
 pub type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// Authoritative `(owner, session)` existence check used at context install.
+pub type SessionExists = dyn Fn(&str, &str) -> bool + Send + Sync;
 
 type Key = (String, String);
 
@@ -60,15 +62,48 @@ struct Inner {
     /// Forget epoch per session key, bumped by [`BrowserManager::forget_session`]
     /// while drives are in flight. A start carries the epoch it saw when it
     /// reserved and refuses to install its context after a bump, so a session
-    /// deletion cannot be undone by a concurrent start. Entries are pruned
-    /// when the owner's in-flight count drains.
+    /// deletion cannot be undone by a concurrent start. That closes a delete
+    /// racing an already-reserved start; a start that reserves *after* the
+    /// bump is closed by the session-existence check at install (a deleted
+    /// session row is authoritative, while a failed deletion leaves the
+    /// session usable). Entries are pruned when the owner's in-flight count
+    /// drains.
     forgotten: BTreeMap<Key, u64>,
     next_forget: u64,
+    /// Monotonic per-owner generation, bumped by [`BrowserManager::remove_user`]
+    /// under the drive lock. A start carries the generation it saw at
+    /// reservation and refuses to install afterwards, so a call already
+    /// waiting on the drive lock cannot recreate the profile the deletion just
+    /// removed.
+    owner_generations: BTreeMap<String, u64>,
     /// One drive lock per owner. Sessions of the same user share the single
     /// browser profile/process (#105), so their CDP calls are serialized:
     /// two sessions never drive that profile in parallel. Locks are only
     /// taken outside `inner`.
     owner_drive_locks: BTreeMap<String, Arc<Mutex<()>>>,
+}
+
+/// What a start saw under `inner` when it reserved its in-flight slot. Both
+/// values are re-checked at install: a session deletion bumps the forget
+/// epoch, an owner profile deletion bumps the owner generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reservation {
+    forget_epoch: u64,
+    owner_generation: u64,
+}
+
+impl Inner {
+    /// Whether a reserved start may install its context. `session_exists` is
+    /// read from the store by the caller outside this lock. A tombstone with
+    /// the reservation's own epoch still means the start reserved after the
+    /// session was dropped, so existence is the authority there; a differing
+    /// epoch means the drop happened during the start.
+    fn install_allowed(&self, key: &Key, reservation: Reservation, session_exists: bool) -> bool {
+        session_exists
+            && self.forgotten.get(key).copied().unwrap_or(0) == reservation.forget_epoch
+            && self.owner_generations.get(&key.0).copied().unwrap_or(0)
+                == reservation.owner_generation
+    }
 }
 
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -91,6 +126,10 @@ pub struct BrowserManager {
     /// deliberately leave it unset so #91 semantics and tests stay
     /// unchanged; production sets it in `App::create`.
     control: Option<Arc<BrowserControl>>,
+    /// Authoritative session-existence check read at install, outside every
+    /// browser lock (it queries the store). Unset in tests that use a fake
+    /// source, where the forget epoch alone applies.
+    session_exists: Option<Arc<SessionExists>>,
 }
 
 /// One bounded, scrubbed JPEG still produced by the engine (#92).
@@ -130,11 +169,13 @@ impl BrowserManager {
                 in_flight_global: 0,
                 forgotten: BTreeMap::new(),
                 next_forget: 0,
+                owner_generations: BTreeMap::new(),
                 owner_drive_locks: BTreeMap::new(),
             }),
             wait: DEFAULT_ENGINE_WAIT,
             clock: Arc::new(|| crate::db::now_ms().max(0) as u64),
             control: None,
+            session_exists: None,
         }
     }
 
@@ -144,6 +185,18 @@ impl BrowserManager {
     /// attachment in `browser_http`; headless agent tools need none.
     pub fn set_control_guard(&mut self, control: Arc<BrowserControl>) {
         self.control = Some(control);
+    }
+
+    /// Wire the authoritative session-existence check used at install. It is
+    /// called without any browser lock held (it reads the store).
+    pub fn set_session_check(&mut self, check: Arc<SessionExists>) {
+        self.session_exists = Some(check);
+    }
+
+    fn session_exists(&self, username: &str, session_id: &str) -> bool {
+        self.session_exists
+            .as_ref()
+            .is_none_or(|check| check(username, session_id))
     }
 
     /// Test-only seam: a fake profile source pointing at a fake `AF_UNIX`
@@ -236,10 +289,11 @@ impl BrowserManager {
         )
     }
 
-    /// Reserve one in-flight slot and return the session's forget epoch at
-    /// reservation time. A later [`Self::forget_session`] bumps the epoch, so
-    /// the caller's start can detect that its session was dropped meanwhile.
-    fn reserve(&self, inner: &mut Inner, username: &str, key: &Key) -> Result<u64, String> {
+    /// Reserve one in-flight slot and return what the start saw at reservation
+    /// time. A later [`Self::forget_session`] or [`Self::remove_user`] bumps one
+    /// of the values, so the caller's start can detect that its session or
+    /// owner data was dropped meanwhile.
+    fn reserve(&self, inner: &mut Inner, username: &str, key: &Key) -> Result<Reservation, String> {
         let used = inner.in_flight_per_user.get(username).copied().unwrap_or(0);
         if used >= self.config.browser.max_concurrent_per_user
             || inner.in_flight_global >= self.config.browser.max_concurrent_global
@@ -251,7 +305,10 @@ impl BrowserManager {
             .entry(username.to_string())
             .or_insert(0) += 1;
         inner.in_flight_global += 1;
-        Ok(inner.forgotten.get(key).copied().unwrap_or(0))
+        Ok(Reservation {
+            forget_epoch: inner.forgotten.get(key).copied().unwrap_or(0),
+            owner_generation: inner.owner_generations.get(username).copied().unwrap_or(0),
+        })
     }
 
     fn release(&self, inner: &mut Inner, username: &str) {
@@ -268,6 +325,12 @@ impl BrowserManager {
     }
 
     fn record_failure(&self, inner: &mut Inner, key: &Key, error: &str) {
+        // A tombstoned session may already be deleted: never resurrect a
+        // context for it through the failure path. (A failed deletion leaves
+        // the session usable; the next call simply retries without an entry.)
+        if inner.forgotten.contains_key(key) {
+            return;
+        }
         // Only a policy/sandbox capability gap is sticky (Unsupported).
         // Generic "unavailable" text is not: a CDP socket or peer-credential
         // error is transient and must stay retryable (Failed).
@@ -289,13 +352,21 @@ impl BrowserManager {
     /// failed or is unsupported never retries inside the same TTL window.
     /// Two concurrent first calls install exactly one context: the loser
     /// reuses the winner's and drops its own (unused) CDP client.
+    ///
+    /// Callers hold the owner drive lock; the reservation predates it, so it
+    /// is re-validated before any source call. The install re-check below
+    /// still covers deletions racing the start.
     fn ensure_context(
         &self,
         username: &str,
         session_id: &str,
-        forget_epoch: u64,
+        reservation: Reservation,
     ) -> Result<(), String> {
         let key = (username.to_string(), session_id.to_string());
+        let session_exists = self.session_exists(username, session_id);
+        if !lock(&self.inner).install_allowed(&key, reservation, session_exists) {
+            return Err(BROWSER_START_ERROR.to_string());
+        }
         // Fast path: clone the entry out of the map so no source call or CDP
         // work ever runs while the map lock is held.
         let existing = lock(&self.inner).contexts.get(&key).cloned();
@@ -376,12 +447,17 @@ impl BrowserManager {
                     context.state = EngineState::Ready;
                     // Atomic re-check: both racing first calls can reach here.
                     // Install exactly one context; the loser reuses the winner's
-                    // context and its unused CdpClient is closed on drop.
+                    // context and its unused CdpClient is closed on drop. The
+                    // store check runs outside the inner lock; a deletion that
+                    // commits between it and the install is caught by the
+                    // forget epoch, a deletion before it by absence.
+                    let session_exists = self.session_exists(username, session_id);
                     {
                         let mut inner = lock(&self.inner);
-                        if inner.forgotten.get(&key).copied().unwrap_or(0) != forget_epoch {
-                            // The session was dropped while this start was in
-                            // flight: never resurrect its context.
+                        if !inner.install_allowed(&key, reservation, session_exists) {
+                            // The session or the owner's profile was dropped
+                            // while this start was in flight: never
+                            // resurrect its context.
                             return Err(BROWSER_START_ERROR.to_string());
                         }
                         match inner.contexts.entry(key.clone()) {
@@ -651,7 +727,7 @@ impl BrowserManager {
         let call = parse_browser_call(tool, args)
             .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
         let key = (username.to_string(), session_id.to_string());
-        let forget_epoch = {
+        let reservation = {
             let mut inner = lock(&self.inner);
             self.reserve(&mut inner, username, &key)?
         };
@@ -666,7 +742,7 @@ impl BrowserManager {
             BrowserEngine::Cdp => {
                 let drive_lock = self.acquire_drive_lock(username);
                 let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-                self.ensure_context(username, session_id, forget_epoch)
+                self.ensure_context(username, session_id, reservation)
                     .and_then(|_| {
                         let shared = {
                             let inner = lock(&self.inner);
@@ -720,29 +796,31 @@ impl BrowserManager {
         username: &str,
         session_id: &str,
         agent: &str,
+        attachment_id: &str,
     ) -> Result<CapturedFrame, String> {
         if !self.available(username, agent) || self.config.browser.engine != BrowserEngine::Cdp {
             return Err(BROWSER_GATE_ERROR.to_string());
         }
-        // The frame pump drives the shared browser like any agent call: while
-        // the owner holds control it must not capture.
+        // The frame pump drives the shared browser like any agent call, but
+        // the owner's own live view must keep updating while its attachment
+        // holds the lease: only leases held by *another* attachment block it.
         if let Some(control) = &self.control {
             control
-                .authorize_agent(username, session_id)
+                .authorize_frame_pump(username, session_id, attachment_id)
                 .map_err(|error| error.to_string())?;
         }
         let max_bytes = self.config.browser.max_text_bytes;
         let max_width = self.config.browser.frames.max_width;
         let max_frame_bytes = self.config.browser.frames.max_bytes;
         let key = (username.to_string(), session_id.to_string());
-        let forget_epoch = {
+        let reservation = {
             let mut inner = lock(&self.inner);
             self.reserve(&mut inner, username, &key)?
         };
         let drive_lock = self.acquire_drive_lock(username);
         let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
         let outcome = self
-            .ensure_context(username, session_id, forget_epoch)
+            .ensure_context(username, session_id, reservation)
             .and_then(|_| {
                 let shared = {
                     let inner = lock(&self.inner);
@@ -838,14 +916,14 @@ impl BrowserManager {
         let parsed = parse_action(action, args)
             .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
         let key = (username.to_string(), session_id.to_string());
-        let forget_epoch = {
+        let reservation = {
             let mut inner = lock(&self.inner);
             self.reserve(&mut inner, username, &key)?
         };
         let drive_lock = self.acquire_drive_lock(username);
         let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
         let outcome = self
-            .ensure_context(username, session_id, forget_epoch)
+            .ensure_context(username, session_id, reservation)
             .and_then(|_| {
                 let shared = {
                     let inner = lock(&self.inner);
@@ -894,7 +972,7 @@ impl BrowserManager {
             }
         }
         let key = (username.to_string(), session_id.to_string());
-        let forget_epoch = {
+        let reservation = {
             let mut inner = lock(&self.inner);
             match self.reserve(&mut inner, username, &key) {
                 Ok(epoch) => epoch,
@@ -907,7 +985,7 @@ impl BrowserManager {
         let drive_lock = self.acquire_drive_lock(username);
         {
             let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-            let _ = self.ensure_context(username, session_id, forget_epoch);
+            let _ = self.ensure_context(username, session_id, reservation);
         }
         let mut inner = lock(&self.inner);
         self.release(&mut inner, username);
@@ -1003,6 +1081,13 @@ impl BrowserManager {
         {
             let mut inner = lock(&self.inner);
             inner.contexts.retain(|(owner, _), _| owner != username);
+            // Waiting starts of this owner carry the old generation and will
+            // refuse to install; tombstones of the owner are obsolete.
+            *inner
+                .owner_generations
+                .entry(username.to_string())
+                .or_insert(0) += 1;
+            inner.forgotten.retain(|(owner, _), _| owner != username);
         }
         self.source.remove_user(username)
     }
@@ -1106,6 +1191,7 @@ mod tests {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     struct CountingSource {
+        starts: AtomicUsize,
         stops: AtomicUsize,
     }
 
@@ -1116,6 +1202,7 @@ mod tests {
             _session_id: &str,
             _args: &[String],
         ) -> Result<ResolvedProfile, String> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
             Err("not expected in these tests".to_string())
         }
         fn touch(&self, _username: &str, _session_id: &str) {}
@@ -1154,6 +1241,7 @@ mod tests {
     fn manager_with(browser: Value) -> (BrowserManager, Arc<CountingSource>) {
         let config = test_config(browser);
         let source = Arc::new(CountingSource {
+            starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
         });
         let manager = BrowserManager::with_test_source(
@@ -1243,7 +1331,7 @@ mod tests {
     fn forget_epoch_invalidates_a_start_that_reserved_before_the_drop() {
         let (manager, _source) = manager_with(json!({}));
         let key = ("alice".to_string(), "ses_1".to_string());
-        let epoch = {
+        let reservation = {
             let mut inner = manager.inner.lock().unwrap();
             manager.reserve(&mut inner, "alice", &key).unwrap()
         };
@@ -1252,12 +1340,88 @@ mod tests {
             let inner = manager.inner.lock().unwrap();
             inner.forgotten.get(&key).copied().unwrap_or(0)
         };
-        assert_ne!(epoch, current, "the drop must be visible to the start");
+        assert_ne!(
+            reservation.forget_epoch, current,
+            "the drop must be visible to the start"
+        );
         // Draining the reservation prunes the tombstone again.
         {
             let mut inner = manager.inner.lock().unwrap();
             manager.release(&mut inner, "alice");
         }
         assert!(manager.inner.lock().unwrap().forgotten.is_empty());
+    }
+
+    #[test]
+    fn a_start_reserving_after_the_drop_is_stopped_by_session_existence() {
+        let (manager, _source) = manager_with(json!({}));
+        let key = ("alice".to_string(), "ses_1".to_string());
+        // Keep one drive in flight so `forget_session` records a tombstone,
+        // then reserve again: this second start reads the bumped epoch as its
+        // baseline and the epoch comparison alone would accept it.
+        let _first = {
+            let mut inner = manager.inner.lock().unwrap();
+            manager.reserve(&mut inner, "alice", &key).unwrap()
+        };
+        manager.forget_session("alice", "ses_1");
+        let second = {
+            let mut inner = manager.inner.lock().unwrap();
+            manager.reserve(&mut inner, "alice", &key).unwrap()
+        };
+        let inner = manager.inner.lock().unwrap();
+        assert!(
+            !inner.install_allowed(&key, second, false),
+            "the deleted session row must win over the post-drop baseline"
+        );
+        assert!(
+            inner.install_allowed(&key, second, true),
+            "a failed deletion keeps the session usable"
+        );
+    }
+
+    #[test]
+    fn owner_generation_invalidates_a_start_that_reserved_before_the_delete() {
+        let (manager, source) = manager_with(json!({}));
+        let key = ("alice".to_string(), "ses_1".to_string());
+        let reservation = {
+            let mut inner = manager.inner.lock().unwrap();
+            manager.reserve(&mut inner, "alice", &key).unwrap()
+        };
+        manager.remove_user("alice").unwrap();
+        {
+            let inner = manager.inner.lock().unwrap();
+            assert!(
+                !inner.install_allowed(&key, reservation, true),
+                "a call waiting on the drive lock must not recreate the profile"
+            );
+        }
+        // The stale start is refused before it reaches the source.
+        let drive = manager.acquire_drive_lock("alice");
+        let _drive = drive.lock().unwrap();
+        assert_eq!(
+            manager.ensure_context("alice", "ses_1", reservation),
+            Err(BROWSER_START_ERROR.to_string())
+        );
+        assert_eq!(source.starts.load(Ordering::SeqCst), 0);
+        // A reservation taken after the deletion is new activity.
+        let fresh = {
+            let mut inner = manager.inner.lock().unwrap();
+            manager.reserve(&mut inner, "alice", &key).unwrap()
+        };
+        assert!(manager
+            .inner
+            .lock()
+            .unwrap()
+            .install_allowed(&key, fresh, true));
+    }
+
+    #[test]
+    fn a_forgotten_session_never_regains_a_context_through_a_failure() {
+        let (manager, _source) = manager_with(json!({}));
+        let key = ("alice".to_string(), "ses_1".to_string());
+        let mut inner = manager.inner.lock().unwrap();
+        inner.forgotten.insert(key.clone(), 1);
+        manager.record_failure(&mut inner, &key, "browser start refused");
+        assert!(!inner.contexts.contains_key(&key));
     }
 }

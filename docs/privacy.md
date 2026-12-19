@@ -70,7 +70,8 @@ bleiben exklusiv dem Owner.
    inklusive Verzeichnissen, FD-relativer Walk ohne Symlink-Folgen, begrenzt
    durch Tiefen- und Eintrags-Limit); der Reaper misst einen laufenden,
    bereiten Prozess höchstens alle 5 s pro Benutzer und stoppt einen Browser,
-   der ihn überschreitet. Ein Walk-Fehler schlägt fail-closed fehl (Prozess
+   der ihn überschreitet. Ein transienter Walk-Fehler (EMFILE/ENFILE/EIO)
+   wird einmal wiederholt, danach schlägt er fail-closed fehl (Prozess
    gestoppt, Daten behalten, Eintrag `failed`). Über-Cap-Daten bleiben
    erhalten; es wird kein Browserprozess darauf gestartet (das
    Profilverzeichnis selbst wird vor der Cap-Prüfung geöffnet, validiert und
