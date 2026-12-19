@@ -10,7 +10,7 @@
 use crate::browser::actions::{parse_action, MAX_ACTION_ARGS_BYTES};
 use crate::db::now_ms;
 use crate::http::{json_response, send_rate_limited, App, HttpError};
-use crate::http_io::{response_headers, Request};
+use crate::http_io::{audit_rate_limited, response_headers, Request};
 use crate::http_path::decode_segment;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -94,8 +94,7 @@ pub(crate) fn handle(
         60_000,
         now_ms().max(0) as u64,
     ) {
-        app.store
-            .audit_best_effort(username, "browser", "rate-limited", ip);
+        audit_rate_limited(app, &format!("browser:{username}"), username, "browser", ip);
         return send_rate_limited(stream, retry_after_ms, cookie);
     }
     if action == "browser/control" {

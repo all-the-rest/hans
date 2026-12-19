@@ -463,7 +463,7 @@ gespeicherten Agent-Profile, keine Per-User-Profilregistry und keine UI.
 Das Feld wird bei `POST /api/sessions` oder per `PATCH /api/sessions/:id`
 gesetzt (strikt String, max. 16 KiB UTF-8-Bytes), mit dem Owner-Key at rest
 versiegelt und in der Schlüsselrotation neu verschlüsselt. Bei Create
-bedeuten absent/`null` "kein Prompt"; bei PATCH bedeutet absent "unverändert",
+bedeuten absent/`null`/`""` "kein Prompt"; bei PATCH bedeutet absent "unverändert",
 `null` ist ein fester `400` (strikter Typ wie `pinned`/`archived`/`mcpServers`)
 und der leere String löscht den gespeicherten Prompt.
 
@@ -492,27 +492,13 @@ werden über `char::is_control()` abgelehnt, also C0, DEL **und** C1, außer
 gilt an jedem Pfad, der neuen Text annimmt (HTTP Create/PATCH und die
 Store-Setter). Fork-Re-Seal und Schlüsselrotation verschlüsseln nur einen
 bereits gespeicherten Wert neu und validieren bewusst nicht erneut: Eine
-Altzeile aus der Zeit vor #113 mit Kontrollzeichen würde sonst die Rotation
+Altzeile bzw. importierter Inhalt mit Kontrollzeichen würde sonst die Rotation
 blockieren. `""` ist bei Create derselbe „kein Prompt" wie absent/`null`.
 Create und PATCH sind pro Benutzer auf 30/min begrenzt (`429` mit
 `Retry-After`); abgelehnte Requests erzeugen höchstens eine Audit-Zeile pro
-Benutzer und Minute, damit der Limiter nicht selbst die Audit-Tabelle
+Benutzer, Aktion und Minute, damit der Limiter nicht selbst die Audit-Tabelle
 wachsen lässt. Ein `Patch` loggt seinen Prompt nie: `Debug` ist manuell und
 redigiert.
-
-### 113. Session-System-Prompt ist für Grantee/Public sichtbar
-
-Owner-Entscheid (2026-12-18, in #113 bestätigt): Der per-Session-
-System-Prompt ist gewöhnliche Session-Payload wie Agent, Modell oder Goal.
-Lesbare Grantee- und Public-Empfänger einer Session sehen ihn deshalb in
-Detail- und Listenantworten; nur `metadata.runPins` (Automation-
-Laufoptionen) wird für Nicht-Owner entfernt. Schreiben, Löschen und
-Re-Sharing bleiben owner-only (`403` für lesbare Nicht-Owner). Die
-Alternative - den Prompt wie ein Secret zu behandeln - hätte ihn
-ausgerechnet vor den Empfängern versteckt, die das gesamte Transkript lesen
-dürfen, und eine zweite Feldklassifikation in jede Session-Antwort
-eingeführt. Der Prompt-Inhalt erscheint weiterhin nie in Events oder
-Audit-Zeilen.
 
 ### 109. Warum der CDP-Client die Peer-UID statt des Socket-Pfads prüft
 
@@ -567,6 +553,22 @@ der Same-UID-Form, der Ablehnungstest kehrt sofort zurück (Skip); die
 Cross-UID-Verifikation bleibt einem expliziten Root-Lauf vorbehalten
 (`sudo cargo test --lib browser::cdp`, z. B. im Root-Container) - kein
 CI-Job führt die Rust-Suite als Root aus.
+
+### 113. Session-System-Prompt ist für Grantee/Public sichtbar
+
+Owner-Entscheid (2026-12-18, in #113 bestätigt): Der per-Session-
+System-Prompt ist gewöhnliche Session-Payload wie Agent, Modell oder Goal.
+Lesbare Grantee- und Public-Empfänger einer Session sehen ihn deshalb in
+Detail- und Listenantworten; nur `metadata.runPins` (Automation-
+Laufoptionen) wird für Nicht-Owner entfernt. Schreiben, Löschen und
+Re-Sharing bleiben owner-only: die Share-Mutationen prüfen den Owner über
+`get_session`, lesbare Nicht-Owner erhalten deshalb `404`; `403` gibt es nur,
+wenn das Sharing-Feature deaktiviert ist. Die
+Alternative - den Prompt wie ein Secret zu behandeln - hätte ihn
+ausgerechnet vor den Empfängern versteckt, die das gesamte Transkript lesen
+dürfen, und eine zweite Feldklassifikation in jede Session-Antwort
+eingeführt. Der Prompt-Inhalt erscheint weiterhin nie in Events oder
+Audit-Zeilen.
 
 ### 125. Modellspezifische Prompt-Layer als Daten im einen Schema
 

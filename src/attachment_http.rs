@@ -13,7 +13,7 @@ use crate::attachment::{
 };
 use crate::db::now_ms;
 use crate::http::{json_response, send_rate_limited, App, HttpError};
-use crate::http_io::{response_headers, Request};
+use crate::http_io::{audit_rate_limited, response_headers, Request};
 use crate::http_path::decode_segment;
 use crate::session_http::{owned_session, send_scope_error};
 use serde_json::{json, Value};
@@ -83,8 +83,13 @@ pub(crate) fn handle(
         60_000,
         now_ms().max(0) as u64,
     ) {
-        app.store
-            .audit_best_effort(username, "attachments", "rate-limited", ip);
+        audit_rate_limited(
+            app,
+            &format!("attachments:{username}"),
+            username,
+            "attachments",
+            ip,
+        );
         return send_rate_limited(stream, retry_after_ms, cookie);
     }
 

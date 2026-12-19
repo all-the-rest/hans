@@ -14,8 +14,8 @@
 //!   all a fixed `400` instead of being stored. The text is re-sent to
 //!   providers.
 //! - An empty string is stored as `None` (no prompt).
-//! - On create, absent, `null` and `""` all mean "no prompt" (like
-//!   `mcpServers`).
+//! - On create, absent and `null` mean "no prompt" (like `mcpServers`);
+//!   `""` is accepted as the cleared form and also stored as no prompt.
 //! - On PATCH, absent means "unchanged", `null` is rejected with a fixed 400
 //!   (strict type, like `pinned`/`archived`/`mcpServers`) and an empty string
 //!   clears the stored prompt.
@@ -25,8 +25,9 @@
 //!
 //! [`validate`] guards every path that accepts new prompt text (HTTP
 //! create/PATCH and the store setters). Fork re-seal and key rotation only
-//! re-encrypt an already stored value without re-validating it, so a row
-//! written before #113 with control characters keeps them there.
+//! re-encrypt an already stored value without re-validating it, so legacy or
+//! imported content (a direct DB write, or a row from a build predating
+//! `validate`) keeps its control characters there.
 
 use serde_json::Value;
 
@@ -60,7 +61,8 @@ impl std::fmt::Debug for Patch {
 /// store: the 16 KiB byte cap and no control characters besides `\n`, `\r`
 /// and `\t`. Keeping it here makes the rule local to the store functions
 /// too, not only the HTTP layer. Re-encrypt-only paths (fork re-seal, key
-/// rotation) deliberately do not call it: they must not fail on a legacy row.
+/// rotation) deliberately do not call it: they must not fail on legacy or
+/// imported content.
 pub fn validate(text: &str) -> Result<(), String> {
     if text.len() > MAX_BYTES {
         return Err(format!("systemPrompt exceeds {MAX_BYTES} bytes"));

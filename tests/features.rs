@@ -427,6 +427,25 @@ fn message_rate_limit_returns_429() {
     );
     assert_eq!(status, 429, "{body}");
     assert!(headers.iter().any(|(name, _)| name == "retry-after"));
+
+    // The audit write is bounded like the login path: a second rejection in
+    // the same minute shares the first row instead of growing the table.
+    let (status, _, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{session}/messages"),
+        Some(&auth),
+        Some(&json!({"content": "shell: printf three"}).to_string()),
+    );
+    assert_eq!(status, 429);
+    let (status, body, _) = request(server.port, "GET", "/api/audit", Some(&auth), None);
+    assert_eq!(status, 200, "{body}");
+    let entries = json_body(&body)["data"].as_array().unwrap().clone();
+    let rejected = entries
+        .iter()
+        .filter(|entry| entry["action"] == "message" && entry["detail"] == "rate-limited")
+        .count();
+    assert_eq!(rejected, 1, "{entries:?}");
     let _ = std::fs::remove_dir_all(&server.dir);
 }
 
