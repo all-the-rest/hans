@@ -12,6 +12,7 @@
 //! and the cumulative total come from the same data and event pruning cannot
 //! lose a counter.
 
+use crate::automation_store::automation_exists_conn;
 use crate::crypto::Crypto;
 use crate::db::{now_ms, Store};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
@@ -49,9 +50,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            total INTEGER NOT NULL,
            updated_at INTEGER NOT NULL,
            PRIMARY KEY (username, automation_id, name, day_start)
-         );
-         CREATE INDEX IF NOT EXISTS automation_counters_owner_idx
-           ON automation_counters(username, automation_id, name);",
+         );",
     )
     .map_err(|error| format!("cannot initialise automation observability schema: {error}"))
 }
@@ -199,6 +198,13 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        // Emit-after-delete race: a run claimed before `delete_automation`
+        // can still be executing. Re-check the owner row inside this write
+        // transaction; a vanished automation drops the emission (the caller
+        // answers `false`, never a bus event or an unreadable row).
+        if !automation_exists_conn(&tx, event.automation_id, event.username)? {
+            return Err("automation no longer exists".to_string());
+        }
         tx.execute(
             "INSERT INTO automation_events
                (username, automation_id, run_index, kind, name, level, message, fields, created_at)
@@ -257,6 +263,11 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        // Same emit-after-delete guard as `record_automation_event`: never
+        // write counter rows for an automation whose owner row is gone.
+        if !automation_exists_conn(&tx, automation_id, username)? {
+            return Err("automation no longer exists".to_string());
+        }
         let names: i64 = tx
             .query_row(
                 "SELECT COUNT(DISTINCT name) FROM automation_counters \
@@ -532,18 +543,5 @@ impl Store {
                 },
             )
             .collect()
-    }
-
-    /// Owner-scoped 404 probe shared by every observability read route.
-    pub fn automation_exists(&self, id: &str, username: &str) -> Result<bool, String> {
-        let exists: i64 = self
-            .lock()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM automations WHERE id=?1 AND username=?2)",
-                params![id, username],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(exists == 1)
     }
 }

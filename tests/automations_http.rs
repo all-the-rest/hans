@@ -656,6 +656,24 @@ fn observability_stats_and_events_are_owner_scoped_and_sealed() {
         "an exactly-full last page has no cursor: {body}"
     );
 
+    // Exactly-full last page: exactly one log exists, so limit=1 returns a
+    // full page with no older row - the extra-row probe must not invent a
+    // cursor (the actual nextBefore bug shape).
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/events?kind=log&limit=1"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let page = json_body(&body);
+    assert_eq!(page["data"].as_array().unwrap().len(), 1);
+    assert!(
+        page["nextBefore"].is_null(),
+        "exactly-full last page has no cursor: {body}"
+    );
+
     // Free text round-trips decrypted but stays sealed on disk.
     let (_, body) = request(
         server.port,

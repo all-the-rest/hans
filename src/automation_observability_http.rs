@@ -10,20 +10,14 @@ use crate::automation_http::Response;
 use crate::automation_observability::{valid_name, MAX_NAME_BYTES};
 use crate::automation_observability_store::AutomationEvent;
 use crate::http::App;
+use crate::jobs_http::query_param;
 use serde_json::{json, Value};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
-fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| {
-        let (name, value) = pair.split_once('=')?;
-        (name == key).then_some(value)
-    })
-}
-
 fn limit(query: &str) -> Result<i64, String> {
-    match param(query, "limit") {
+    match query_param(query, "limit") {
         None => Ok(DEFAULT_LIMIT),
         Some(raw) => match raw.parse::<i64>() {
             Ok(value) if value > 0 => Ok(value.min(MAX_LIMIT)),
@@ -33,7 +27,7 @@ fn limit(query: &str) -> Result<i64, String> {
 }
 
 fn before(query: &str) -> Result<Option<i64>, String> {
-    match param(query, "before") {
+    match query_param(query, "before") {
         None => Ok(None),
         Some(raw) => match raw.parse::<i64>() {
             Ok(value) if value > 0 => Ok(Some(value)),
@@ -43,7 +37,7 @@ fn before(query: &str) -> Result<Option<i64>, String> {
 }
 
 fn bucket_day(query: &str) -> Result<bool, String> {
-    match param(query, "bucket") {
+    match query_param(query, "bucket") {
         None => Ok(false),
         Some("day") => Ok(true),
         Some(_) => Err("bucket must be day".to_string()),
@@ -51,7 +45,7 @@ fn bucket_day(query: &str) -> Result<bool, String> {
 }
 
 fn kind(query: &str) -> Result<Option<&str>, String> {
-    match param(query, "kind") {
+    match query_param(query, "kind") {
         None => Ok(None),
         Some(value @ ("event" | "log")) => Ok(Some(value)),
         Some(_) => Err("kind must be event or log".to_string()),
@@ -59,7 +53,7 @@ fn kind(query: &str) -> Result<Option<&str>, String> {
 }
 
 fn name(query: &str) -> Result<Option<&str>, String> {
-    match param(query, "name") {
+    match query_param(query, "name") {
         None => Ok(None),
         Some(value) if valid_name(value, MAX_NAME_BYTES) => Ok(Some(value)),
         Some(_) => Err(format!(

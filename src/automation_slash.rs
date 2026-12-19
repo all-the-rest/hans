@@ -20,6 +20,20 @@ fn short(text: &str, max: usize) -> String {
     out
 }
 
+/// Cap for each repeated group in the `/automation stats` note: the first
+/// `MAX_STATS_ITEMS` entries plus one `… (+N more)` line. Counters can have
+/// `counterMaxNamesPerAutomation` entries and the event summary one group per
+/// `(kind, name)`, so an uncapped note could be hundreds of lines in chat.
+const MAX_STATS_ITEMS: usize = 20;
+
+fn capped<T>(items: &[T], render: impl Fn(&T) -> String) -> Vec<String> {
+    let mut lines: Vec<String> = items.iter().take(MAX_STATS_ITEMS).map(render).collect();
+    if items.len() > MAX_STATS_ITEMS {
+        lines.push(format!("  … (+{} more)", items.len() - MAX_STATS_ITEMS));
+    }
+    lines
+}
+
 fn stamp(ms: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
         .map(|value| value.format("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -41,7 +55,7 @@ fn stats_note(
         "{} [{}] {} runs={} outcome={}",
         item.id,
         item.status,
-        item.name,
+        control_safe(&item.name),
         item.run_count,
         item.last_outcome.as_deref().unwrap_or("-")
     )];
@@ -50,28 +64,28 @@ fn stats_note(
         .get("source")
         .and_then(serde_json::Value::as_str)
     {
-        lines.push(format!("code:\n{}", short(source, 600)));
+        lines.push(format!("code:\n{}", short(&control_safe(source), 600)));
     }
     let counters = runtime.store.automation_counter_totals(username, id)?;
     lines.push("counters:".to_string());
     if counters.is_empty() {
         lines.push("  (none)".to_string());
     }
-    for counter in counters {
-        lines.push(format!(
+    lines.extend(capped(&counters, |counter| {
+        format!(
             "  {} = {} (updated {})",
             counter.name,
             counter.total,
             stamp(counter.updated_at)
-        ));
-    }
+        )
+    }));
     let summary = runtime
         .store
         .automation_event_summary(username, id, false)?;
     lines.push(format!("events: {}", summary.total));
-    for (kind, name, count) in summary.by_name {
-        lines.push(format!("  {kind} {name} x{count}"));
-    }
+    lines.extend(capped(&summary.by_name, |(kind, name, count)| {
+        format!("  {kind} {name} x{count}")
+    }));
     lines.push("recent:".to_string());
     let rows = runtime
         .store
@@ -85,13 +99,18 @@ fn stats_note(
     Ok(lines.join("\n"))
 }
 
-/// Escape control characters so untrusted text (log messages derived from
-/// mail, files or tool output) cannot carry ANSI sequences to the terminal.
+/// Escape non-printable characters so untrusted text (automation names, code
+/// previews, log messages derived from mail, files or tool output) cannot
+/// carry ANSI sequences or bidi/format overrides (Cf, e.g. U+202E) to the
+/// terminal. `is_control()` alone covers only Cc; `escape_debug` also escapes
+/// Cf and other non-printable categories. Quotes and backslash stay literal -
+/// they are printable and escaping them would only mangle the preview.
 fn control_safe(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() {
-                c.escape_debug().to_string()
+            let escaped = c.escape_debug().to_string();
+            if escaped != c.to_string() && !matches!(c, '"' | '\'' | '\\') {
+                escaped
             } else {
                 c.to_string()
             }
@@ -300,6 +319,30 @@ mod tests {
         // Plain unicode text is not mangled.
         let plain = event_line(&row(Some("grüße ✓"), json!({})));
         assert!(plain.contains("grüße ✓"), "{plain}");
+    }
+
+    #[test]
+    fn control_safe_escapes_control_and_format_characters() {
+        let text = control_safe("name\u{202e}evil\u{1b}[31m\nnext");
+        assert!(
+            !text.contains('\u{202e}'),
+            "bidi override survives: {text:?}"
+        );
+        assert!(!text.contains('\u{1b}'), "ANSI escape survives: {text:?}");
+        assert!(!text.contains('\n'), "newline survives: {text:?}");
+        assert!(text.contains("\\u{202e}"), "{text}");
+        assert!(text.contains("name"), "{text}");
+        // Printable unicode, quotes and backslash are not mangled.
+        assert_eq!(control_safe("grüße ✓ \"q\" \\"), "grüße ✓ \"q\" \\");
+    }
+
+    #[test]
+    fn stats_groups_are_capped_with_a_remainder_line() {
+        let items: Vec<u32> = (0..MAX_STATS_ITEMS as u32 + 3).collect();
+        let lines = capped(&items, |value| format!("  {value}"));
+        assert_eq!(lines.len(), MAX_STATS_ITEMS + 1);
+        assert_eq!(lines[MAX_STATS_ITEMS], "  … (+3 more)");
+        assert_eq!(capped(&items[..2], |value| format!("  {value}")).len(), 2);
     }
 
     #[test]

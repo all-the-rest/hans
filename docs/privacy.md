@@ -360,6 +360,19 @@ Das Löschen einer Automation entfernt ihre Historienzeilen in derselben
 Transaktion; die Retention (`automations.historyMaxPerAutomation`,
 Default 100) löscht nur die ältesten Historienzeilen, nie Zähler.
 
+Observability (#120): `automation_events` speichert Log-Nachrichten und
+Feld-JSON versiegelt (Owner-Key, AEAD-AAD = Benutzername); Event-/Counter-
+Namen, Level, Run-Index, Zeitstempel und Counter-Summen sind Metadaten.
+`automation_counters` ist ein Aggregat je Name und UTC-Tag, nie eine Zeile
+je Inkrement. `hans keys rotate` erfasst beide Spalten in derselben
+Transaktion. Die Bus-Events `automation.event`/`automation.counter` tragen
+nur IDs, Namen und den aggregierten Counter-Wert - nie Nachricht oder
+Feldwerte; Logs gehen nicht auf den Bus. Lesen ist owner-scoped (fremde ID
+→ `404`); `GET …/stats` und `…/events` liefern entschlüsselte Werte nur dem
+Owner. Das Löschen einer Automation entfernt ihre Observability-Zeilen in
+derselben Transaktion, und ein Schreibvorgang prüft die Owner-Zeile in
+seiner Transaktion erneut (kein Emit nach Delete).
+
 Persistierte Funktionen (#44) speichern ihren Quelltext in derselben
 Verschlüsselung (Owner-Key, AEAD-AAD = Benutzername); Name, Projekt-Scope,
 Zeitstempel und Zähler bleiben Klartext-Kennung ohne Inhalt. Audit-Einträge
