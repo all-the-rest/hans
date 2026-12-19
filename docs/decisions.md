@@ -469,6 +469,34 @@ und Rechtepfade sowie UI gebraucht, während ein per-Session-Feld dieselbe
 Persona pro Companion abbildet, sobald der Client pro Companion eine Session
 anlegt.
 
+Die #113-Reviews haben die Details nachgezogen (2026-12-19): Kontrollzeichen
+werden über `char::is_control()` abgelehnt, also C0, DEL **und** C1, außer
+`\n`/`\r`/`\t`; der Cap zählt UTF-8-Bytes, nicht Zeichen. Die Validierung
+gilt an jedem Pfad, der neuen Text annimmt (HTTP Create/PATCH und die
+Store-Setter). Fork-Re-Seal und Schlüsselrotation verschlüsseln nur einen
+bereits gespeicherten Wert neu und validieren bewusst nicht erneut: Eine
+Altzeile aus der Zeit vor #113 mit Kontrollzeichen würde sonst die Rotation
+blockieren. `""` ist bei Create derselbe „kein Prompt" wie absent/`null`.
+Create und PATCH sind pro Benutzer auf 30/min begrenzt (`429` mit
+`Retry-After`); abgelehnte Requests erzeugen höchstens eine Audit-Zeile pro
+Benutzer und Minute, damit der Limiter nicht selbst die Audit-Tabelle
+wachsen lässt. Ein `Patch` loggt seinen Prompt nie: `Debug` ist manuell und
+redigiert.
+
+### 113. Session-System-Prompt ist für Grantee/Public sichtbar
+
+Owner-Entscheid (2026-12-18, in #113 bestätigt): Der per-Session-
+System-Prompt ist gewöhnliche Session-Payload wie Agent, Modell oder Goal.
+Lesbare Grantee- und Public-Empfänger einer Session sehen ihn deshalb in
+Detail- und Listenantworten; nur `metadata.runPins` (Automation-
+Laufoptionen) wird für Nicht-Owner entfernt. Schreiben, Löschen und
+Re-Sharing bleiben owner-only (`403` für lesbare Nicht-Owner). Die
+Alternative - den Prompt wie ein Secret zu behandeln - hätte ihn
+ausgerechnet vor den Empfängern versteckt, die das gesamte Transkript lesen
+dürfen, und eine zweite Feldklassifikation in jede Session-Antwort
+eingeführt. Der Prompt-Inhalt erscheint weiterhin nie in Events oder
+Audit-Zeilen.
+
 ### 109. Warum der CDP-Client die Peer-UID statt des Socket-Pfads prüft
 
 Das Profilverzeichnis gehört der Sandbox-UID und ist für sie schreibbar; der
