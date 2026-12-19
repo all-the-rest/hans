@@ -276,10 +276,8 @@ impl Store {
     /// The caller has already validated every name against the owner's live
     /// permissions. `expected` is the value the narrowing check ran against:
     /// the UPDATE is a compare-and-swap, so a concurrent change between read
-    /// and write affects zero rows instead of overwriting blindly. The same
-    /// check is repeated here: with a stored cap, `servers` must be a subset
-    /// of it, so no store caller can widen. Returns `false` for
-    /// foreign/unknown sessions or a lost race.
+    /// and write affects zero rows instead of overwriting blindly. Returns
+    /// `false` for foreign/unknown sessions or a lost race.
     #[cfg(test)]
     pub fn set_session_mcp_servers(
         &self,
@@ -288,23 +286,15 @@ impl Store {
         expected: Option<&[String]>,
         servers: &[String],
     ) -> Result<bool, String> {
-        crate::mcp_subset::ensure_narrowing(expected, servers)?;
-        let text = serde_json::to_string(servers).map_err(|error| error.to_string())?;
-        let expected = expected
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let changes = self
-            .lock()
-            .execute(
-                // `IS` is SQLite's NULL-safe equality, so "no stored subset"
-                // matches exactly NULL and a stored `[]` only matches `[]`.
-                "UPDATE sessions SET mcp_servers = ?1, updated_at = ?2 \
-                 WHERE id = ?3 AND username = ?4 AND mcp_servers IS ?5",
-                params![text, now_ms(), id, username, expected],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(changes > 0)
+        let outcome = self.patch_session(
+            id,
+            username,
+            SessionPatch {
+                mcp_servers: Some((expected, servers)),
+                ..Default::default()
+            },
+        )?;
+        Ok(matches!(outcome, PatchOutcome::Updated))
     }
 
     /// Apply one owner-scoped PATCH atomically (#106 follow-up): the MCP

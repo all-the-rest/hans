@@ -1400,3 +1400,24 @@ fn exclusive_lifecycle_and_manager_teardown_do_not_deadlock() {
         deleter.join().unwrap();
     }
 }
+
+#[test]
+fn cdp_subset_ignores_native_browser() {
+    let fx = fixture(enabled(), true);
+    let s = vec!["other".to_string()];
+    let merge = hans::browser::merge_tool_definitions;
+    let offered = merge(Some(&fx.manager), vec![], "alice", "general", Some(&s));
+    assert_eq!(offered.len(), 10);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = fx.manager.call(
+        "browser_tabs",
+        &json!({}),
+        "alice",
+        "ses_1",
+        "general",
+        &[],
+        Some(&s),
+        &cancel,
+    );
+    assert!(result.is_ok(), "{result:?}");
+}

@@ -33,7 +33,10 @@ impl BrowserManager {
     /// Whether the session's MCP subset (if any) still selects this browser
     /// backend. Only the external MCP engine is an MCP server; CDP calls are
     /// native browser calls and are not gated by the MCP subset (#117).
-    pub fn subset_allows_backend(&self, session_servers: Option<&[String]>) -> bool {
+    pub(in crate::browser) fn subset_allows_backend(
+        &self,
+        session_servers: Option<&[String]>,
+    ) -> bool {
         if self.config.browser.engine != BrowserEngine::Mcp {
             return true;
         }

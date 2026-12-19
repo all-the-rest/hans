@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "agent_call.rs"]
+mod call_impl;
 #[path = "agent_context.rs"]
 mod context_impl;
 #[path = "agent_helpers.rs"]
