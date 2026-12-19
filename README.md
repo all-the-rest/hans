@@ -370,9 +370,12 @@ automation state.
   owner. Create takes `name`, `trigger`, `action`, `sessionId` and optional
   `tz`, `expires`, `runNow`, `args`.
 - Slash command:
-  `/automation list|create|events|status|pause|resume|run|delete`.
-  `create` takes the same JSON object as the API. No client changes are
-  needed — clients already route a leading `/` to the command endpoint.
+  `/automation list|create|stats|events|status|pause|resume|run|delete`.
+  `create` takes the same JSON object as the API; `stats <id>` and
+  `events <id>` show the run observability of one owned automation
+  (`events` without an owned id keeps the MCP server event note). No
+  client changes are needed — clients already route a leading `/` to the
+  command endpoint.
 - Delivery: queued prompts join an agent turn as `role: "user"` messages with
   `metadata.automation` and are mirrored into the active SSE stream. The
   deterministic id `msg_aut_<id>_<run>` makes retries idempotent. Sleeping
@@ -401,6 +404,16 @@ Every claimed run also leaves one sealed history row (outcome
 `automation.run.finished` event; a crashed run settles to `failed` when its
 lease expires. Retention keeps the newest `automations.historyMaxPerAutomation`
 runs per automation (default 100). Deleting an automation deletes its history.
+
+Code Mode runs can also emit structured `log`/`event`/`counter` records
+(`automations.observabilityEnabled`, on by default): counters are aggregates
+per automation and name (never one row per increment), event/log rows carry
+sealed free text and are capped per automation. They are read back through
+`GET /api/automations/:id/stats` and `GET /api/automations/:id/events` (also
+`/automation stats <id>` and `/automation events <id>`), and `event`/
+`counter` publish `automation.event`/`automation.counter` on the owner's
+event stream. See `docs/automation-observability.md` for the stable JSON
+contract.
 
 ## MCP servers
 
@@ -808,7 +821,12 @@ A username is bound to the inode of its workspace the first time it is used. If 
     "codeMinIntervalSecs": 15,
     "tickSecs": 5,
     "codeTimeoutMs": 30000,
-    "historyMaxPerAutomation": 100
+    "historyMaxPerAutomation": 100,
+    "observabilityEnabled": true,
+    "eventMaxPerAutomation": 1000,
+    "eventRetentionDays": 30,
+    "counterMaxNamesPerAutomation": 200,
+    "counterRetentionDays": 365
   },
   "functions": {
     "enabled": false,

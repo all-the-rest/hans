@@ -15,7 +15,7 @@
 //! Reserved event types for later waves: `session.created|updated|deleted`,
 //! `message.added{sessionId,messageId,role}`,
 //! `run.started|finished|failed|interrupted{sessionId,...}`,
-//! `automation.delivered{sessionId,automationId}`, `automation.run.finished{automationId,run,outcome,trigger,action,durationMs}`, `permission.asked|replied`, `permission.rule_allowed{sessionId,tool,ruleId,server?}`,
+//! `automation.delivered{sessionId,automationId}`, `automation.run.finished{automationId,run,outcome,trigger,action,durationMs}`, `automation.event{automationId,name,run}`, `automation.counter{automationId,name,delta,total,run}`, `permission.asked|replied`, `permission.rule_allowed{sessionId,tool,ruleId,server?}`,
 //! `form.asked|replied`, `queue.enqueued|delivered|cancelled`,
 //! `attachment.attached|detached|replaced|control` (ids/status only, never
 //! command arguments, results, capabilities, URLs or credentials),

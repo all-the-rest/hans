@@ -37,6 +37,12 @@ Restart the server after changing them. Every automation belongs to one
 session (its *producing session*): creation is authorized once against
 that session's agent, and re-checked on every run.
 
+Structured observability (#120) has its own caps under the same block:
+`observabilityEnabled` (default `true`), `eventMaxPerAutomation` (1000),
+`eventRetentionDays` (30), `counterMaxNamesPerAutomation` (200) and
+`counterRetentionDays` (365) - see
+[Automation observability](../automation-observability.md).
+
 ## Triggers
 
 | Trigger | Shape | Notes |
@@ -114,8 +120,9 @@ creation, and the VM withholds those globals at runtime anyway.
 The program sees globals `state`, `now`, `runs` and `args`, plus the
 seven sandbox host functions (`shell`, `read_file`, `write_file`,
 `edit_file`, `list_files`, `glob`, `grep` — see
-[Code Mode](code-mode.md)) and, when persisted functions are enabled,
-`invoke_function`. It returns one JSON object:
+[Code Mode](code-mode.md)), the storage globals when enabled, and
+`invoke_function` when persisted functions are enabled. It returns one JSON
+object:
 
 ```js
 // inputs: state (previous return state, initially null), now (epoch ms),
@@ -141,6 +148,35 @@ target agent must be allowed to spawn, with `agent.maxSubagentDepth >= 1`
 — so `plan` can never be the target). Without `done`/`send`, the return
 value itself is stored (truncated) as the run output.
 
+### Observability: logs, events and counters (#120)
+
+A `code` action can also record structured observability data:
+
+```js
+counter("mail.decision");                       // delta defaults to 1
+counter("mail.decision", 2);                     // aggregates, not rows
+event("mail.classified", { decision: "spam" });  // flat fields object
+log("info", "classified mail", { decision: "spam" });
+```
+
+`log(level, message, fields?)` (`debug`/`info`/`warn`/`error`), `event(name,
+fields?)` and `counter(name, delta = 1)` all return `true` when recorded and
+`false` when dropped (rate limit or storage error) — a dropped emission never
+breaks the run. Invalid arguments throw a `TypeError`; when
+`automations.observabilityEnabled` is `false` they throw
+`observability is disabled`. Names are free per automation and counted per
+automation, even with identical names elsewhere; `fields` is a flat object of
+string/number/bool values, size-capped. Log messages and field values are
+encrypted at rest, counters are stored as aggregates.
+
+`event` and `counter` also publish `automation.event` / `automation.counter`
+on the owner's global event stream (`GET /api/events`) for live UIs; the
+payload carries ids, names and the aggregated counter value, never free text.
+A `decide` action does not emit automatically: its branches call `event()`
+explicitly. The complete, stable JSON contract (stats, events, pagination,
+day buckets, retention) is in
+[Automation observability](../automation-observability.md).
+
 ## Create and manage one
 
 Via the REST API (owner-scoped; foreign ids answer `404`):
@@ -153,6 +189,9 @@ PATCH  /api/automations/:id                   partial update (name, trigger, act
 POST   /api/automations/:id/pause             pause
 POST   /api/automations/:id/resume            resume
 POST   /api/automations/:id/run               run once now; never changes next_due_at
+GET    /api/automations/:id/runs              run history (newest first, ?limit=)
+GET    /api/automations/:id/stats             counter totals + event summary (?bucket=day)
+GET    /api/automations/:id/events            structured events/logs (?limit=&before=&kind=&name=)
 DELETE /api/automations/:id                   delete
 ```
 
@@ -163,6 +202,7 @@ as the API body (the current session is the producing session):
 /automation list
 /automation create {"name":"standup","trigger":{"type":"every","seconds":300},"action":{"type":"prompt","prompt":"Summarize open items"}}
 /automation status <id>
+/automation stats <id> | events <id>
 /automation pause <id> | resume <id> | run <id> | delete <id>
 ```
 

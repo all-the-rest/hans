@@ -27,6 +27,12 @@ impl Drop for TestServer {
 }
 
 fn config(dir: &Path, enabled: bool) -> Config {
+    config_with_automations(dir, json!({"enabled": enabled}))
+}
+
+/// Same fixture with an explicit `automations` block (observability caps or
+/// the disabled switch).
+fn config_with_automations(dir: &Path, automations: Value) -> Config {
     let input = json!({
         "secret": "0123456789abcdef0123456789abcdef",
         "host": "127.0.0.1",
@@ -47,7 +53,7 @@ fn config(dir: &Path, enabled: bool) -> Config {
         "provider": {"type": "fake", "script": [{"content": "done"}]},
         "agent": {"maxSteps": 2, "historyMessages": 10},
         "limits": {"messagesPerMinute": 1000, "loginPerMinute": 1000, "toolCallsPerMinute": 1000},
-        "automations": {"enabled": enabled},
+        "automations": automations,
     });
     validate_config(&input, "automations-http-test").unwrap()
 }
@@ -108,6 +114,14 @@ fn json_body(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
 }
 
+/// Unique temp directory for one server fixture.
+fn temp_dir(prefix: &str) -> PathBuf {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).expect("random source");
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    std::env::temp_dir().join(format!("hans-{prefix}-{}-{suffix}", std::process::id()))
+}
+
 fn sse_events(text: &str) -> Vec<Value> {
     text.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -141,6 +155,16 @@ fn disabled_feature_has_no_api_and_no_slash_command() {
     // #72: distinct stable code, not a generic authz 403.
     assert_eq!(json_body(&body)["_tag"], "AutomationsDisabled");
     let (status, body) = request(server.port, "POST", "/api/automations", &admin, Some("{}"));
+    assert_eq!(status, 403);
+    assert_eq!(json_body(&body)["_tag"], "AutomationsDisabled");
+    // The observability read routes sit behind the same gate.
+    let (status, body) = request(
+        server.port,
+        "GET",
+        "/api/automations/aut_unknown/stats",
+        &admin,
+        None,
+    );
     assert_eq!(status, 403);
     assert_eq!(json_body(&body)["_tag"], "AutomationsDisabled");
 
@@ -310,7 +334,12 @@ fn slash_command_manages_automations_without_client_changes() {
         .and_then(|text| text.split_whitespace().nth(1))
         .unwrap()
         .to_string();
-    for action in ["list".to_string(), format!("status {id}")] {
+    for action in [
+        "list".to_string(),
+        format!("status {id}"),
+        format!("stats {id}"),
+        format!("events {id}"),
+    ] {
         let command = json!({"command": "automation", "arguments": action}).to_string();
         let (status, body) = request(server.port, "POST", &path, &admin, Some(&command));
         assert_eq!(status, 200);
@@ -504,4 +533,291 @@ fn patch_updates_in_place_and_keeps_untouched_fields() {
     );
     assert_eq!(status, 200, "{body}");
     assert_ne!(json_body(&body)["nextDueAt"], created["nextDueAt"]);
+}
+
+#[test]
+fn observability_stats_and_events_are_owner_scoped_and_sealed() {
+    let dir = temp_dir("automation-observability");
+    let server = start(config_with_automations(
+        &dir,
+        json!({
+            "enabled": true,
+            "eventMaxPerAutomation": 10,
+            "counterMaxNamesPerAutomation": 10,
+        }),
+    ));
+    let admin = basic("admin", "admin-password");
+    let bob = basic("bob", "bob-password");
+    let (_, body) = request(server.port, "POST", "/api/sessions", &admin, Some("{}"));
+    let session_id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let source = "counter(\"mail.decision\"); \
+                  counter(\"mail.decision\", 2); \
+                  event(\"mail.classified\", {decision: \"spam\"}); \
+                  log(\"info\", \"classified SECRET-MARKER-120\"); \
+                  return {keep: true, big: \"x\".repeat(50000)};";
+    let create = json!({
+        "name": "observer",
+        "trigger": {"type": "every", "seconds": 15},
+        "action": {"type": "code", "source": source},
+        "sessionId": session_id,
+    });
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/automations",
+        &admin,
+        Some(&create.to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        server.port,
+        "POST",
+        &format!("/api/automations/{id}/run"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["lastOutcome"], "ok", "{body}");
+
+    // The oversized return value is cut by the VM output limit before it can
+    // become a stored output; the counters emitted during the run survive.
+    let (_, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}"),
+        &admin,
+        None,
+    );
+    assert!(
+        json_body(&body)["lastOutput"].is_null(),
+        "oversized result is cut by the output limit: {body}"
+    );
+
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/stats?bucket=day"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let stats = json_body(&body);
+    assert_eq!(stats["automationId"], id.as_str());
+    assert_eq!(stats["counters"][0]["name"], "mail.decision");
+    assert_eq!(stats["counters"][0]["total"], 3);
+    assert_eq!(stats["events"]["total"], 2);
+    assert!(!stats["counterDays"].as_array().unwrap().is_empty());
+    assert!(!stats["events"]["byDay"].as_array().unwrap().is_empty());
+
+    // The slash-command detail view (the chat UI surface) reads the same data.
+    let command_path = format!("/api/sessions/{session_id}/command");
+    for (arguments, expected) in [
+        (format!("stats {id}"), "mail.decision = 3"),
+        (format!("events {id}"), "mail.classified"),
+    ] {
+        let command = json!({"command": "automation", "arguments": arguments}).to_string();
+        let (status, body) = request(server.port, "POST", &command_path, &admin, Some(&command));
+        assert_eq!(status, 200, "{body}");
+        let note = sse_events(&body)
+            .iter()
+            .find(|event| event["type"] == "note")
+            .and_then(|event| event["message"]["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(note.contains(expected), "expected {expected:?} in {note:?}");
+    }
+
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/events?limit=1"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let page = json_body(&body);
+    let rows = page["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let before = page["nextBefore"].as_i64().expect("pagination cursor");
+    let (_, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/events?before={before}"),
+        &admin,
+        None,
+    );
+    let page = json_body(&body);
+    let older = page["data"].as_array().unwrap().clone();
+    assert_eq!(older.len(), 1);
+    assert!(older[0]["id"].as_i64().unwrap() < before);
+    assert!(
+        page["nextBefore"].is_null(),
+        "an exactly-full last page has no cursor: {body}"
+    );
+
+    // Free text round-trips decrypted but stays sealed on disk.
+    let (_, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/events?kind=log"),
+        &admin,
+        None,
+    );
+    let log = json_body(&body)["data"][0].clone();
+    assert_eq!(log["level"], "info");
+    assert!(log["message"]
+        .as_str()
+        .unwrap()
+        .contains("SECRET-MARKER-120"));
+    for suffix in ["", "-wal", "-journal"] {
+        let path = PathBuf::from(format!("{}{suffix}", dir.join("hans.db").display()));
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("SECRET-MARKER-120"),
+                "sealed at rest: {path:?}"
+            );
+        }
+    }
+
+    // Foreign ids answer 404 on both routes, before any query validation.
+    for path in [
+        format!("/api/automations/{id}/stats"),
+        format!("/api/automations/{id}/events?limit=abc"),
+    ] {
+        let (status, _) = request(server.port, "GET", &path, &bob, None);
+        assert_eq!(status, 404, "{path}");
+    }
+    for path in [
+        "/api/automations/aut_unknown/stats".to_string(),
+        "/api/automations/aut_unknown/events".to_string(),
+    ] {
+        let (status, _) = request(server.port, "GET", &path, &admin, None);
+        assert_eq!(status, 404, "{path}");
+    }
+    for path in [
+        format!("/api/automations/{id}/stats?bucket=hour"),
+        format!("/api/automations/{id}/events?limit=abc"),
+        format!("/api/automations/{id}/events?kind=nope"),
+        format!("/api/automations/{id}/events?before=0"),
+    ] {
+        let (status, _) = request(server.port, "GET", &path, &admin, None);
+        assert_eq!(status, 400, "{path}");
+    }
+
+    // Deleting the automation removes its observability rows with it.
+    let (status, _) = request(
+        server.port,
+        "DELETE",
+        &format!("/api/automations/{id}"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, _) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/stats"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn observability_disabled_reports_a_clear_run_error() {
+    let dir = temp_dir("automation-observability-off");
+    let server = start(config_with_automations(
+        &dir,
+        json!({"enabled": true, "observabilityEnabled": false}),
+    ));
+    let admin = basic("admin", "admin-password");
+    let (_, body) = request(server.port, "POST", "/api/sessions", &admin, Some("{}"));
+    let session_id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let create = json!({
+        "name": "disabled observer",
+        "trigger": {"type": "every", "seconds": 15},
+        "action": {"type": "code", "source": "counter(\"x\"); return {};"},
+        "sessionId": session_id,
+    });
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/automations",
+        &admin,
+        Some(&create.to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let (status, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/automations/{id}/run"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200);
+    let (_, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}"),
+        &admin,
+        None,
+    );
+    let item = json_body(&body);
+    assert_eq!(item["lastOutcome"], "error", "{body}");
+    assert!(
+        item["lastOutput"]
+            .as_str()
+            .unwrap_or("")
+            .contains("observability is disabled"),
+        "{body}"
+    );
+    // Nothing was recorded and the read routes stay empty, not failing.
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/automations/{id}/stats"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["events"]["total"], 0);
+}
+
+#[test]
+fn plan_session_cannot_create_code_automations() {
+    let dir = temp_dir("automation-plan-readonly");
+    let server = start(config(&dir, true));
+    let admin = basic("admin", "admin-password");
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &admin,
+        Some(&json!({"agent": "plan"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let session_id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let create = json!({
+        "name": "plan observer",
+        "trigger": {"type": "every", "seconds": 15},
+        "action": {"type": "code", "source": "counter(\"x\"); return {};"},
+        "sessionId": session_id,
+    });
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/automations",
+        &admin,
+        Some(&create.to_string()),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        json_body(&body)["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("shell"),
+        "{body}"
+    );
 }
