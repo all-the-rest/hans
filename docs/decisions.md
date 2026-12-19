@@ -384,7 +384,8 @@ Der eigentliche Pin liegt auf der gelieferten Inbox-Nachricht: der Lauf
 löst Subset und Prompt-Modus einmal gegen die Live-Registry auf
 (zurückgezogene Server fallen heraus, nichts wird erweitert) und der
 konsumierende Turn fixiert seine MCP-Tool-Definitionen beim ersten
-gepinnten Step. Ein Config-Reload kann sie damit nicht austauschen und der
+erfolgreichen gepinnten Step (ein fehlgeschlagener Session-Read verschiebt die
+Fixierung). Ein Config-Reload kann sie damit nicht austauschen und der
 Prompt wechselt nicht; Subagenten-Kinder erben nur die Metadaten des Pins,
 nie die aufgelösten Definitionen. `systemPrompt` ist auf den gelieferten Turn
 beschränkt: Kinder erben das MCP-Subset, aber nie den Prompt-Modus - auch
@@ -398,9 +399,13 @@ bleibt `[]`, auch mit nicht-leerem Pin. Dieselbe Regel gilt für Kinder und
 Subagenten (`parent ∩ pin`, nie `pin.or(parent)`), Forks erben das
 gespeicherte Session-Subset. Der Wert wird pro Step einmal aufgelöst und
 sowohl für das Tool-Angebot als auch für die Dispatch-Gates (Browser und
-MCP) verwendet. Nach dem ersten gepinnten Step ist das Angebot fixiert,
-während Dispatch weiter verengen kann: Dispatch überschreitet das Angebot
-nie (das Angebot kann weiter sein).
+MCP) verwendet. Nach dem ersten erfolgreichen gepinnten Step ist das Angebot
+fixiert, während Dispatch weiter verengen kann: ein verengender Session-PATCH
+greift also weiterhin. Das eingefrorene Angebot ist keine
+Verfügbarkeits-Allowlist - ein bei der Katalog-Erkennung nicht erreichbarer
+Server kann sich bis zum Dispatch erholen und dann aufgerufen werden, obwohl
+seine Tools im eingefrorenen Angebot fehlen (umgekehrt kann ein angebotener
+Server beim Dispatch down sein). Harte Obergrenze bleibt das Session-Subset.
 
 Pin-Lebenszyklus: Ein Turn übernimmt den ersten Pin, den er aus der
 Inbox drainiert - beim Run-Start oder an einer Step-Grenze; ein mitten im

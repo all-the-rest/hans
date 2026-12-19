@@ -14,10 +14,15 @@
 //!
 //! One effective MCP subset is resolved per step (session cap ∩ pin) and
 //! carried in [`StepContext`]. The offer is frozen on the first successful
-//! pinned step while dispatch keeps resolving, so dispatch never exceeds the
-//! offer. A failed session read fails closed and does not freeze the offer: a
-//! later successful read captures the subset instead. A vanished row fails
-//! closed like a failed read.
+//! pinned step while dispatch keeps resolving, so a narrowing PATCH still
+//! tightens dispatch. The frozen offer is not an availability allowlist:
+//! dispatch re-resolves the live registry, so a server that was unreachable
+//! during catalogue discovery can recover and be dispatched even though its
+//! tools are absent from the frozen offer (and an offered server can be down
+//! at dispatch). Only the session subset stays a hard cap either way.
+//! A failed session read fails closed and does not freeze the offer: a later
+//! successful read captures the subset instead. A vanished row fails closed
+//! like a failed read and does not freeze either.
 //!
 //! #108: the session row also carries the owner-provided system prompt. It is
 //! re-read every step like the MCP subset (a PATCH applies at the next step),
@@ -26,8 +31,9 @@
 //! in every prompt mode, including automation `systemPrompt: "default"`,
 //! because it is not the agent-specific part. Subagent sessions do not inherit
 //! it: each row carries its own prompt. Unlike the MCP subset (which fails
-//! closed), the prompt falls back to the turn snapshot when the read fails:
-//! it is not a capability and cannot widen the tool set.
+//! closed), the prompt falls back to the turn snapshot when the fresh read
+//! fails or the row is gone: it is not a capability and cannot widen the tool
+//! set.
 
 use super::{prompt_impl, Agent};
 use crate::agents;
@@ -180,3 +186,7 @@ impl Agent {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "agent_context_tests.rs"]
+mod tests;

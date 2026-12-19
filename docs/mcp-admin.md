@@ -175,13 +175,17 @@ MCP calls and, in `engine: "mcp"` mode, the external browser backend (it is an
 MCP server like any other: its tools are only offered when the subset selects
 it). In `engine: "cdp"` mode browser calls are native and are not gated by the
 MCP subset. Once a pin is adopted the offer is frozen on the first successful
-pinned step while dispatch re-resolves each step, so dispatch never exceeds the
-offer (the offer may be wider); a failed session read fails closed and does not
-freeze the offer. Child/subagent
-sessions store `parent ∩ pin` - never `pin` alone and never the union. The
-`systemPrompt` pin applies only to the delivered turn: a child inherits the
-MCP subset but never the prompt mode, so `"default"` never strips a child
-agent's own prompt.
+pinned step while dispatch re-resolves each step, so a narrowing session PATCH
+still tightens dispatch; a failed session read or a vanished row fails closed
+and does not freeze the offer. The frozen offer is not an availability
+allowlist: dispatch re-resolves the live registry, so a server that was
+unreachable during catalogue discovery can recover and be dispatched even
+though its tools are absent from the frozen offer (and an offered server can
+be down at dispatch) - only the session subset stays a hard cap either way.
+Child/subagent sessions store `parent ∩ pin` - never `pin` alone and never the
+union. The `systemPrompt` pin applies only to the delivered turn: a child
+inherits the MCP subset but never the prompt mode, so `"default"` never strips
+a child agent's own prompt.
 
 Automation actions accept two optional run options (on the top-level action
 only; a `decide` action's chosen branch inherits them and may not carry its

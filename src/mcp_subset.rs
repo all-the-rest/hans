@@ -132,11 +132,13 @@ pub enum SessionRead {
 }
 
 impl SessionRead {
-    /// Whether this read may freeze a pinned run's offer. A failed read fails
-    /// closed for the step but must not capture the tool definitions: a later
-    /// successful read would resolve a wider subset than the frozen offer.
+    /// Whether this read may freeze a pinned run's offer. Only a read of an
+    /// existing row captures the tool definitions: a failed read fails closed
+    /// for the step, and a vanished row is not a successful read either (even
+    /// though a deleted row cannot reappear today, only `Stored` is
+    /// authoritative for the frozen offer).
     pub fn may_freeze(&self) -> bool {
-        !matches!(self, Self::Failed)
+        matches!(self, Self::Stored(_))
     }
 }
 
@@ -287,7 +289,7 @@ mod tests {
         assert_eq!(cap_after_read(SessionRead::Failed), Some(Vec::new()));
         // Only a successful read may freeze a pinned offer.
         assert!(SessionRead::Stored(None).may_freeze());
-        assert!(SessionRead::Missing.may_freeze());
+        assert!(!SessionRead::Missing.may_freeze());
         assert!(!SessionRead::Failed.may_freeze());
     }
 }

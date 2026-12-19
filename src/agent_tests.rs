@@ -487,8 +487,14 @@ fn pin_delivered_mid_run_is_adopted_at_the_step_boundary_without_a_start_pin() {
     assert_eq!(seen.len(), 2, "{seen:?}");
     // Step 1 was unpinned (agent prompt); the pin arrived during it and was
     // adopted at the step boundary, so step 2 uses the pinned "default" mode.
-    assert!(seen[0].contains(spec.prompt), "{}", seen[0]);
-    assert!(!seen[1].contains(spec.prompt), "{}", seen[1]);
+    assert!(
+        seen[0].contains(spec.prompt),
+        "step 1 must carry the agent prompt layer"
+    );
+    assert!(
+        !seen[1].contains(spec.prompt),
+        "step 2 is pinned to the default mode and must drop the agent layer"
+    );
     drop(seen);
     // The delivered row was claimed exactly once.
     assert_eq!(store.pending_inbox_count(&session.id, "alice").unwrap(), 0);
