@@ -39,6 +39,14 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, std::io::Err
 /// directory never buffers every name.
 const REMOVE_NAME_BATCH: usize = 128;
 
+/// Hard bounds for recursive removal, which runs while the global browser
+/// lifecycle write lock is held. A compromised browser process that escaped
+/// its process group could keep recreating entries, so total progress is
+/// bounded; the depth cap also keeps the recursive descent from exhausting
+/// the server stack on a hostile tree.
+const REMOVE_MAX_DEPTH: usize = 32;
+const REMOVE_MAX_ENTRIES: u64 = 100_000;
+
 /// One fresh FD-relative directory enumeration. `openat(".")` creates a new
 /// open file description, so the stream never shares (or disturbs) the
 /// caller's directory offset. Read errors are reported explicitly instead of
@@ -49,6 +57,13 @@ pub(crate) struct DirNames {
 
 impl DirNames {
     pub(crate) fn open(dir_fd: i32) -> Result<Self, String> {
+        Self::open_io(dir_fd)
+            .map_err(|error| format!("cannot enumerate browser directory: {error}"))
+    }
+
+    /// [`Self::open`] keeping the raw OS error, so disk-usage walks can
+    /// classify transient errno values (EMFILE/ENFILE/EIO) for one retry.
+    pub(crate) fn open_io(dir_fd: i32) -> Result<Self, std::io::Error> {
         let dup = unsafe {
             libc::openat(
                 dir_fd,
@@ -57,22 +72,27 @@ impl DirNames {
             )
         };
         if dup < 0 {
-            return Err(format!(
-                "cannot reopen browser directory fd: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(std::io::Error::last_os_error());
         }
         let directory = unsafe { libc::fdopendir(dup) };
         if directory.is_null() {
             let error = std::io::Error::last_os_error();
             unsafe { libc::close(dup) };
-            return Err(format!("cannot enumerate browser directory: {error}"));
+            return Err(error);
         }
         Ok(Self { directory })
     }
 
     /// Next direct entry name, or `None` at the end of the stream.
     pub(crate) fn next_name(&mut self) -> Result<Option<CString>, String> {
+        self.next_name_io().map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => error.to_string(),
+            _ => format!("cannot read browser directory entry: {error}"),
+        })
+    }
+
+    /// [`Self::next_name`] keeping the raw OS error (see [`Self::open_io`]).
+    pub(crate) fn next_name_io(&mut self) -> Result<Option<CString>, std::io::Error> {
         loop {
             unsafe { *libc::__errno_location() = 0 };
             let entry = unsafe { libc::readdir(self.directory) };
@@ -81,15 +101,18 @@ impl DirNames {
                 if errno.raw_os_error().unwrap_or(0) == 0 {
                     return Ok(None);
                 }
-                return Err(format!("cannot read browser directory entry: {errno}"));
+                return Err(errno);
             }
             let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            return CString::new(bytes)
-                .map(Some)
-                .map_err(|_| "browser directory contains an invalid entry name".to_string());
+            return CString::new(bytes).map(Some).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "browser directory contains an invalid entry name",
+                )
+            });
         }
     }
 }
@@ -118,24 +141,68 @@ fn read_name_batch(dir_fd: i32, limit: usize) -> Result<Vec<CString>, String> {
 /// Names are removed in bounded batches: deleting while a `readdir` stream is
 /// open can skip entries, so each batch is followed by a fresh enumeration
 /// until the directory is empty. Callers run this under the owner/lifecycle
-/// serialization, so no concurrent writer can keep recreating entries; a
-/// write error (including a hostile entry) still aborts instead of looping.
+/// serialization; depth and total progress are still bounded (see
+/// [`REMOVE_MAX_DEPTH`]/[`REMOVE_MAX_ENTRIES`]) because a hostile writer inside
+/// the tree must not keep the lifecycle write lock forever, and a write error
+/// aborts instead of looping.
+#[cfg(test)]
 pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
+    let mut budget = REMOVE_MAX_ENTRIES;
+    remove_dir_contents_bounded(dir_fd, 0, REMOVE_MAX_DEPTH, &mut budget)
+}
+
+fn remove_dir_contents_bounded(
+    dir_fd: i32,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut u64,
+) -> Result<(), String> {
+    if depth > max_depth {
+        return Err(removal_depth_error(max_depth));
+    }
     loop {
         let names = read_name_batch(dir_fd, REMOVE_NAME_BATCH)?;
         if names.is_empty() {
             return Ok(());
         }
         for name in names {
-            remove_entry_at(dir_fd, &name)?;
+            if *budget == 0 {
+                return Err(removal_budget_error());
+            }
+            *budget -= 1;
+            remove_entry_at_bounded(dir_fd, &name, depth, max_depth, budget)?;
         }
     }
+}
+
+fn removal_depth_error(max_depth: usize) -> String {
+    format!(
+        "browser tree removal exceeded the maximum depth ({max_depth}); delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
+    )
+}
+
+fn removal_budget_error() -> String {
+    "browser tree removal exceeded the entry budget; delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue".to_string()
 }
 
 /// Delete one direct child entry without following symlinks. Directories are
 /// removed recursively through directory FDs; symlinks are unlinked as links
 /// and their targets are never touched.
 pub(crate) fn remove_entry_at(parent_fd: i32, name: &CStr) -> Result<bool, String> {
+    let mut budget = REMOVE_MAX_ENTRIES;
+    remove_entry_at_bounded(parent_fd, name, 0, REMOVE_MAX_DEPTH, &mut budget)
+}
+
+fn remove_entry_at_bounded(
+    parent_fd: i32,
+    name: &CStr,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut u64,
+) -> Result<bool, String> {
+    if depth > max_depth {
+        return Err(removal_depth_error(max_depth));
+    }
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe {
         libc::fstatat(
@@ -169,7 +236,7 @@ pub(crate) fn remove_entry_at(parent_fd: i32, name: &CStr) -> Result<bool, Strin
                 "cannot open browser subdirectory without following symlinks: {error}"
             ));
         }
-        let result = remove_dir_contents_fd(child);
+        let result = remove_dir_contents_bounded(child, depth + 1, max_depth, budget);
         unsafe { libc::close(child) };
         result?;
         if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
@@ -356,6 +423,47 @@ mod tests {
         remove_dir_contents_fd(fd).unwrap();
         unsafe { libc::close(fd) };
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recursive_removal_stops_at_the_depth_cap() {
+        let dir = temp_dir("depth-cap");
+        let root = dir.join("tree");
+        let mut deep = root.clone();
+        for index in 0..6 {
+            deep = deep.join(format!("level-{index}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf"), b"x").unwrap();
+        let fd = open_dir_nofollow(&root).unwrap().unwrap();
+        let mut budget = 1_000;
+        let error = remove_dir_contents_bounded(fd, 0, 2, &mut budget).unwrap_err();
+        assert!(error.contains("maximum depth"), "{error}");
+        // The bounded partial removal stops at the cap instead of recursing
+        // further; a fresh unbounded call still cleans the tree.
+        remove_dir_contents_fd(fd).unwrap();
+        unsafe { libc::close(fd) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recursive_removal_stops_at_the_entry_budget() {
+        let dir = temp_dir("entry-budget");
+        let root = dir.join("tree");
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..5 {
+            std::fs::write(root.join(format!("file-{index}")), b"x").unwrap();
+        }
+        let fd = open_dir_nofollow(&root).unwrap().unwrap();
+        let mut budget = 3;
+        let error = remove_dir_contents_bounded(fd, 0, REMOVE_MAX_DEPTH, &mut budget).unwrap_err();
+        assert!(error.contains("entry budget"), "{error}");
+        assert_eq!(budget, 0);
+        // At most the budgeted names were removed; the rest is still there.
+        assert!(std::fs::read_dir(&root).unwrap().count() >= 2);
+        remove_dir_contents_fd(fd).unwrap();
+        unsafe { libc::close(fd) };
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

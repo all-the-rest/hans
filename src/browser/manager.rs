@@ -8,17 +8,15 @@
 use super::actions::parse_action;
 use super::control::BrowserControl;
 use super::engine::{
-    format_ax_tree, Context, EngineState, ProfileSource, ResolvedProfile, SandboxProfileSource,
-    DEFAULT_ENGINE_WAIT,
+    Context, EngineState, ProfileSource, ResolvedProfile, SandboxProfileSource, DEFAULT_ENGINE_WAIT,
 };
 use super::frames::SCRUB_SCRIPT;
 use super::tools::{
     finalize_browser_error, finalize_browser_output, is_browser_surface_name, is_browser_tool,
-    parse_browser_call, validate_result_url, BrowserCall,
+    parse_browser_call, validate_result_url,
 };
 use crate::browser_sandbox::{BrowserProfiles, BROWSER_UNAVAILABLE_PREFIX};
 use crate::config::BrowserEngine;
-use crate::mcp::McpPrincipal;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -35,6 +33,9 @@ pub const BROWSER_TAB_ERROR: &str = "unknown or stale tabID for this session";
 
 #[path = "manager_offer.rs"]
 mod offer_impl;
+
+#[path = "manager_dispatch.rs"]
+mod dispatch_impl;
 
 const CDP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESULT_URLS: usize = 64;
@@ -76,7 +77,9 @@ struct Inner {
     /// under the drive lock. A start carries the generation it saw at
     /// reservation and refuses to install afterwards, so a call already
     /// waiting on the drive lock cannot recreate the profile the deletion just
-    /// removed.
+    /// removed. This is unrelated to `BrowserArtifacts`'s equally named
+    /// per-owner generation: that one guards sealed frame rows, this one
+    /// guards in-memory contexts, and each `remove_user` bumps only its own.
     owner_generations: BTreeMap<String, u64>,
     /// One drive lock per owner. Sessions of the same user share the single
     /// browser profile/process (#105), so their CDP calls are serialized:
@@ -278,11 +281,18 @@ impl BrowserManager {
         inner.in_flight_global = inner.in_flight_global.saturating_sub(1);
     }
 
-    fn record_failure(&self, inner: &mut Inner, key: &Key, error: &str) {
+    fn record_failure(&self, inner: &mut Inner, key: &Key, error: &str, reservation: Reservation) {
         // A tombstoned session may already be deleted: never resurrect a
         // context for it through the failure path. (A failed deletion leaves
         // the session usable; the next call simply retries without an entry.)
         if inner.forgotten.contains_key(key) {
+            return;
+        }
+        // Same rule for an owner deletion: a call that reserved before
+        // `remove_user` must not install a Failed context afterwards (it would
+        // keep the deleted owner alive in the map until the reaper runs).
+        if inner.owner_generations.get(&key.0).copied().unwrap_or(0) != reservation.owner_generation
+        {
             return;
         }
         // Only a policy/sandbox capability gap is sticky (Unsupported).
@@ -308,8 +318,8 @@ impl BrowserManager {
     /// reuses the winner's and drops its own (unused) CDP client.
     ///
     /// Callers hold the owner drive lock; the reservation predates it, so it
-    /// is re-validated before any source call. The install re-check below
-    /// still covers deletions racing the start.
+    /// is re-validated after the fast path, before any source call. The
+    /// install re-check below still covers deletions racing the start.
     fn ensure_context(
         &self,
         username: &str,
@@ -317,12 +327,9 @@ impl BrowserManager {
         reservation: Reservation,
     ) -> Result<(), String> {
         let key = (username.to_string(), session_id.to_string());
-        let session_exists = self.session_exists(username, session_id);
-        if !lock(&self.inner).install_allowed(&key, reservation, session_exists) {
-            return Err(BROWSER_START_ERROR.to_string());
-        }
         // Fast path: clone the entry out of the map so no source call or CDP
-        // work ever runs while the map lock is held.
+        // work ever runs while the map lock is held. No store read happens
+        // here: the reservation is re-validated just before the start loop.
         let existing = lock(&self.inner).contexts.get(&key).cloned();
         if let Some(shared) = existing {
             let mut context = lock_context(&shared);
@@ -346,6 +353,13 @@ impl BrowserManager {
                 EngineState::Starting => {}
             }
         }
+        // Re-validate the reservation only when a start is actually needed:
+        // the fast path above deliberately does no store read, so a Ready
+        // context stays cheap and a transient DB error cannot fail it.
+        let session_exists = self.session_exists(username, session_id);
+        if !lock(&self.inner).install_allowed(&key, reservation, session_exists) {
+            return Err(BROWSER_START_ERROR.to_string());
+        }
         // Never hold a lock across a slow start: concurrency caps must be
         // visible to other calls while a profile is starting.
         let deadline = Instant::now() + self.wait;
@@ -355,7 +369,7 @@ impl BrowserManager {
                     Ok(profile) => profile,
                     Err(error) => {
                         let mut inner = lock(&self.inner);
-                        self.record_failure(&mut inner, &key, &error);
+                        self.record_failure(&mut inner, &key, &error, reservation);
                         return Err(BROWSER_START_ERROR.to_string());
                     }
                 };
@@ -393,7 +407,7 @@ impl BrowserManager {
                             }
                             Err(error) => {
                                 let mut inner = lock(&self.inner);
-                                self.record_failure(&mut inner, &key, &error);
+                                self.record_failure(&mut inner, &key, &error, reservation);
                                 return Err(BROWSER_START_ERROR.to_string());
                             }
                         }
@@ -440,217 +454,23 @@ impl BrowserManager {
                 EngineState::Starting => {
                     if Instant::now() >= deadline {
                         let mut inner = lock(&self.inner);
-                        self.record_failure(&mut inner, &key, "browser start timed out");
+                        self.record_failure(
+                            &mut inner,
+                            &key,
+                            "browser start timed out",
+                            reservation,
+                        );
                         return Err(BROWSER_START_ERROR.to_string());
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 EngineState::Failed | EngineState::Unsupported => {
                     let mut inner = lock(&self.inner);
-                    self.record_failure(&mut inner, &key, "browser start refused");
+                    self.record_failure(&mut inner, &key, "browser start refused", reservation);
                     return Err(BROWSER_START_ERROR.to_string());
                 }
             }
         }
-    }
-
-    /// Dispatch one already-validated call to the CDP backend. The caller
-    /// holds only this context's lock, never the shared context map, so slow
-    /// CDP roundtrips cannot block other users or the idle reaper.
-    fn execute_cdp(
-        &self,
-        context: &mut Context,
-        call: &BrowserCall,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<String, String> {
-        let client = context
-            .client
-            .clone()
-            .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
-        let request = |method: &str, params: Value, tab: Option<&super::engine::Tab>| {
-            client.request(
-                method,
-                params,
-                tab.map(|tab| tab.session_id.as_str()),
-                CDP_TIMEOUT,
-                cancel,
-            )
-        };
-        match call {
-            BrowserCall::Tabs => Ok(context.snapshot_json()),
-            BrowserCall::Open { url } => {
-                let created = request("Target.createTarget", json!({"url": url}), None)?;
-                let target_id = created
-                    .get("targetId")
-                    .and_then(Value::as_str)
-                    .ok_or("CDP createTarget returned no targetId")?;
-                let attached = request(
-                    "Target.attachToTarget",
-                    json!({"targetId": target_id, "flatten": true}),
-                    None,
-                )?;
-                let session = attached
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                context.next_tab += 1;
-                let tab_id = format!("tab-{}", context.next_tab);
-                context.tabs.insert(
-                    tab_id.clone(),
-                    super::engine::Tab {
-                        target_id: target_id.to_string(),
-                        session_id: session,
-                        url: url.clone(),
-                        title: String::new(),
-                        focused: context.tabs.is_empty(),
-                    },
-                );
-                Ok(json!({"tabID": tab_id, "url": url}).to_string())
-            }
-            BrowserCall::Navigate { tab_id, url } => {
-                let tab = context.tab(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                let result = request("Page.navigate", json!({"url": url}), Some(tab))?;
-                if let Some(final_url) = result.get("url").and_then(Value::as_str) {
-                    validate_result_url(final_url)?;
-                }
-                let tab = context.tabs.get_mut(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                tab.url = url.clone();
-                Ok(json!({"url": url}).to_string())
-            }
-            BrowserCall::Focus { tab_id } => {
-                let tab = context.tab(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                request(
-                    "Target.activateTarget",
-                    json!({"targetId": tab.target_id}),
-                    None,
-                )?;
-                for (id, entry) in context.tabs.iter_mut() {
-                    entry.focused = id == tab_id;
-                }
-                Ok(json!({"tabID": tab_id, "focused": true}).to_string())
-            }
-            BrowserCall::Close { tab_id } => {
-                let tab = context.tab(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                request(
-                    "Target.closeTarget",
-                    json!({"targetId": tab.target_id}),
-                    None,
-                )?;
-                context.tabs.remove(tab_id);
-                Ok(json!({"closed": true}).to_string())
-            }
-            BrowserCall::Snapshot { tab_id, depth } => {
-                let tab = context.tab(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                let tree = request("Accessibility.getFullAXTree", json!({}), Some(tab))?;
-                let nodes = tree
-                    .get("nodes")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(format_ax_tree(&nodes, *depth))
-            }
-            BrowserCall::Find { tab_id, query } => {
-                let tab = context.tab(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                let tree = request("Accessibility.getFullAXTree", json!({}), Some(tab))?;
-                let nodes = tree
-                    .get("nodes")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let needle = query.to_ascii_lowercase();
-                let lines: Vec<String> = format_ax_tree(&nodes, None)
-                    .lines()
-                    .filter(|line| line.to_ascii_lowercase().contains(&needle))
-                    .take(256)
-                    .map(str::to_string)
-                    .collect();
-                if lines.is_empty() {
-                    Ok("no matches".to_string())
-                } else {
-                    Ok(lines.join("\n"))
-                }
-            }
-            BrowserCall::Evaluate { tab_id, expression } => {
-                let tab = context.tab(tab_id).ok_or(BROWSER_TAB_ERROR)?;
-                let result = request(
-                    "Runtime.evaluate",
-                    json!({"expression": expression, "returnByValue": true}),
-                    Some(tab),
-                )?;
-                let value = result.get("result").unwrap_or(&Value::Null);
-                let rendered = value
-                    .get("value")
-                    .map(|value| match value {
-                        Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    })
-                    .or_else(|| {
-                        value
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .or_else(|| {
-                        value
-                            .get("exceptionDetails")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                Ok(rendered)
-            }
-            BrowserCall::Console { tab_id, limit } => {
-                if context.tab(tab_id).is_none() {
-                    return Err(BROWSER_TAB_ERROR.to_string());
-                }
-                Ok(context.buffers.console_lines(*limit).join("\n"))
-            }
-            BrowserCall::NetworkList { tab_id, limit } => {
-                if context.tab(tab_id).is_none() {
-                    return Err(BROWSER_TAB_ERROR.to_string());
-                }
-                Ok(context.buffers.network_lines(*limit).join("\n"))
-            }
-        }
-    }
-
-    /// Dispatch the same validated call to the configured external MCP server.
-    /// `McpManager` supplies the signed principal/session headers and applies
-    /// its own tool policy before the request leaves Hans. The session subset
-    /// stays a hard cap here too: with no stored subset (`None`) the backend is
-    /// reachable, an empty or excluding subset denies it like any MCP server.
-    #[allow(clippy::too_many_arguments)]
-    fn execute_mcp(
-        &self,
-        tool: &str,
-        call: &BrowserCall,
-        username: &str,
-        session_id: &str,
-        agent: &str,
-        permissions: &[String],
-        session_servers: Option<&[String]>,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<String, String> {
-        let server = self
-            .config
-            .browser
-            .server
-            .as_deref()
-            .ok_or(BROWSER_GATE_ERROR)?;
-        let full_name = format!("mcp__{server}__{tool}");
-        self.mcp.call_internal(
-            agent,
-            &full_name,
-            &call.arguments(),
-            cancel,
-            permissions,
-            Some(&McpPrincipal {
-                username: username.to_string(),
-                session_id: Some(session_id.to_string()),
-            }),
-            session_servers,
-        )
     }
 
     /// Validate one shared browser tool call end to end. Chat tools and Code
@@ -1138,251 +958,5 @@ fn validate_result_urls(text: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::browser::engine::{Context, EngineState, ResolvedProfile};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    struct CountingSource {
-        starts: AtomicUsize,
-        stops: AtomicUsize,
-    }
-
-    impl ProfileSource for CountingSource {
-        fn ensure_ready(
-            &self,
-            _username: &str,
-            _session_id: &str,
-            _args: &[String],
-        ) -> Result<ResolvedProfile, String> {
-            self.starts.fetch_add(1, Ordering::SeqCst);
-            Err("not expected in these tests".to_string())
-        }
-        fn touch(&self, _username: &str, _session_id: &str) {}
-        fn stop(&self, _username: &str) -> Result<bool, String> {
-            self.stops.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
-        }
-        fn remove_user(&self, _username: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn stop_all(&self) -> usize {
-            0
-        }
-    }
-
-    fn test_config(browser: Value) -> Arc<crate::config::Config> {
-        let dir = std::env::temp_dir().join(format!(
-            "hans-manager-unit-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let value = json!({
-            "secret": "0123456789abcdef0123456789abcdef",
-            "db": dir.join("hans.db"),
-            "users": [{"username": "alice", "passwordHash": "scrypt$1$a$b", "role": "admin"}],
-            "provider": {"type": "fake"},
-            "sandbox": {"dataDir": dir.join("sandboxes")},
-            "browser": browser,
-        });
-        Arc::new(
-            crate::config::validate_config(&value, &dir.join("hans.json").to_string_lossy())
-                .unwrap(),
-        )
-    }
-
-    fn manager_with(browser: Value) -> (BrowserManager, Arc<CountingSource>) {
-        let config = test_config(browser);
-        let source = Arc::new(CountingSource {
-            starts: AtomicUsize::new(0),
-            stops: AtomicUsize::new(0),
-        });
-        let manager = BrowserManager::with_test_source(
-            config.clone(),
-            Arc::new(crate::mcp::McpManager::new(&config.mcp)),
-            source.clone(),
-            Duration::from_millis(10),
-            Arc::new(|| 0),
-        );
-        (manager, source)
-    }
-
-    fn install_context(manager: &BrowserManager, session: &str, last_used: u64) {
-        manager.inner.lock().unwrap().contexts.insert(
-            ("alice".to_string(), session.to_string()),
-            Arc::new(Mutex::new(Context {
-                state: EngineState::Ready,
-                last_used_ms: last_used,
-                ..Default::default()
-            })),
-        );
-    }
-
-    #[test]
-    fn contended_reap_keeps_expired_context_for_the_next_tick() {
-        let (manager, source) = manager_with(json!({"idleTTL": 1, "sandbox": {"idleTTL": 1}}));
-        install_context(&manager, "ses_1", 0);
-        let drive = manager.acquire_drive_lock("alice");
-        let guard = drive.lock().unwrap();
-        manager.reap_idle(1_000_000);
-        assert_eq!(
-            manager.context_count(),
-            1,
-            "a contended tick must keep the context so the next tick retries"
-        );
-        assert_eq!(source.stops.load(Ordering::SeqCst), 0);
-        drop(guard);
-        manager.reap_idle(1_000_000);
-        assert_eq!(manager.context_count(), 0);
-        assert_eq!(source.stops.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn manager_idle_ttl_never_outlives_the_profile_sandbox_ttl() {
-        let (manager, _source) = manager_with(json!({"idleTTL": 300, "sandbox": {"idleTTL": 1}}));
-        install_context(&manager, "ses_1", 0);
-        manager.reap_idle(2_000);
-        assert_eq!(
-            manager.context_count(),
-            0,
-            "the profile TTL must not stop the process under a Ready context"
-        );
-    }
-
-    #[test]
-    fn transient_cdp_errors_stay_retryable_but_capability_gaps_are_sticky() {
-        let (manager, _source) = manager_with(json!({}));
-        let key = ("alice".to_string(), "ses_1".to_string());
-        let mut inner = manager.inner.lock().unwrap();
-        let mut state_after = |error: &str| {
-            manager.record_failure(&mut inner, &key, error);
-            let context = inner.contexts.get(&key).unwrap().clone();
-            let state = context.lock().unwrap().state;
-            state
-        };
-        // A peer-credential read failure is transient: retry, don't stick.
-        assert_eq!(
-            state_after("browser CDP peer credentials unavailable"),
-            EngineState::Failed
-        );
-        assert_eq!(
-            state_after("browser CDP socket unavailable: connection refused"),
-            EngineState::Failed
-        );
-        // The spawner thread is initialized lazily without caching a failed
-        // spawn, so a retry can recover: keep it Failed, never sticky.
-        assert_eq!(
-            state_after("browser spawner thread is unavailable"),
-            EngineState::Failed
-        );
-        // A sandbox/policy gap would fail identically on retry.
-        assert_eq!(
-            state_after("browser sandbox unavailable: local runtime"),
-            EngineState::Unsupported
-        );
-        assert_eq!(
-            state_after("sandbox.allowNetwork is false"),
-            EngineState::Unsupported
-        );
-    }
-
-    #[test]
-    fn forget_epoch_invalidates_a_start_that_reserved_before_the_drop() {
-        let (manager, _source) = manager_with(json!({}));
-        let key = ("alice".to_string(), "ses_1".to_string());
-        let reservation = {
-            let mut inner = manager.inner.lock().unwrap();
-            manager.reserve(&mut inner, "alice", &key).unwrap()
-        };
-        manager.forget_session("alice", "ses_1");
-        let current = {
-            let inner = manager.inner.lock().unwrap();
-            inner.forgotten.get(&key).copied().unwrap_or(0)
-        };
-        assert_ne!(
-            reservation.forget_epoch, current,
-            "the drop must be visible to the start"
-        );
-        // Draining the reservation prunes the tombstone again.
-        {
-            let mut inner = manager.inner.lock().unwrap();
-            manager.release(&mut inner, "alice");
-        }
-        assert!(manager.inner.lock().unwrap().forgotten.is_empty());
-    }
-
-    #[test]
-    fn a_start_reserving_after_the_drop_is_stopped_by_session_existence() {
-        let (manager, _source) = manager_with(json!({}));
-        let key = ("alice".to_string(), "ses_1".to_string());
-        // Keep one drive in flight so `forget_session` records a tombstone,
-        // then reserve again: this second start reads the bumped epoch as its
-        // baseline and the epoch comparison alone would accept it.
-        let _first = {
-            let mut inner = manager.inner.lock().unwrap();
-            manager.reserve(&mut inner, "alice", &key).unwrap()
-        };
-        manager.forget_session("alice", "ses_1");
-        let second = {
-            let mut inner = manager.inner.lock().unwrap();
-            manager.reserve(&mut inner, "alice", &key).unwrap()
-        };
-        let inner = manager.inner.lock().unwrap();
-        assert!(
-            !inner.install_allowed(&key, second, false),
-            "the deleted session row must win over the post-drop baseline"
-        );
-        assert!(
-            inner.install_allowed(&key, second, true),
-            "a failed deletion keeps the session usable"
-        );
-    }
-
-    #[test]
-    fn owner_generation_invalidates_a_start_that_reserved_before_the_delete() {
-        let (manager, source) = manager_with(json!({}));
-        let key = ("alice".to_string(), "ses_1".to_string());
-        let reservation = {
-            let mut inner = manager.inner.lock().unwrap();
-            manager.reserve(&mut inner, "alice", &key).unwrap()
-        };
-        manager.remove_user("alice").unwrap();
-        {
-            let inner = manager.inner.lock().unwrap();
-            assert!(
-                !inner.install_allowed(&key, reservation, true),
-                "a call waiting on the drive lock must not recreate the profile"
-            );
-        }
-        // The stale start is refused before it reaches the source.
-        let drive = manager.acquire_drive_lock("alice");
-        let _drive = drive.lock().unwrap();
-        assert_eq!(
-            manager.ensure_context("alice", "ses_1", reservation),
-            Err(BROWSER_START_ERROR.to_string())
-        );
-        assert_eq!(source.starts.load(Ordering::SeqCst), 0);
-        // A reservation taken after the deletion is new activity.
-        let fresh = {
-            let mut inner = manager.inner.lock().unwrap();
-            manager.reserve(&mut inner, "alice", &key).unwrap()
-        };
-        assert!(manager
-            .inner
-            .lock()
-            .unwrap()
-            .install_allowed(&key, fresh, true));
-    }
-
-    #[test]
-    fn a_forgotten_session_never_regains_a_context_through_a_failure() {
-        let (manager, _source) = manager_with(json!({}));
-        let key = ("alice".to_string(), "ses_1".to_string());
-        let mut inner = manager.inner.lock().unwrap();
-        inner.forgotten.insert(key.clone(), 1);
-        manager.record_failure(&mut inner, &key, "browser start refused");
-        assert!(!inner.contexts.contains_key(&key));
-    }
-}
+#[path = "manager_tests.rs"]
+mod tests;

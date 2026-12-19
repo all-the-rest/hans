@@ -288,7 +288,11 @@ impl App {
         {
             first_error = Some(error);
         }
-        self.browser_artifacts.remove_user(username);
+        if let Err(error) = self.browser_artifacts.remove_user(username) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
         self.browser_control.remove_user(username);
         self.browser_frames.remove_user(username);
         // Stop and remove the user's MCP servers first, then their sealed rows:

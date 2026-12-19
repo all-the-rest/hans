@@ -7,7 +7,7 @@
 
 use crate::browser_paths::{open_dir_nofollow, remove_entry_at, DirNames};
 use crate::sandbox::BROWSER_TRAVERSAL_GID;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -212,6 +212,12 @@ fn open_or_create_child_dir(
 /// buffering the whole directory. Per-entry removal is best effort: a leftover
 /// still counts toward the cap and can be removed by the owner deletion
 /// endpoint. Enumeration/inspection errors fail the start (fail-closed).
+///
+/// Worst case this is O(N^2) in the number of legacy entries: a pass unlinks
+/// while its readdir stream is open, which can skip names, so passes repeat
+/// until one removes nothing. Legacy directories only exist after the
+/// pre-#105 upgrade and every pass strictly shrinks the set, so the quadratic
+/// term is bounded by that one-time leftover count, not by live sessions.
 fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
     let mut removed = 0usize;
     loop {
@@ -578,40 +584,25 @@ fn usage_at_dir_fd(
             "browser profile tree exceeds the maximum walk depth ({max_depth}); delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
         )));
     }
-    let dup = unsafe { libc::dup(dir_fd) };
-    if dup < 0 {
-        return Err(WalkError::from_io(
-            "cannot duplicate browser directory fd",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    let directory = unsafe { libc::fdopendir(dup) };
-    if directory.is_null() {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::close(dup) };
-        return Err(WalkError::from_io(
-            "cannot enumerate browser directory",
-            error,
-        ));
-    }
+    // Shared FD-relative enumeration (the same primitive the removal and
+    // legacy-prune paths use), keeping the raw errno for transient
+    // classification below.
+    let mut entries = DirNames::open_io(dir_fd)
+        .map_err(|error| WalkError::from_io("cannot enumerate browser directory", error))?;
     let mut result = Ok(());
     loop {
-        unsafe { *libc::__errno_location() = 0 };
-        let entry = unsafe { libc::readdir(directory) };
-        if entry.is_null() {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error().unwrap_or(0) != 0 {
-                result = Err(WalkError::from_io(
-                    "cannot read browser directory entry",
-                    error,
-                ));
+        let name = match entries.next_name_io() {
+            Ok(Some(name)) => name,
+            Ok(None) => break,
+            Err(error) => {
+                let classified = match error.kind() {
+                    std::io::ErrorKind::InvalidData => WalkError::permanent(error.to_string()),
+                    _ => WalkError::from_io("cannot read browser directory entry", error),
+                };
+                result = Err(classified);
+                break;
             }
-            break;
-        }
-        let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
+        };
         if *budget == 0 {
             result = Err(WalkError::permanent(
                 "browser profile tree exceeds the walk entry budget; delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue",
@@ -619,15 +610,6 @@ fn usage_at_dir_fd(
             break;
         }
         *budget -= 1;
-        let name = match CString::new(bytes) {
-            Ok(name) => name,
-            Err(_) => {
-                result = Err(WalkError::permanent(
-                    "browser directory contains an invalid entry name",
-                ));
-                break;
-            }
-        };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } < 0
         {
@@ -678,7 +660,6 @@ fn usage_at_dir_fd(
             }
         }
     }
-    unsafe { libc::closedir(directory) };
     result
 }
 

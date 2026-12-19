@@ -847,7 +847,14 @@ fn route(
                     // The DB tree is gone: drop every in-memory #92 artifact,
                     // lease and pump entry for the deleted ids. A recreated
                     // session with the same id starts clean at `agent`.
+                    // Forget the browser contexts again *after* the delete: a
+                    // start that reserved between the pre-delete forget and
+                    // the commit saw the row still present at its existence
+                    // check and could install a context afterwards. This
+                    // second bump invalidates it (the install re-check), so
+                    // no context for a deleted session survives.
                     for tree_id in &deleted_ids {
+                        app.browser.forget_session(&username, tree_id);
                         app.browser_artifacts.remove_session(&username, tree_id);
                         app.browser_control.remove_session(&username, tree_id);
                         app.browser_frames.remove_session(&username, tree_id);

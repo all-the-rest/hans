@@ -1274,6 +1274,12 @@ fn profile_delete_clears_owner_leases_and_frame_artifacts() {
 
 #[test]
 fn failed_profile_delete_still_clears_owner_state_and_reports_500() {
+    // A 0555 directory only blocks unlink for non-root; root ignores the
+    // mode bits, so the forced tree-removal failure would not happen.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root can unlink inside a 0555 directory");
+        return;
+    }
     let server = start_server("profile-delete-failure");
     let session = server.app.store.create_session("alice", "browser").unwrap();
     let attach = server
