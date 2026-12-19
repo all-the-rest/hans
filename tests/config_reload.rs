@@ -419,3 +419,28 @@ fn model_prompt_guidance_is_hot_and_applied_on_the_next_step() {
     assert!(after_prompt.contains("RELOAD_PROMPT_GUIDANCE"));
     assert!(after_prompt.contains("Sandbox user: alice"));
 }
+
+#[test]
+fn users_are_hot_and_update_the_live_directory() {
+    let s = start("users");
+    let mut changed = s.value.clone();
+    changed["users"].as_array_mut().unwrap().push(json!({
+        "username": "dave",
+        "passwordHash": hash_password("dave-password").unwrap(),
+        "role": "user"
+    }));
+    write(&s, &changed);
+    let (status, body) = reload(&s, "alice", "alice-password");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["changedKeys"], json!(["users"]));
+    let (status, body) = request(
+        s.port,
+        "GET",
+        "/api/me",
+        &basic("dave", "dave-password"),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["username"], "dave");
+    assert_eq!(body["role"], "user");
+}

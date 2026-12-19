@@ -234,6 +234,10 @@ impl App {
                 .unwrap_or_else(|error| error.into_inner())
                 .push(user_retired);
             gates.set_config(config.tool_gates.clone());
+            // Users are a hot key: publish the file's directory into the
+            // shared handle so auth/permissions see it together with the
+            // snapshot swap (admin-API writes update the same handle).
+            self.config.runtime_users.replace(&config.users);
             Ok(())
         });
         // The lock is released here; dropping the guards stops the connections.

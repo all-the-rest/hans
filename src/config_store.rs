@@ -229,7 +229,7 @@ impl ConfigStore {
         let changed_keys = changed_top_level_keys(current.raw.as_ref(), &raw);
         if changed_keys
             .iter()
-            .any(|key| !matches!(key.as_str(), "mcp" | "models" | "toolGates"))
+            .any(|key| !matches!(key.as_str(), "mcp" | "models" | "toolGates" | "users"))
         {
             return ReloadOutcome::RestartRequired { keys: changed_keys };
         }

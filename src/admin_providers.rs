@@ -38,7 +38,7 @@ const KEY_RATE_WINDOW_MS: u64 = 60_000;
 
 pub fn is_admin(config: &Config, username: &str) -> bool {
     config
-        .user(username)
+        .active_user(username)
         .map(|user| user.role == "admin")
         .unwrap_or(false)
 }

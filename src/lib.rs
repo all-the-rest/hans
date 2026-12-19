@@ -121,9 +121,13 @@ pub mod storage_http;
 pub mod tools;
 pub mod turn_stream;
 pub mod update;
+pub mod user_directory;
 pub mod user_mcp_http;
 #[allow(dead_code)]
 pub(crate) mod user_mcp_store;
+mod user_wipe;
+pub mod users_admin;
+pub mod users_http;
 pub mod workspaces_http;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

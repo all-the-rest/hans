@@ -69,7 +69,8 @@ terminate OIDC and forward the authenticated username in a header:
   "mode": "header",
   "headers": ["X-Forwarded-User", "Remote-User"],
   "trustedProxies": ["10.0.0.0/8", "fd00::/8"],
-  "allowBasicAuth": false
+  "allowBasicAuth": false,
+  "autoCreateUsers": false
 }
 ```
 
@@ -84,8 +85,13 @@ Rules (all fail-closed):
    `sso.header` string still works as a one-name list. Setting both is a
    configuration error — there is no silent precedence.
 4. In `header` mode password login is off unless `allowBasicAuth` is
-   `true`. Forwarded users must already exist in `hans.json`. There is
-   no anonymous access.
+   `true`. Forwarded users must already exist in `hans.json` unless
+   `autoCreateUsers` is explicitly `true`; implicit creation is **off by
+   default** (breaking change for deployments that relied on it). Prefer
+   explicit provisioning through `POST /api/admin/users`. There is no
+   anonymous access.
+5. A disabled user is rejected on every path (Basic, SSO header and an
+   already-issued cookie) until an admin enables them again.
 
 Only deploy this when the proxy is the sole path to Hans and strips any
 client-supplied copies of these headers.

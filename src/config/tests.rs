@@ -720,3 +720,66 @@ fn shared_folders_reject_overlaps_and_duplicates() {
     assert!(validate_config(&value, "test").is_ok());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn user_provisioning_fields_are_strict_and_unique() {
+    let mut value = base_config();
+    value["users"] = serde_json::json!([
+        {"username": "admin", "passwordHash": "scrypt$1$a$b", "role": "admin",
+         "externalId": "bff-1"},
+        {"username": "alice", "passwordHash": "scrypt$1$a$c", "disabled": true}
+    ]);
+    let config = validate_config(&value, "test").unwrap();
+    assert_eq!(
+        config.user("admin").unwrap().external_id.as_deref(),
+        Some("bff-1")
+    );
+    assert!(config.user("alice").unwrap().disabled);
+    assert!(config.active_user("alice").is_none());
+    assert!(config.permissions_for_user("alice").is_empty());
+    assert_eq!(
+        config.user_by_external_id("bff-1").unwrap().username,
+        "admin"
+    );
+    assert_eq!(config.user_list().len(), 2);
+
+    // externalId is the idempotency key and therefore unique.
+    value["users"][1]["externalId"] = serde_json::json!("bff-1");
+    let error = validate_config(&value, "test").unwrap_err();
+    assert!(error.contains("duplicate externalId"), "{error}");
+
+    for bad in [
+        serde_json::json!(""),
+        serde_json::json!(" padded "),
+        serde_json::json!(3),
+    ] {
+        value["users"][1]["externalId"] = bad;
+        assert!(validate_config(&value, "test").is_err());
+    }
+    value["users"][1]["externalId"] = serde_json::json!("bff-2");
+    value["users"][1]["disabled"] = serde_json::json!("yes");
+    assert!(validate_config(&value, "test").is_err());
+}
+
+#[test]
+fn sso_auto_create_defaults_off_and_all_disabled_users_fail_closed() {
+    let config = validate_config(&base_config(), "test").unwrap();
+    assert!(!config.sso.auto_create_users);
+
+    let mut value = base_config();
+    value["sso"] = serde_json::json!({"mode": "header", "trustedProxies": ["127.0.0.1/32"],
+        "autoCreateUsers": true});
+    assert!(
+        validate_config(&value, "test")
+            .unwrap()
+            .sso
+            .auto_create_users
+    );
+    value["sso"]["autoCreateUsers"] = serde_json::json!("yes");
+    assert!(validate_config(&value, "test").is_err());
+
+    let mut value = base_config();
+    value["users"][0]["disabled"] = serde_json::json!(true);
+    let error = validate_config(&value, "test").unwrap_err();
+    assert!(error.contains("enabled admin"), "{error}");
+}
