@@ -31,7 +31,7 @@ pub fn create_user(
     }
     // A removed name can leave rows, a workspace or a sandbox binding behind.
     // Creating the name again would silently inherit all of it.
-    if has_residual(app, &input.username, false)? {
+    if has_residual(app, &input.username)? {
         return Err(UserAdminError::Conflict(
             "username still has data from a previous account",
         ));
@@ -83,7 +83,7 @@ pub fn provision_sso_user(
             Ok(user)
         };
     }
-    if has_residual(app, username, false)? {
+    if has_residual(app, username)? {
         return Err(UserAdminError::Conflict(
             "username still has data from a previous account",
         ));

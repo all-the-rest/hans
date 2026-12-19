@@ -75,6 +75,12 @@ impl McpProposalRegistry {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Forget one owner's proposals on delete. A re-created name must not
+    /// confirm or inherit the old identity's pending proposals.
+    pub fn remove_owner(&self, owner: &str) {
+        self.lock().entries.retain(|_, entry| entry.owner != owner);
+    }
+
     /// Remove entries whose grace window is over. Called on each access, so
     /// expiry needs no background task; expired entries inside the grace
     /// window stay as tombstones so `410` remains observable.

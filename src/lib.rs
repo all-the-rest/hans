@@ -112,6 +112,7 @@ pub mod retention_cli;
 pub mod retention_sessions;
 pub mod run_pins;
 pub mod sandbox;
+mod sandbox_uid;
 pub mod search_http;
 pub mod session_http;
 pub mod session_prompt;

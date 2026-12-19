@@ -221,6 +221,27 @@ impl App {
             // or models state was mutated either, so the published config
             // and the runtime cannot desync on a failed reload.
             let rows = crate::user_mcp_store::configs(&self.store)?;
+            // #131: a users reload re-adds identities from the file. Refuse a
+            // *new* name that still has owner rows/workspace: the name-derived
+            // DEK would decrypt the leftovers for the new account. Existing
+            // names stay governed by the file (role/disabled/password).
+            if changed_keys.iter().any(|key| key == "users") {
+                let live = self.config.user_list();
+                for user in config.user_list() {
+                    if live.iter().any(|old| old.username == user.username) {
+                        continue;
+                    }
+                    if crate::user_wipe::residual_state(
+                        &self.store,
+                        &user.username,
+                        &config.sandbox.data_dir,
+                    )
+                    .map_err(|_| "cannot check user residual state".to_string())?
+                    {
+                        return Err("users reload would inherit residual owner data".to_string());
+                    }
+                }
+            }
             // Rebuilding providers is only needed for catalogue changes; an
             // mcp/toolGates reload keeps existing provider/session state.
             if changed_keys.iter().any(|key| key == "models") {

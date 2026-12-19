@@ -67,6 +67,17 @@ impl RateLimiter {
             .remove(key);
     }
 
+    /// Drop every bucket owned by one user (`<surface>:<username>`) on
+    /// delete, so a re-created name does not inherit the old exhaustion.
+    /// Address-keyed buckets (`login:<ip>`) are deliberately untouched.
+    pub fn remove_owner(&self, username: &str) {
+        let suffix = format!(":{username}");
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| !key.ends_with(&suffix));
+    }
+
     /// Drop idle, refilled buckets. Called opportunistically from `check`.
     pub fn prune(&self, now_ms: u64, window_ms: u64) {
         let mut buckets = self
@@ -129,6 +140,18 @@ mod tests {
         assert!(limiter.check("k", 1, 1000, 0).is_err());
         limiter.reset("k");
         assert!(limiter.check("k", 1, 1000, 0).is_ok());
+    }
+
+    #[test]
+    fn remove_owner_only_drops_that_users_buckets() {
+        let limiter = RateLimiter::new();
+        assert!(limiter.check("tools:alice", 1, 1000, 0).is_ok());
+        assert!(limiter.check("tools:alice2", 1, 1000, 0).is_ok());
+        assert!(limiter.check("login:127.0.0.1", 1, 1000, 0).is_ok());
+        limiter.remove_owner("alice");
+        assert!(limiter.check("tools:alice", 1, 1000, 0).is_ok());
+        assert!(limiter.check("tools:alice2", 1, 1000, 0).is_err());
+        assert!(limiter.check("login:127.0.0.1", 1, 1000, 0).is_err());
     }
 
     #[test]

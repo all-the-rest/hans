@@ -2,27 +2,13 @@
 
 use super::*;
 
-/// Keep `sharing.allowedUsers` valid across a rename instead of letting the
-/// next full validation fail with a 500 (`allowedUsers` must name users).
-fn rewrite_sharing_reference(root: &mut Value, old: &str, new: &str) {
-    let Some(allowed) = root
-        .get_mut("sharing")
-        .and_then(Value::as_object_mut)
-        .and_then(|sharing| sharing.get_mut("allowedUsers"))
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    let was_listed = allowed.iter().any(|value| value.as_str() == Some(old));
-    allowed.retain(|value| value.as_str() != Some(old));
-    if was_listed && !allowed.iter().any(|value| value.as_str() == Some(new)) {
-        allowed.push(json!(new));
-    }
-}
-
 /// Rename/update one user. Self-protection: the last enabled admin can be
-/// neither disabled nor demoted. Disable and password changes also revoke
-/// live credentials; disable pauses the owner's background work.
+/// neither disabled nor demoted.
+///
+/// Revocation is non-destructive: disable and password changes are covered by
+/// the cookie fingerprint plus `active_user`, so no conversation is deleted.
+/// Disable additionally pauses the owner's automations and stops their user
+/// MCP servers. Rename is only allowed for an identity without data.
 pub fn update_user(
     app: &App,
     actor: &str,
@@ -36,6 +22,7 @@ pub fn update_user(
     let _guard = config_write_guard();
     let current = app.config.user(target).ok_or(UserAdminError::NotFound)?;
     let users = app.config.user_list();
+    let mut root = load_root(app)?;
 
     let mut updated = current.clone();
     let mut renamed = false;
@@ -50,14 +37,21 @@ pub fn update_user(
             // No silent inheritance in either direction: the new name must be
             // clean, and the old identity must not keep data that would be
             // stranded (and inherited by a later account of the same name).
-            if has_residual(app, name, false)? {
+            if has_residual(app, name)? {
                 return Err(UserAdminError::Conflict(
                     "target username still has data from a previous account",
                 ));
             }
-            if has_residual(app, target, true)? {
+            if has_residual(app, target)? {
                 return Err(UserAdminError::Conflict(
                     "rename requires an identity without data; delete the old account instead",
+                ));
+            }
+            // Allowlists are name-bound and their live copies are not
+            // refreshed by a rename: reject instead of leaving a stale grant.
+            if references_allowlist(&root, target) {
+                return Err(UserAdminError::Conflict(
+                    "user is referenced by an allowlist; remove the reference first",
                 ));
             }
             renamed = true;
@@ -92,10 +86,6 @@ pub fn update_user(
         }
     }
 
-    let mut root = load_root(app)?;
-    if renamed {
-        rewrite_sharing_reference(&mut root, target, &updated.username);
-    }
     let entry = entry_for(&mut root, target)?;
     entry.insert("username".to_string(), json!(updated.username));
     entry.insert("role".to_string(), json!(updated.role));
@@ -115,15 +105,11 @@ pub fn update_user(
     }
     commit(app, root)?;
 
-    // Live effects after the durable write. Cookies are already bound to the
-    // password hash, so these deletions are cleanup, not the security gate.
-    if renamed || patch.password.is_some() {
-        let _ = crate::user_wipe::revoke_sessions(&app.store, target);
-    }
+    // Live effects after the durable write. Cookies are already invalidated by
+    // the fingerprint/`active_user` checks; nothing here deletes user data.
     if updated.disabled && !current.disabled {
-        let _ = crate::user_wipe::revoke_sessions(&app.store, target);
-        pause_automations(app, target);
-        let _ = app.mcp.remove_user_servers(target);
+        pause_automations(app, target)?;
+        app.mcp.remove_user_servers(target);
     }
     refresh_operator_owner(app);
 
@@ -146,7 +132,8 @@ pub fn update_user(
     drop(_guard);
     if reenabled {
         // Disable removed the runtime entries; re-register the persisted rows.
-        let _ = app.reconcile_user_servers();
+        app.reconcile_user_servers()
+            .map_err(|_| UserAdminError::Internal)?;
     }
     Ok(updated)
 }

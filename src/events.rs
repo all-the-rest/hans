@@ -190,6 +190,17 @@ impl EventBus {
         self.try_subscribe(owner, since)
             .expect("event subscription limit reached")
     }
+
+    /// Forget one owner on delete: the replay ring, its sequence and every
+    /// live subscriber (dropping the senders ends those streams). A later
+    /// account with the same name starts empty and cannot replay the old
+    /// identity's events with `since=0`.
+    pub fn remove_owner(&self, owner: &str) {
+        let mut inner = lock(&self.inner);
+        inner.rings.remove(owner);
+        inner.next_seq.remove(owner);
+        inner.subs.retain(|(_, sub_owner, _)| sub_owner != owner);
+    }
 }
 
 impl Default for EventBus {
@@ -240,6 +251,24 @@ mod tests {
         let sub = bus.subscribe("alice", Some(0));
         let first = sub.rx.recv_timeout(WAIT).unwrap();
         assert_eq!(first["type"], "resync_required");
+    }
+
+    #[test]
+    fn remove_owner_drops_history_and_live_subscribers() {
+        let bus = EventBus::new();
+        bus.publish("alice", "session.created", json!({"sessionId": "ses_1"}));
+        let live = bus.subscribe("alice", None);
+        bus.remove_owner("alice");
+        // The live sender is gone: the stream ends instead of receiving a
+        // later identity's events.
+        assert!(matches!(
+            live.rx.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // No replay for a re-created name, and the sequence starts fresh.
+        let replayed = bus.subscribe("alice", Some(0));
+        assert!(replayed.rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(bus.publish("alice", "session.created", json!({})), 1);
     }
 
     #[test]

@@ -8,6 +8,10 @@
 //! the append-only `audit_log` is never touched (the audit trail must outlive
 //! the account it describes).
 //!
+//! Sandbox UIDs are retired, never recycled: the allocation row is copied into
+//! `sandbox_uid_tombstones` before it is deleted, so a process that survived
+//! the old tenant can never share a kernel UID with a later account.
+//!
 //! `wipe_store` runs in one immediate transaction: either all of the user's
 //! rows are gone or none are. It cannot roll back `App::wipe_user_data`, which
 //! runs before it (browser profiles, workspace tree, MCP connections).
@@ -57,26 +61,18 @@ fn owner_columns(conn: &Connection) -> Result<Vec<(String, String)>, String> {
     Ok(pairs)
 }
 
-/// Whether a name still owns rows, a sandbox UID/binding or a workspace
-/// directory. Reusing such a name would silently hand the old owner's data to
-/// the new account, so create/rename refuse it with `409`.
-/// Whether a name still owns rows/workspace. `ignore_sessions` is for rename:
-/// it revokes sessions as part of the move, but everything else would be
-/// stranded under the old name and is a hard `409`.
-pub fn residual_state_except(
-    store: &Store,
-    username: &str,
-    data_dir: &Path,
-    ignore_sessions: bool,
-) -> Result<bool, String> {
+/// Whether a name still owns database rows, a sandbox UID/binding or a
+/// workspace directory.
+///
+/// Reusing such a name would hand the old owner's data (and, because the DEK
+/// is derived from the name, its decryptability) to the new account. Create,
+/// rename and `users` reloads therefore refuse it with `409`.
+pub fn residual_state(store: &Store, username: &str, data_dir: &Path) -> Result<bool, String> {
     if data_dir.join(username).exists() {
         return Ok(true);
     }
     let conn = store.lock();
     for (table, column) in owner_columns(&conn)? {
-        if ignore_sessions && table == "sessions" {
-            continue;
-        }
         let sql = format!("SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE \"{column}\" = ?1)");
         let exists: bool = conn
             .query_row(&sql, params![username], |row| row.get(0))
@@ -88,24 +84,23 @@ pub fn residual_state_except(
     Ok(false)
 }
 
-/// Drop every session row of one owner (disable/rename). Messages and other
-/// session children cascade; other owners are untouched.
-pub fn revoke_sessions(store: &Store, username: &str) -> Result<(), String> {
-    store
-        .lock()
-        .execute(
-            "DELETE FROM sessions WHERE username = ?1",
-            rusqlite::params![username],
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
 pub fn wipe_store(store: &Store, username: &str) -> Result<(), String> {
     let mut conn = store.connection();
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
+    // Retire before deleting: allocation only ever moves forward.
+    for table in ["sandbox_uids", "sandbox_bindings"] {
+        transaction
+            .execute(
+                &format!(
+                    "INSERT OR IGNORE INTO sandbox_uid_tombstones (uid, created_at)
+                     SELECT uid, created_at FROM {table} WHERE username = ?1"
+                ),
+                params![username],
+            )
+            .map_err(|error| error.to_string())?;
+    }
     let pairs = owner_columns(&transaction)?;
     for (table, column) in &pairs {
         if table == "sessions" {
@@ -170,7 +165,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(residual_state_except(&store, "alice", &dir, false).unwrap());
+        assert!(residual_state(&store, "alice", &dir).unwrap());
         wipe_store(&store, "alice").unwrap();
         let conn = store.lock();
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -199,8 +194,22 @@ mod tests {
             1
         );
         drop(conn);
-        assert!(!residual_state_except(&store, "alice", &dir, false).unwrap());
-        assert!(residual_state_except(&store, "bob", &dir, false).unwrap());
+        assert!(!residual_state(&store, "alice", &dir).unwrap());
+        assert!(residual_state(&store, "bob", &dir).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wiped_sandbox_uids_are_never_reallocated() {
+        let (store, dir) = fixture("uid");
+        let first = store.allocate_uid("alice", 20000).unwrap();
+        assert_eq!(first, 20000);
+        wipe_store(&store, "alice").unwrap();
+        let second = store.allocate_uid("bob", 20000).unwrap();
+        assert!(second > first, "a wiped UID must stay retired: {second}");
+        wipe_store(&store, "bob").unwrap();
+        let third = store.allocate_uid("carol", 20000).unwrap();
+        assert!(third > second, "allocation only moves forward: {third}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
