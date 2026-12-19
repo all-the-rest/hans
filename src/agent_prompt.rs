@@ -22,6 +22,11 @@ Rules:
 /// "default"` choice. The standard Hans prompt (and every sandbox/goal
 /// sentence) stays; only the target agent's own prompt is omitted. The result
 /// is never empty.
+///
+/// #125: `model_layer` is additive model-specific text selected by the model
+/// identity. It applies in both prompt modes (it is not the agent-specific
+/// part) and is placed below the agent addendum, exactly where #104 put its
+/// guidance, so it can never precede or replace the shared safety rules.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn system_prompt_mode(
     spec: &AgentSpec,
@@ -30,7 +35,7 @@ pub(super) fn system_prompt_mode(
     max_depth: u32,
     allow_network: bool,
     shared_folders: &[PathBuf],
-    model_guidance: &str,
+    model_layer: &str,
     include_agent_prompt: bool,
 ) -> String {
     let base = if shared_folders.is_empty() {
@@ -46,9 +51,9 @@ pub(super) fn system_prompt_mode(
     } else {
         base
     };
-    if !model_guidance.is_empty() {
+    if !model_layer.is_empty() {
         prompt.push_str("\n\n");
-        prompt.push_str(model_guidance);
+        prompt.push_str(model_layer);
     }
     prompt.push_str(&format!(
         "\n\nSandbox user: {username}\nWorkspace: the current working directory"
@@ -108,15 +113,77 @@ mod tests {
     use crate::agents;
 
     #[test]
-    fn model_guidance_lands_between_agent_prompt_and_sandbox_block() {
+    fn model_layer_lands_between_agent_prompt_and_sandbox_block() {
         let spec = agents::find("general").unwrap();
-        let guidance = crate::prompt_variants::builtin_guidance("gpt-6.3-astra");
-        let prompt = system_prompt_mode(spec, "alice", 0, 2, false, &[], guidance, true);
+        let layer = crate::prompt_variants::builtin_guidance("gpt-6.3-astra");
+        let prompt = system_prompt_mode(spec, "alice", 0, 2, false, &[], layer, true);
         let agent_at = prompt.find(spec.prompt).unwrap();
-        let guidance_at = prompt.find(guidance).unwrap();
+        let layer_at = prompt.find(layer).unwrap();
         let sandbox_at = prompt.find("Sandbox user: alice").unwrap();
-        assert!(agent_at < guidance_at && guidance_at < sandbox_at);
+        assert!(agent_at < layer_at && layer_at < sandbox_at);
         assert!(prompt.contains("Model guidance (GPT family):"));
+        // The shared safety rules precede every layer.
+        assert!(prompt.find("Rules:").unwrap() < layer_at);
+    }
+
+    #[test]
+    fn model_layer_applies_in_both_automation_prompt_modes() {
+        let spec = agents::find("general").unwrap();
+        let layer = crate::prompt_variants::builtin_guidance("claude-sonnet-4-5");
+        for include_agent_prompt in [false, true] {
+            let prompt =
+                system_prompt_mode(spec, "alice", 0, 2, false, &[], layer, include_agent_prompt);
+            assert!(prompt.contains(layer), "{include_agent_prompt}");
+            assert_eq!(
+                prompt.contains(spec.prompt),
+                include_agent_prompt,
+                "#106: the mode only controls the agent addendum"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_model_keeps_the_shared_prompt_unchanged() {
+        let spec = agents::find("general").unwrap();
+        let layer = crate::prompt_variants::layer_text(crate::prompt_variants::ModelSelector {
+            provider: "any-provider",
+            model_id: "unknown-model",
+            alias: "also-unknown",
+            override_text: None,
+        });
+        assert_eq!(layer, "");
+        let prompt = system_prompt_mode(spec, "alice", 0, 2, false, &[], &layer, true);
+        let reference = system_prompt_mode(spec, "alice", 0, 2, false, &[], "", true);
+        assert_eq!(
+            prompt, reference,
+            "unknown model falls back to today's text"
+        );
+        assert!(!prompt.contains("Model guidance ("));
+    }
+
+    #[test]
+    fn model_layer_never_changes_plan_capabilities() {
+        let plan = agents::find("plan").unwrap();
+        let layer = crate::prompt_variants::builtin_guidance("gpt-6.3-astra");
+        let prompt = system_prompt_mode(plan, "alice", 0, 2, false, &[], layer, true);
+        assert!(prompt.contains(layer));
+        // The layer is text only: the registry and the offered schemas are
+        // resolved independently and keep plan read-only.
+        for tool in crate::agents::WRITE_TOOLS {
+            assert!(!plan.tools.contains(tool), "plan must not get {tool}");
+        }
+        assert!(!plan.can_spawn, "plan must not delegate");
+        let names: Vec<String> = crate::tools::tool_definitions_for_agent(plan, false)
+            .iter()
+            .filter_map(|definition| definition["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(!names.is_empty());
+        assert!(
+            names
+                .iter()
+                .all(|name| crate::agents::READ_TOOLS.contains(&name.as_str())),
+            "{names:?}"
+        );
     }
 
     #[test]

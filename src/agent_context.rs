@@ -92,14 +92,19 @@ impl Agent {
             Ok(Some(fresh)) => fresh.system_prompt.as_deref(),
             _ => session.system_prompt.as_deref(),
         };
-        let model_guidance = model_id
+        // #125: one model-specific text layer selected from the live registry
+        // identity (provider kind + upstream id + alias, operator override
+        // first). It is appended by the assembly below and never changes the
+        // tool catalogue, permissions or sandbox policy resolved here.
+        let model_layer = model_id
             .and_then(|id| self.models.as_ref()?.identity(id))
             .map(|identity| {
-                crate::prompt_variants::guidance(
-                    &identity.model_id,
-                    &identity.alias,
-                    identity.prompt_guidance.as_deref(),
-                )
+                crate::prompt_variants::layer_text(crate::prompt_variants::ModelSelector {
+                    provider: &identity.kind,
+                    model_id: &identity.model_id,
+                    alias: &identity.alias,
+                    override_text: identity.prompt_guidance.as_deref(),
+                })
             })
             .unwrap_or_default();
         let prompt_mode = pins.system_prompt.unwrap_or(SystemPromptMode::Agent);
@@ -110,7 +115,7 @@ impl Agent {
             config.agent.max_subagent_depth,
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
-            &model_guidance,
+            &model_layer,
             prompt_mode.includes_agent_prompt(),
         );
         let custom =
