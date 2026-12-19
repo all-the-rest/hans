@@ -251,8 +251,14 @@ damit zwischen Replay und Live-Zustellung kein Event verloren geht. Ringe
 sind pro Owner (2048 Einträge), Subscriptions werden per `Drop` abgemeldet
 und pro Owner auf 8 begrenzt; Payloads über 8 KiB werden durch einen
 Platzhalter ersetzt, weil das Vertragsformat nur IDs/Rollen/Status trägt.
-Der Bus ist bewusst nicht persistent; nach Neustart oder Ring-Lücke liefert
-`?since=` ein `resync_required`.
+Der Bus ist bewusst nicht persistent: nach einem Neustart sind Ring und
+Sequenzen weg. `?since=` liefert `resync_required` bei einer Ring-Lücke
+(`since+1` unter dem ältesten behaltenen Seq) oder wenn `since` größer als die
+zuletzt vergebene Sequenz ist (Heuristik für einen Neustart). Ein veraltetes
+`since` nicht oberhalb der neuen `next_seq` (innerhalb des behaltenen Rings)
+ist von einem gültigen Cursor nicht zu unterscheiden und setzt den Stream still
+in der neuen Generation fort; Details und die Dedupe-Regel pro Generation
+stehen in `docs/events.md`.
 
 Provider-/Modellkonfiguration hat zwei exklusive Formen: das alte
 `provider`-Objekt (mit `HANS_*`-Env-Overrides) oder `providers`/`models`
