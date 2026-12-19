@@ -67,6 +67,34 @@ fn delete_hands_operator_rows_over_and_updates_sharing() {
 }
 
 #[test]
+fn delete_refuses_to_widen_a_model_allowlist() {
+    let server = start(
+        "allowlist",
+        json!([
+            user("alice", "alice-password", "admin"),
+            user("carol", "carol-pw", "user")
+        ]),
+        json!({
+            "providers": {"fake": {"type": "fake", "allowedUsers": ["carol"]}},
+            "models": [{"id": "m1", "provider": "fake", "default": true}]
+        }),
+    );
+    let (status, _) = admin(server.port, "DELETE", "/api/admin/users/carol", None);
+    assert_eq!(
+        status, 409,
+        "removing the last allowed user must not make the model unrestricted"
+    );
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(server.dir.join("hans.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        written["providers"]["fake"]["allowedUsers"],
+        json!(["carol"])
+    );
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
 fn disable_pauses_automations_and_keeps_conversations() {
     let server = start(
         "disable",

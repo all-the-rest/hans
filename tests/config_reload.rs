@@ -478,3 +478,28 @@ fn users_reload_refuses_new_names_with_residual_data() {
     );
     assert_eq!(status, 401, "{body}");
 }
+
+#[test]
+fn users_reload_purges_removed_owner_runtime_state() {
+    let s = start("users-purge");
+    s.app.events.publish("bob", "session.created", json!({}));
+    // Subscribed after the publish: no queued frame masks the disconnect.
+    let live = s.app.events.subscribe("bob", None);
+    let mut changed = s.value.clone();
+    changed["users"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|user| user["username"] != "bob");
+    write(&s, &changed);
+    let (status, body) = reload(&s, "alice", "alice-password");
+    assert_eq!(status, 200, "{body}");
+    assert!(matches!(
+        live.rx.recv_timeout(Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let replay = s.app.events.subscribe("bob", Some(0));
+    assert!(
+        replay.rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "a removed name must not replay old events after a reload"
+    );
+}

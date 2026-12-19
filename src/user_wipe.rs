@@ -65,8 +65,9 @@ fn owner_columns(conn: &Connection) -> Result<Vec<(String, String)>, String> {
 /// workspace directory.
 ///
 /// Reusing such a name would hand the old owner's data (and, because the DEK
-/// is derived from the name, its decryptability) to the new account. Create,
-/// rename and `users` reloads therefore refuse it with `409`.
+/// is derived from the name, its decryptability) to the new account.
+/// Create/rename refuse it with `409`; a `users` reload that would add the
+/// name is rejected.
 pub fn residual_state(store: &Store, username: &str, data_dir: &Path) -> Result<bool, String> {
     if data_dir.join(username).exists() {
         return Ok(true);

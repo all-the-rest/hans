@@ -105,14 +105,10 @@ pub fn update_user(
     }
     commit(app, root)?;
 
-    // Live effects after the durable write. Cookies are already invalidated by
-    // the fingerprint/`active_user` checks; nothing here deletes user data.
-    if updated.disabled && !current.disabled {
-        pause_automations(app, target)?;
-        app.mcp.remove_user_servers(target);
-    }
-    refresh_operator_owner(app);
-
+    // The mutation is durable: audit it immediately, before any best-effort
+    // live effect below can fail. Rename also drops the in-memory state of
+    // both names: an open SSE subscriber or replay ring must neither follow
+    // the identity to its new name nor leak into a re-created old one.
     let action = if renamed {
         "user.rename"
     } else if patch.disabled == Some(true) && !current.disabled {
@@ -128,12 +124,39 @@ pub fn update_user(
         target.to_string()
     };
     app.store.audit_best_effort(actor, action, &detail, ip);
+    if renamed {
+        purge_runtime_state(app, target);
+        purge_runtime_state(app, &updated.username);
+    }
+
+    // Live effects after the durable write. Cookies are already invalidated by
+    // the fingerprint/`active_user` checks; nothing here deletes user data.
+    let mut effects = if updated.disabled && !current.disabled {
+        pause_automations(app, target).map(|_| {
+            app.mcp.remove_user_servers(target);
+        })
+    } else {
+        Ok(())
+    };
+    refresh_operator_owner(app);
     let reenabled = current.disabled && !updated.disabled;
     drop(_guard);
     if reenabled {
         // Disable removed the runtime entries; re-register the persisted rows.
-        app.reconcile_user_servers()
-            .map_err(|_| UserAdminError::Internal)?;
+        effects = effects.and(
+            app.reconcile_user_servers()
+                .map_err(|_| UserAdminError::Internal),
+        );
     }
+    if effects.is_err() {
+        // The account change itself succeeded; only a runtime effect failed.
+        app.store.audit_best_effort(
+            actor,
+            "user.update.cleanup",
+            &format!("{target}:failed"),
+            ip,
+        );
+    }
+    effects?;
     Ok(updated)
 }

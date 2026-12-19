@@ -67,15 +67,22 @@ impl RateLimiter {
             .remove(key);
     }
 
-    /// Drop every bucket owned by one user (`<surface>:<username>`) on
-    /// delete, so a re-created name does not inherit the old exhaustion.
-    /// Address-keyed buckets (`login:<ip>`) are deliberately untouched.
+    /// Drop every bucket owned by one user on delete, so a re-created name
+    /// does not inherit the old exhaustion. Keys are
+    /// `<surface>:<username>[:<sub-key>]`, so the username is matched as a
+    /// segment (e.g. `tools:<user>:observability`), never as a suffix.
+    /// Address-keyed `login:<ip>` buckets are deliberately untouched.
     pub fn remove_owner(&self, username: &str) {
-        let suffix = format!(":{username}");
         self.buckets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|key, _| !key.ends_with(&suffix));
+            .retain(|key, _| {
+                let mut segments = key.split(':');
+                if segments.next() == Some("login") {
+                    return true;
+                }
+                !segments.any(|segment| segment == username)
+            });
     }
 
     /// Drop idle, refilled buckets. Called opportunistically from `check`.
@@ -146,10 +153,19 @@ mod tests {
     fn remove_owner_only_drops_that_users_buckets() {
         let limiter = RateLimiter::new();
         assert!(limiter.check("tools:alice", 1, 1000, 0).is_ok());
+        assert!(limiter
+            .check("tools:alice:observability", 1, 1000, 0)
+            .is_ok());
         assert!(limiter.check("tools:alice2", 1, 1000, 0).is_ok());
         assert!(limiter.check("login:127.0.0.1", 1, 1000, 0).is_ok());
         limiter.remove_owner("alice");
         assert!(limiter.check("tools:alice", 1, 1000, 0).is_ok());
+        assert!(
+            limiter
+                .check("tools:alice:observability", 1, 1000, 0)
+                .is_ok(),
+            "the username segment is matched, not only the suffix"
+        );
         assert!(limiter.check("tools:alice2", 1, 1000, 0).is_err());
         assert!(limiter.check("login:127.0.0.1", 1, 1000, 0).is_err());
     }
