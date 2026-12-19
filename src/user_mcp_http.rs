@@ -38,6 +38,13 @@ const PROBE_RATE_MAX: u32 = 10;
 /// Fixed, content-free: never a URL, credential or row content.
 const RECONCILE_WARNING: &str = "hans: user MCP servers could not be reconciled; runtime keeps the previous state until the next successful reconcile";
 
+/// Audit actions of the user MCP write paths. Shared with the #93 proposal
+/// apply path so a confirmed proposal writes exactly the same row as the
+/// #103 route instead of duplicating the literal.
+pub(crate) const AUDIT_CREATE: &str = "mcp.user_server.create";
+pub(crate) const AUDIT_UPDATE: &str = "mcp.user_server.update";
+pub(crate) const AUDIT_DELETE: &str = "mcp.user_server.delete";
+
 /// One handler result. `retry_after_ms` is set only for `429`, so the
 /// dispatcher can answer through `send_rate_limited` (Retry-After header).
 #[derive(Debug)]
@@ -262,7 +269,7 @@ fn create(app: &App, username: &str, ip: Option<&str>, payload: &Value) -> Reply
             drop(guard);
             drop(retired);
             app.store
-                .audit_best_effort(username, "mcp.user_server.create", name, ip);
+                .audit_best_effort(username, AUDIT_CREATE, name, ip);
             publish(app, username, "created", name, "registered");
             warn_on_reconcile_failure(reconciled);
             reply(201, info_json(app, username, &info))
@@ -334,7 +341,7 @@ fn update(app: &App, username: &str, name: &str, ip: Option<&str>, payload: &Val
             drop(guard);
             drop(retired);
             app.store
-                .audit_best_effort(username, "mcp.user_server.update", name, ip);
+                .audit_best_effort(username, AUDIT_UPDATE, name, ip);
             // One value for the event and the response.
             let entry = info_json(app, username, &info);
             let status = entry["status"].as_str().unwrap_or("unknown");
@@ -365,7 +372,7 @@ fn delete(app: &App, username: &str, name: &str, ip: Option<&str>) -> Reply {
             drop(removed);
             drop(retired);
             app.store
-                .audit_best_effort(username, "mcp.user_server.delete", name, ip);
+                .audit_best_effort(username, AUDIT_DELETE, name, ip);
             publish(app, username, "deleted", name, "removed");
             warn_on_reconcile_failure(reconciled);
             reply(200, json!({"name": name, "deleted": true}))

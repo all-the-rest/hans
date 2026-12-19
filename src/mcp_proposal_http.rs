@@ -13,12 +13,14 @@
 //! A foreign or unknown id is the same `404`. The confirmation must repeat
 //! the proposal hash (`409` on mismatch), is idempotent after the first
 //! application until the tombstone is reaped and answers `410` once the short
-//! TTL expired. Operator-target proposals require the admin role at propose
-//! AND approve time; user-target proposals act only on the caller's own rows
-//! through the #103 store and reconcile path. The owner-only view carries
+//! TTL expired. Operator-target proposals require the admin role at propose,
+//! read and approve time; user-target proposals act only on the caller's own
+//! rows through the #103 store and reconcile path. The owner-only view carries
 //! ids, field names, status and a sanitized value display (`url`,
 //! `description`, `enabled`) - never a credential. With
-//! `mcp.userServers.enabled: false` the read surface answers the #103 `403`.
+//! `mcp.userServers.enabled: false` only the user-target routes answer the
+//! #103 `403`: operator proposals never touch user servers and stay usable by
+//! admins.
 
 use crate::admin_providers::is_admin;
 use crate::http::App;
@@ -92,29 +94,48 @@ fn rate_limit(app: &App, username: &str) -> Result<(), Reply> {
     }
 }
 
-/// The #103 kill switch closes the read surface too: with user servers
-/// disabled, list/get answer the same fixed `403` as every #103 route instead
-/// of serving a user proposal.
-fn kill_switch(app: &App) -> Option<Reply> {
-    (!app.mcp.user_servers_enabled()).then(|| reply(403, crate::user_mcp_http::kill_switch_body()))
+/// The #103 kill switch closes only the user-target part of this surface:
+/// user proposals answer the same fixed `403` as every #103 route, while
+/// operator-target proposals (which never touch user servers) stay usable by
+/// admins. `deny` is a no-op that changes no configuration and stays
+/// available for operator proposals; a user-target deny is gated like the
+/// other user routes.
+fn user_servers_disabled(app: &App) -> bool {
+    !app.mcp.user_servers_enabled()
+}
+
+fn disabled_by_kill_switch() -> Reply {
+    reply(403, crate::user_mcp_http::kill_switch_body())
+}
+
+fn admin_required() -> Reply {
+    error(403, "ForbiddenError", "admin role required")
 }
 
 fn list(app: &App, username: &str) -> Reply {
-    if let Some(disabled) = kill_switch(app) {
-        return disabled;
-    }
     let now = crate::db::now_ms();
-    let data = app.agent.mcp_proposals().list(username, now);
+    let disabled = user_servers_disabled(app);
+    let admin = is_admin(&app.config, username);
+    let mut data = app.agent.mcp_proposals().list(username, now);
+    // Same visibility as `get`: user entries need the kill switch on,
+    // operator entries the admin role. A demoted admin keeps only the
+    // confirmation trail, not the operator configuration values.
+    data.retain(|view| match view["target"].as_str() {
+        Some("user") => !disabled,
+        Some("operator") => admin,
+        _ => false,
+    });
     reply(200, json!({"data": data}))
 }
 
 fn get(app: &App, username: &str, id: &str) -> Reply {
-    if let Some(disabled) = kill_switch(app) {
-        return disabled;
-    }
     let now = crate::db::now_ms();
     match app.agent.mcp_proposals().get(username, id, now) {
-        Some(view) => reply(200, view),
+        Some(view) => match view["target"].as_str() {
+            Some("user") if user_servers_disabled(app) => disabled_by_kill_switch(),
+            Some("operator") if !is_admin(&app.config, username) => admin_required(),
+            _ => reply(200, view),
+        },
         None => not_found(),
     }
 }
@@ -155,21 +176,33 @@ fn approve(app: &App, username: &str, id: &str, payload: &Value, ip: Option<&str
             gone()
         }
         Claim::Applied(view) => {
-            // Idempotent repeat: the change was applied exactly once.
-            reply(200, view)
+            // Idempotent repeat: the change was applied exactly once. It stays
+            // `200`, but the view is handed out only under the same read gates
+            // as `get` - otherwise a repeat approve would leak values after a
+            // demotion or while the user-server kill switch is off.
+            let readable = match view["target"].as_str() {
+                Some("user") => !user_servers_disabled(app),
+                Some("operator") => is_admin(&app.config, username),
+                _ => false,
+            };
+            if readable {
+                reply(200, view)
+            } else {
+                reply(200, json!({"id": id, "status": "applied"}))
+            }
         }
         Claim::Pending(proposal) => {
             if proposal.target == ProposalTarget::Operator && !is_admin(&app.config, username) {
-                registry.finish(id, Finish::Retry);
-                return error(403, "ForbiddenError", "admin role required");
+                registry.finish(&proposal, Finish::Retry);
+                return admin_required();
             }
-            if proposal.target == ProposalTarget::User && !app.mcp.user_servers_enabled() {
-                registry.finish(id, Finish::Retry);
-                return reply(403, crate::user_mcp_http::kill_switch_body());
+            if proposal.target == ProposalTarget::User && user_servers_disabled(app) {
+                registry.finish(&proposal, Finish::Retry);
+                return disabled_by_kill_switch();
             }
             match apply(app, &proposal, username, ip) {
                 Ok(()) => {
-                    registry.finish(id, Finish::Applied);
+                    registry.finish(&proposal, Finish::Applied);
                     app.store.audit_best_effort(
                         username,
                         "mcp.config_proposal.approve",
@@ -192,7 +225,7 @@ fn approve(app: &App, username: &str, id: &str, payload: &Value, ip: Option<&str
                     reply(200, view)
                 }
                 Err(ApplyError::Gone) => {
-                    registry.discard(id);
+                    registry.discard(&proposal);
                     app.store.audit_best_effort(
                         username,
                         "mcp.config_proposal.approve",
@@ -202,7 +235,7 @@ fn approve(app: &App, username: &str, id: &str, payload: &Value, ip: Option<&str
                     conflict("proposal no longer applies")
                 }
                 Err(ApplyError::Internal) => {
-                    registry.finish(id, Finish::Retry);
+                    registry.finish(&proposal, Finish::Retry);
                     internal()
                 }
             }
@@ -214,8 +247,12 @@ fn deny(app: &App, username: &str, id: &str, ip: Option<&str>) -> Reply {
     if let Err(limited) = rate_limit(app, username) {
         return limited;
     }
+    let registry = app.agent.mcp_proposals();
+    if user_servers_disabled(app) && registry.target(username, id) == Some(ProposalTarget::User) {
+        return disabled_by_kill_switch();
+    }
     let now = crate::db::now_ms();
-    match app.agent.mcp_proposals().deny(username, id, now) {
+    match registry.deny(username, id, now) {
         Deny::Denied(target, name) => {
             app.store.audit_best_effort(
                 username,

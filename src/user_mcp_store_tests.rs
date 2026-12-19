@@ -73,6 +73,21 @@ fn owner_scoped_crud_and_quotas() {
     )
     .unwrap_err();
     assert_eq!(err, "user MCP server quota exceeded");
+    // A crash retry of an already-created row at exactly the cap converges on
+    // the existing row instead of looking like a quota error.
+    let err = insert(
+        &store,
+        "alice",
+        &NewUserServer {
+            name: "srv0",
+            url: "https://example.com/srv0",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "user MCP server already exists");
     // Same name for a different owner is fine; foreign rows stay invisible.
     insert(
         &store,
@@ -176,6 +191,54 @@ fn invalid_shapes_and_urls_are_refused_before_writing() {
     )
     .is_err());
     assert_eq!(count_for(&store, "alice").unwrap(), 0);
+}
+
+#[test]
+fn row_version_is_a_sequence_that_deletes_cannot_reset() {
+    let store = store();
+    {
+        let conn = store.lock();
+        // Deterministic, no wall clock: the same timestamp twice still yields
+        // distinct, increasing versions.
+        assert_eq!(bump_version(&conn, 5).unwrap(), 5);
+        assert_eq!(bump_version(&conn, 5).unwrap(), 6);
+        // The sequence never goes backwards when the clock does.
+        assert_eq!(bump_version(&conn, 3).unwrap(), 7);
+    }
+    fn new(name: &str) -> NewUserServer<'_> {
+        NewUserServer {
+            name,
+            url: "https://example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        }
+    }
+    let created = insert(&store, "alice", &new("srv")).unwrap();
+    let updated = update(
+        &store,
+        "alice",
+        "srv",
+        &UserServerPatch {
+            description: Some(Some("one")),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(updated.updated_at > created.updated_at);
+    // A physical delete is invisible to the sequence: the recreated row gets
+    // a fresh version instead of the deleted row's one.
+    assert!(delete(&store, "alice", "srv").unwrap());
+    let recreated = insert(&store, "alice", &new("srv")).unwrap();
+    assert!(recreated.updated_at > updated.updated_at);
+    // Neither a user wipe nor a global delete resets it.
+    wipe_user(&store, "alice").unwrap();
+    let after_wipe = insert(&store, "alice", &new("srv")).unwrap();
+    assert!(after_wipe.updated_at > recreated.updated_at);
+    delete_all(&store).unwrap();
+    let after_delete_all = insert(&store, "alice", &new("srv")).unwrap();
+    assert!(after_delete_all.updated_at > after_wipe.updated_at);
 }
 
 #[test]

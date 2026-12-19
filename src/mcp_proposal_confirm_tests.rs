@@ -10,7 +10,7 @@ use serde_json::json;
 
 #[test]
 fn approve_and_deny_publish_their_event_payload() {
-    let (app, _) = fixture("event-payload");
+    let (app, _dir) = fixture("event-payload");
     let sub = app.events.subscribe("alice", None);
     let (id, view) = propose(
         &app,
@@ -58,7 +58,7 @@ fn approve_and_deny_publish_their_event_payload() {
 
 #[test]
 fn in_flight_confirmation_is_409() {
-    let (app, _) = fixture("in-flight");
+    let (app, _dir) = fixture("in-flight");
     let (id, view) = propose(
         &app,
         "alice",
@@ -68,10 +68,10 @@ fn in_flight_confirmation_is_409() {
     .unwrap();
     let hash = hash_of(&view);
     let now = crate::db::now_ms();
-    assert!(matches!(
-        app.agent.mcp_proposals().claim("alice", &id, &hash, now),
-        Claim::Pending(_)
-    ));
+    let claimed = match app.agent.mcp_proposals().claim("alice", &id, &hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("first claim must win"),
+    };
     let busy = approve_route(&app, &id, &hash);
     assert_eq!(busy.status, 409, "{:?}", busy.body);
     let deny = route(
@@ -82,7 +82,7 @@ fn in_flight_confirmation_is_409() {
         "alice",
     );
     assert_eq!(deny.status, 409, "{:?}", deny.body);
-    app.agent.mcp_proposals().finish(&id, Finish::Retry);
+    app.agent.mcp_proposals().finish(&claimed, Finish::Retry);
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn admin_required_at_approve() {
 
 #[test]
 fn operator_delete_applies() {
-    let (app, _) = fixture("operator-delete");
+    let (app, _dir) = fixture("operator-delete");
     {
         let _guard = crate::admin_providers::config_write_guard();
         admin_create_locked(&app, "shared", "https://mcp.example.com/mcp", None);
@@ -159,7 +159,7 @@ fn operator_delete_applies() {
 
 #[test]
 fn operator_delete_of_a_recreated_server_is_409() {
-    let (app, _) = fixture("operator-drift");
+    let (app, _dir) = fixture("operator-drift");
     {
         let _guard = crate::admin_providers::config_write_guard();
         admin_create_locked(&app, "shared", "https://mcp.example.com/mcp", None);
@@ -205,7 +205,7 @@ fn operator_delete_with_a_missing_root_entry_is_a_clean_409() {
 
 #[test]
 fn operator_create_partial_failure_retry_converges() {
-    let (app, _) = fixture("partial-create");
+    let (app, _dir) = fixture("partial-create");
     let (id, view) = propose(
         &app,
         "alice",
@@ -228,7 +228,7 @@ fn operator_create_partial_failure_retry_converges() {
 
 #[test]
 fn operator_create_of_a_changed_same_named_server_is_409() {
-    let (app, _) = fixture("create-drift");
+    let (app, _dir) = fixture("create-drift");
     let (id, view) = propose(
         &app,
         "alice",
@@ -246,7 +246,7 @@ fn operator_create_of_a_changed_same_named_server_is_409() {
 
 #[test]
 fn user_update_drift_is_409() {
-    let (app, _) = fixture("user-drift");
+    let (app, _dir) = fixture("user-drift");
     let (create_id, create_view) = propose(
         &app,
         "alice",
@@ -285,8 +285,245 @@ fn user_update_drift_is_409() {
 }
 
 #[test]
+fn user_create_crash_retry_converges_and_keeps_one_audit_row() {
+    let (app, _dir) = fixture("user-create-retry");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "create", "name": "mine",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    // Simulate the panic window: the row was inserted, the outcome never
+    // recorded. A retry must converge instead of answering 409 and skipping
+    // the per-resource audit row.
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["status"], "applied");
+    assert_eq!(audit_count(&app, "mcp.user_server.create"), 1);
+}
+
+#[test]
+fn user_create_retry_with_a_different_row_is_409() {
+    let (app, _dir) = fixture("user-create-drift");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "create", "name": "mine",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://other.example/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+}
+
+#[test]
+fn missing_user_pre_state_fails_closed() {
+    let (app, _dir) = fixture("missing-user-pre-state");
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let now = crate::db::now_ms();
+    let hash = content_hash(
+        "alice",
+        "ses_x",
+        ProposalTarget::User,
+        ProposalAction::Delete,
+        "mine",
+        None,
+        None,
+        None,
+    );
+    app.agent
+        .mcp_proposals()
+        .propose(
+            McpProposal::new(
+                "prop_no_state".to_string(),
+                "alice".to_string(),
+                "ses_x".to_string(),
+                ProposalTarget::User,
+                ProposalAction::Delete,
+                "mine".to_string(),
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                hash.clone(),
+                now,
+            ),
+            now,
+        )
+        .unwrap();
+    let reply = approve_route(&app, "prop_no_state", &hash);
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert!(crate::user_mcp_store::exists(&app.store, "alice", "mine").unwrap());
+}
+
+#[test]
+fn missing_operator_pre_state_fails_closed() {
+    let (app, _dir) = fixture("missing-operator-pre-state");
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "shared", "https://mcp.example.com/mcp", None);
+    }
+    let now = crate::db::now_ms();
+    let hash = content_hash(
+        "alice",
+        "ses_x",
+        ProposalTarget::Operator,
+        ProposalAction::Delete,
+        "shared",
+        None,
+        None,
+        None,
+    );
+    app.agent
+        .mcp_proposals()
+        .propose(
+            McpProposal::new(
+                "prop_no_state".to_string(),
+                "alice".to_string(),
+                "ses_x".to_string(),
+                ProposalTarget::Operator,
+                ProposalAction::Delete,
+                "shared".to_string(),
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                hash.clone(),
+                now,
+            ),
+            now,
+        )
+        .unwrap();
+    let reply = approve_route(&app, "prop_no_state", &hash);
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+    assert!(app.mcp.server_config("shared").is_some());
+}
+
+#[test]
+fn operator_create_identical_via_admin_route_keeps_one_audit_row() {
+    let (app, _dir) = fixture("admin-identical");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp", "description": "docs"}),
+    )
+    .unwrap();
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "search", "https://mcp.example.com/mcp", Some("docs"));
+    }
+    // The admin route's own audit row.
+    app.store.audit_best_effort(
+        "alice",
+        crate::mcp_admin::AUDIT_CREATE,
+        "search",
+        Some("127.0.0.1"),
+    );
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(audit_count(&app, "mcp.server.create"), 1);
+}
+
+#[test]
+fn operator_create_convergence_seeds_policy() {
+    let (app, _dir) = fixture("converge-policy");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "search", "https://mcp.example.com/mcp", None);
+    }
+    crate::mcp_policy_store::delete_server(&app.store, "search").unwrap();
+    assert!(!crate::mcp_policy_store::server_row_exists(
+        &app.store, "search"
+    ));
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    // Without the seed the first sync would bootstrap-approve its tools.
+    assert!(crate::mcp_policy_store::server_row_exists(
+        &app.store, "search"
+    ));
+}
+
+#[test]
+fn operator_create_convergence_respects_the_user_reservation() {
+    let (app, _dir) = fixture("converge-reservation");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "search", "https://mcp.example.com/mcp", None);
+    }
+    // A user row holding the same name (possible only through a direct store
+    // write) must never let the convergence path bypass the reservation.
+    crate::user_mcp_store::insert(
+        &app.store,
+        "bob",
+        &NewUserServer {
+            name: "search",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 409, "{:?}", reply.body);
+}
+
+#[test]
 fn quota_race_is_retryable_not_gone() {
-    let (app, _) = fixture("quota-race");
+    let (app, _dir) = fixture("quota-race");
     let (id, view) = propose(
         &app,
         "alice",

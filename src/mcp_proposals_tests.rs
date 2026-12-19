@@ -170,14 +170,16 @@ fn claim_applies_once_and_repeats_are_idempotent() {
     let entry = proposal("prop_a", "alice", now);
     let hash = entry.hash.clone();
     registry.propose(entry, now).unwrap();
-    let claimed = registry.claim("alice", "prop_a", &hash, now);
-    assert!(matches!(claimed, Claim::Pending(_)));
+    let claimed = match registry.claim("alice", "prop_a", &hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("first claim must win"),
+    };
     // A concurrent confirmation loses.
     assert!(matches!(
         registry.claim("alice", "prop_a", &hash, now),
         Claim::Busy
     ));
-    registry.finish("prop_a", Finish::Applied);
+    registry.finish(&claimed, Finish::Applied);
     assert!(matches!(
         registry.claim("alice", "prop_a", &hash, now),
         Claim::Applied(_)
@@ -190,11 +192,11 @@ fn claim_applies_once_and_repeats_are_idempotent() {
         registry.claim("alice", "prop_b", "deadbeef", now),
         Claim::HashMismatch
     ));
-    assert!(matches!(
-        registry.claim("alice", "prop_b", &other_hash, now),
-        Claim::Pending(_)
-    ));
-    registry.finish("prop_b", Finish::Retry);
+    let claimed = match registry.claim("alice", "prop_b", &other_hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("pending entry must be claimable"),
+    };
+    registry.finish(&claimed, Finish::Retry);
     assert!(matches!(
         registry.claim("alice", "prop_b", &other_hash, now),
         Claim::Pending(_)
@@ -225,6 +227,115 @@ fn stuck_applying_entry_recovers_after_the_timeout() {
 }
 
 #[test]
+fn stuck_recovery_is_owner_scoped_and_fences_the_late_finish() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    let alice = proposal("prop_a", "alice", now);
+    let alice_hash = alice.hash.clone();
+    registry.propose(alice, now).unwrap();
+    let bob = proposal("prop_b", "bob", now);
+    let bob_hash = bob.hash.clone();
+    registry.propose(bob, now).unwrap();
+    let old = match registry.claim("alice", "prop_a", &alice_hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("alice's first claim must win"),
+    };
+    assert!(matches!(
+        registry.claim("bob", "prop_b", &bob_hash, now),
+        Claim::Pending(_)
+    ));
+    // Bob's confirmation past the stuck timeout recovers only bob's entry.
+    assert!(matches!(
+        registry.claim("bob", "prop_b", &bob_hash, now + APPLY_STUCK_MS),
+        Claim::Pending(_)
+    ));
+    assert_eq!(
+        registry
+            .get("alice", "prop_a", now + APPLY_STUCK_MS)
+            .unwrap()["status"],
+        "applying",
+        "a foreign confirmation must not reset alice's in-flight apply"
+    );
+    // Alice recovers and re-claims; the old claim's late finish is fenced off.
+    let fresh = match registry.claim("alice", "prop_a", &alice_hash, now + APPLY_STUCK_MS) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("recovered entry must be claimable"),
+    };
+    registry.finish(&old, Finish::Applied);
+    assert_eq!(
+        registry
+            .get("alice", "prop_a", now + APPLY_STUCK_MS)
+            .unwrap()["status"],
+        "applying",
+        "a late finish must not overwrite the recovered claim"
+    );
+    registry.finish(&fresh, Finish::Applied);
+    assert_eq!(
+        registry
+            .get("alice", "prop_a", now + APPLY_STUCK_MS)
+            .unwrap()["status"],
+        "applied"
+    );
+}
+
+#[test]
+fn discard_is_fenced_like_finish() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    let entry = proposal("prop_d", "alice", now);
+    let hash = entry.hash.clone();
+    registry.propose(entry, now).unwrap();
+    let old = match registry.claim("alice", "prop_d", &hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("first claim must win"),
+    };
+    let fresh = match registry.claim("alice", "prop_d", &hash, now + APPLY_STUCK_MS) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("recovered entry must be claimable"),
+    };
+    // A late `Gone` from the recovered claim must not remove the newer one.
+    registry.discard(&old);
+    assert!(
+        registry
+            .get("alice", "prop_d", now + APPLY_STUCK_MS)
+            .is_some(),
+        "a late discard must not remove the recovered claim"
+    );
+    // The claim that owns the current fence may still discard it.
+    registry.discard(&fresh);
+    assert!(registry
+        .get("alice", "prop_d", now + APPLY_STUCK_MS)
+        .is_none());
+}
+
+#[test]
+fn per_owner_cap_ignores_applied_and_expired_tombstones() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    for index in 0..MAX_ENTRIES_PER_OWNER {
+        let id = format!("prop_{index}");
+        let entry = proposal(&id, "alice", now);
+        let hash = entry.hash.clone();
+        registry.propose(entry, now).unwrap();
+        let claimed = match registry.claim("alice", &id, &hash, now) {
+            Claim::Pending(proposal) => proposal,
+            _ => panic!("claim must win"),
+        };
+        registry.finish(&claimed, Finish::Applied);
+    }
+    // Applied tombstones are still active inside TTL + grace, but they must
+    // not lock the owner out.
+    registry
+        .propose(proposal("prop_new", "alice", now), now)
+        .unwrap();
+    // Expired tombstones (inside the grace window) are excluded as well.
+    registry.force_expire("prop_new");
+    registry
+        .propose(proposal("prop_after_expiry", "alice", now), now)
+        .unwrap();
+}
+
+#[test]
 fn deny_is_a_no_op_and_expiry_is_reported() {
     let registry = McpProposalRegistry::new();
     let now = 1_000;
@@ -242,11 +353,11 @@ fn deny_is_a_no_op_and_expiry_is_reported() {
         .propose(proposal("prop_b", "alice", now), now)
         .unwrap();
     let hash = proposal("prop_b", "alice", now).hash;
-    assert!(matches!(
-        registry.claim("alice", "prop_b", &hash, now),
-        Claim::Pending(_)
-    ));
-    registry.finish("prop_b", Finish::Applied);
+    let claimed = match registry.claim("alice", "prop_b", &hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("first claim must win"),
+    };
+    registry.finish(&claimed, Finish::Applied);
     assert_eq!(registry.deny("alice", "prop_b", now), Deny::Applied);
     // Expiry is 410-equivalent: the entry stays as a tombstone inside the
     // grace window, so a second confirmation still sees the promise.
@@ -314,11 +425,11 @@ fn claim_reaps_deterministically_without_a_prior_access() {
     let entry = proposal("prop_a", "alice", now);
     let hash = entry.hash.clone();
     registry.propose(entry, now).unwrap();
-    assert!(matches!(
-        registry.claim("alice", "prop_a", &hash, now),
-        Claim::Pending(_)
-    ));
-    registry.finish("prop_a", Finish::Applied);
+    let claimed = match registry.claim("alice", "prop_a", &hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("first claim must win"),
+    };
+    registry.finish(&claimed, Finish::Applied);
     // An applied repeat is idempotent inside TTL + grace ...
     let beyond_ttl = now + PROPOSAL_TTL_MS + 1;
     assert!(matches!(
@@ -350,7 +461,8 @@ fn per_owner_cap_bounds_memory() {
     registry
         .propose(proposal("prop_bob", "bob", now), now)
         .unwrap();
-    // Expired entries free the budget once their grace window is over.
+    // Expired entries free the budget immediately (the tombstone stays for
+    // the 410 promise but no longer counts).
     let later = now + PROPOSAL_TTL_MS + PROPOSAL_GRACE_MS;
     for index in 0..MAX_ENTRIES_PER_OWNER {
         registry.force_expire(&format!("prop_{index}"));

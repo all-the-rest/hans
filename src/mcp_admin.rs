@@ -262,8 +262,10 @@ fn validate_auth(raw: Option<&Value>) -> Result<McpAuthConfig, &'static str> {
 
 /// URL rule for API creation (stricter than the operator file, which
 /// accepts any http(s) URL): https anywhere, http only to loopback / LAN
-/// targets; never URL credentials, whitespace, or a fragment.
-fn valid_create_url(url: &str) -> bool {
+/// targets; never URL credentials, whitespace, or a fragment. Shared with the
+/// proposal echo filter (#93), which must drop an invalid URL before it is
+/// streamed.
+pub(crate) fn valid_create_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 2048 || url.contains('#') {
         return false;
     }

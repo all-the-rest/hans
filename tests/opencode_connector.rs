@@ -169,7 +169,7 @@ fn start(behavior: Behavior) -> Fake {
                                         {"type": "reasoning", "text": "thinking"},
                                         {"type": "text", "text": "Hello "},
                                         {"type": "text", "text": "world"},
-                                        {"type": "tool", "id": "t1", "args": {"command": "pwd"}},
+                                        {"type": "tool", "id": "t1", "tool": "bash", "args": {"command": "pwd"}},
                                     ],
                                     "usage": {"prompt_tokens": 11, "completion_tokens": 4},
                                 }))
@@ -180,7 +180,7 @@ fn start(behavior: Behavior) -> Fake {
                             let frames = [
                                 format!("data: {}\n\n", json!({"type":"reasoning.delta","delta":"think "})),
                                 format!("data: {}\n\n", json!({"type":"text.delta","delta":"Hel"})),
-                                format!("data: {}\n\n", json!({"type":"tool.args","id":"t9","delta":"{\"com"})),
+                                format!("data: {}\n\n", json!({"type":"tool.args","id":"t9","tool":"bash","delta":"{\"com"})),
                                 format!("data: {}\n\n", json!({"type":"text.delta","delta":"lo"})),
                                 format!("data: {}\n\n", json!({"type":"usage","usage":{"input_tokens":9,"output_tokens":3}})),
                                 "data: {\"type\":\"done\"}\n\n".to_string(),
@@ -282,6 +282,14 @@ fn json_prompt_maps_text_reasoning_tool_and_usage() {
     assert_eq!(text_of(&deltas, DeltaKind::Text), "Hello world");
     assert_eq!(text_of(&deltas, DeltaKind::Reasoning), "thinking");
     assert!(text_of(&deltas, DeltaKind::ToolArgs).contains("pwd"));
+    // The tool name travels on the delta, so a turn can filter argument
+    // progress by tool instead of dropping every tool's deltas.
+    let tool_names: Vec<Option<String>> = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::ToolArgs)
+        .map(|d| d.tool_name.clone())
+        .collect();
+    assert_eq!(tool_names, vec![Some("bash".to_string())]);
     assert_eq!(response.usage["inputTokens"], 11);
     // Handshake + prompt contract.
     let seen = fake.seen();
@@ -317,6 +325,12 @@ fn sse_streaming_deltas_concatenate_to_final_content() {
     assert_eq!(response.content, "Hello");
     assert_eq!(text_of(&deltas, DeltaKind::Text), response.content);
     assert_eq!(text_of(&deltas, DeltaKind::Reasoning), "think ");
+    let tool_names: Vec<Option<String>> = deltas
+        .iter()
+        .filter(|d| d.kind == DeltaKind::ToolArgs)
+        .map(|d| d.tool_name.clone())
+        .collect();
+    assert_eq!(tool_names, vec![Some("bash".to_string())]);
     let ordinals: Vec<u64> = deltas
         .iter()
         .filter(|d| d.kind == DeltaKind::Text)

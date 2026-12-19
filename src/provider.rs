@@ -26,6 +26,9 @@ pub struct ProviderDelta {
     pub kind: DeltaKind,
     pub text: String,
     pub tool_call_id: Option<String>,
+    /// The tool name once the stream has identified it; lets the turn drop
+    /// argument deltas of tools whose arguments must never be streamed.
+    pub tool_name: Option<String>,
     pub ordinal: u64,
 }
 
@@ -124,6 +127,7 @@ pub trait Provider: Send + Sync {
                 kind: DeltaKind::Text,
                 text: response.content.clone(),
                 tool_call_id: None,
+                tool_name: None,
                 ordinal: 0,
             });
         }
@@ -434,7 +438,7 @@ impl FakeProvider {
         let mut emit_text = |on_delta: &mut dyn FnMut(&ProviderDelta), text: &str| -> Result<(), String> {
             if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
             if !text.is_empty() {
-                on_delta(&ProviderDelta { kind: DeltaKind::Text, text: text.to_string(), tool_call_id: None, ordinal: text_ord });
+                on_delta(&ProviderDelta { kind: DeltaKind::Text, text: text.to_string(), tool_call_id: None, tool_name: None, ordinal: text_ord });
                 text_ord += 1;
             }
             Ok(())
@@ -457,7 +461,7 @@ impl FakeProvider {
                     if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
                     let part = delta.as_str().unwrap_or("");
                     if !part.is_empty() {
-                        on_delta(&ProviderDelta { kind: DeltaKind::Reasoning, text: part.to_string(), tool_call_id: None, ordinal: reason_ord });
+                        on_delta(&ProviderDelta { kind: DeltaKind::Reasoning, text: part.to_string(), tool_call_id: None, tool_name: None, ordinal: reason_ord });
                         reason_ord += 1;
                     }
                 }
@@ -480,7 +484,7 @@ impl FakeProvider {
                         joined.push_str(part);
                         let ord = tool_obj.entry(id.clone()).or_insert(0);
                         if !part.is_empty() || true {
-                            on_delta(&ProviderDelta { kind: DeltaKind::ToolArgs, text: part.to_string(), tool_call_id: Some(id.clone()), ordinal: *ord });
+                            on_delta(&ProviderDelta { kind: DeltaKind::ToolArgs, text: part.to_string(), tool_call_id: Some(id.clone()), tool_name: Some(tool.to_string()), ordinal: *ord });
                             *ord += 1;
                         }
                     }
@@ -496,7 +500,7 @@ impl FakeProvider {
         let reply = |content: String, tool: Option<(&str, Value)>, on_delta: &mut dyn FnMut(&ProviderDelta), text_ord: &mut u64| -> Result<ChatResponse, String> {
             if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
             if !content.is_empty() {
-                on_delta(&ProviderDelta { kind: DeltaKind::Text, text: content.clone(), tool_call_id: None, ordinal: *text_ord });
+                on_delta(&ProviderDelta { kind: DeltaKind::Text, text: content.clone(), tool_call_id: None, tool_name: None, ordinal: *text_ord });
                 *text_ord += 1;
             }
             let tool_calls = tool.map(|(name, arguments)| ToolCall { id: random_call_id(), name: name.into(), arguments }).into_iter().collect();

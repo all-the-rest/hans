@@ -8,11 +8,39 @@ use serde_json::json;
 
 pub(super) const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-pub(super) fn fixture(name: &str) -> (App, std::path::PathBuf) {
+/// Temp directory that removes itself on drop, so the proposal fixtures do
+/// not accumulate under the system temp dir. It dereferences to the fixture's
+/// `hans.json` path; bind it (even as `_dir`) for as long as the `App` is
+/// used.
+pub(super) struct FixtureDir {
+    dir: std::path::PathBuf,
+    config: std::path::PathBuf,
+}
+
+impl std::ops::Deref for FixtureDir {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+impl AsRef<std::path::Path> for FixtureDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.config
+    }
+}
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub(super) fn fixture(name: &str) -> (App, FixtureDir) {
     fixture_with(name, true)
 }
 
-pub(super) fn fixture_with(name: &str, user_servers: bool) -> (App, std::path::PathBuf) {
+pub(super) fn fixture_with(name: &str, user_servers: bool) -> (App, FixtureDir) {
     let dir = std::env::temp_dir().join(format!(
         "hans-mcp-proposal-{name}-{}-{}",
         std::process::id(),
@@ -47,7 +75,10 @@ pub(super) fn fixture_with(name: &str, user_servers: bool) -> (App, std::path::P
     let mut config = validate_config(&value, &path.display().to_string()).unwrap();
     config.config_path = Some(path.clone());
     config.raw_json = Some(value.clone());
-    (App::create(config, &mut |_| {}).unwrap(), path)
+    (
+        App::create(config, &mut |_| {}).unwrap(),
+        FixtureDir { dir, config: path },
+    )
 }
 
 /// Call the route without consuming the confirm bucket across tests.

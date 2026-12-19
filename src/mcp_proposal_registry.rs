@@ -53,6 +53,9 @@ pub(crate) enum Finish {
 #[derive(Default)]
 struct Inner {
     entries: BTreeMap<String, McpProposal>,
+    /// Monotonic claim fence. 0 is never handed out, so an unclaimed entry
+    /// can never match a claim token.
+    next_fence: u64,
 }
 
 pub(crate) struct McpProposalRegistry {
@@ -83,16 +86,27 @@ impl McpProposalRegistry {
 
     /// A confirmation that panicked mid-apply never called `finish`; after
     /// [`APPLY_STUCK_MS`] the entry is claimable again instead of blocking
-    /// approve/deny until the TTL. A completed apply is unaffected.
-    fn recover_stuck(inner: &mut Inner, now: i64) {
-        for entry in inner.entries.values_mut() {
-            if entry.state == ProposalState::Applying
+    /// approve/deny until the TTL. Only the requesting owner's entries are
+    /// recovered: another owner's in-flight apply is never reset by a
+    /// foreign confirmation. Recovery hands out a fresh fence, so the
+    /// recovered claim's late `finish` is a no-op. A completed apply is
+    /// unaffected.
+    fn recover_stuck(inner: &mut Inner, owner: &str, now: i64) {
+        let Inner {
+            entries,
+            next_fence,
+        } = inner;
+        for entry in entries.values_mut() {
+            if entry.owner == owner
+                && entry.state == ProposalState::Applying
                 && entry
                     .applying_at
                     .is_some_and(|claimed_at| now - claimed_at >= APPLY_STUCK_MS)
             {
+                *next_fence += 1;
                 entry.state = ProposalState::Pending;
                 entry.applying_at = None;
+                entry.fence = *next_fence;
             }
         }
     }
@@ -102,14 +116,22 @@ impl McpProposalRegistry {
     }
 
     /// Register a fresh proposal. The id is random; a duplicate is
-    /// practically impossible but still fails closed.
+    /// practically impossible but still fails closed. The per-owner cap only
+    /// counts entries that could still be worked on: applied repeats and
+    /// expired tombstones inside the grace window must not block new ones
+    /// (a full tombstone slate would otherwise lock the owner out for up to
+    /// TTL + grace).
     pub fn propose(&self, proposal: McpProposal, now: i64) -> Result<(), &'static str> {
         let mut inner = self.lock();
         Self::reap(&mut inner, now);
         let own = inner
             .entries
             .values()
-            .filter(|entry| entry.owner == proposal.owner)
+            .filter(|entry| {
+                entry.owner == proposal.owner
+                    && Self::active(entry, now)
+                    && entry.state != ProposalState::Applied
+            })
             .count();
         if own >= MAX_ENTRIES_PER_OWNER {
             return Err("too many pending MCP configuration proposals");
@@ -155,13 +177,15 @@ impl McpProposalRegistry {
     ///
     /// Precedence: owner -> state -> expiry -> hash. An applied repeat stays
     /// idempotent until the tombstone is reaped at TTL + grace (a differing
-    /// hash is still a mismatch), an in-flight apply is never expired out
-    /// from under itself, and only a pending entry can answer `Expired`.
+    /// hash is still a mismatch), an in-flight apply is never answered
+    /// `Expired` while its entry is retained (past TTL + grace the tombstone
+    /// is reaped and a late `finish` is fenced off), and only a pending entry
+    /// can answer `Expired`.
     pub fn claim(&self, owner: &str, id: &str, hash: &str, now: i64) -> Claim {
         let mut inner = self.lock();
         // Deterministic regardless of earlier accesses: reap and recover here.
         Self::reap(&mut inner, now);
-        Self::recover_stuck(&mut inner, now);
+        Self::recover_stuck(&mut inner, owner, now);
         // Owner first: a foreign id must look unknown even when it expired.
         let Some(entry) = inner.entries.get(id) else {
             return Claim::NotFound;
@@ -191,36 +215,60 @@ impl McpProposalRegistry {
         if entry.hash != hash {
             return Claim::HashMismatch;
         }
+        inner.next_fence += 1;
+        let fence = inner.next_fence;
         let entry = inner.entries.get_mut(id).expect("checked above");
         entry.state = ProposalState::Applying;
         entry.applying_at = Some(now);
+        entry.fence = fence;
         Claim::Pending(Box::new(entry.clone()))
     }
 
-    /// Record the outcome of a [`Claim::Pending`]. Unknown ids are ignored
-    /// (expiry may have reaped the entry meanwhile).
-    pub fn finish(&self, id: &str, outcome: Finish) {
+    /// Record the outcome of a [`Claim::Pending`]. The claim's fencing token
+    /// must still be current: a late finish after stuck recovery (or after a
+    /// newer claim) is ignored instead of overwriting the recovered state.
+    /// Unknown ids are ignored too (expiry may have reaped the entry).
+    pub fn finish(&self, claimed: &McpProposal, outcome: Finish) {
         let mut inner = self.lock();
-        if let Some(entry) = inner.entries.get_mut(id) {
-            entry.state = match outcome {
-                Finish::Applied => ProposalState::Applied,
-                Finish::Retry => ProposalState::Pending,
-            };
-            entry.applying_at = None;
+        let Inner {
+            entries,
+            next_fence,
+        } = &mut *inner;
+        let Some(entry) = entries.get_mut(&claimed.id) else {
+            return;
+        };
+        if entry.state != ProposalState::Applying || entry.fence != claimed.fence {
+            return;
         }
+        entry.state = match outcome {
+            Finish::Applied => ProposalState::Applied,
+            Finish::Retry => ProposalState::Pending,
+        };
+        entry.applying_at = None;
+        // One token per claim: a repeated finish with the same claim is a
+        // no-op as well.
+        *next_fence += 1;
+        entry.fence = *next_fence;
     }
 
     /// Drop a proposal that can no longer apply (state drifted since it was
-    /// created).
-    pub fn discard(&self, id: &str) {
-        self.lock().entries.remove(id);
+    /// created). Fenced like `finish`: a late `Gone` from a recovered claim
+    /// must not remove a newer claim's state.
+    pub fn discard(&self, claimed: &McpProposal) {
+        let mut inner = self.lock();
+        let current = inner.entries.get(&claimed.id).is_some_and(|entry| {
+            entry.state == ProposalState::Applying && entry.fence == claimed.fence
+        });
+        if current {
+            inner.entries.remove(&claimed.id);
+        }
     }
 
     /// Explicit no-op: the proposal is removed, no configuration changes.
     pub fn deny(&self, owner: &str, id: &str, now: i64) -> Deny {
         let mut inner = self.lock();
         Self::reap(&mut inner, now);
-        Self::recover_stuck(&mut inner, now);
+        Self::recover_stuck(&mut inner, owner, now);
         // Owner first: a foreign id must look unknown even when it expired.
         let Some(entry) = inner.entries.get(id) else {
             return Deny::NotFound;
@@ -245,6 +293,18 @@ impl McpProposalRegistry {
         let name = entry.name.clone();
         inner.entries.remove(id);
         Deny::Denied(target, name)
+    }
+
+    /// Target of one own entry, expired or not. Lets the confirmation surface
+    /// decide whether a route is allowed before it consumes the entry; a
+    /// foreign id is exactly an unknown id.
+    pub fn target(&self, owner: &str, id: &str) -> Option<ProposalTarget> {
+        let inner = self.lock();
+        inner
+            .entries
+            .get(id)
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| entry.target)
     }
 
     #[cfg(test)]
