@@ -233,9 +233,9 @@ any unknown key) is rejected with a fixed error that never echoes the key,
 because credentials stay write-only through the separate form
 (`PUT /api/mcp/user-servers/:name/credential`, #103). A `null` description is treated as absent (unchanged); clearing a
 description stays with the #103 `PATCH`. Operator-target proposals require
-the `admin` role at propose time
-and again at approve time; user-target proposals are owner-only and answer
-like the #103 routes while `mcp.userServers.enabled` is the global switch.
+the `admin` role at propose time, again at approve time and to list/get them;
+user-target proposals are owner-only and answer like the #103 routes while
+`mcp.userServers.enabled` is the global switch.
 
 At propose time the tool reads the current state (operator config root under
 the shared config write lock, or the owner's row), builds the hypothetical
@@ -258,7 +258,9 @@ field paths/names only. A proposal is:
   reaps, so the answer never depends on whether an unrelated request ran
   first. An applied proposal is
   idempotent for the same window: a repeat approve answers `200` until the
-  tombstone is reaped and `404` afterwards. At most 32 entries per owner.
+  tombstone is reaped and `404` afterwards. At most 32 open entries per
+  owner: applied and expired tombstones inside the grace window do not count,
+  so a full tombstone slate never locks the owner out.
 
 The API view for the owner contains `id`, `hash`, `target`, `action`, `name`,
 `fields`, `values`, `status`, `sessionId`, `createdAt` and `expiresAt`.
@@ -272,10 +274,10 @@ Audit rows and events never carry any of these values.
 
 | Route | Effect |
 |---|---|
-| `GET /api/mcp/config-proposals` | Own active proposals only (`{data: [...]}`). A foreign proposal never appears. With `mcp.userServers.enabled: false` it answers the fixed `403 UserServersDisabled`, like every #103 route. |
-| `GET /api/mcp/config-proposals/:id` | One own active proposal; a foreign, unknown or expired id is the same `404` (an expired tombstone still answers the confirmation routes with `410`). Same `403` while the user-server kill switch is off. |
-| `POST /api/mcp/config-proposals/:id/approve` | Body `{"hash": "<64 hex>"}`. Applies exactly once; repeats answer `200` with `status: "applied"` until the tombstone is reaped at TTL + grace. |
-| `POST /api/mcp/config-proposals/:id/deny` | Explicit no-op: removes the proposal, changes no configuration; on an already applied proposal it answers `200 applied` and removes nothing. |
+| `GET /api/mcp/config-proposals` | Own active proposals only (`{data: [...]}`). A foreign proposal never appears. User-target entries are omitted while `mcp.userServers.enabled: false` (the fixed `403 UserServersDisabled` applies to the user routes); operator-target entries are shown only to admins. |
+| `GET /api/mcp/config-proposals/:id` | One own active proposal; a foreign, unknown or expired id is the same `404` (an expired tombstone still answers the confirmation routes with `410`). A user-target proposal answers the fixed `403 UserServersDisabled` while the kill switch is off; an operator-target one answers `403 admin role required` to a non-admin. |
+| `POST /api/mcp/config-proposals/:id/approve` | Body `{"hash": "<64 hex>"}`. Applies exactly once; repeats answer `200` with `status: "applied"` until the tombstone is reaped at TTL + grace. User-target approvals are gated by the kill switch, operator-target ones by the admin role (both re-checked). |
+| `POST /api/mcp/config-proposals/:id/deny` | Explicit no-op: removes the proposal, changes no configuration; on an already applied proposal it answers `200 applied` and removes nothing (only until the tombstone is reaped, then `404`). A user-target deny is gated by the kill switch like approve; an operator-target deny stays available to its owner. |
 
 The confirmation checks in this order: **state, then expiry, then hash**. A
 missing/malformed hash body (wrong shape, length, non-hex or an extra key) is
@@ -285,33 +287,50 @@ proposal answers `200` with `status: "applied"` until the tombstone is reaped
 answers `410` while the tombstone is retained - even with a wrong hash, the
 expiry is checked first - and `404` once the grace window is over and it has
 been reaped. A hash that differs from the stored one is `409` and does not
-consume the proposal; a conflicting in-flight confirmation is `409`.
+consume the proposal; a conflicting in-flight confirmation is `409`. On a
+tombstone with the kill switch off (or for a demoted operator owner) the
+routes differ: `approve` resolves the tombstone first and still answers `200`
+(status only, no values) or `410`, `deny` checks the gate first and answers
+`403`, and `get` only sees active proposals, so it answers `404`.
 
 A confirmation that panics while applying never records an outcome: the entry
-stays `applying` and the next approve/deny recovers it to pending after 60
-seconds (far below the 10-minute TTL), so the entry is never blocked for the
-whole TTL. The mutex itself is poison-recovered.
+stays `applying` and the same owner's next approve/deny recovers it to pending
+after 60 seconds (far below the 10-minute TTL), so the entry is never blocked
+for the whole TTL. Recovery is owner-scoped (another owner's confirmation can
+never reset an in-flight apply) and hands out a fresh fencing token, so the
+recovered attempt's late finish is ignored. The mutex itself is
+poison-recovered.
 
 Approving re-checks the live state first. Each proposal stores a fingerprint
 of the state it was computed against (the operator config entry, or the user
-row's `updated_at`): a same-named server recreated after a delete proposal, a
-row changed through the #103 routes, or a server created/deleted meanwhile is
-drift, and the proposal is discarded with a fixed `409` (`proposal no longer
-applies`). A user update therefore never overwrites a newer row, and an
-operator delete never removes a recreated same-named server. An operator
-delete whose root entry is already gone is the same clean `409`, never a
-`500` left pending. Transient store/config errors (database error, quota
-race) answer `500` and leave the proposal pending for a retry; only genuine
-gone/changed outcomes answer `409`.
+row's monotonic `updated_at` version): a same-named server recreated with
+different content after a delete proposal, a row changed through the #103
+routes, or a server created/deleted meanwhile with other content is drift,
+and the proposal is discarded with a fixed `409` (`proposal no longer
+applies`). An identical server that already exists - a retry after a partial
+apply, or one created through the admin/#103 route - converges instead. An
+update/delete proposal without a stored pre-state fails closed with the same
+`409` (create proposals carry `pre_state: None` by design: there is nothing to
+compare against), and a user row is read under the shared config write lock so
+its version cannot change between reads. A user update therefore never overwrites a newer row,
+and an operator delete never removes a recreated same-named server. An
+operator delete whose root entry is already gone is the same clean `409`,
+never a `500` left pending. Transient store/config errors (database error,
+quota race) answer `500` and leave the proposal pending for a retry; only
+genuine gone/changed outcomes answer `409`.
 
 Operator proposals apply under the shared config write lock through
 `mcp_admin`'s create/delete core (full validation, 0600 atomic write, policy
 seed, runtime registration); a retry after a partial create (config written,
 runtime registration missing) converges by registering the already-persisted
-server instead of answering `500` on the duplicate until it is denied. User
-proposals apply through `user_mcp_store` and the owner reconcile; a failed
-reconcile never fails the confirmation (the persisted row is the truth and
-the runtime converges later).
+server instead of answering `500` on the duplicate until it is denied. The
+converging path re-checks the bidirectional name reservation and seeds the
+policy row when missing (a manually created server must never
+bootstrap-approve its tools), and it never duplicates the per-resource audit
+row: the `mcp.server.create`/`mcp.user_server.create` row is written at most
+once per proposal. User proposals apply through `user_mcp_store` and the
+owner reconcile; a failed reconcile never fails the confirmation (the
+persisted row is the truth and the runtime converges later).
 
 Confirmations are rate-limited per user (10/min, login-limiter pattern,
 `429` with `Retry-After`); the tool itself uses the per-user tool-call limit

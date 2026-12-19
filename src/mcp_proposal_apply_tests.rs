@@ -76,7 +76,7 @@ fn deny_is_a_no_op() {
 
 #[test]
 fn applied_repeat_past_ttl_is_idempotent_but_wrong_hash_is_409() {
-    let (app, _) = fixture("applied-repeat");
+    let (app, _dir) = fixture("applied-repeat");
     let (id, view) = propose(
         &app,
         "alice",
@@ -108,7 +108,7 @@ fn applied_repeat_past_ttl_is_idempotent_but_wrong_hash_is_409() {
 
 #[test]
 fn applied_proposals_write_the_per_resource_trail() {
-    let (app, _) = fixture("trail");
+    let (app, _dir) = fixture("trail");
     let sub = app.events.subscribe("alice", None);
     let mut ids: Vec<(String, String)> = Vec::new();
     let mut confirmed = |app: &App, args: Value| {

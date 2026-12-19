@@ -41,6 +41,17 @@ fn request(port: u16, method: &str, path: &str, auth: &str, body: &str) -> (u16,
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+/// Stops the served listener when the test ends (also on panic).
+struct ServerGuard {
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn confirmation_surface_works_over_tcp() {
     let (app, path) = fixture("tcp");
@@ -51,22 +62,39 @@ fn confirmation_surface_works_over_tcp() {
                "url": "https://mcp.example.com/mcp"}),
     )
     .unwrap();
+    let (deny_id, _) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "tcpother",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
     let hash = hash_of(&view);
     let (listener, port) = crate::http::bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _server = ServerGuard {
+        shutdown: shutdown.clone(),
+    };
     let flag = shutdown.clone();
     std::thread::spawn(move || crate::http::serve_listener(app, listener, flag));
 
     let alice = basic("alice", "pw");
     let (status, body) = request(port, "GET", BASE, &alice, "");
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"].as_array().unwrap().len(), 1);
-    assert_eq!(body["data"][0]["id"], id.as_str());
+    assert_eq!(body["data"].as_array().unwrap().len(), 2);
 
-    // A foreign user never sees it.
-    let (status, body) = request(port, "GET", BASE, &basic("bob", "pw"), "");
+    // Owner read works; a foreign user gets the uniform 404.
+    let (status, body) = request(port, "GET", &format!("{BASE}/{id}"), &alice, "");
     assert_eq!(status, 200, "{body}");
-    assert!(body["data"].as_array().unwrap().is_empty());
+    assert_eq!(body["id"], id.as_str());
+    let (status, _) = request(
+        port,
+        "GET",
+        &format!("{BASE}/{id}"),
+        &basic("bob", "pw"),
+        "",
+    );
+    assert_eq!(status, 404);
 
     let (status, body) = request(
         port,
@@ -88,7 +116,17 @@ fn confirmation_surface_works_over_tcp() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["status"], "applied");
 
+    // Deny on the applied tombstone is the documented no-op ...
+    let (status, body) = request(port, "POST", &format!("{BASE}/{id}/deny"), &alice, "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "applied");
+    // ... while denying a pending proposal removes it.
+    let (status, body) = request(port, "POST", &format!("{BASE}/{deny_id}/deny"), &alice, "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "denied");
+    let (status, _) = request(port, "GET", &format!("{BASE}/{deny_id}"), &alice, "");
+    assert_eq!(status, 404);
+
     let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(root["mcp"]["servers"][0]["name"], "tcpsearch");
-    shutdown.store(true, Ordering::Relaxed);
 }

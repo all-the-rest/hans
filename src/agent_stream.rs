@@ -39,6 +39,16 @@ pub(crate) fn stream_step(
         let mut disconnected = false;
         let cancel_flag = cancel.clone();
         let session_id = session.id.clone();
+        // Argument deltas are raw provider fragments, so they cannot be
+        // filtered after the fact. `mcp_config_propose` arguments may carry a
+        // credential in a documented-but-invalid value; its deltas are never
+        // streamed. When the tool is offered but a delta does not name its
+        // tool yet, drop it (fail closed) rather than guess.
+        let proposal_offered = tools.iter().any(|definition| {
+            definition["function"]["name"].as_str() == Some("mcp_config_propose")
+        });
+        let mut tool_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut on_delta = |delta: &ProviderDelta| {
             if disconnected {
                 return;
@@ -54,12 +64,27 @@ pub(crate) fn stream_step(
                     "messageId": draft_id_num, "partId": "p0",
                     "ordinal": delta.ordinal, "delta": delta.text,
                 }),
-                DeltaKind::ToolArgs => json!({
-                    "type": "tool_args_delta", "sessionId": session_id,
-                    "messageId": draft_id_num,
-                    "toolCallId": delta.tool_call_id,
-                    "ordinal": delta.ordinal, "delta": delta.text,
-                }),
+                DeltaKind::ToolArgs => {
+                    let key = delta.tool_call_id.clone().unwrap_or_default();
+                    if let Some(name) = &delta.tool_name {
+                        tool_names.insert(key.clone(), name.clone());
+                    }
+                    let known = delta
+                        .tool_name
+                        .as_deref()
+                        .or_else(|| tool_names.get(&key).map(String::as_str));
+                    match known {
+                        Some("mcp_config_propose") => return,
+                        None if proposal_offered => return,
+                        _ => {}
+                    }
+                    json!({
+                        "type": "tool_args_delta", "sessionId": session_id,
+                        "messageId": draft_id_num,
+                        "toolCallId": delta.tool_call_id,
+                        "ordinal": delta.ordinal, "delta": delta.text,
+                    })
+                }
             };
             if !emit(&event) {
                 disconnected = true;

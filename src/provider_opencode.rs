@@ -357,6 +357,21 @@ fn part_text(part: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+/// The tool name carried by an OpenCode part or frame, if any. OpenCode names
+/// the tool it executed on the part (`tool`), with `name`/`toolName` as the
+/// tolerant variants; keeping it on the delta lets the turn filter argument
+/// progress by tool instead of failing closed for every tool.
+fn tool_name(part: &Value) -> Option<String> {
+    for key in ["tool", "name", "toolName"] {
+        if let Some(name) = part.get(key).and_then(Value::as_str) {
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 struct Accumulator {
     content: String,
     usage: Value,
@@ -382,6 +397,7 @@ impl Accumulator {
         kind: DeltaKind,
         text: &str,
         tool_call_id: Option<String>,
+        tool_name: Option<String>,
     ) {
         let ord = match kind {
             DeltaKind::Text => {
@@ -413,6 +429,7 @@ impl Accumulator {
             kind,
             text: text.to_string(),
             tool_call_id,
+            tool_name,
             ordinal: ord,
         });
     }
@@ -426,11 +443,11 @@ impl Accumulator {
             match part.get("type").and_then(Value::as_str).unwrap_or("") {
                 "text" => {
                     let text = part_text(&part, &["text", "content"]);
-                    self.emit(on_delta, DeltaKind::Text, &text, None);
+                    self.emit(on_delta, DeltaKind::Text, &text, None, None);
                 }
                 "reasoning" => {
                     let text = part_text(&part, &["text", "content", "reasoning"]);
-                    self.emit(on_delta, DeltaKind::Reasoning, &text, None);
+                    self.emit(on_delta, DeltaKind::Reasoning, &text, None, None);
                 }
                 "tool" | "tool-call" | "tool_call" => {
                     let text = part_text(&part, &["args", "arguments", "input", "state"]);
@@ -442,7 +459,9 @@ impl Accumulator {
                         .map(str::to_string);
                     // OpenCode executed (or is executing) this tool itself;
                     // Hans surfaces progress only and never re-dispatches it.
-                    self.emit(on_delta, DeltaKind::ToolArgs, &text, id);
+                    // The part names the tool, so argument deltas stay
+                    // attributable (and can be filtered by name).
+                    self.emit(on_delta, DeltaKind::ToolArgs, &text, id, tool_name(&part));
                 }
                 _ => {}
             }
@@ -463,12 +482,12 @@ impl Accumulator {
             "done" => false,
             "text.delta" => {
                 let text = part_text(&payload, &["delta", "text", "content"]);
-                self.emit(on_delta, DeltaKind::Text, &text, None);
+                self.emit(on_delta, DeltaKind::Text, &text, None, None);
                 true
             }
             "reasoning.delta" => {
                 let text = part_text(&payload, &["delta", "reasoning", "text", "content"]);
-                self.emit(on_delta, DeltaKind::Reasoning, &text, None);
+                self.emit(on_delta, DeltaKind::Reasoning, &text, None, None);
                 true
             }
             "tool.args" | "tool.call" | "tool.delta" => {
@@ -479,7 +498,13 @@ impl Accumulator {
                     .or_else(|| payload.get("toolCallId"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                self.emit(on_delta, DeltaKind::ToolArgs, &text, id);
+                self.emit(
+                    on_delta,
+                    DeltaKind::ToolArgs,
+                    &text,
+                    id,
+                    tool_name(&payload),
+                );
                 true
             }
             "usage" => {

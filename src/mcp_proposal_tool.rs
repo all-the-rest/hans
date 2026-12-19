@@ -74,9 +74,7 @@ fn parse_args(args: &Value) -> Result<Proposed, String> {
     };
     let description = match object.get("description") {
         None | Some(Value::Null) => None,
-        Some(Value::String(text))
-            if text.chars().count() <= 512 && !text.chars().any(char::is_control) =>
-        {
+        Some(Value::String(text)) if crate::mcp_proposals::valid_description_value(text) => {
             Some(text.clone())
         }
         Some(_) => return Err("invalid description".to_string()),
@@ -98,7 +96,7 @@ fn parse_args(args: &Value) -> Result<Proposed, String> {
 
 /// Operator-target proposals run against the real config root and must pass
 /// the FULL config parser on the hypothetical state. Returns the changed
-/// field paths.
+/// field paths and the optional pre-state fingerprint.
 fn operator_fields(
     agent: &Agent,
     username: &str,
@@ -188,7 +186,12 @@ fn operator_fields(
 }
 
 /// User-target proposals act on the owner's own row through the same store
-/// and egress validators as the #103 API. Returns the changed field names.
+/// and egress validators as the #103 API. Returns the changed field names
+/// and the optional pre-state fingerprint.
+///
+/// Every read happens under `CONFIG_WRITE_LOCK`, the same guard every #103
+/// write holds, so the row and its fingerprint come from one consistent
+/// state instead of two reads that could describe different rows.
 fn user_fields(
     agent: &Agent,
     username: &str,
@@ -197,8 +200,9 @@ fn user_fields(
     if !agent.mcp.user_servers_enabled() {
         return Err("user MCP servers are disabled".to_string());
     }
+    let _guard = crate::admin_providers::config_write_guard();
     let store = &agent.store;
-    let describe = |text: &str| text.chars().count() <= 512 && !text.chars().any(char::is_control);
+    let describe = crate::mcp_proposals::valid_description_value;
     match proposed.action {
         ProposalAction::Create => {
             if agent.mcp.server_config(&proposed.name).is_some() {

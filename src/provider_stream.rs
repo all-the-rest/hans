@@ -28,6 +28,7 @@ fn emit(
     kind: DeltaKind,
     text: &str,
     id: Option<String>,
+    tool_name: Option<String>,
     ord: &mut u64,
 ) {
     if text.is_empty() && kind != DeltaKind::ToolArgs {
@@ -37,6 +38,7 @@ fn emit(
         kind,
         text: text.to_string(),
         tool_call_id: id,
+        tool_name,
         ordinal: *ord,
     });
     *ord += 1;
@@ -232,14 +234,21 @@ fn stream_openai(
             .filter(|s| !s.is_empty())
         {
             content.push_str(text);
-            emit(on_delta, DeltaKind::Text, text, None, &mut text_ord);
+            emit(on_delta, DeltaKind::Text, text, None, None, &mut text_ord);
         }
         let reasoning = delta
             .get("reasoning_content")
             .and_then(Value::as_str)
             .or_else(|| delta.get("reasoning").and_then(Value::as_str));
         if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
-            emit(on_delta, DeltaKind::Reasoning, text, None, &mut reason_ord);
+            emit(
+                on_delta,
+                DeltaKind::Reasoning,
+                text,
+                None,
+                None,
+                &mut reason_ord,
+            );
         }
         if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, entry) in deltas.iter().enumerate() {
@@ -277,8 +286,9 @@ fn stream_openai(
                 {
                     call.args.push_str(args);
                     let id = call.id.clone().unwrap_or_else(|| format!("tc_{index}"));
+                    let name = (!call.name.is_empty()).then(|| call.name.clone());
                     let ord = tool_ords.entry(id.clone()).or_insert(0);
-                    emit(on_delta, DeltaKind::ToolArgs, args, Some(id), ord);
+                    emit(on_delta, DeltaKind::ToolArgs, args, Some(id), name, ord);
                 }
             }
         }
@@ -352,11 +362,18 @@ fn stream_anthropic(
                     "text_delta" => {
                         let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
                         content.push_str(text);
-                        emit(on_delta, DeltaKind::Text, text, None, &mut text_ord);
+                        emit(on_delta, DeltaKind::Text, text, None, None, &mut text_ord);
                     }
                     "thinking_delta" => {
                         let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
-                        emit(on_delta, DeltaKind::Reasoning, text, None, &mut reason_ord);
+                        emit(
+                            on_delta,
+                            DeltaKind::Reasoning,
+                            text,
+                            None,
+                            None,
+                            &mut reason_ord,
+                        );
                     }
                     "input_json_delta" => {
                         let fragment = delta
@@ -370,8 +387,9 @@ fn stream_anthropic(
                         });
                         entry.args.push_str(fragment);
                         let id = entry.id.clone().unwrap_or_else(|| format!("tc_{index}"));
+                        let name = (!entry.name.is_empty()).then(|| entry.name.clone());
                         let ord = tool_ords.entry(id.clone()).or_insert(0);
-                        emit(on_delta, DeltaKind::ToolArgs, fragment, Some(id), ord);
+                        emit(on_delta, DeltaKind::ToolArgs, fragment, Some(id), name, ord);
                     }
                     _ => {}
                 }

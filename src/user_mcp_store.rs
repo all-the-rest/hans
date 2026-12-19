@@ -71,9 +71,33 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            PRIMARY KEY (username, name)
          );
          CREATE INDEX IF NOT EXISTS user_mcp_servers_user_idx
-           ON user_mcp_servers(username, name);",
+           ON user_mcp_servers(username, name);
+         CREATE TABLE IF NOT EXISTS user_mcp_sequence (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           next INTEGER NOT NULL
+         );",
     )
     .map_err(|error| format!("cannot initialise user MCP schema: {error}"))
+}
+
+/// Monotonic row version. It lives in its own single-row table so a physical
+/// delete (or `wipe_user`/`delete_all`) can never hand the same version to a
+/// recreated row: every write consumes the next value. The value is also at
+/// least the wall clock, so it stays a sensible `updatedAt`, and it never goes
+/// backwards when the clock does.
+fn bump_version(conn: &Connection, now: i64) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO user_mcp_sequence (id, next) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET next = MAX(?1, next + 1)",
+        params![now],
+    )
+    .map_err(|error| error.to_string())?;
+    conn.query_row(
+        "SELECT next FROM user_mcp_sequence WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn namespace(field: &str, name: &str) -> String {
@@ -266,13 +290,19 @@ pub fn insert(
         valid_auth(auth)?;
     }
     let conn = store.lock();
-    let count: i64 = conn
+    let (count, existing): (i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*) FROM user_mcp_servers WHERE username = ?1",
-            params![owner],
-            |row| row.get(0),
+            "SELECT COUNT(*), COALESCE(MAX(CASE WHEN name = ?2 THEN 1 ELSE 0 END), 0)
+               FROM user_mcp_servers WHERE username = ?1",
+            params![owner, new.name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|error| error.to_string())?;
+    // An existing row wins over the quota: a crash retry at exactly the cap
+    // must converge on the created row, not look like a transient error.
+    if existing != 0 {
+        return Err("user MCP server already exists".to_string());
+    }
     if count as usize >= MAX_SERVERS_PER_USER {
         return Err("user MCP server quota exceeded".to_string());
     }
@@ -282,7 +312,10 @@ pub fn insert(
         Some(auth) => Some(seal(crypto, owner, new.name, NS_AUTH, &auth_json(auth))?),
         None => None,
     };
-    let now = now_ms();
+    let created_at = now_ms();
+    // `updated_at` is the row version a proposal is bound to: it comes from a
+    // sequence that deletes cannot reset.
+    let version = bump_version(&conn, created_at)?;
     conn.execute(
         "INSERT INTO user_mcp_servers
            (username, name, url, description, auth, enabled, created_at, updated_at)
@@ -294,8 +327,8 @@ pub fn insert(
             new.description,
             auth,
             i64::from(new.enabled),
-            now,
-            now
+            created_at,
+            version
         ],
     )
     .map_err(|error| {
@@ -309,8 +342,8 @@ pub fn insert(
         name: new.name.to_string(),
         description: new.description.map(str::to_string),
         enabled: new.enabled,
-        created_at: now,
-        updated_at: now,
+        created_at,
+        updated_at: version,
     })
 }
 
@@ -331,7 +364,7 @@ pub fn update(
         Some(url) => Some(seal(store.crypto(), owner, name, NS_URL, url)?),
         None => None,
     };
-    let now = now_ms();
+    let now = bump_version(&conn, now_ms())?;
     let changed = conn
         .execute(
             "UPDATE user_mcp_servers SET
@@ -376,11 +409,12 @@ pub fn set_credential(
     valid_auth(auth)?;
     let conn = store.lock();
     let sealed = seal(store.crypto(), owner, name, NS_AUTH, &auth_json(auth))?;
+    let version = bump_version(&conn, now_ms())?;
     let changed = conn
         .execute(
             "UPDATE user_mcp_servers SET auth = ?3, updated_at = ?4
              WHERE username = ?1 AND name = ?2",
-            params![owner, name, sealed, now_ms()],
+            params![owner, name, sealed, version],
         )
         .map_err(|error| error.to_string())?;
     Ok(changed != 0)
@@ -388,11 +422,12 @@ pub fn set_credential(
 
 pub fn clear_credential(store: &Store, owner: &str, name: &str) -> Result<bool, String> {
     let conn = store.lock();
+    let version = bump_version(&conn, now_ms())?;
     let changed = conn
         .execute(
             "UPDATE user_mcp_servers SET auth = NULL, updated_at = ?3
              WHERE username = ?1 AND name = ?2",
-            params![owner, name, now_ms()],
+            params![owner, name, version],
         )
         .map_err(|error| error.to_string())?;
     Ok(changed != 0)

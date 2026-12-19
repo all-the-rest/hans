@@ -35,7 +35,7 @@ fn propose_creates_no_write_and_stores_a_hash() {
 
 #[test]
 fn foreign_proposals_are_indistinguishable_from_unknown() {
-    let (app, _) = fixture("foreign");
+    let (app, _dir) = fixture("foreign");
     let (id, view) = propose(
         &app,
         "alice",
@@ -69,7 +69,7 @@ fn foreign_proposals_are_indistinguishable_from_unknown() {
 
 #[test]
 fn hash_mismatch_is_409_and_expiry_is_410() {
-    let (app, _) = fixture("hash-expiry");
+    let (app, _dir) = fixture("hash-expiry");
     let (id, view) = propose(
         &app,
         "alice",
@@ -101,7 +101,7 @@ fn hash_mismatch_is_409_and_expiry_is_410() {
 
 #[test]
 fn expiry_precedes_hash_on_the_route() {
-    let (app, _) = fixture("expiry-first");
+    let (app, _dir) = fixture("expiry-first");
     let (id, _) = propose(
         &app,
         "alice",
@@ -125,7 +125,7 @@ fn expiry_precedes_hash_on_the_route() {
 
 #[test]
 fn deny_on_expired_tombstone_is_410_then_404_after_grace() {
-    let (app, _) = fixture("deny-expiry");
+    let (app, _dir) = fixture("deny-expiry");
     let (id, _) = propose(
         &app,
         "alice",
@@ -164,7 +164,7 @@ fn deny_on_expired_tombstone_is_410_then_404_after_grace() {
 
 #[test]
 fn malformed_hash_is_400() {
-    let (app, _) = fixture("malformed-hash");
+    let (app, _dir) = fixture("malformed-hash");
     let (id, _) = propose(
         &app,
         "alice",
@@ -186,7 +186,7 @@ fn malformed_hash_is_400() {
 
 #[test]
 fn no_credential_or_config_value_reaches_proposal_event_audit_or_transcript() {
-    let (app, _) = fixture("credential");
+    let (app, _dir) = fixture("credential");
     let sub = app.events.subscribe("alice", None);
     let secret = "sentinel-credential-value";
     let error = propose(
@@ -242,7 +242,7 @@ fn no_credential_or_config_value_reaches_proposal_event_audit_or_transcript() {
 
 #[test]
 fn plan_cannot_call_the_tool() {
-    let (app, _) = fixture("plan");
+    let (app, _dir) = fixture("plan");
     let session = app.store.create_session("alice", "plan").unwrap();
     let plan = crate::agents::find("plan").unwrap();
     let error = app
@@ -264,7 +264,7 @@ fn plan_cannot_call_the_tool() {
 
 #[test]
 fn propose_rate_limit_applies() {
-    let (app, _) = fixture("rate");
+    let (app, _dir) = fixture("rate");
     app.limiter.reset("mcp_proposal_propose:alice");
     for _ in 0..10 {
         propose_without_reset(
@@ -287,7 +287,7 @@ fn propose_rate_limit_applies() {
 
 #[test]
 fn confirm_rate_limit_applies() {
-    let (app, _) = fixture("confirm-rate");
+    let (app, _dir) = fixture("confirm-rate");
     let (id, _) = propose(
         &app,
         "alice",
@@ -321,7 +321,7 @@ fn confirm_rate_limit_applies() {
 
 #[test]
 fn method_precheck_wins_over_body_parsing() {
-    let (app, _) = fixture("methods");
+    let (app, _dir) = fixture("methods");
     assert_eq!(
         precheck_method(BASE, "POST").map(|reply| reply.status),
         Some(405)
@@ -348,15 +348,132 @@ fn method_precheck_wins_over_body_parsing() {
 }
 
 #[test]
-fn kill_switch_closes_list_and_get_like_the_103_routes() {
-    let (app, _) = fixture_with("kill-switch", false);
+fn kill_switch_scopes_to_user_target_proposals() {
+    let (app, _dir) = fixture_with("kill-switch", false);
+    let now = crate::db::now_ms();
+    let plant = |id: &str, target: ProposalTarget| {
+        let hash = content_hash(
+            "alice",
+            "ses_x",
+            target,
+            ProposalAction::Create,
+            "mine",
+            Some("https://mcp.example.com/mcp"),
+            None,
+            None,
+        );
+        app.agent
+            .mcp_proposals()
+            .propose(
+                McpProposal::new(
+                    id.to_string(),
+                    "alice".to_string(),
+                    "ses_x".to_string(),
+                    target,
+                    ProposalAction::Create,
+                    "mine".to_string(),
+                    Some("https://mcp.example.com/mcp".to_string()),
+                    None,
+                    None,
+                    vec![],
+                    None,
+                    hash.clone(),
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        hash
+    };
+    let user_hash = plant("prop_user", ProposalTarget::User);
+    let operator_hash = plant("prop_operator", ProposalTarget::Operator);
+    // The list filters only the user-target entry.
+    let list = route(&app, "GET", BASE, json!({}), "alice");
+    assert_eq!(list.status, 200);
+    let data = list.body["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1, "{:?}", list.body);
+    assert_eq!(data[0]["id"], "prop_operator");
+    // get: the user proposal answers the fixed #103 403, the operator one
+    // stays readable (operator proposals never touch user servers).
+    let user_get = route(
+        &app,
+        "GET",
+        &format!("{BASE}/prop_user"),
+        json!({}),
+        "alice",
+    );
+    assert_eq!(user_get.status, 403, "{:?}", user_get.body);
+    assert_eq!(user_get.body["_tag"], "UserServersDisabled");
+    assert_eq!(
+        route(
+            &app,
+            "GET",
+            &format!("{BASE}/prop_operator"),
+            json!({}),
+            "alice"
+        )
+        .status,
+        200
+    );
+    // approve/deny of the user proposal are gated the same way ...
+    let approve = route(
+        &app,
+        "POST",
+        &format!("{BASE}/prop_user/approve"),
+        json!({"hash": user_hash}),
+        "alice",
+    );
+    assert_eq!(approve.status, 403, "{:?}", approve.body);
+    assert_eq!(
+        route(
+            &app,
+            "POST",
+            &format!("{BASE}/prop_user/deny"),
+            json!({}),
+            "alice"
+        )
+        .status,
+        403
+    );
+    // ... while the operator proposal can still be approved by the admin.
+    let approve = route(
+        &app,
+        "POST",
+        &format!("{BASE}/prop_operator/approve"),
+        json!({"hash": operator_hash}),
+        "alice",
+    );
+    assert_eq!(approve.status, 200, "{:?}", approve.body);
+    assert!(app.mcp.server_config("mine").is_some());
+    // An applied repeat stays `200`, but the body is status-only while the
+    // kill switch is off: the tombstone view must not leak values either.
+    let registry = app.agent.mcp_proposals();
+    let claimed = match registry.claim("alice", "prop_user", &user_hash, now) {
+        Claim::Pending(proposal) => proposal,
+        _ => panic!("expected a pending claim"),
+    };
+    registry.finish(&claimed, Finish::Applied);
+    let repeat = route(
+        &app,
+        "POST",
+        &format!("{BASE}/prop_user/approve"),
+        json!({"hash": user_hash}),
+        "alice",
+    );
+    assert_eq!(repeat.status, 200, "{:?}", repeat.body);
+    assert_eq!(repeat.body, json!({"id": "prop_user", "status": "applied"}));
+}
+
+#[test]
+fn operator_proposal_values_require_admin_at_read_time() {
+    let (app, _dir) = fixture("operator-read-admin");
     let now = crate::db::now_ms();
     let hash = content_hash(
-        "alice",
+        "bob",
         "ses_x",
-        ProposalTarget::User,
+        ProposalTarget::Operator,
         ProposalAction::Create,
-        "mine",
+        "shared",
         Some("https://mcp.example.com/mcp"),
         None,
         None,
@@ -365,12 +482,12 @@ fn kill_switch_closes_list_and_get_like_the_103_routes() {
         .mcp_proposals()
         .propose(
             McpProposal::new(
-                "prop_x".to_string(),
-                "alice".to_string(),
+                "prop_operator".to_string(),
+                "bob".to_string(),
                 "ses_x".to_string(),
-                ProposalTarget::User,
+                ProposalTarget::Operator,
                 ProposalAction::Create,
-                "mine".to_string(),
+                "shared".to_string(),
                 Some("https://mcp.example.com/mcp".to_string()),
                 None,
                 None,
@@ -382,11 +499,30 @@ fn kill_switch_closes_list_and_get_like_the_103_routes() {
             now,
         )
         .unwrap();
-    for reply in [
-        route(&app, "GET", BASE, json!({}), "alice"),
-        route(&app, "GET", &format!("{BASE}/prop_x"), json!({}), "alice"),
-    ] {
-        assert_eq!(reply.status, 403, "{:?}", reply.body);
-        assert_eq!(reply.body["_tag"], "UserServersDisabled");
-    }
+    // bob is a plain user: neither list nor get exposes the operator values.
+    let list = route(&app, "GET", BASE, json!({}), "bob");
+    assert_eq!(list.status, 200);
+    assert!(list.body["data"].as_array().unwrap().is_empty());
+    let get = route(
+        &app,
+        "GET",
+        &format!("{BASE}/prop_operator"),
+        json!({}),
+        "bob",
+    );
+    assert_eq!(get.status, 403, "{:?}", get.body);
+    assert_eq!(get.body["message"], "admin role required");
+}
+
+#[test]
+fn propose_operator_target_requires_admin() {
+    let (app, _dir) = fixture("propose-admin");
+    let error = propose(
+        &app,
+        "bob",
+        json!({"target": "operator", "action": "create", "name": "shared",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap_err();
+    assert!(error.contains("admin role required"), "{error}");
 }

@@ -66,7 +66,7 @@ impl ProposalAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProposalState {
+enum ProposalState {
     Pending,
     /// A confirmation is applying right now; a concurrent one is refused.
     Applying,
@@ -94,9 +94,15 @@ pub(crate) struct McpProposal {
     pub hash: String,
     pub created_at: i64,
     pub expires_at: i64,
-    pub(crate) state: ProposalState,
+    /// Private state machine fields: `registry_impl` is a child module and
+    /// drives them; nothing outside this module can.
+    state: ProposalState,
     /// When the current `Applying` state was claimed, for stuck recovery.
     applying_at: Option<i64>,
+    /// Fencing token of the current claim. Stuck recovery invalidates it, so
+    /// a late `finish` from the recovered claim can never overwrite the
+    /// recovered (or re-claimed) state.
+    fence: u64,
 }
 
 /// Manual: the typed values (`url`, `description`, ...) must never reach a
@@ -155,6 +161,7 @@ impl McpProposal {
             expires_at: created_at + PROPOSAL_TTL_MS,
             state: ProposalState::Pending,
             applying_at: None,
+            fence: 0,
         }
     }
 
@@ -252,10 +259,41 @@ pub(crate) fn user_fingerprint(updated_at: i64) -> String {
 pub(crate) const PROPOSE_ARG_KEYS: &[&str] =
     &["target", "action", "name", "url", "description", "enabled"];
 
+/// The description rule shared by the tool's parser and the echo filter.
+pub(crate) fn valid_description_value(text: &str) -> bool {
+    text.chars().count() <= 512 && !text.chars().any(char::is_control)
+}
+
+/// Whether one documented argument value is acceptable for the echo. Values
+/// are checked with the same rules the tool applies before it accepts them:
+/// a credential smuggled into a documented key (URL userinfo, a control
+/// character in a description) is dropped here instead of being streamed or
+/// persisted and only rejected later.
+fn echo_value_is_safe(key: &str, value: &Value, target: Option<&str>) -> bool {
+    match key {
+        "target" => matches!(value.as_str(), Some("operator" | "user")),
+        "action" => matches!(value.as_str(), Some("create" | "update" | "delete")),
+        "name" => value.as_str().is_some_and(|name| {
+            !name.is_empty() && name.len() <= 64 && crate::config::valid_mcp_server_name(name)
+        }),
+        // The URL rule depends on the target, exactly like the write paths:
+        // operator creates use the admin URL rule, user servers the egress one.
+        "url" => value.as_str().is_some_and(|url| match target {
+            Some("operator") => crate::mcp_admin::valid_create_url(url),
+            Some("user") => crate::mcp_egress::validate_url(url).is_ok(),
+            _ => false,
+        }),
+        "description" => value.as_str().is_some_and(valid_description_value),
+        "enabled" => value.is_boolean(),
+        _ => false,
+    }
+}
+
 /// Display/storage copy of a tool call's arguments. For `mcp_config_propose`
-/// only the documented keys survive, so a credential smuggled into an unknown
-/// field (which the tool rejects) never reaches the streamed `tool_call` echo
-/// or the stored transcript. Other tools are unchanged.
+/// only the documented keys with acceptable values survive, so a credential
+/// smuggled into an unknown field or an invalid documented value (which the
+/// tool rejects) never reaches the streamed `tool_call` echo or the stored
+/// transcript. Other tools are unchanged.
 pub(crate) fn echo_arguments(name: &str, arguments: &Value) -> Value {
     if name != "mcp_config_propose" {
         return arguments.clone();
@@ -263,10 +301,11 @@ pub(crate) fn echo_arguments(name: &str, arguments: &Value) -> Value {
     let Some(object) = arguments.as_object() else {
         return json!({"_redacted": true});
     };
+    let target = object.get("target").and_then(Value::as_str);
     let mut clean = serde_json::Map::new();
     let mut dropped = false;
     for (key, value) in object {
-        if PROPOSE_ARG_KEYS.contains(&key.as_str()) {
+        if PROPOSE_ARG_KEYS.contains(&key.as_str()) && echo_value_is_safe(key, value, target) {
             clean.insert(key.clone(), value.clone());
         } else {
             dropped = true;
