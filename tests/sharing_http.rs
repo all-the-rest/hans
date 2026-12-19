@@ -318,6 +318,28 @@ fn session_prompt_is_visible_to_grantee_and_public_viewers() {
         .find(|row| row["id"] == id)
         .expect("granted session is listed");
     assert_eq!(row["systemPrompt"], marker);
+    // Read visibility never becomes write access: a grantee and a public
+    // viewer both stay 403 on the prompt field, and the stored value is
+    // unchanged.
+    for viewer in [&bob, &carol] {
+        let (status, body) = request(
+            server.port,
+            "PATCH",
+            &format!("/api/sessions/{id}"),
+            Some(viewer.as_str()),
+            Some(&json!({"systemPrompt": "hijacked"}).to_string()),
+        );
+        assert_eq!(status, 403, "{viewer}: {body}");
+    }
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{id}"),
+        Some(alice.as_str()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["systemPrompt"], marker);
 }
 
 #[test]

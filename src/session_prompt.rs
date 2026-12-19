@@ -8,18 +8,25 @@
 //! sandbox policy).
 //!
 //! Rules:
-//! - At most [`MAX_BYTES`] UTF-8 bytes (16 KiB).
-//! - No control characters except newline, carriage return and tab: the
-//!   text is re-sent to providers, so NUL and other C0/DEL bytes are a
-//!   fixed `400` instead of being stored.
+//! - At most [`MAX_BYTES`] UTF-8 bytes (16 KiB), counted in bytes, not chars.
+//! - No control characters except newline, carriage return and tab:
+//!   `char::is_control()` covers C0, DEL and C1, so NUL, ESC and U+0085 are
+//!   all a fixed `400` instead of being stored. The text is re-sent to
+//!   providers.
 //! - An empty string is stored as `None` (no prompt).
-//! - On create, absent and `null` both mean "no prompt" (like `mcpServers`).
+//! - On create, absent, `null` and `""` all mean "no prompt" (like
+//!   `mcpServers`).
 //! - On PATCH, absent means "unchanged", `null` is rejected with a fixed 400
 //!   (strict type, like `pinned`/`archived`/`mcpServers`) and an empty string
 //!   clears the stored prompt.
 //! - Only the owning session row carries it: subagent sessions do not
 //!   inherit their parent's prompt (they are separate rows with their own
 //!   owner and can be PATCHed independently).
+//!
+//! [`validate`] guards every path that accepts new prompt text (HTTP
+//! create/PATCH and the store setters). Fork re-seal and key rotation only
+//! re-encrypt an already stored value without re-validating it, so a row
+//! written before #113 with control characters keeps them there.
 
 use serde_json::Value;
 
@@ -27,7 +34,7 @@ use serde_json::Value;
 pub const MAX_BYTES: usize = 16 * 1024;
 
 /// A parsed `systemPrompt` PATCH field.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Patch {
     /// Field not present: keep the stored value.
     Absent,
@@ -37,9 +44,23 @@ pub enum Patch {
     Set(String),
 }
 
-/// Shared invariant for every prompt write, HTTP or store: the 16 KiB cap
-/// and no control characters besides `\n`, `\r` and `\t`. Keeping it here
-/// makes the rule local to the store functions too, not only the HTTP layer.
+impl std::fmt::Debug for Patch {
+    /// Manual and redacted: the derived `Debug` would print the owner's
+    /// plaintext prompt into logs and panic messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Patch::Absent => f.write_str("Absent"),
+            Patch::Clear => f.write_str("Clear"),
+            Patch::Set(_) => f.write_str("Set(\"<redacted>\")"),
+        }
+    }
+}
+
+/// Shared invariant for every prompt write that accepts new text, HTTP or
+/// store: the 16 KiB byte cap and no control characters besides `\n`, `\r`
+/// and `\t`. Keeping it here makes the rule local to the store functions
+/// too, not only the HTTP layer. Re-encrypt-only paths (fork re-seal, key
+/// rotation) deliberately do not call it: they must not fail on a legacy row.
 pub fn validate(text: &str) -> Result<(), String> {
     if text.len() > MAX_BYTES {
         return Err(format!("systemPrompt exceeds {MAX_BYTES} bytes"));
@@ -146,7 +167,15 @@ mod tests {
     #[test]
     fn control_characters_are_rejected_except_newline_cr_tab() {
         assert!(validate("plain text\nwith\r\n\tallowed controls").is_ok());
-        for bad in ["nul\0byte", "bell\u{7}", "del\u{7f}", "esc\u{1b}[0m"] {
+        // `char::is_control()` is Cc: C0, DEL and C1.
+        for bad in [
+            "nul\0byte",
+            "bell\u{7}",
+            "del\u{7f}",
+            "esc\u{1b}[0m",
+            "nel\u{85}",
+            "c1\u{9f}",
+        ] {
             assert_eq!(
                 validate(bad).unwrap_err(),
                 "systemPrompt must not contain control characters",
@@ -161,6 +190,47 @@ mod tests {
             parse_patch(Some(&json!("\u{7}"))).unwrap_err(),
             "systemPrompt must not contain control characters"
         );
+    }
+
+    #[test]
+    fn cap_counts_utf8_bytes_not_chars() {
+        // Two bytes per char: exactly the byte cap is allowed even though the
+        // char count is only half of it.
+        let two_byte = "ä".repeat(MAX_BYTES / 2);
+        assert_eq!(two_byte.len(), MAX_BYTES);
+        assert_eq!(two_byte.chars().count(), MAX_BYTES / 2);
+        assert!(validate(&two_byte).is_ok());
+        assert_eq!(
+            parse_create(Some(&json!(two_byte))).unwrap().unwrap().len(),
+            MAX_BYTES
+        );
+        // One more two-byte char: still far below MAX_BYTES chars, but over
+        // the byte cap.
+        let over = "ä".repeat(MAX_BYTES / 2 + 1);
+        assert!(over.chars().count() < MAX_BYTES);
+        assert!(validate(&over).unwrap_err().contains("exceeds"));
+        assert!(parse_patch(Some(&json!(over)))
+            .unwrap_err()
+            .contains("exceeds"));
+        // Four bytes per char behaves the same.
+        let four_byte = "😀".repeat(MAX_BYTES / 4);
+        assert_eq!(four_byte.len(), MAX_BYTES);
+        assert!(validate(&four_byte).is_ok());
+        assert!(validate(&format!("{four_byte}😀"))
+            .unwrap_err()
+            .contains("exceeds"));
+    }
+
+    #[test]
+    fn patch_debug_redacts_the_plaintext() {
+        let marker = "PATCH_DEBUG_MARKER_a71f";
+        let patch = parse_patch(Some(&json!(marker))).unwrap();
+        assert_eq!(patch, Patch::Set(marker.to_string()));
+        let debug = format!("{patch:?}");
+        assert!(!debug.contains(marker), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert_eq!(format!("{:?}", Patch::Absent), "Absent");
+        assert_eq!(format!("{:?}", Patch::Clear), "Clear");
     }
 
     #[test]

@@ -121,9 +121,9 @@ pub struct Session {
     /// (agent allowlist + role permission only).
     #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<String>>,
-    /// Owner-provided system prompt for this session (#108), sealed at rest
-    /// like the title. `None` = no prompt; it is an instruction layer only
-    /// and never changes the agent's tool policy.
+    /// Owner-provided system prompt (#108), sealed at rest like the title;
+    /// `None` = no prompt. Instruction layer only, never a tool grant. Its
+    /// `Debug` is manual in `session_store.rs`: keep prompt text out of logs.
     #[serde(rename = "systemPrompt", skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     pub paused: bool,

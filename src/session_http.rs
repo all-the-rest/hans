@@ -18,6 +18,26 @@ type HandlerResult = Result<(), HttpError>;
 /// without a new config knob. Excess answers `429` with `Retry-After`.
 pub const PATCH_PER_MINUTE: u32 = 30;
 
+/// Per-user bucket for `POST /api/sessions` (#113 follow-up): one create
+/// seals the title and an optional 16 KiB prompt, inserts a row, writes an
+/// audit row and publishes an event, so it gets the same bound as PATCH.
+pub const CREATE_PER_MINUTE: u32 = 30;
+
+/// At most one audit row per user and action per minute for rate-limited
+/// requests, mirroring the login path: a rejected request must not grow the
+/// audit table (each insert takes the store lock).
+fn audit_rate_limited(app: &App, username: &str, action: &str, ip: Option<&str>) {
+    let key = format!("audit-rate-limited:{action}:{username}");
+    if app
+        .limiter
+        .check(&key, 1, 60_000, crate::db::now_ms().max(0) as u64)
+        .is_ok()
+    {
+        app.store
+            .audit_best_effort(username, action, "rate-limited", ip);
+    }
+}
+
 fn bad_request(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> HandlerResult {
     json_response(
         stream,
@@ -133,6 +153,15 @@ pub(crate) fn create_session(
     ip: Option<&str>,
     body: &Value,
 ) -> HandlerResult {
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("session_create:{username}"),
+        CREATE_PER_MINUTE,
+        60_000,
+        crate::db::now_ms().max(0) as u64,
+    ) {
+        audit_rate_limited(app, username, "session.create", ip);
+        return send_rate_limited(stream, retry_after_ms, cookie);
+    }
     let title = body.get("title").and_then(Value::as_str).unwrap_or("");
     let agent = body
         .get("agent")
@@ -287,8 +316,7 @@ pub(crate) fn patch_session(
         60_000,
         crate::db::now_ms().max(0) as u64,
     ) {
-        app.store
-            .audit_best_effort(username, "session.update", "rate-limited", ip);
+        audit_rate_limited(app, username, "session.update", ip);
         return send_rate_limited(stream, retry_after_ms, cookie);
     }
     let Some(object) = body.as_object() else {
@@ -357,7 +385,6 @@ pub(crate) fn patch_session(
     // A null title is rejected even beside another field: `{"title":null}`
     // must answer 400 (title is required), never a silent 200 no-op or a
     // `session.updated` event claiming a rename that did not happen.
-    let title_present = matches!(object.get("title"), Some(Value::String(_)));
     let title = match object.get("title") {
         None => None,
         Some(Value::String(text)) => Some(text.clone()),
@@ -379,7 +406,7 @@ pub(crate) fn patch_session(
         .is_some_and(|names| crate::mcp_subset::changed(session.mcp_servers.as_deref(), names));
     // Changed-field names in deterministic order for the bus event.
     let mut fields: Vec<&str> = Vec::new();
-    if title_present {
+    if title.is_some() {
         fields.push("title");
     }
     if requested.is_some() {
