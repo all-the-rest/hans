@@ -16,20 +16,31 @@ and with an independent lifecycle: closing one connection never affects
 another.
 
 Every connection is routed strictly by owner: it only ever sees events of its
-own user's sessions. Shared or public readers receive nothing on this bus
-(their turn SSE stream remains their channel), foreign session ids never
-appear, and public sharing does not widen the stream. Filtering events down to
-one browser session stays an OpenChat client concern.
+own user's sessions. Shared or public readers receive nothing about sessions
+shared with them on this bus (their turn SSE stream remains their channel),
+foreign session ids never appear, and public sharing does not widen the stream.
+Filtering events down to one browser session stays an OpenChat client concern.
 
 The ring keeps the last 2048 envelopes per owner in memory. Reconnect with
 `?since=<seq>` or a `Last-Event-ID: <seq>` header to replay every retained
 event after `seq`, then continue live. Delivery within the ring is
 at-least-once: a reconnect may re-deliver the last frames, so clients must
-deduplicate by envelope `id`/`seq`. If `since` is older than the ring, or
+deduplicate by envelope `id`/`seq` - and reset that dedupe state per
+connection generation, because `evt_<seq>` ids repeat after a restart. If the
+ring has a gap (`since+1` is below the oldest retained seq), or `since` is
 larger than the last sequence this bus issued (a restarted server resets the
-per-owner sequence), the first frame is `resync_required`; a client should
-also treat any received `seq` below its requested `since` as a restart and
-reconnect without it. Each connection has its own bounded channel
+per-owner sequence), the first frame is `resync_required`; afterwards a client
+should refetch state (`GET /api/sessions`, then messages) instead of trusting
+its cached cursor. Restart detection is deliberately partial: a stale `since`
+at or below the new generation's next sequence - and still inside the retained
+ring - looks exactly like a valid cursor, so replay silently continues into
+the new epoch. Apart from the `resync_required` frame (which can carry a seq
+at or below `since` after a restart), every frame on this stream is above
+`since` (replay only sends `seq > since`), so a defensive "any received `seq`
+below `since` means restart" check fires on resync at best, never on the
+silent splice: a client that needs a hard restart boundary should treat every
+new connection as a new generation, never rely on seq monotonicity across
+reconnects. Each connection has its own bounded channel
 (`CHANNEL_CAP` = 256, or the number of pending replayed frames if larger); a
 slow or full subscriber is dropped rather than blocking the server, and the
 client reconnects with `since`.
@@ -42,7 +53,7 @@ Every frame is one JSON envelope (also the SSE `id:` value is its `seq`):
 {"id": "evt_42", "seq": 42, "created": 1765000000000, "type": "session.created", "data": {"sessionId": "ses_1", "agent": "general"}}
 ```
 
-- `id` is `evt_<seq>`; `seq` is a **per-owner** monotonic counter starting at 1 for each owner (one user's seq reveals no other user's volume).
+- `id` is `evt_<seq>`; `seq` is a **per-owner** monotonic counter starting at 1 for each owner (one user's seq reveals no other user's volume). It is monotonic per process generation only: after a restart it starts over, so `evt_<seq>` ids repeat and dedupe state must reset per connection generation.
 - `created` is milliseconds since the Unix epoch.
 - Frames may be preceded/followed by `: ping` heartbeat comments (about
   every 15 s); ignore comment lines.
@@ -89,7 +100,7 @@ error bodies, automation payloads or keys.
 | `attachment.replaced` | `{"sessionId", "attachmentId", "replacedAttachmentId", "surface"}` | a new attach replaced the active token for the same `(owner, session, surface)`; the old token cannot return |
 | `attachment.detached` | `{"sessionId", "attachmentId", "surface", "reason"}` | explicit detach, idle TTL expiry or disconnect grace expired (`reason`: `requested`/`idle`/`disconnected`) |
 | `attachment.control` | `{"sessionId", "attachmentId", "requestId", "status"}` | a server-side command was queued for an active attachment; announces the request id only, **never** tool arguments, tool names, results, URLs or credentials |
-| `resync_required` | `{}` | replay was requested from a `since` older than the retained ring, or beyond the last issued seq (a restarted server reset it) |
+| `resync_required` | `{}` | replay was requested across a ring gap (`since+1` below the oldest retained seq), or from a `since` beyond the last issued seq (a restarted server reset it); refetch state afterwards |
 
 Forks publish the existing `session.created` for the new session; pin/archive publish `session.updated` with `pinned`/`archived` field names and bool values; pause/resume publish it with `paused` name and value (see `docs/session-pause.md`). A session MCP subset change publishes `session.updated` with `fields: ["mcpServers"]` and the server-name array only (no URL, credential or config content); the change takes effect at the session's next step (#106). A session system-prompt change (#108) publishes `session.updated` with `fields: ["systemPrompt"]` and **no** value (the prompt text never reaches the bus); it also takes effect at the next step. Permission requests and question forms publish `permission.asked|replied` and `form.asked|replied` (ids/decisions only; see `docs/tool-gates.md`). A custom `handoff` rule publishes `handoff.requested` (ids only; see `docs/policy.md`). Client attachment control-plane events (#89) are ids/status only; command arguments and result payloads never appear on the bus, and the existing 8 KiB payload cap still applies (oversized data is replaced by a truncated placeholder).
 
@@ -106,13 +117,14 @@ the supported surface for settling running turn/subagent rows.
 ## Limits and auth
 
 Same authentication and secure-cookie handling as the session routes.
-`GET /api/events` is rate-limited to 30 connections per user per minute
-(`429` with `Retry-After` beyond that) and to 8 concurrent subscriptions per
-owner; a 9th concurrent connection is answered with `429` and
-`Retry-After: 60`. A disconnect/reconnect within the ring does not lose the
-terminal event of a run: `run.finished`, `run.failed` and `run.interrupted`
-are ordinary ring events and replay like any other; past the ring,
-`resync_required` is the recovery path.
+`GET /api/events` is rate-limited to 30 connections per user per minute - a
+refilling token bucket (one token every 2 s), checked before the subscription
+cap - so beyond that it answers `429` with a `Retry-After` hint; a user may
+hold 8 concurrent subscriptions per owner, and a 9th concurrent connection is
+answered with `429` and `Retry-After: 60`. A disconnect/reconnect within the
+ring does not lose the terminal event of a run: `run.finished`, `run.failed`
+and `run.interrupted` are ordinary ring events and replay like any other;
+past the ring, `resync_required` is the recovery path.
 
 ## Decision automations (`decide`)
 
