@@ -194,16 +194,19 @@ fn invalid_shapes_and_urls_are_refused_before_writing() {
 }
 
 #[test]
-fn row_version_is_a_sequence_that_deletes_cannot_reset() {
+fn row_version_is_a_per_owner_sequence_that_deletes_cannot_reset() {
     let store = store();
     {
         let conn = store.lock();
         // Deterministic, no wall clock: the same timestamp twice still yields
         // distinct, increasing versions.
-        assert_eq!(bump_version(&conn, 5).unwrap(), 5);
-        assert_eq!(bump_version(&conn, 5).unwrap(), 6);
+        assert_eq!(bump_version(&conn, "alice", 5).unwrap(), 5);
+        assert_eq!(bump_version(&conn, "alice", 5).unwrap(), 6);
         // The sequence never goes backwards when the clock does.
-        assert_eq!(bump_version(&conn, 3).unwrap(), 7);
+        assert_eq!(bump_version(&conn, "alice", 3).unwrap(), 7);
+        // Per owner: another tenant starts at its own clock instead of
+        // inheriting alice's position, so the gaps carry no aggregate signal.
+        assert_eq!(bump_version(&conn, "bob", 5).unwrap(), 5);
     }
     fn new(name: &str) -> NewUserServer<'_> {
         NewUserServer {
@@ -239,6 +242,80 @@ fn row_version_is_a_sequence_that_deletes_cannot_reset() {
     delete_all(&store).unwrap();
     let after_delete_all = insert(&store, "alice", &new("srv")).unwrap();
     assert!(after_delete_all.updated_at > after_wipe.updated_at);
+}
+
+#[test]
+fn legacy_global_sequence_migrates_per_owner() {
+    let store = store();
+    let created = insert(
+        &store,
+        "alice",
+        &NewUserServer {
+            name: "srv",
+            url: "https://example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let conn = store.lock();
+    // A pre-per-owner database: one global counter, here deliberately behind
+    // the row it already handed a version to.
+    conn.execute_batch(
+        "DELETE FROM user_mcp_owner_sequence;
+         CREATE TABLE user_mcp_sequence (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           next INTEGER NOT NULL
+         );
+         INSERT INTO user_mcp_sequence (id, next) VALUES (1, 1);",
+    )
+    .unwrap();
+    ensure_schema(&conn).unwrap();
+    let legacy: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'user_mcp_sequence')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!legacy, "the global table is folded in and dropped");
+    let next: i64 = conn
+        .query_row(
+            "SELECT next FROM user_mcp_owner_sequence WHERE username = 'alice'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        next > created.updated_at,
+        "the row version wins over the floor"
+    );
+}
+
+#[test]
+fn row_version_never_collides_with_an_existing_row() {
+    let store = store();
+    let created = insert(
+        &store,
+        "alice",
+        &NewUserServer {
+            name: "srv",
+            url: "https://example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let conn = store.lock();
+    // A sequence that is behind an existing row (fresh table, restored DB, or
+    // a clock that was ahead once) must seed from the row, not hand its
+    // version out again.
+    conn.execute("UPDATE user_mcp_owner_sequence SET next = 1", [])
+        .unwrap();
+    assert!(bump_version(&conn, "alice", 1).unwrap() > created.updated_at);
 }
 
 #[test]

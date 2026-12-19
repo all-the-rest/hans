@@ -6,8 +6,34 @@
 use crate::db::{Message, NewMessage, Session, Store, ToolCall};
 use crate::provider::{ChatResponse, DeltaKind, Provider, ProviderDelta, Usage};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Whether one tool-argument delta may be streamed. `mcp_config_propose`
+/// arguments may carry a credential in a documented-but-invalid value, so its
+/// deltas are never streamed. While it is offered, a delta that does not name
+/// its tool yet fails closed instead of guessing; once a tool named a call id,
+/// later unnamed fragments of that call inherit the decision.
+pub(crate) fn stream_tool_args(
+    proposal_offered: bool,
+    tool_names: &mut HashMap<String, String>,
+    delta: &ProviderDelta,
+) -> bool {
+    let key = delta.tool_call_id.clone().unwrap_or_default();
+    if let Some(name) = &delta.tool_name {
+        tool_names.insert(key.clone(), name.clone());
+    }
+    let known = delta
+        .tool_name
+        .as_deref()
+        .or_else(|| tool_names.get(&key).map(String::as_str));
+    match known {
+        Some("mcp_config_propose") => false,
+        None if proposal_offered => false,
+        _ => true,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_step(
@@ -65,18 +91,8 @@ pub(crate) fn stream_step(
                     "ordinal": delta.ordinal, "delta": delta.text,
                 }),
                 DeltaKind::ToolArgs => {
-                    let key = delta.tool_call_id.clone().unwrap_or_default();
-                    if let Some(name) = &delta.tool_name {
-                        tool_names.insert(key.clone(), name.clone());
-                    }
-                    let known = delta
-                        .tool_name
-                        .as_deref()
-                        .or_else(|| tool_names.get(&key).map(String::as_str));
-                    match known {
-                        Some("mcp_config_propose") => return,
-                        None if proposal_offered => return,
-                        _ => {}
+                    if !stream_tool_args(proposal_offered, &mut tool_names, delta) {
+                        return;
                     }
                     json!({
                         "type": "tool_args_delta", "sessionId": session_id,

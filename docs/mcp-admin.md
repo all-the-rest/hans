@@ -264,7 +264,10 @@ field paths/names only. A proposal is:
   idempotent for the same window: a repeat approve answers `200` until the
   tombstone is reaped and `404` afterwards. At most 32 open entries per
   owner: applied and expired tombstones inside the grace window do not count,
-  so a full tombstone slate never locks the owner out.
+  so a full tombstone slate never locks the owner out. The tombstone slate
+  itself is capped at 256 per owner (oldest evicted first, which answers
+  `404` like a reaped entry), so a propose loop cannot grow memory without
+  limit even with a high rate and TTL.
 
 The API view for the owner contains `id`, `hash`, `target`, `action`, `name`,
 `fields`, `values`, `status`, `sessionId`, `createdAt` and `expiresAt`.
@@ -291,19 +294,33 @@ proposal answers `200` with `status: "applied"` until the tombstone is reaped
 answers `410` while the tombstone is retained - even with a wrong hash, the
 expiry is checked first - and `404` once the grace window is over and it has
 been reaped. A hash that differs from the stored one is `409` and does not
-consume the proposal; a conflicting in-flight confirmation is `409`. On a
-tombstone with the kill switch off (or for a demoted operator owner) the
-routes differ: `approve` resolves the tombstone first and still answers `200`
-(status only, no values) or `410`, `deny` checks the gate first and answers
-`403`, and `get` only sees active proposals, so it answers `404`.
+consume the proposal; a conflicting in-flight confirmation is `409`.
+
+Tombstones are kept for the confirmation promises, not for reads: `get` only
+sees active entries, so it answers `404` as soon as a proposal is expired
+(before the grace window is over), while an applied one stays readable until
+the TTL - `403` only for a caller who fails the read gate (kill switch for
+user-target, admin role for operator-target). `approve` resolves the tombstone
+first: an applied one answers `200` - the full view while the caller still
+passes the read gate, otherwise status only (a differing hash is still `409`)
+- and an expired one `410` even with a wrong hash. `deny` on an
+applied tombstone is a `200` no-op and on an expired one `410`; the kill switch
+is checked before it, but only for user-target entries, so `deny` of a
+user-target tombstone answers `403` while the switch is off. Operator-target
+confirmations are never gated by the kill switch: a demoted operator owner's
+`deny` still answers `200`/`410` (only `approve`'s repeat body and `get` are
+restricted by the admin role).
 
 A confirmation that panics while applying never records an outcome: the entry
 stays `applying` and the same owner's next approve/deny recovers it to pending
 after 60 seconds (far below the 10-minute TTL), so the entry is never blocked
-for the whole TTL. Recovery is owner-scoped (another owner's confirmation can
-never reset an in-flight apply) and hands out a fresh fencing token, so the
-recovered attempt's late finish is ignored. The mutex itself is
-poison-recovered.
+for the whole TTL. The window cannot distinguish a crash from an apply that is
+merely slow, so a recovered claim may overlap one still running past 60
+seconds; that is safe because every apply path re-checks the live pre-state
+and converges on an already-written state instead of writing twice, and the
+recovered claim's fresh fencing token ignores the late finish. Recovery is
+owner-scoped (another owner's confirmation can never reset an in-flight
+apply). The mutex itself is poison-recovered.
 
 Approving re-checks the live state first. Each proposal stores a fingerprint
 of the state it was computed against (the operator config entry, or the user
@@ -312,11 +329,14 @@ different content after a delete proposal, a row changed through the #103
 routes, or a server created/deleted meanwhile with other content is drift,
 and the proposal is discarded with a fixed `409` (`proposal no longer
 applies`). An identical server that already exists - a retry after a partial
-apply, or one created through the admin/#103 route - converges instead. An
-update/delete proposal without a stored pre-state fails closed with the same
-`409` (create proposals carry `pre_state: None` by design: there is nothing to
-compare against), and a user row is read under the shared config write lock so
-its version cannot change between reads. A user update therefore never overwrites a newer row,
+apply, or one created through the admin/#103 route - converges instead, and a
+user update/delete whose store write happened before a crash converges too
+when the row already carries the proposed values (or is already gone), so the
+per-resource audit row is not lost. An update/delete proposal without a stored
+pre-state fails closed with the same `409` (create proposals carry
+`pre_state: None` by design: there is nothing to compare against), and a user
+row is read under the shared config write lock so its version cannot change
+between reads. A user update therefore never overwrites a newer row,
 and an operator delete never removes a recreated same-named server. An
 operator delete whose root entry is already gone is the same clean `409`,
 never a `500` left pending. Transient store/config errors (database error,
@@ -328,13 +348,16 @@ Operator proposals apply under the shared config write lock through
 seed, runtime registration); a retry after a partial create (config written,
 runtime registration missing) converges by registering the already-persisted
 server instead of answering `500` on the duplicate until it is denied. The
-converging path re-checks the bidirectional name reservation and seeds the
-policy row when missing (a manually created server must never
-bootstrap-approve its tools), and it never duplicates the per-resource audit
-row: the `mcp.server.create`/`mcp.user_server.create` row is written at most
-once per proposal. User proposals apply through `user_mcp_store` and the
-owner reconcile; a failed reconcile never fails the confirmation (the
-persisted row is the truth and the runtime converges later).
+converging path runs the same shared create invariants as the direct path
+(bidirectional name reservation, policy seed, runtime registration), so a
+manually created server can never bootstrap-approve its tools and the two
+paths cannot drift, and it never duplicates the per-resource audit row: the
+`mcp.server.create`/`mcp.user_server.create|update|delete` row is written at
+most once per proposal, anchored to the proposal and the last delete of the
+resource rather than to a name/time window. User proposals apply through
+`user_mcp_store` and the owner reconcile; a failed reconcile never fails the
+confirmation (the persisted row is the truth and the runtime converges
+later).
 
 Confirmations are rate-limited per user (10/min, login-limiter pattern,
 `429` with `Retry-After`); the tool itself uses the per-user tool-call limit

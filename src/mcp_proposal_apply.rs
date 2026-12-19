@@ -18,6 +18,10 @@ use crate::mcp_proposals::{
 use crate::user_mcp_store::{NewUserServer, UserServerInfo, UserServerPatch};
 use serde_json::Value;
 
+#[path = "mcp_proposal_audit.rs"]
+mod audit;
+use audit::audit_once;
+
 /// Why an approved proposal could not be applied. `Gone` = the state drifted
 /// since it was prepared (the proposal is discarded, fixed `409`);
 /// `Internal` keeps it pending for a retry.
@@ -38,28 +42,6 @@ fn map_config_read(error: AdminWriteError) -> ApplyError {
         // No config path: an operator server cannot exist any more.
         AdminWriteError::Unavailable => ApplyError::Gone,
         _ => ApplyError::Internal,
-    }
-}
-
-/// Write the per-resource audit row at most once per proposal, even when a
-/// retry converges on state that an earlier attempt (or another write path,
-/// e.g. the admin route) already produced. The proposal's creation time
-/// bounds the lookup: an older row for a same-named, since-recreated server
-/// never suppresses the new row.
-fn audit_once(app: &App, proposal: &McpProposal, username: &str, action: &str, ip: Option<&str>) {
-    let already = {
-        let conn = app.store.lock();
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit_log
-               WHERE username = ?1 AND action = ?2 AND detail = ?3 AND created_at >= ?4)",
-            rusqlite::params![username, action, proposal.name, proposal.created_at],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
-    };
-    if !already {
-        app.store
-            .audit_best_effort(username, action, &proposal.name, ip);
     }
 }
 
@@ -96,30 +78,12 @@ fn apply_operator(
             match operator_entry(&root, &server.name) {
                 // The server already exists with exactly the proposed content:
                 // a retry after a partial apply, or an identical create through
-                // the admin route. Complete the invariants idempotently and
-                // never duplicate the create audit row.
+                // the admin route. Complete the same invariants as the normal
+                // create path (reservation, policy seed, runtime registration)
+                // idempotently and never duplicate the create audit row.
                 Some(entry) if entry == crate::mcp_admin::entry_value(&server) => {
-                    match crate::user_mcp_store::exists_any_owner(&app.store, &server.name) {
-                        // A user row reserves the name: this state is
-                        // inconsistent, retrying cannot fix it.
-                        Ok(true) => return Err(ApplyError::Gone),
-                        Ok(false) => {}
-                        Err(_) => return Err(ApplyError::Internal),
-                    }
-                    // Seed policy state before the runtime registration, so a
-                    // manually created server can never bootstrap-approve its
-                    // tools. Existing rows are untouched.
-                    let owner = crate::mcp_policy_store::operator_owner(&app.config);
-                    if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner)
-                        .is_err()
-                    {
-                        return Err(ApplyError::Internal);
-                    }
-                    if app.mcp.server_config(&server.name).is_none() {
-                        app.mcp
-                            .add_server(crate::mcp_admin::manager_config(&server), &["general"])
-                            .map_err(|_| ApplyError::Internal)?;
-                    }
+                    crate::mcp_admin::ensure_created_server(app, &server, || Ok(()))
+                        .map_err(map_admin_error)?;
                 }
                 // A same-named server with other content appeared: drift.
                 Some(_) => return Err(ApplyError::Gone),
@@ -131,7 +95,7 @@ fn apply_operator(
                         .map_err(map_admin_error)?;
                 }
             }
-            audit_once(app, proposal, username, crate::mcp_admin::AUDIT_CREATE, ip);
+            audit_once(app, proposal, username, ip);
             Ok(())
         }
         ProposalAction::Delete => {
@@ -182,6 +146,40 @@ fn check_user_pre_state(
         (Some(expected), Some(info)) if *expected == user_fingerprint(info.updated_at) => Ok(row),
         _ => Err(ApplyError::Gone),
     }
+}
+
+/// Whether the owner's row already carries exactly the values an update
+/// proposal would write. Used to converge a crash retry (row written, outcome
+/// never recorded) instead of discarding the change and losing its audit row.
+/// Only the fields the proposal set are compared: its patch never touched the
+/// others.
+fn user_update_already_applied(
+    app: &App,
+    proposal: &McpProposal,
+    username: &str,
+) -> Result<Option<UserServerInfo>, ApplyError> {
+    let Some(row) = user_row(app, username, &proposal.name)? else {
+        return Ok(None);
+    };
+    if proposal
+        .enabled
+        .is_some_and(|enabled| row.enabled != enabled)
+    {
+        return Ok(None);
+    }
+    if let Some(description) = proposal.description.as_deref() {
+        if row.description.as_deref() != Some(description) {
+            return Ok(None);
+        }
+    }
+    if let Some(url) = proposal.url.as_deref() {
+        let config = crate::user_mcp_store::config_for(&app.store, username, &proposal.name)
+            .map_err(|_| ApplyError::Internal)?;
+        if config.and_then(|config| config.url).as_deref() != Some(url) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(row))
 }
 
 /// Whether the owner's existing row is exactly the server a create proposal
@@ -246,22 +244,33 @@ fn apply_user(
                 Err(_) => return Err(ApplyError::Internal),
             }
         }
-        ProposalAction::Update => {
-            check_user_pre_state(app, proposal, username)?;
-            let patch = UserServerPatch {
-                url: proposal.url.as_deref(),
-                description: proposal.description.as_deref().map(Some),
-                enabled: proposal.enabled,
-            };
-            match crate::user_mcp_store::update(&app.store, username, &proposal.name, &patch) {
-                Ok(Some(info)) => updated = Some(info),
-                Ok(None) => return Err(ApplyError::Gone),
-                Err(_) => return Err(ApplyError::Internal),
+        ProposalAction::Update => match check_user_pre_state(app, proposal, username) {
+            Ok(_) => {
+                let patch = UserServerPatch {
+                    url: proposal.url.as_deref(),
+                    description: proposal.description.as_deref().map(Some),
+                    enabled: proposal.enabled,
+                };
+                match crate::user_mcp_store::update(&app.store, username, &proposal.name, &patch) {
+                    Ok(Some(info)) => updated = Some(info),
+                    Ok(None) => return Err(ApplyError::Gone),
+                    Err(_) => return Err(ApplyError::Internal),
+                }
             }
-        }
-        ProposalAction::Delete => {
-            check_user_pre_state(app, proposal, username)?;
-            match crate::user_mcp_store::delete(&app.store, username, &proposal.name) {
+            // Crash retry: the row may already carry the proposed values
+            // (written before the outcome was recorded). Converge on an exact
+            // match; anything else is genuine drift. Without a pre-state
+            // nothing proves the row was ever ours, so it fails closed.
+            Err(ApplyError::Gone) if proposal.pre_state.is_some() => {
+                match user_update_already_applied(app, proposal, username)? {
+                    Some(info) => updated = Some(info),
+                    None => return Err(ApplyError::Gone),
+                }
+            }
+            Err(error) => return Err(error),
+        },
+        ProposalAction::Delete => match check_user_pre_state(app, proposal, username) {
+            Ok(_) => match crate::user_mcp_store::delete(&app.store, username, &proposal.name) {
                 Ok(true) => {
                     if let Some(entry) = app.mcp.take_user_server(username, &proposal.name) {
                         retired.push(entry);
@@ -269,8 +278,20 @@ fn apply_user(
                 }
                 Ok(false) => return Err(ApplyError::Gone),
                 Err(_) => return Err(ApplyError::Internal),
+            },
+            // Crash retry: the row is already gone. A still-existing row
+            // under another version is genuine drift, never converged over,
+            // and without a pre-state nothing proves the row was ever ours.
+            Err(ApplyError::Gone) if proposal.pre_state.is_some() => {
+                if user_row(app, username, &proposal.name)?.is_some() {
+                    return Err(ApplyError::Gone);
+                }
+                if let Some(entry) = app.mcp.take_user_server(username, &proposal.name) {
+                    retired.push(entry);
+                }
             }
-        }
+            Err(error) => return Err(error),
+        },
     }
     let mut reconciled = true;
     match app.reconcile_user_servers_locked() {
@@ -281,26 +302,15 @@ fn apply_user(
     drop(retired);
     // The per-resource trail is never bypassed by applying through a proposal:
     // same audit action and event payload as the #103 create/update/delete.
-    // Create converges after a crash retry, so its row is written at most
-    // once; update/delete only reach this point after a real change.
+    // Every action can converge after a crash retry, so `audit_once` writes the
+    // row exactly once no matter how often the apply is repeated.
     match proposal.action {
         ProposalAction::Create => {
-            audit_once(
-                app,
-                proposal,
-                username,
-                crate::user_mcp_http::AUDIT_CREATE,
-                ip,
-            );
+            audit_once(app, proposal, username, ip);
             crate::user_mcp_http::publish(app, username, "created", &proposal.name, "registered");
         }
         ProposalAction::Update => {
-            app.store.audit_best_effort(
-                username,
-                crate::user_mcp_http::AUDIT_UPDATE,
-                &proposal.name,
-                ip,
-            );
+            audit_once(app, proposal, username, ip);
             let status = updated
                 .as_ref()
                 .map(|info| crate::user_mcp_http::info_json(app, username, info))
@@ -309,12 +319,7 @@ fn apply_user(
             crate::user_mcp_http::publish(app, username, "updated", &proposal.name, &status);
         }
         ProposalAction::Delete => {
-            app.store.audit_best_effort(
-                username,
-                crate::user_mcp_http::AUDIT_DELETE,
-                &proposal.name,
-                ip,
-            );
+            audit_once(app, proposal, username, ip);
             crate::user_mcp_http::publish(app, username, "deleted", &proposal.name, "removed");
         }
     }

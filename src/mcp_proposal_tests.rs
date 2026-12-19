@@ -465,6 +465,28 @@ fn kill_switch_scopes_to_user_target_proposals() {
 }
 
 #[test]
+fn demoted_operator_owner_repeat_approve_is_status_only() {
+    let (app, _dir) = fixture("operator-demotion");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "shared",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    let hash = hash_of(&view);
+    assert_eq!(approve_route(&app, &id, &hash).status, 200);
+    // Demote the owner after the apply: the idempotent repeat stays `200`,
+    // but the operator values are no longer handed out.
+    let mut alice = app.config.user("alice").unwrap();
+    alice.role = "user".to_string();
+    app.config.runtime_users.upsert(alice);
+    let repeat = approve_route(&app, &id, &hash);
+    assert_eq!(repeat.status, 200, "{:?}", repeat.body);
+    assert_eq!(repeat.body, json!({"id": id, "status": "applied"}));
+}
+
+#[test]
 fn operator_proposal_values_require_admin_at_read_time() {
     let (app, _dir) = fixture("operator-read-admin");
     let now = crate::db::now_ms();
