@@ -6,16 +6,23 @@
 //! validates the whole file before it swaps anything; on any error the last
 //! valid snapshot stays active and the outcome carries a fixed reason only.
 //!
-//! Classification is intentionally conservative: only `mcp`, `models` (#104)
-//! and `toolGates` are hot in this phase. Any other changed top-level key
-//! means `RestartRequired`, and the snapshot is not swapped.
+//! Classification is intentionally conservative: only `mcp`, `models` (#104),
+//! `toolGates` and `users` (#131) are hot. Any other changed top-level key
+//! means `RestartRequired`, and the snapshot is not swapped. A `users` reload
+//! treats the file as the source of truth and replaces the live directory;
+//! name-reuse protection then comes from the cookie's password-hash binding
+//! and from create/rename refusing names with residual owner state.
 
 use crate::config::{read_config_value, validate_config, Config, ConfigReadError};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
-/// The last accepted configuration, never mutated after publication.
+/// The last accepted configuration. Every field is immutable after
+/// publication except `config.runtime_users`: that shared live handle is
+/// updated in place by admin-API provisioning and `users` reloads, so a
+/// reader holding an older snapshot sees current users but stale values for
+/// everything else.
 pub struct ConfigSnapshot {
     pub generation: u64,
     pub config: Arc<Config>,

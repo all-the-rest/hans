@@ -618,12 +618,17 @@ active and the endpoint answers `400` with a fixed reason. Only `mcp` (servers,
 allowlists, timeout), `models` (catalogue entries and per-model
 `promptGuidance`), `toolGates` and `users` are hot in this phase; any other changed
 top-level key — including `providers`, `sso`, `secret`, `db`, `host`, `port`, `roles`,
-`sandbox`, browser/socket config, `sso` and encryption — yields `409` with
+`sandbox`, browser/socket config and encryption — yields `409` with
 `changedKeys` and requires a restart. The snapshot is never partially swapped.
 Successful responses are `200 {"generation": N, "changedKeys": [...],
 "outcome": "applied"}`. Responses, audit rows (`config.reload`) and owner
 events (`config.reloaded`) carry only the generation, top-level key names and
-outcome — never config values, file paths or secrets. MCP servers are
+outcome — never config values, file paths or secrets. A `users` reload treats
+the file as the source of truth and replaces the live directory (adds,
+removes, disables and re-enables exactly what the file says); it is the
+operator's explicit action, so the residual-name checks of the admin API do
+not run, but old cookies still cannot revive a re-created name because they
+are bound to the password hash. MCP servers are
 reconciled by name/settings: unchanged connections and runtime toggles are
 kept, changed servers restart disabled, removed servers leave tool offering
 and the call gate. A changed `models` catalogue rebuilds the provider registry
@@ -727,7 +732,7 @@ Limits are token buckets in memory, keyed by client address (logins) or username
 
 Authentik, Keycloak and oauth2-proxy can terminate OIDC and forward the username under one of several configured names. `sso.headers` is a non-empty list of distinct HTTP header names; the legacy `sso.header` string is still supported and means a single name. Specifying both `header` and `headers` is a configuration error — there is no silent precedence. A name is honored only when the TCP peer is inside `trustedProxies` **and exactly one configured name appears exactly once** in the request: two different aliases or a repeated header (including a case variant) are rejected with `401` before any Basic/cookie fallback, even with `allowBasicAuth: true`. Headers outside the configured list are ignored; there is no anonymous access. In `header` mode password login is off unless `allowBasicAuth` is `true`.
 
-Forwarded users must already exist in `hans.json` unless `sso.autoCreateUsers` is explicitly set to `true`. Implicit creation is **off by default** (a deliberate breaking change): it leaves orphan users behind after the upstream account disappears and cannot express disable-before-delete. Deployments that relied on it must either opt in or, preferably, provision users through the admin API below. Hans deliberately does not implement an IdP itself.
+Forwarded users must already exist in `hans.json` unless `sso.autoCreateUsers` is explicitly set to `true`. Implicit creation is **off by default**, which preserves the existing fail-closed behavior: unknown forwarded principals were already rejected. It stays opt-in because it leaves orphan users behind after the upstream account disappears and cannot express disable-before-delete; deployments (or forks) that relied on implicit creation must set `autoCreateUsers` explicitly, or preferably provision users through the admin API below. Hans deliberately does not implement an IdP itself.
 
 ### Per-user cgroups (optional)
 
@@ -887,7 +892,11 @@ Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthr
 
 Provider status and runtime keys: `GET /api/me` reports sanitized per-model status (`kind`, `hasApiKey`, `configured`, `default`, never key material or base URLs, plus cached OpenCode reachability). Admins can rotate/revoke a model's API key without editing files or restarting: `PUT /api/admin/providers/{modelId}/key` with `{"apiKey": "..."}` (strict body, rate-limited, persisted `0600` to the config file and applied live) and `DELETE .../key` (model becomes unconfigured), and probe all providers incl. live OpenCode reachability/version via `GET /api/admin/providers/status`. Hans onboarding is API-key-only (no OAuth). Details and threat notes: `docs/providers.md`.
 
-User provisioning (admin only): `POST /api/admin/users` accepts `{"username", "externalId"?, "role"?, "password"?, "disabled"?}`. `externalId` is a stable upstream account id and the idempotency key: a retry with an existing id returns that user (`200`, `created: false`) instead of a duplicate; a fresh create is `201`. Omitting `password` creates an SSO-only account with an unguessable random hash (never returned). `PATCH /api/admin/users/{name}` renames (`username`), changes `role`/`externalId`/`password`, or toggles `disabled`; `POST .../{name}/disable|enable` are the explicit toggles. Disable fails every authentication path immediately (Basic, SSO header and already-issued cookies) and keeps all data; `DELETE` wipes the user's runtime/DB data first and then removes the account (no "owns data" conflict). Unknown users are `404` for admins and non-admins always get `403`; the last enabled admin can be neither disabled, demoted nor deleted. Every mutation is audited with actor, action and target only, and the config file is written atomically `0600`. Rename changes the principal name only: owner-keyed rows (including sealed content bound to the old name) are not migrated. Wipe the old identity before renaming if its data should not outlive it, and never reuse the old name for a different person.
+User provisioning (admin only): `POST /api/admin/users` accepts `{"username", "externalId"?, "role"?, "password"?, "disabled"?}`. `externalId` is a stable upstream account id and the idempotency key: a retry with an existing id returns that user (`200`, `created: false`) instead of a duplicate; a fresh create is `201`. Omitting `password` creates an SSO-only account with an unguessable random hash (never returned). `PATCH /api/admin/users/{name}` renames (`username`), changes `role`/`externalId`/`password`, or toggles `disabled`; `POST .../{name}/disable|enable` are the explicit toggles.
+
+Name reuse is never silent. Create refuses a name that still has owner state behind it (DB rows, workspace directory, sandbox UID/binding) with `409`; the same applies to the rename target. Rename itself is only allowed for an identity without data: its sessions are revoked and `sharing.allowedUsers` is rewritten to the new name, but owner-keyed rows (including sealed content bound to the old name) are not migrated. To change the name of an account that owns data, delete it (cascading wipe) and create the new one, or keep the old name. Session cookies are bound to a fingerprint of the account's password hash, so re-creating a removed name or changing its password invalidates every cookie issued before.
+
+Disable fails every authentication path immediately (Basic, SSO header and already-issued cookies), revokes stored sessions, pauses the owner's automations and stops their user MCP servers, while keeping all data. `DELETE` always cascades (no "owns data" conflict): it first builds and validates the post-delete document (also removing the name from `sharing.allowedUsers`), hands operator-global MCP policy over to the successor operator owner when an admin is deleted, removes the account, and then wipes runtime/DB data. In-flight turns or shell jobs are not interrupted; if the wipe fails, the account is already gone and the leftover rows keep the name from being reused until an operator cleans them up. Unknown users are `404` for admins and non-admins always get `403`; the last enabled admin can be neither disabled, demoted nor deleted. Every mutation is audited with actor, action and target only, and the config file is written atomically `0600`.
 
 ## Web UI and API
 
@@ -903,7 +912,7 @@ GET    /api/admin/users                  admin only; sanitized user list
 POST   /api/admin/users                  admin only; create (idempotent by externalId)
 GET    /api/admin/users/:name            admin only
 PATCH  /api/admin/users/:name            admin only; rename/role/externalId/password/disabled
-DELETE /api/admin/users/:name            admin only; cascade wipe, then delete
+DELETE /api/admin/users/:name            admin only; remove account and cascade wipe
 POST   /api/admin/users/:name/disable    admin only; revoke credentials, keep data
 POST   /api/admin/users/:name/enable     admin only
 GET    /api/audit                        admin only, ?limit=1..1000

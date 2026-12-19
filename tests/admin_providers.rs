@@ -157,6 +157,13 @@ fn temp_dir(name: &str) -> PathBuf {
     ))
 }
 
+/// One hash per process so a signed cookie can be built for the same
+/// account state the server was started with.
+fn alice_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| hash_password("alice-password").unwrap())
+}
+
 fn config_value(dir: &Path, openai_url: &str, oc_url: &str) -> Value {
     json!({
         "secret": "0123456789abcdef0123456789abcdef9",
@@ -164,7 +171,7 @@ fn config_value(dir: &Path, openai_url: &str, oc_url: &str) -> Value {
         "port": 8787,
         "db": dir.join("hans.db"),
         "users": [
-            {"username": "alice", "passwordHash": hash_password("alice-password").unwrap(), "role": "admin"},
+            {"username": "alice", "passwordHash": alice_hash(), "role": "admin"},
             {"username": "bob", "passwordHash": hash_password("bob-password").unwrap(), "role": "user"}
         ],
         "sandbox": {
@@ -322,8 +329,15 @@ fn bob() -> String {
 fn alice_cookie() -> String {
     let now = hans::db::now_ms();
     let expires = now / 1000 + 3600;
-    let token = hans::auth::sign_cookie("0123456789abcdef0123456789abcdef9", "alice", expires, now)
-        .unwrap();
+    let fingerprint = hans::auth::user_fingerprint(alice_hash());
+    let token = hans::auth::sign_cookie(
+        "0123456789abcdef0123456789abcdef9",
+        "alice",
+        &fingerprint,
+        expires,
+        now,
+    )
+    .unwrap();
     format!("Cookie: hans_session={token}")
 }
 

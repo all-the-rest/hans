@@ -11,8 +11,9 @@ use crate::sandbox::{Sandbox, UidResolver};
 use std::sync::Arc;
 #[derive(Clone)]
 pub struct App {
-    /// Startup-only values: host/port/db/secret/users/roles/sandbox/SSO and
-    /// encryption. Hot values (MCP, tool gates) live in `config_store`.
+    /// Startup-only values: host/port/db/secret/roles/sandbox/SSO and
+    /// encryption. Hot values (MCP, tool gates, users) live in `config_store`
+    /// and `runtime_users`.
     pub config: Arc<Config>,
     pub config_store: Arc<ConfigStore>,
     pub store: Arc<Store>,
@@ -200,7 +201,8 @@ impl App {
     }
 
     /// Explicit reload (admin endpoint). Fail-closed: the store validates and
-    /// classifies first; only `mcp`, `models` and `toolGates` can be applied.
+    /// classifies first; only `mcp`, `models`, `toolGates` and `users` can be
+    /// applied.
     /// Runtime services are reconciled under the store's write lock *before*
     /// the new snapshot is published, so steps see a consistent pair.
     pub fn reload_config(&self) -> ReloadOutcome {
@@ -237,7 +239,7 @@ impl App {
             // Users are a hot key: publish the file's directory into the
             // shared handle so auth/permissions see it together with the
             // snapshot swap (admin-API writes update the same handle).
-            self.config.runtime_users.replace(&config.users);
+            self.config.runtime_users.replace(&config.user_list());
             Ok(())
         });
         // The lock is released here; dropping the guards stops the connections.

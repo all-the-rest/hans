@@ -84,6 +84,7 @@ pub mod mcp_event_store;
 pub mod mcp_events;
 pub mod mcp_http;
 pub(crate) mod mcp_http_shared;
+pub(crate) mod mcp_operator_handover;
 pub mod mcp_policy_gate;
 pub mod mcp_policy_http;
 pub mod mcp_policy_store;

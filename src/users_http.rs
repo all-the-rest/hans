@@ -4,7 +4,7 @@
 //! - `POST   /api/admin/users`              create, idempotent by `externalId`
 //! - `GET    /api/admin/users/{name}`       one user
 //! - `PATCH  /api/admin/users/{name}`       rename/role/externalId/password/disabled
-//! - `DELETE /api/admin/users/{name}`       cascade wipe, then delete
+//! - `DELETE /api/admin/users/{name}`       remove account and cascade wipe
 //! - `POST   /api/admin/users/{name}/disable|enable`  convenience toggles
 //!
 //! Admin-only like the other `/api/admin/*` routes; a non-admin always gets

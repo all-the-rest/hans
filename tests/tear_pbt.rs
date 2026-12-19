@@ -4,7 +4,7 @@
 //! oracle state needed. No shadow implementations: assertions are stated
 //! rules (round-trips, boundaries, rejection) over the real code.
 
-use hans::auth::{parse_basic, sign_cookie, verify_cookie};
+use hans::auth::{parse_basic, sign_cookie, user_fingerprint, verify_cookie};
 use hans::browser::cdp::{encode_ws_frame, parse_ws_frame, WsFrame};
 use hans::cron::{parse, parse_at, parse_tz};
 use hans::crypto::{decode_key, encode_key, Crypto};
@@ -395,12 +395,21 @@ fn cookie_round_trips_and_expires_at_its_boundary() {
             cx.collect("cookie");
             let now = 1_700_000_000_000; // fixed signing instant
             let expires = now / 1000 + ttl_s;
-            let token =
-                sign_cookie("0123456789abcdef0123456789abcdef", &user, expires, now).unwrap();
+            let fingerprint = user_fingerprint("scrypt$16384$salt$hash");
+            let token = sign_cookie(
+                "0123456789abcdef0123456789abcdef",
+                &user,
+                &fingerprint,
+                expires,
+                now,
+            )
+            .unwrap();
             let at_ms = now + advance_s * 1000;
             let should_hold = advance_s < ttl_s;
             prop_assert_eq!(
-                verify_cookie("0123456789abcdef0123456789abcdef", &token, at_ms).as_deref(),
+                verify_cookie("0123456789abcdef0123456789abcdef", &token, at_ms)
+                    .map(|(name, _)| name)
+                    .as_deref(),
                 should_hold.then_some(user.as_str()),
                 "user={user:?} ttl={ttl_s} advance={advance_s}"
             );
@@ -421,7 +430,15 @@ fn cookie_any_single_byte_tamper_is_rejected() {
             cx.collect("cookie-tamper");
             assume!(index < 128);
             let now = 1_700_000_000_000;
-            let token = sign_cookie("s3cr3t-s3cr3t-s3cr3t", &user, now / 1000 + 3600, now).unwrap();
+            let fingerprint = user_fingerprint("scrypt$16384$salt$hash");
+            let token = sign_cookie(
+                "s3cr3t-s3cr3t-s3cr3t",
+                &user,
+                &fingerprint,
+                now / 1000 + 3600,
+                now,
+            )
+            .unwrap();
             assume!(index < token.len());
             let mut bytes = token.into_bytes();
             if bytes[index] == replacement {
