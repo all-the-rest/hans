@@ -98,14 +98,20 @@ pub fn agent_call(
 
 /// Production construction helper; keeps App wiring to one line while the
 /// fail-closed profile registry stays the only source of local browser state.
+/// The store supplies the authoritative session-existence check used when a
+/// started context is about to be installed.
 pub fn build_manager(
     config: std::sync::Arc<crate::config::Config>,
     mcp: std::sync::Arc<crate::mcp::McpManager>,
     profiles: std::sync::Arc<crate::browser_sandbox::BrowserProfiles>,
     control: std::sync::Arc<crate::browser::control::BrowserControl>,
+    store: std::sync::Arc<crate::db::Store>,
 ) -> std::sync::Arc<BrowserManager> {
     let mut manager = BrowserManager::new(config, mcp, profiles);
     manager.set_control_guard(control);
+    manager.set_session_check(std::sync::Arc::new(move |owner, session| {
+        store.get_session(session, owner).ok().flatten().is_some()
+    }));
     std::sync::Arc::new(manager)
 }
 

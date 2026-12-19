@@ -117,8 +117,10 @@ blocks and is bounded by a depth cap and an entry budget) and checked before
 every start: no browser process is started on over-cap data, although the
 profile directory itself is opened, validated and re-secured first. The idle
 reaper re-checks a live ready process at most every 5 s per user and stops a
-browser that exceeds the cap; a walk error fails closed (process stopped, data
-kept, profile marked failed) instead of counting as under-cap. Over-cap data is
+browser that exceeds the cap; a transient walk error (EMFILE/ENFILE/EIO) is
+retried once, then fails closed (process stopped, data
+kept, profile marked failed) instead of counting as under-cap; permanent
+depth/budget/validation errors fail closed without a retry. Over-cap data is
 kept. A running browser can still grow past the cap between measurements (the
 walk runs at most every 5 s per user). A tree that exceeds the walk depth or
 entry budget also fails the start fail-closed; the error names owner deletion
@@ -316,7 +318,9 @@ from tool arguments or client headers.
   clip bounded to `browser.frameMaxWidth` (default/maximum 1280 px) and a
   quality/byte budget (`browser.frameMaxBytes`, default/maximum 256 KiB).
   `FramePump` reuses the 200 ms server reaper and enforces `browser.frameFps`
-  (default 5). `browser_artifacts` stores the base64 JPEG sealed with
+  (default 5). While the owner holds control, the lease-holder attachment
+  keeps producing the owner's own live view; every other attachment and
+  agent is gated by the owner-wide agent check. `browser_artifacts` stores the base64 JPEG sealed with
   `encrypt_ns(username, "browser.frame", …)` (owner/namespace AEAD binding),
   with `byte_len`, dimensions, `seq`, timestamps and an FK cascade to
   `sessions`. Per-session caps (`frameMaxPerSession` 32,
@@ -352,6 +356,13 @@ from tool arguments or client headers.
   drive the visible browser surface without #89; frame `GET` serves only
   already-captured owner-bound artifacts, and headless `browser_*` agent
   tools (automations, subagents) do not require an attachment.
+  **Residual gate-to-drive window:** the agent gate runs before the
+  per-owner drive lock is acquired, so a takeover committed between the
+  gate check and the CDP request can still let one already-authorized
+  capture or call through. This is inherent unless takeover itself
+  participates in the drive lock and the gate is re-checked under it; the
+  drive lock still serializes the actual browser use, so the window is one
+  request, not concurrent browser access.
 - **Client status.** `hans_rune_ui` ships pure wire helpers
   (`frame_path`, `action_body`, `control_path`/`control_body`,
   `parse_control_view`, `parse_frame_event`) with unit tests that both Rune

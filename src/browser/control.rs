@@ -280,6 +280,28 @@ impl BrowserControl {
     /// session (contexts are per session and the drive lock serializes the
     /// shared browser); only this agent gate is owner-wide.
     pub fn authorize_agent(&self, owner: &str, session_id: &str) -> Result<(), ControlError> {
+        self.authorize_agent_with(owner, session_id, None)
+    }
+
+    /// Frame-pump variant of [`Self::authorize_agent`]: a lease held by
+    /// exactly this attachment does not freeze the owner's own live view,
+    /// while every other active owner lease (sibling session or replaced
+    /// attachment) still does. Headless agent calls use the strict variant.
+    pub fn authorize_frame_pump(
+        &self,
+        owner: &str,
+        session_id: &str,
+        attachment_id: &str,
+    ) -> Result<(), ControlError> {
+        self.authorize_agent_with(owner, session_id, Some(attachment_id))
+    }
+
+    fn authorize_agent_with(
+        &self,
+        owner: &str,
+        session_id: &str,
+        lease_holder: Option<&str>,
+    ) -> Result<(), ControlError> {
         // A subagent uses its own child session id, so resolve the ancestor
         // chain first. `parent` reads the store, which must never run under
         // the control lock (no lock nesting with SQLite).
@@ -297,6 +319,11 @@ impl BrowserControl {
         // ancestor chain are checked against the same state, so a takeover
         // can no longer slip in between a snapshot and a re-lock.
         let now = self.now();
+        let own_lease = |key: &Key, record: &Record| {
+            lease_holder.is_some_and(|attachment| {
+                key.0 == owner && key.1 == session_id && record.attachment_id == attachment
+            })
+        };
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let owner_keys: Vec<Key> = inner
             .records
@@ -310,7 +337,7 @@ impl BrowserControl {
                 continue;
             };
             self.resolve_locked(&key, &session, record, now);
-            if record.state == ControlState::Owner {
+            if record.state == ControlState::Owner && !own_lease(&key, record) {
                 return Err(ControlError::Conflict);
             }
         }
@@ -320,7 +347,7 @@ impl BrowserControl {
                 continue;
             };
             self.resolve_locked(&key, &session, record, now);
-            if record.state == ControlState::Owner {
+            if record.state == ControlState::Owner && !own_lease(&key, record) {
                 return Err(ControlError::Conflict);
             }
         }
@@ -521,6 +548,41 @@ mod tests {
         );
         control.release("alice", "ses_2");
         assert!(control.authorize_agent("alice", "ses_1").is_ok());
+    }
+
+    #[test]
+    fn frame_pump_of_the_lease_holder_stays_authorized() {
+        let (control, _, _, _) = fixture();
+        control
+            .takeover("alice", "ses_1", "att_1", "general")
+            .unwrap();
+        // Agents are blocked owner-wide ...
+        assert_eq!(
+            control.authorize_agent("alice", "ses_1").unwrap_err(),
+            ControlError::Conflict
+        );
+        // ... but the owner's own attachment keeps producing its live view.
+        assert!(control
+            .authorize_frame_pump("alice", "ses_1", "att_1")
+            .is_ok());
+        // A replaced/stale attachment and a sibling session still conflict.
+        assert_eq!(
+            control
+                .authorize_frame_pump("alice", "ses_1", "att_2")
+                .unwrap_err(),
+            ControlError::Conflict
+        );
+        assert_eq!(
+            control
+                .authorize_frame_pump("alice", "ses_2", "att_1")
+                .unwrap_err(),
+            ControlError::Conflict
+        );
+        // Releasing the lease returns the pump to the plain agent gate.
+        control.release("alice", "ses_1");
+        assert!(control
+            .authorize_frame_pump("alice", "ses_1", "att_2")
+            .is_ok());
     }
 
     #[test]

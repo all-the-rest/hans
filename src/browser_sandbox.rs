@@ -24,7 +24,7 @@
 
 use crate::browser_paths::{binary_accessible_for_ids, remove_browser_tree_in_base};
 use crate::browser_profile_dirs::{
-    ensure_profile_dir, remove_stale_socket, tree_disk_usage, BROWSER_PROFILE_DIR_NAME,
+    ensure_profile_dir, remove_stale_socket, tree_disk_usage, WalkError, BROWSER_PROFILE_DIR_NAME,
 };
 use crate::config::Config;
 use crate::db::now_ms;
@@ -346,7 +346,7 @@ enum Backend {
 
 /// Test-only replacement for the on-disk usage walk.
 #[cfg(test)]
-type UsageWalk = Arc<dyn Fn(&std::path::Path) -> Result<u64, String> + Send + Sync>;
+type UsageWalk = Arc<dyn Fn(&std::path::Path) -> Result<u64, WalkError> + Send + Sync>;
 
 pub struct BrowserProfiles {
     config: crate::config::BrowserConfig,
@@ -443,7 +443,7 @@ impl BrowserProfiles {
 
     /// Measure the owner's browser tree, with the test walk override when one
     /// was installed.
-    fn measure_disk_usage(&self, root: &std::path::Path) -> Result<u64, String> {
+    fn measure_disk_usage(&self, root: &std::path::Path) -> Result<u64, WalkError> {
         #[cfg(test)]
         if let Some(walk) = self
             .walk
@@ -866,7 +866,8 @@ impl BrowserProfiles {
             // The profile directory above is already opened/validated by
             // `ensure_profile_dir`; over-cap data starts no process and the
             // owner must delete it.
-            let used = tree_disk_usage(&base.join("browser")).map_err(unavailable)?;
+            let used = tree_disk_usage(&base.join("browser"))
+                .map_err(|error| unavailable(error.to_string()))?;
             let cap = self.disk_cap_bytes.load(Ordering::SeqCst);
             if used > cap {
                 return Err(unavailable(format!(
@@ -1148,8 +1149,9 @@ impl BrowserProfiles {
     /// The disk cap is re-checked here because a running browser can grow far
     /// past it between starts. Only a live `Ready` profile is measured, at most
     /// every [`DISK_USAGE_RECHECK_MS`] per owner: the walk is a full recursive
-    /// tree scan and the reaper ticks every 200 ms. A walk error is retried
-    /// once (transient EMFILE/ENFILE/EIO), then fails closed (the process is
+    /// tree scan and the reaper ticks every 200 ms. A transient walk error
+    /// (EMFILE/ENFILE/EIO) is retried once, then fails closed; permanent
+    /// depth/budget/validation errors fail closed immediately (the process is
     /// stopped, the data kept, the entry marked `Failed`); an unreadable tree
     /// is never treated as under-cap. A browser can still grow
     /// past the cap between measurements, which is the documented residual.
@@ -1264,10 +1266,11 @@ impl BrowserProfiles {
             let root = self.sandbox.paths(&owner).base.join("browser");
             let used = match self.measure_disk_usage(&root) {
                 Ok(bytes) => Ok(bytes),
-                // One retry absorbs transient walk errors (EMFILE, ENFILE,
-                // EIO) that must not stop a healthy browser; a persistent
-                // error repeats and still fails closed below.
-                Err(_) => self.measure_disk_usage(&root),
+                // Retry once only for transient errno-class failures
+                // (EMFILE, ENFILE, EIO): depth/budget/validation errors would
+                // repeat identically and must fail closed immediately.
+                Err(error) if error.is_transient() => self.measure_disk_usage(&root),
+                Err(error) => Err(error),
             };
             let mut process: Option<Box<dyn BrowserProcess>> = None;
             {

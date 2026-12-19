@@ -89,7 +89,8 @@ implemented, sign-in handoff is not.
   before every start and re-checked by the idle reaper (at most every 5 s per
   user while a ready process is live), which stops a browser that grew past
   it (symlink-safe allocated-block walk including directory blocks, bounded by
-  a depth cap and entry budget; a walk error fails closed). No browser process
+  a depth cap and entry budget; a transient walk error (EMFILE/ENFILE/EIO) is
+  retried once, then fails closed). No browser process
   is started on over-cap data, though the profile directory is opened,
   validated and re-secured before the cap check; over-cap data is kept, and a
   running browser can exceed the cap between measurements. Legacy pre-#105

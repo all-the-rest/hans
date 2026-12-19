@@ -552,12 +552,19 @@ fn takeover_blocks_agents_and_allows_owner_actions() {
         fx.control.authorize_agent("alice", "ses_1").unwrap_err(),
         ControlError::Conflict
     );
-    // The agent-side frame pump drives the same browser and is gated too.
+    // The agent-side frame pump drives the same browser, but the owner's own
+    // lease-holder attachment keeps producing the live view ...
+    assert!(fx
+        .pump
+        .capture_once("alice", "ses_1", &attach.attachment_id)
+        .unwrap()
+        .is_some());
+    // ... while a replaced attachment is still gated.
     assert_eq!(
-        fx.pump
-            .capture_once("alice", "ses_1", &attach.attachment_id)
+        fx.control
+            .authorize_frame_pump("alice", "ses_1", "att_replaced")
             .unwrap_err(),
-        BROWSER_CONTROL_CONFLICT
+        ControlError::Conflict
     );
     // Owner actions are routed through the same fake engine/CDP profile.
     let result = fx
@@ -825,7 +832,16 @@ fn frame_route_is_owner_only_expiring_and_no_store() {
     let meta = server
         .app
         .browser_artifacts
-        .insert_frame("alice", &session.id, "tab-1", "att_1", jpeg, 640, 360)
+        .insert_frame(
+            "alice",
+            &session.id,
+            "tab-1",
+            "att_1",
+            jpeg,
+            640,
+            360,
+            server.app.browser_artifacts.owner_generation("alice"),
+        )
         .unwrap();
     let path = format!(
         "/api/sessions/{}/browser/frames/{}",
@@ -1114,6 +1130,7 @@ fn session_delete_clears_browser_control_and_frame_state() {
             jpeg,
             640,
             360,
+            server.app.browser_artifacts.owner_generation("alice"),
         )
         .unwrap();
     let second = server
@@ -1127,6 +1144,7 @@ fn session_delete_clears_browser_control_and_frame_state() {
             jpeg,
             640,
             360,
+            server.app.browser_artifacts.owner_generation("alice"),
         )
         .unwrap();
     assert_eq!((first.seq, second.seq), (1, 2));
@@ -1175,6 +1193,7 @@ fn session_delete_clears_browser_control_and_frame_state() {
             jpeg,
             640,
             360,
+            server.app.browser_artifacts.owner_generation("alice"),
         )
         .unwrap();
     assert_eq!(third.seq, 1);
@@ -1206,6 +1225,7 @@ fn profile_delete_clears_owner_leases_and_frame_artifacts() {
             jpeg,
             640,
             360,
+            server.app.browser_artifacts.owner_generation("alice"),
         )
         .unwrap();
     assert_eq!(
@@ -1250,6 +1270,82 @@ fn profile_delete_clears_owner_leases_and_frame_artifacts() {
             .count_for_session("alice", &session.id),
         0
     );
+}
+
+#[test]
+fn failed_profile_delete_still_clears_owner_state_and_reports_500() {
+    let server = start_server("profile-delete-failure");
+    let session = server.app.store.create_session("alice", "browser").unwrap();
+    let attach = server
+        .app
+        .attachments
+        .attach("alice", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    server
+        .app
+        .browser_control
+        .takeover("alice", &session.id, &attach.attachment_id, "general")
+        .unwrap();
+    let jpeg = b"\xff\xd8\xff\xe0JFIF-profile-delete-failure\xff\xd9";
+    server
+        .app
+        .browser_artifacts
+        .insert_frame(
+            "alice",
+            &session.id,
+            "tab-1",
+            &attach.attachment_id,
+            jpeg,
+            640,
+            360,
+            server.app.browser_artifacts.owner_generation("alice"),
+        )
+        .unwrap();
+    // A directory whose entries cannot be unlinked (no write permission)
+    // makes the FD-relative tree removal fail without extra scaffolding.
+    let profile = server
+        .app
+        .sandbox
+        .paths("alice")
+        .base
+        .join("browser")
+        .join("profile");
+    let locked = profile.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("keep"), b"x").unwrap();
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
+    let (status, _, _) = request(
+        server.port,
+        "DELETE",
+        &format!("/api/sessions/{}/browser/profile", session.id),
+        &basic("alice"),
+        None,
+    );
+    assert_eq!(status, 500, "tree removal failure is still reported");
+    // The in-memory cleanup must not be skipped just because the tree stayed:
+    // a stale Owner lease would otherwise block agents until its grace.
+    assert!(server
+        .app
+        .browser_control
+        .authorize_agent("alice", &session.id)
+        .is_ok());
+    assert_eq!(
+        server
+            .app
+            .browser_control
+            .view("alice", &session.id)
+            .control,
+        ControlState::Agent
+    );
+    assert_eq!(
+        server
+            .app
+            .browser_artifacts
+            .count_for_session("alice", &session.id),
+        0
+    );
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+    let _ = server.app.wipe_user_data("alice");
 }
 
 #[test]

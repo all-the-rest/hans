@@ -5,7 +5,7 @@
 //! reused across sessions, idle reaps and server restarts; only an owner
 //! deletion or a user wipe removes it.
 
-use crate::browser_paths::{open_dir_nofollow, remove_entry_at};
+use crate::browser_paths::{open_dir_nofollow, remove_entry_at, DirNames};
 use crate::sandbox::BROWSER_TRAVERSAL_GID;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -226,35 +226,14 @@ fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
 }
 
 fn prune_legacy_session_dirs_pass(browser_fd: i32) -> Result<usize, String> {
-    let dup = unsafe { libc::dup(browser_fd) };
-    if dup < 0 {
-        return Err(format!(
-            "cannot duplicate browser directory fd: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let directory = unsafe { libc::fdopendir(dup) };
-    if directory.is_null() {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::close(dup) };
-        return Err(format!("cannot enumerate browser directory: {error}"));
-    }
-    // `dup` shares the directory offset with `browser_fd`; each pass starts
-    // from the beginning so a skipped entry is revisited.
-    unsafe { libc::rewinddir(directory) };
+    // One fresh stream per pass: the shared `DirNames` primitive owns the
+    // FD-relative open/readdir error handling, so this loop cannot silently
+    // stop on a read error or share an offset with the caller.
+    let mut entries = DirNames::open(browser_fd)?;
     let mut removed = 0usize;
-    let collect: Result<(), String> = (|| loop {
-        unsafe { *libc::__errno_location() = 0 };
-        let entry = unsafe { libc::readdir(directory) };
-        if entry.is_null() {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error().unwrap_or(0) == 0 {
-                return Ok(());
-            }
-            return Err(format!("cannot read browser directory entry: {error}"));
-        }
-        let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if bytes == b"." || bytes == b".." || bytes == BROWSER_PROFILE_DIR_NAME.as_bytes() {
+    while let Some(name) = entries.next_name()? {
+        let bytes = name.as_bytes();
+        if bytes == BROWSER_PROFILE_DIR_NAME.as_bytes() {
             continue;
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
@@ -263,8 +242,6 @@ fn prune_legacy_session_dirs_pass(browser_fd: i32) -> Result<usize, String> {
         if !crate::browser_sandbox::valid_session_id(text) {
             continue;
         }
-        let name = CString::new(bytes)
-            .map_err(|_| "browser directory contains an invalid entry name".to_string())?;
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
@@ -287,9 +264,7 @@ fn prune_legacy_session_dirs_pass(browser_fd: i32) -> Result<usize, String> {
         if remove_entry_at(browser_fd, &name).unwrap_or(false) {
             removed += 1;
         }
-    })();
-    unsafe { libc::closedir(directory) };
-    collect?;
+    }
     Ok(removed)
 }
 
@@ -531,6 +506,54 @@ pub(crate) fn remove_stale_socket(profile: &Path, socket_name: &str) -> Result<(
     result
 }
 
+/// A disk-usage walk failure. `transient` is true only for errno values a
+/// retry can plausibly absorb (`EMFILE`, `ENFILE`, `EIO`); depth, budget,
+/// validation and permission errors are permanent and must fail closed
+/// immediately instead of repeating the same walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WalkError {
+    message: String,
+    transient: bool,
+}
+
+impl WalkError {
+    pub(crate) fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: true,
+        }
+    }
+
+    fn from_io(context: &str, error: std::io::Error) -> Self {
+        let transient = matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::EMFILE || code == libc::ENFILE || code == libc::EIO
+        );
+        Self {
+            message: format!("{context}: {error}"),
+            transient,
+        }
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        self.transient
+    }
+}
+
+impl std::fmt::Display for WalkError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 /// Hard bounds for the disk-usage walk. A runaway or adversarial tree must
 /// fail closed instead of exhausting stack, memory or time in the server.
 pub(crate) const USAGE_WALK_MAX_DEPTH: usize = 32;
@@ -542,31 +565,34 @@ pub(crate) const USAGE_WALK_MAX_ENTRIES: u64 = 100_000;
 /// traversed, and no path component is re-resolved between the check and the
 /// use. Hard links are counted once per name (like `du` without inode
 /// deduplication). `depth` and `budget` bound the recursion: exceeding either
-/// returns an error instead of silently reporting a partial total.
+/// returns a permanent error instead of silently reporting a partial total.
 fn usage_at_dir_fd(
     dir_fd: i32,
     depth: usize,
     max_depth: usize,
     budget: &mut u64,
     total: &mut u64,
-) -> Result<(), String> {
+) -> Result<(), WalkError> {
     if depth > max_depth {
-        return Err(format!(
+        return Err(WalkError::permanent(format!(
             "browser profile tree exceeds the maximum walk depth ({max_depth}); delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
-        ));
+        )));
     }
     let dup = unsafe { libc::dup(dir_fd) };
     if dup < 0 {
-        return Err(format!(
-            "cannot duplicate browser directory fd: {}",
-            std::io::Error::last_os_error()
+        return Err(WalkError::from_io(
+            "cannot duplicate browser directory fd",
+            std::io::Error::last_os_error(),
         ));
     }
     let directory = unsafe { libc::fdopendir(dup) };
     if directory.is_null() {
         let error = std::io::Error::last_os_error();
         unsafe { libc::close(dup) };
-        return Err(format!("cannot enumerate browser directory: {error}"));
+        return Err(WalkError::from_io(
+            "cannot enumerate browser directory",
+            error,
+        ));
     }
     let mut result = Ok(());
     loop {
@@ -575,7 +601,10 @@ fn usage_at_dir_fd(
         if entry.is_null() {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error().unwrap_or(0) != 0 {
-                result = Err(format!("cannot read browser directory entry: {error}"));
+                result = Err(WalkError::from_io(
+                    "cannot read browser directory entry",
+                    error,
+                ));
             }
             break;
         }
@@ -584,17 +613,18 @@ fn usage_at_dir_fd(
             continue;
         }
         if *budget == 0 {
-            result = Err(
-                "browser profile tree exceeds the walk entry budget; delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
-                    .to_string(),
-            );
+            result = Err(WalkError::permanent(
+                "browser profile tree exceeds the walk entry budget; delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue",
+            ));
             break;
         }
         *budget -= 1;
         let name = match CString::new(bytes) {
             Ok(name) => name,
             Err(_) => {
-                result = Err("browser directory contains an invalid entry name".to_string());
+                result = Err(WalkError::permanent(
+                    "browser directory contains an invalid entry name",
+                ));
                 break;
             }
         };
@@ -605,7 +635,10 @@ fn usage_at_dir_fd(
             if error.raw_os_error() == Some(libc::ENOENT) {
                 continue;
             }
-            result = Err(format!("cannot inspect browser profile entry: {error}"));
+            result = Err(WalkError::from_io(
+                "cannot inspect browser profile entry",
+                error,
+            ));
             break;
         }
         let blocks = stat.st_blocks.max(0) as u64;
@@ -626,8 +659,9 @@ fn usage_at_dir_fd(
                     if error.raw_os_error() == Some(libc::ENOENT) {
                         continue;
                     }
-                    result = Err(format!(
-                        "cannot open browser profile subdirectory without following symlinks: {error}"
+                    result = Err(WalkError::from_io(
+                        "cannot open browser profile subdirectory without following symlinks",
+                        error,
                     ));
                     break;
                 }
@@ -650,8 +684,9 @@ fn usage_at_dir_fd(
 
 /// Sum the allocated on-disk bytes below `root` without following symlinks,
 /// using the production depth/entry bounds. Missing entries are treated as
-/// zero; any other error fails closed.
-pub(crate) fn tree_disk_usage(root: &Path) -> Result<u64, String> {
+/// zero; any other error fails closed. Callers retry only
+/// [`WalkError::is_transient`] errors.
+pub(crate) fn tree_disk_usage(root: &Path) -> Result<u64, WalkError> {
     tree_disk_usage_with_limits(root, USAGE_WALK_MAX_DEPTH, USAGE_WALK_MAX_ENTRIES)
 }
 
@@ -661,8 +696,17 @@ pub(crate) fn tree_disk_usage_with_limits(
     root: &Path,
     max_depth: usize,
     max_entries: u64,
-) -> Result<u64, String> {
-    let Some(root_fd) = open_dir_nofollow(root)? else {
+) -> Result<u64, WalkError> {
+    let Some(root_fd) = open_dir_nofollow(root).map_err(|error| {
+        WalkError::from_io(
+            &format!(
+                "cannot open browser directory {} without following symlinks",
+                root.display()
+            ),
+            error,
+        )
+    })?
+    else {
         return Ok(0);
     };
     let mut total = 0u64;
@@ -670,11 +714,32 @@ pub(crate) fn tree_disk_usage_with_limits(
     if unsafe { libc::fstat(root_fd, &mut stat) } < 0 {
         let error = std::io::Error::last_os_error();
         unsafe { libc::close(root_fd) };
-        return Err(format!("cannot stat browser profile root: {error}"));
+        return Err(WalkError::from_io(
+            "cannot stat browser profile root",
+            error,
+        ));
     }
     total = total.saturating_add((stat.st_blocks.max(0) as u64).saturating_mul(512));
     let mut budget = max_entries;
     let result = usage_at_dir_fd(root_fd, 0, max_depth, &mut budget, &mut total);
     unsafe { libc::close(root_fd) };
     result.map(|_| total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_errno_classification_pins_retryable_and_permanent_errors() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::EIO] {
+            let error = WalkError::from_io("root open", std::io::Error::from_raw_os_error(errno));
+            assert!(error.is_transient(), "errno {errno} must be retryable");
+        }
+        for errno in [libc::EACCES, libc::ENOTDIR, libc::ELOOP] {
+            let error = WalkError::from_io("root open", std::io::Error::from_raw_os_error(errno));
+            assert!(!error.is_transient(), "errno {errno} must not be retried");
+        }
+        assert!(!WalkError::permanent("depth cap").is_transient());
+    }
 }
