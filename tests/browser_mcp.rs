@@ -639,6 +639,29 @@ fn session_mcp_subset_is_a_hard_cap_for_the_browser_backend() {
 }
 
 #[test]
+fn browser_surface_is_only_offered_when_the_subset_selects_the_backend() {
+    let fx = fixture(true, true, "browser");
+    let offer = |subset: Option<&[String]>| {
+        hans::browser::merge_tool_definitions(
+            Some(&fx.manager),
+            Vec::new(),
+            "alice",
+            "general",
+            subset,
+        )
+    };
+    // No stored subset: no restriction, the shared surface is offered.
+    assert_eq!(offer(None).len(), 10);
+    // An empty or excluding subset hides it, exactly like dispatch denies it.
+    let empty: Vec<String> = Vec::new();
+    assert!(offer(Some(&empty)).is_empty());
+    let other = vec!["other".to_string()];
+    assert!(offer(Some(&other)).is_empty());
+    let included = vec!["browser".to_string()];
+    assert_eq!(offer(Some(&included)).len(), 10);
+}
+
+#[test]
 fn code_mode_browser_hook_keeps_the_session_hard_cap() {
     let fx = fixture(true, true, "browser");
     let hook = |subset: Option<&[String]>| {
@@ -651,13 +674,18 @@ fn code_mode_browser_hook_keeps_the_session_hard_cap() {
             Arc::new(|_tool: &str| Ok(())),
             subset,
         )
-        .expect("browser surface is available")
     };
     let empty: Vec<String> = Vec::new();
-    let error = hook(Some(&empty))("browser_tabs", &json!({})).unwrap_err();
-    assert!(error.contains("not selected"), "{error}");
+    // The MCP backend is excluded from the subset: no globals are offered.
+    assert!(hook(Some(&empty)).is_none());
+    let other = vec!["other".to_string()];
+    assert!(hook(Some(&other)).is_none());
     // No stored subset means no restriction, exactly like chat dispatch.
-    assert!(hook(None)("browser_tabs", &json!({})).is_ok());
+    let none = hook(None).expect("browser surface is available");
+    assert!(none("browser_tabs", &json!({})).is_ok());
+    let included = vec!["browser".to_string()];
+    let some = hook(Some(&included)).expect("browser surface is available");
+    assert!(some("browser_tabs", &json!({})).is_ok());
 }
 
 #[test]

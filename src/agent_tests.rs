@@ -417,6 +417,87 @@ fn pin_lifecycle_spans_step_boundaries_and_terminal_drains() {
 }
 
 #[test]
+fn pin_delivered_mid_run_is_adopted_at_the_step_boundary_without_a_start_pin() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-agent-pin-midrun-{}-{}",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
+    let input = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "db": dir.join("hans.db"),
+        "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 33003, "commandTimeoutMs": 5000},
+        "provider": {"type": "fake", "script": []},
+        "agent": {"maxSteps": 3, "historyMessages": 10},
+        "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
+        "automations": {"enabled": true},
+    });
+    let config = crate::config::validate_config(&input, "agent-pin-midrun").unwrap();
+    let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
+    let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
+    let sandbox = Arc::new(
+        crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
+    );
+    let session = store.create_session("alice", "pin midrun").unwrap();
+    let reply = |content: &str, tool_calls: Vec<ToolCall>| crate::provider::ChatResponse {
+        content: content.to_string(),
+        tool_calls,
+        usage: json!({}),
+    };
+    // No pin is queued before the run: step 1 starts unpinned. The provider
+    // delivers pin B while step 1 runs, so only the step-boundary drain can
+    // adopt it before step 2.
+    let provider = Arc::new(PinStepProvider {
+        store: store.clone(),
+        session_id: session.id.clone(),
+        script: Mutex::new(std::collections::VecDeque::from(vec![
+            (
+                reply(
+                    "",
+                    vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "shell".to_string(),
+                        arguments: json!({"command": "true"}),
+                    }],
+                ),
+                Some(json!({"runPins": {"mcpServers": ["x"], "systemPrompt": "default"}})),
+            ),
+            (reply("done", Vec::new()), None),
+        ])),
+        seen: Mutex::new(Vec::new()),
+        delivered: AtomicU64::new(0),
+    });
+    let agent = Agent::new(
+        store.clone(),
+        sandbox,
+        provider.clone(),
+        config.agent.clone(),
+        Arc::new(config.clone()),
+        config.limits.clone(),
+        Arc::new(crate::ratelimit::RateLimiter::new()),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    agent
+        .run(&session, "alice", "go", &mut |_| true, &cancel, None)
+        .unwrap();
+    let spec = crate::agents::find("general").unwrap();
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    // Step 1 was unpinned (agent prompt); the pin arrived during it and was
+    // adopted at the step boundary, so step 2 uses the pinned "default" mode.
+    assert!(seen[0].contains(spec.prompt), "{}", seen[0]);
+    assert!(!seen[1].contains(spec.prompt), "{}", seen[1]);
+    drop(seen);
+    // The delivered row was claimed exactly once.
+    assert_eq!(store.pending_inbox_count(&session.id, "alice").unwrap(), 0);
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn agent_gate_allows_headless_browser_tools_without_attachment() {
     let dir = std::env::temp_dir().join(format!(
         "hans-agent-attach-gate-{}-{}",

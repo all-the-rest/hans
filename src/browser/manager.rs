@@ -6,7 +6,6 @@
 //! a page. Every call passes the same gates, cap and untrusted-data formatter.
 
 use super::actions::parse_action;
-use super::config::role_can_use_browser;
 use super::control::BrowserControl;
 use super::engine::{
     format_ax_tree, Context, EngineState, ProfileSource, ResolvedProfile, SandboxProfileSource,
@@ -33,6 +32,9 @@ pub const BROWSER_GATE_ERROR: &str = "browser tools are unavailable (disabled, n
 pub const BROWSER_START_ERROR: &str = "browser engine is unavailable (start failed or unsupported)";
 pub const BROWSER_BUSY_ERROR: &str = "browser is busy (concurrency limit reached)";
 pub const BROWSER_TAB_ERROR: &str = "unknown or stale tabID for this session";
+
+#[path = "manager_offer.rs"]
+mod offer_impl;
 
 const CDP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESULT_URLS: usize = 64;
@@ -239,54 +241,6 @@ impl BrowserManager {
     #[doc(hidden)]
     pub fn context_count(&self) -> usize {
         lock(&self.inner).contexts.len()
-    }
-
-    /// All gates that decide whether any browser tool exists. `plan` is
-    /// excluded by classification; identity comes from the authenticated
-    /// principal, not from tool arguments.
-    pub fn available(&self, username: &str, agent: &str) -> bool {
-        if !self.config.browser.enabled
-            || !self.config.sandbox.allow_network
-            || agent == "plan"
-            || !role_can_use_browser(&self.config, username)
-        {
-            return false;
-        }
-        if self.config.browser.engine == BrowserEngine::Mcp {
-            return self.config.browser.server.as_deref().is_some_and(|name| {
-                self.mcp
-                    .permission_allows(name, &self.config.permissions_for_user(username))
-                    == Some(true)
-            });
-        }
-        true
-    }
-
-    /// Strict definitions, identical for both backends. Empty when gated.
-    pub fn tool_definitions(&self, username: &str, agent: &str) -> Vec<Value> {
-        if !self.available(username, agent) {
-            return Vec::new();
-        }
-        super::tools::browser_tool_definitions()
-    }
-
-    /// The shared surface owns every `browser_*` name: never advertise a
-    /// second, potentially looser schema from an MCP server's `tools/list`.
-    pub fn filter_mcp_definitions(&self, definitions: Vec<Value>) -> Vec<Value> {
-        definitions
-            .into_iter()
-            .filter(|definition| {
-                !is_browser_surface_name(definition["function"]["name"].as_str().unwrap_or(""))
-            })
-            .collect()
-    }
-
-    fn gate_error(&self) -> String {
-        finalize_browser_error(
-            BROWSER_GATE_ERROR,
-            &self.secrets,
-            self.config.browser.max_text_bytes,
-        )
     }
 
     /// Reserve one in-flight slot and return what the start saw at reservation
@@ -1120,9 +1074,10 @@ impl BrowserManager {
         session_servers: Option<&[String]>,
     ) -> Option<BrowserHook> {
         let manager = manager?;
-        // No browser_* globals when the surface is gated off: otherwise
-        // Code Mode would advertise tools that can never succeed.
-        if !manager.available(&username, agent) {
+        // No browser_* globals when the surface is gated off or the session
+        // subset excludes the MCP backend: otherwise Code Mode would
+        // advertise tools that can never succeed.
+        if !manager.available(&username, agent) || !manager.subset_allows_backend(session_servers) {
             return None;
         }
         // Own the subset for the 'static hook; the same hard cap as chat

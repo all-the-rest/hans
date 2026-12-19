@@ -116,17 +116,23 @@ pub fn build_manager(
 }
 
 /// Merge the shared browser definitions with the MCP catalogue in one place,
-/// so the agent turn stays small and the two backends cannot drift.
+/// so the agent turn stays small and the two backends cannot drift. The
+/// browser surface is only offered when the session subset still selects its
+/// backend: in MCP mode the external browser server is an MCP server like any
+/// other, while CDP calls are native and ignore the subset.
 pub fn merge_tool_definitions(
     manager: Option<&BrowserManager>,
     mcp_definitions: Vec<serde_json::Value>,
     username: &str,
     agent: &str,
+    session_servers: Option<&[String]>,
 ) -> Vec<serde_json::Value> {
     match manager {
         Some(manager) => {
             let mut definitions = manager.filter_mcp_definitions(mcp_definitions);
-            definitions.extend(manager.tool_definitions(username, agent));
+            if manager.subset_allows_backend(session_servers) {
+                definitions.extend(manager.tool_definitions(username, agent));
+            }
             definitions
         }
         None => mcp_definitions,
@@ -153,7 +159,13 @@ pub fn turn_tool_definitions(
             session_id: Some(session_id.to_string()),
         }),
     );
-    merge_tool_definitions(agent.browser.as_deref(), mcp_tools, username, spec.id)
+    merge_tool_definitions(
+        agent.browser.as_deref(),
+        mcp_tools,
+        username,
+        spec.id,
+        session_servers,
+    )
 }
 
 /// Chat, Code Mode and hallucinated `browser_*` names all land here. Without

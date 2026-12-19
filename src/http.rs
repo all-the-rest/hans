@@ -1015,7 +1015,11 @@ fn route(
                         );
                     }
                     let Some(lock) = app.agent.reserve(&session_id) else {
-                        return Err(HttpError::new(409, "session is already running"));
+                        return Err(HttpError::tagged(
+                            409,
+                            "session is already running",
+                            "SessionBusy",
+                        ));
                     };
                     let cancel = app.agent.begin_turn(&session_id);
                     if !explicit_actions.is_empty() {

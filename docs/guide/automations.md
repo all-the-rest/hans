@@ -101,9 +101,12 @@ turn keeps them: its MCP tool definitions are captured on the first pinned
 step, so a config reload cannot swap them. The pin is intersected with the
 session's own stored subset (the session is the hard cap, the pin narrows
 further); a pin delivered mid-run applies from the next step and later pins
-never replace it. A `decide` action's provider call itself still has no tools
-and no Hans system prompt; the options apply to the prompts and branches it
-delivers. `plan` still sees no MCP tool.
+never replace it. The pin's scope ends at the delivered turn: a child or
+subagent started by the run inherits the MCP subset (never widened) but not
+the prompt mode - it always keeps its own agent's prompt, so
+`systemPrompt: "default"` cannot strip it. A `decide` action's provider call
+still has no tools and no Hans system prompt; the options apply to the prompts
+and branches it delivers. `plan` still sees no MCP tool.
 
 Automations created before #106 have no stored options: their next run uses
 the defaults above (no MCP tools, standard prompt). An inbox message already

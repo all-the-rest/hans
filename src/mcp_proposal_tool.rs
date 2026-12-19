@@ -13,7 +13,8 @@
 //! Errors are fixed strings: no URL, description, credential or config value
 //! is ever echoed into the tool result/transcript.
 
-use super::{Agent, AgentSpec};
+use super::Agent;
+use crate::agents::AgentSpec;
 use crate::config::valid_mcp_server_name;
 use crate::db::{now_ms, Session};
 use crate::json_diff::diff_paths;

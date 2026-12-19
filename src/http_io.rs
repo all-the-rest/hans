@@ -299,9 +299,9 @@ pub(crate) fn send_rate_limited(
 /// Central `_tag` for an HTTP status (issue #72): the one mapping every
 /// module uses instead of per-module status→tag matches. Catalogued in
 /// `docs/errors.md`; clients key on status + `_tag`, never on message
-/// text. Context-specific variants stay explicit at their call sites —
-/// the automation-disabled `403` (`AutomationsDisabled`), the
-/// session-busy `409` (`SessionBusy` in `send_error` below), the
+/// text. Context-specific variants stay explicit at their call sites:
+/// the automation-disabled `403` (`AutomationsDisabled`), the session-busy
+/// `409` (`SessionBusy`, tagged where the reservation is taken), the
 /// session-PATCH CAS conflict `409` (`SessionConflict`, carried on
 /// [`HttpError`]) and the MCP-run approval `409` (`ApprovalRequired`).
 pub(crate) fn tag_for_status(status: u16) -> &'static str {
@@ -327,16 +327,9 @@ pub(crate) fn send_error(
     message: &str,
     tag: Option<&'static str>,
 ) {
-    // A 409 without an explicit tag keeps the session-busy default of the
-    // send/reservation paths; callers with a different conflict (e.g. the
-    // session PATCH CAS) pass their own.
-    let tag = tag.unwrap_or_else(|| {
-        if status == 409 {
-            "SessionBusy"
-        } else {
-            tag_for_status(status)
-        }
-    });
+    // The generic status mapping is the default; a context-specific tag
+    // (e.g. the session-busy 409) is passed explicitly by its call site.
+    let tag = tag.unwrap_or_else(|| tag_for_status(status));
     let _ = json_response(
         stream,
         status,
