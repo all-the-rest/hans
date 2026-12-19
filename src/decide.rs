@@ -273,6 +273,17 @@ fn input_text(automation: &Automation, event: Option<&Value>) -> Result<String, 
     Ok(truncate(&text))
 }
 
+/// #125: the decision prompt shape. Decision models are a single typed
+/// classification call, not an agentic turn: they get no Hans base prompt, no
+/// model-specific agent layer, no agent addendum, no sandbox facts, no
+/// owner/session prompt, no goal, no history and no tools. The operator's task
+/// prompt is the complete system message; the bounded input is the single
+/// user message. The split lives here, at the decision call path, regardless
+/// of which model id backs it.
+fn decision_system_prompt(task_prompt: &str) -> &str {
+    task_prompt
+}
+
 /// Strict response parse: the trimmed content is either exactly one label
 /// (case-sensitive) or a JSON object whose sole key is `label` naming one.
 fn parse_label(content: &str, labels: &[String]) -> Option<String> {
@@ -396,7 +407,7 @@ impl AutomationRuntime {
         )?;
         let input = input_text(automation, event)?;
         let messages = vec![
-            json!({"role": "system", "content": decision_prompt}),
+            json!({"role": "system", "content": decision_system_prompt(&decision_prompt)}),
             json!({"role": "user", "content": input}),
         ];
         let cancel = AtomicBool::new(false);
@@ -463,5 +474,46 @@ impl AutomationRuntime {
         }?;
         result.output = Some(format!("decide:{label}"));
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_prompt_never_gets_an_agentic_model_layer() {
+        // A model id that selects an agentic layer still gets none here: the
+        // decision shape takes only the operator task prompt.
+        let layer = crate::prompt_variants::layer_text(crate::prompt_variants::ModelSelector {
+            provider: "openai",
+            model_id: "gpt-6.3-astra",
+            alias: "gpt-6.3-astra",
+            override_text: None,
+        });
+        assert!(!layer.is_empty());
+        let prompt = decision_system_prompt("Classify the input into a or b.");
+        assert_eq!(prompt, "Classify the input into a or b.");
+        assert!(!prompt.contains(&layer));
+        for marker in [
+            "You are Hans",
+            "Rules:",
+            "Sandbox user:",
+            "Model guidance (",
+        ] {
+            assert!(!prompt.contains(marker), "{marker}");
+        }
+    }
+
+    #[test]
+    fn decision_labels_are_parsed_strictly() {
+        let labels = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(parse_label(" a\n", &labels), Some("a".to_string()));
+        assert_eq!(
+            parse_label("{\"label\":\"b\"}", &labels),
+            Some("b".to_string())
+        );
+        assert_eq!(parse_label("c", &labels), None);
+        assert_eq!(parse_label("{\"label\":\"a\",\"x\":1}", &labels), None);
     }
 }

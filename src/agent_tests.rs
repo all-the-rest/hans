@@ -564,3 +564,81 @@ fn agent_gate_allows_headless_browser_tools_without_attachment() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn model_layer_update_reaches_the_next_step_of_the_same_turn() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-agent-model-layer-{}-{}",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
+    let input = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "db": dir.join("hans.db"),
+        "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 33004, "commandTimeoutMs": 5000},
+        "providers": {"main": {"type": "fake", "script": []}},
+        "models": [{"id": "m1", "provider": "main", "model": "gpt-6.3-astra"}],
+        "agent": {"maxSteps": 2, "historyMessages": 10},
+        "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
+    });
+    let config = crate::config::validate_config(&input, "agent-model-layer").unwrap();
+    let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
+    let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
+    let sandbox = Arc::new(
+        crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
+    );
+    let registry = Arc::new(crate::models::ModelRegistry::from_config(&config).unwrap());
+    let mut agent = Agent::new(
+        store.clone(),
+        sandbox,
+        Arc::new(crate::provider::FakeProvider::new(&config.provider)),
+        config.agent.clone(),
+        Arc::new(config.clone()),
+        config.limits.clone(),
+        Arc::new(crate::ratelimit::RateLimiter::new()),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+    );
+    agent.set_models(Some(registry.clone()));
+    let session = store.create_session("alice", "model layer").unwrap();
+
+    // Step 1 sees the built-in family layer.
+    let first = agent.context_for_step(&session, "alice", 0, None, Some("m1"));
+    let first_text = first.system_message["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_text.contains("Model guidance (GPT family):"));
+
+    // An operator override hot-applied to the registry between steps reaches
+    // the next step of the same turn; the step-1 prompt is an owned snapshot
+    // and is never rewritten in flight.
+    let mut updated = input.clone();
+    updated["models"][0]["promptGuidance"] = json!("Operator layer v2.");
+    let config2 = crate::config::validate_config(&updated, "agent-model-layer-2").unwrap();
+    registry.apply_config(&config2).unwrap();
+    let second = agent.context_for_step(&session, "alice", 0, None, Some("m1"));
+    let second_text = second.system_message["content"].as_str().unwrap();
+    assert!(second_text.contains("Operator layer v2."));
+    assert!(!second_text.contains("Model guidance (GPT family):"));
+    assert!(first_text.contains("Model guidance (GPT family):"));
+
+    // Both automation prompt modes still carry the model layer; the #106
+    // mode only controls the agent addendum.
+    let spec = crate::agents::find("general").unwrap();
+    for mode in [
+        crate::run_pins::SystemPromptMode::Default,
+        crate::run_pins::SystemPromptMode::Agent,
+    ] {
+        let mut pins = crate::run_pins::RunPins::new(Vec::new(), mode);
+        let context =
+            agent.context_for_step_with_pins(&session, "alice", 0, None, Some("m1"), &mut pins);
+        let text = context.system_message["content"].as_str().unwrap();
+        assert!(text.contains("Operator layer v2."), "{mode:?}");
+        assert_eq!(text.contains(spec.prompt), mode.includes_agent_prompt());
+    }
+    drop(agent);
+    drop(registry);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

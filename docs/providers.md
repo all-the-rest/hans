@@ -84,16 +84,20 @@ session model switch applies on the next turn and subagents use their own
 resolved model):
 
 - Matching is a case-insensitive **substring** on the configured upstream
-  model id (`providers.*.model` / `models[i].model`); longest matching
-  pattern wins, table order breaks ties. Built-in patterns in v1:
-  `gpt-` (GPT family), `claude` (Claude family), `kimi` (Kimi family).
-- If the upstream id does not match, the model entry's catalogue `id`
-  (alias) is matched with the same rules.
+  model id (`providers.*.model` / `models[i].model`); if it does not
+  match, the model entry's catalogue `id` (alias) is tried with the same
+  rules. Longest matching pattern wins; on equal length a rule with a
+  provider criterion (the provider kind: `openai`, `anthropic`, …) beats a
+  provider-agnostic one, then table order breaks ties. Built-in patterns
+  in v1: `gpt-` (GPT family), `claude` (Claude family), `kimi` (Kimi
+  family). Exact rules are expressed as the full model id plus the
+  provider and win through the same length ranking.
 - An unknown model / `None` gets no guidance: the prompt is byte-identical
   to the pre-guidance prompt.
 - `models[i].promptGuidance` (optional string, at most 4000 characters,
-  no control characters other than newline/tab; trimmed; empty means no
-  override) replaces the built-in guidance for that model entry. It is
+  no control characters other than newline/tab; trimmed; empty or
+  whitespace-only means no override) replaces the selected built-in
+  layer for that model entry completely. It is
   server-side prompt text and is **not** returned by `/api/models`,
   `/api/me` or provider status. Changing `models[i].promptGuidance` for the
   turn's resolved model via `POST /api/admin/config/reload` applies to the
