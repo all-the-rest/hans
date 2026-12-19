@@ -5,7 +5,10 @@
 //! reused across sessions, idle reaps and server restarts; only an owner
 //! deletion or a user wipe removes it.
 
-use crate::browser_paths::{open_dir_nofollow, remove_entry_at, DirNames};
+use crate::browser_paths::{
+    open_dir_nofollow, remove_entry_at_bounded, DirNames, BROWSER_TREE_MAX_DEPTH,
+    BROWSER_TREE_MAX_ENTRIES,
+};
 use crate::sandbox::BROWSER_TRAVERSAL_GID;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -202,6 +205,13 @@ fn open_or_create_child_dir(
     Ok(fd)
 }
 
+/// Legacy pruning repeats passes because unlinking while a `readdir` stream
+/// is open can skip names. Under a quiescent directory every pass strictly
+/// shrinks the set, but a hostile browser process can keep creating
+/// legacy-named directories: bound the passes (and the shared entry budget)
+/// so the start path cannot spin under `PROFILE_SETUP_LOCK` forever.
+const LEGACY_PRUNE_MAX_PASSES: usize = 32;
+
 /// Remove pre-#105 per-session profile directories (`browser/<session_id>`)
 /// so they neither count against the disk cap forever nor lock the owner out.
 /// Runs under the owner lifecycle lock with the `browser/` parent already
@@ -209,29 +219,38 @@ fn open_or_create_child_dir(
 /// skipped, only real directories with a valid session-id name are removed,
 /// and deletion is FD-relative with `O_NOFOLLOW` (symlinks and other entries
 /// are left untouched). Entries are streamed one name at a time instead of
-/// buffering the whole directory. Per-entry removal is best effort: a leftover
-/// still counts toward the cap and can be removed by the owner deletion
-/// endpoint. Enumeration/inspection errors fail the start (fail-closed).
+/// buffering the whole directory. Per-entry removal is best effort: a
+/// cap/hostile-tree error is logged and the leftover still counts toward the
+/// cap until the owner deletion endpoint removes it.
+/// Enumeration/inspection errors fail the start (fail-closed).
 ///
-/// Worst case this is O(N^2) in the number of legacy entries: a pass unlinks
-/// while its readdir stream is open, which can skip names, so passes repeat
-/// until one removes nothing. Legacy directories only exist after the
-/// pre-#105 upgrade and every pass strictly shrinks the set, so the quadratic
-/// term is bounded by that one-time leftover count, not by live sessions.
+/// Worst case this is O(N^2) in the number of legacy entries, bounded by
+/// [`LEGACY_PRUNE_MAX_PASSES`] and one shared
+/// [`BROWSER_TREE_MAX_ENTRIES`] budget: a pass unlinks while its readdir
+/// stream is open, which can skip names, so passes repeat until one removes
+/// nothing. Legacy directories only exist after the pre-#105 upgrade and
+/// every pass strictly shrinks the set under a quiescent directory.
 fn prune_legacy_session_dirs(browser_fd: i32) -> Result<usize, String> {
     let mut removed = 0usize;
-    loop {
-        let removed_pass = prune_legacy_session_dirs_pass(browser_fd)?;
+    // One budget for all passes: a hostile directory cannot reset the cap by
+    // forcing another pass.
+    let mut budget = BROWSER_TREE_MAX_ENTRIES;
+    for _ in 0..LEGACY_PRUNE_MAX_PASSES {
+        let removed_pass = prune_legacy_session_dirs_pass(browser_fd, &mut budget)?;
         removed += removed_pass;
         // Unlinking during a readdir stream can skip entries: repeat until a
         // pass removes nothing so every legacy directory is eventually seen.
-        if removed_pass == 0 {
+        if removed_pass == 0 || budget == 0 {
             return Ok(removed);
         }
     }
+    eprintln!(
+        "hans: legacy browser directory cleanup stopped after {LEGACY_PRUNE_MAX_PASSES} passes; the remaining entries count against the disk cap until the owner deletes the browser profile"
+    );
+    Ok(removed)
 }
 
-fn prune_legacy_session_dirs_pass(browser_fd: i32) -> Result<usize, String> {
+fn prune_legacy_session_dirs_pass(browser_fd: i32, budget: &mut u64) -> Result<usize, String> {
     // One fresh stream per pass: the shared `DirNames` primitive owns the
     // FD-relative open/readdir error handling, so this loop cannot silently
     // stop on a read error or share an offset with the caller.
@@ -267,8 +286,18 @@ fn prune_legacy_session_dirs_pass(browser_fd: i32) -> Result<usize, String> {
         if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
             continue;
         }
-        if remove_entry_at(browser_fd, &name).unwrap_or(false) {
-            removed += 1;
+        match remove_entry_at_bounded(browser_fd, &name, 0, BROWSER_TREE_MAX_DEPTH, budget) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                // Best effort, but never silent: an over-budget or hostile
+                // legacy tree stays behind (and keeps counting against the
+                // disk cap) until the owner deletes the browser profile.
+                eprintln!("hans: cannot remove legacy browser directory: {error}");
+                if *budget == 0 {
+                    return Ok(removed);
+                }
+            }
         }
     }
     Ok(removed)
@@ -560,11 +589,6 @@ impl std::fmt::Display for WalkError {
     }
 }
 
-/// Hard bounds for the disk-usage walk. A runaway or adversarial tree must
-/// fail closed instead of exhausting stack, memory or time in the server.
-pub(crate) const USAGE_WALK_MAX_DEPTH: usize = 32;
-pub(crate) const USAGE_WALK_MAX_ENTRIES: u64 = 100_000;
-
 /// Recursively sum the allocated on-disk bytes (`st_blocks * 512`) of every
 /// entry below `dir_fd`, including directory blocks, using only `*at`
 /// syscalls with `O_NOFOLLOW`: a planted symlink is skipped and never
@@ -572,6 +596,8 @@ pub(crate) const USAGE_WALK_MAX_ENTRIES: u64 = 100_000;
 /// use. Hard links are counted once per name (like `du` without inode
 /// deduplication). `depth` and `budget` bound the recursion: exceeding either
 /// returns a permanent error instead of silently reporting a partial total.
+/// The production bounds are the shared
+/// [`BROWSER_TREE_MAX_DEPTH`]/[`BROWSER_TREE_MAX_ENTRIES`] in `browser_paths`.
 fn usage_at_dir_fd(
     dir_fd: i32,
     depth: usize,
@@ -580,8 +606,10 @@ fn usage_at_dir_fd(
     total: &mut u64,
 ) -> Result<(), WalkError> {
     if depth > max_depth {
+        // The removal endpoint shares this depth bound, so it cannot delete a
+        // tree that fails here either: only manual cleanup helps.
         return Err(WalkError::permanent(format!(
-            "browser profile tree exceeds the maximum walk depth ({max_depth}); delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
+            "browser profile tree exceeds the maximum walk depth ({max_depth}); clean up the browser profile directory manually"
         )));
     }
     // Shared FD-relative enumeration (the same primitive the removal and
@@ -668,7 +696,7 @@ fn usage_at_dir_fd(
 /// zero; any other error fails closed. Callers retry only
 /// [`WalkError::is_transient`] errors.
 pub(crate) fn tree_disk_usage(root: &Path) -> Result<u64, WalkError> {
-    tree_disk_usage_with_limits(root, USAGE_WALK_MAX_DEPTH, USAGE_WALK_MAX_ENTRIES)
+    tree_disk_usage_with_limits(root, BROWSER_TREE_MAX_DEPTH, BROWSER_TREE_MAX_ENTRIES)
 }
 
 /// [`tree_disk_usage`] with explicit bounds, so tests can prove the caps
@@ -710,6 +738,19 @@ pub(crate) fn tree_disk_usage_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hans-profile-dirs-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn walk_errno_classification_pins_retryable_and_permanent_errors() {
@@ -722,5 +763,44 @@ mod tests {
             assert!(!error.is_transient(), "errno {errno} must not be retried");
         }
         assert!(!WalkError::permanent("depth cap").is_transient());
+    }
+
+    #[test]
+    fn legacy_prune_shares_one_budget_across_entries() {
+        let dir = temp_dir("legacy-budget");
+        let legacy = dir.join("ses_legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        for index in 0..3 {
+            std::fs::write(legacy.join(format!("file-{index}")), b"x").unwrap();
+        }
+        let fd = open_dir_nofollow(&dir).unwrap().unwrap();
+        // The top-level legacy directory needs three removals; a budget of two
+        // stops it halfway instead of resetting per legacy entry.
+        let mut budget = 2;
+        assert_eq!(prune_legacy_session_dirs_pass(fd, &mut budget).unwrap(), 0);
+        assert_eq!(budget, 0);
+        assert!(legacy.exists(), "a capped tree stays behind");
+        // A fresh budget removes the directory and its remaining entry.
+        let mut fresh = BROWSER_TREE_MAX_ENTRIES;
+        assert_eq!(prune_legacy_session_dirs_pass(fd, &mut fresh).unwrap(), 1);
+        assert!(!legacy.exists());
+        unsafe { libc::close(fd) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_prune_survives_a_hostile_deep_tree() {
+        let dir = temp_dir("legacy-deep");
+        let mut deep = dir.join("ses_legacy");
+        for _ in 0..(BROWSER_TREE_MAX_DEPTH + 3) {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let fd = open_dir_nofollow(&dir).unwrap().unwrap();
+        // The depth cap error is logged, not propagated: the start stays up
+        // and the leftover is left for the owner deletion endpoint.
+        assert_eq!(prune_legacy_session_dirs(fd).unwrap(), 0);
+        unsafe { libc::close(fd) };
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

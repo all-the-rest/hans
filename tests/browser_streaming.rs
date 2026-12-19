@@ -1274,12 +1274,6 @@ fn profile_delete_clears_owner_leases_and_frame_artifacts() {
 
 #[test]
 fn failed_profile_delete_still_clears_owner_state_and_reports_500() {
-    // A 0555 directory only blocks unlink for non-root; root ignores the
-    // mode bits, so the forced tree-removal failure would not happen.
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipping: root can unlink inside a 0555 directory");
-        return;
-    }
     let server = start_server("profile-delete-failure");
     let session = server.app.store.create_session("alice", "browser").unwrap();
     let attach = server
@@ -1307,8 +1301,9 @@ fn failed_profile_delete_still_clears_owner_state_and_reports_500() {
             server.app.browser_artifacts.owner_generation("alice"),
         )
         .unwrap();
-    // A directory whose entries cannot be unlinked (no write permission)
-    // makes the FD-relative tree removal fail without extra scaffolding.
+    // A tree deeper than the removal depth cap fails deterministically,
+    // independent of the caller's UID (unlike a 0555 directory, which root
+    // can still unlink through).
     let profile = server
         .app
         .sandbox
@@ -1316,10 +1311,11 @@ fn failed_profile_delete_still_clears_owner_state_and_reports_500() {
         .base
         .join("browser")
         .join("profile");
-    let locked = profile.join("locked");
-    std::fs::create_dir_all(&locked).unwrap();
-    std::fs::write(locked.join("keep"), b"x").unwrap();
-    std::fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
+    let mut deep = profile.clone();
+    for index in 0..48 {
+        deep = deep.join(format!("level-{index}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
     let (status, _, _) = request(
         server.port,
         "DELETE",
@@ -1350,7 +1346,7 @@ fn failed_profile_delete_still_clears_owner_state_and_reports_500() {
             .count_for_session("alice", &session.id),
         0
     );
-    std::fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&profile);
     let _ = server.app.wipe_user_data("alice");
 }
 

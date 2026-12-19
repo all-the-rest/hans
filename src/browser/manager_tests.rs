@@ -90,6 +90,18 @@ fn install_context(manager: &BrowserManager, session: &str, last_used: u64) {
     );
 }
 
+fn install_cdp_context(manager: &BrowserManager, session: &str, last_used: u64) {
+    manager.inner.lock().unwrap().contexts.insert(
+        ("alice".to_string(), session.to_string()),
+        Arc::new(Mutex::new(Context {
+            state: EngineState::Ready,
+            last_used_ms: last_used,
+            client: Some(Arc::new(crate::browser::cdp::CdpClient::stub())),
+            ..Default::default()
+        })),
+    );
+}
+
 #[test]
 fn contended_reap_keeps_expired_context_for_the_next_tick() {
     let (manager, source) = manager_with(json!({"idleTTL": 1, "sandbox": {"idleTTL": 1}}));
@@ -292,10 +304,35 @@ fn a_failure_after_the_owner_generation_bump_is_not_installed() {
 }
 
 #[test]
-fn a_ready_context_fast_path_does_not_read_the_store() {
-    // The MCP backend takes the Ready fast path without a CDP client.
-    let (mut manager, _source) = manager_with(json!({"engine": "mcp", "server": "browser-mcp"}));
-    install_context(&manager, "ses_1", 0);
+fn the_post_delete_forget_invalidates_a_start_reserved_between_the_two_bumps() {
+    // http.rs forgets twice around the DB delete: once before, once after.
+    // A start can reserve between them (the row still existed for its
+    // existence check), so only the second bump invalidates it.
+    let (manager, _source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let _first = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    manager.forget_session("alice", "ses_1");
+    let between = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    manager.forget_session("alice", "ses_1");
+    let inner = manager.inner.lock().unwrap();
+    assert!(
+        !inner.install_allowed(&key, between, true),
+        "the post-delete bump must invalidate a start reserved after the first one"
+    );
+}
+
+#[test]
+fn a_ready_cdp_context_fast_path_does_not_read_the_store() {
+    // Production only calls ensure_context from the CDP paths, so the fast
+    // path must be exercised with a live CDP client, not via the MCP engine.
+    let (mut manager, _source) = manager_with(json!({}));
+    install_cdp_context(&manager, "ses_1", 0);
     let checks = Arc::new(AtomicUsize::new(0));
     let counted = checks.clone();
     manager.set_session_check(Arc::new(move |_, _| {
@@ -314,6 +351,28 @@ fn a_ready_context_fast_path_does_not_read_the_store() {
     assert_eq!(
         checks.load(Ordering::SeqCst),
         0,
-        "a Ready context must not pay for the reservation pre-check's store read"
+        "a Ready CDP context must not pay for the reservation pre-check's store read"
+    );
+}
+
+#[test]
+fn a_ready_fast_path_respects_a_reservation_from_before_a_forget() {
+    let (manager, _source) = manager_with(json!({}));
+    install_cdp_context(&manager, "ses_1", 0);
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    // A deletion (and a later recreated session) owns the installed context;
+    // the stale reservation must not ride it through the fast path.
+    {
+        let mut inner = manager.inner.lock().unwrap();
+        inner.next_forget = 1;
+        inner.forgotten.insert(key.clone(), 1);
+    }
+    assert_eq!(
+        manager.ensure_context("alice", "ses_1", reservation),
+        Err(BROWSER_START_ERROR.to_string())
     );
 }

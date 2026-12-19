@@ -39,13 +39,15 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<Option<i32>, std::io::Err
 /// directory never buffers every name.
 const REMOVE_NAME_BATCH: usize = 128;
 
-/// Hard bounds for recursive removal, which runs while the global browser
-/// lifecycle write lock is held. A compromised browser process that escaped
-/// its process group could keep recreating entries, so total progress is
-/// bounded; the depth cap also keeps the recursive descent from exhausting
-/// the server stack on a hostile tree.
-const REMOVE_MAX_DEPTH: usize = 32;
-const REMOVE_MAX_ENTRIES: u64 = 100_000;
+/// Shared hard bounds for every recursive browser-tree operation (removal and
+/// the disk-usage walk in `browser_profile_dirs`). One definition keeps the
+/// walk and the removal from drifting apart: the walk must never accept a
+/// tree the removal cannot delete. Removal runs while the global browser
+/// lifecycle write lock is held, so total progress is bounded; the depth cap
+/// also keeps the recursive descent from exhausting the server stack on a
+/// hostile tree.
+pub(crate) const BROWSER_TREE_MAX_DEPTH: usize = 32;
+pub(crate) const BROWSER_TREE_MAX_ENTRIES: u64 = 100_000;
 
 /// One fresh FD-relative directory enumeration. `openat(".")` creates a new
 /// open file description, so the stream never shares (or disturbs) the
@@ -142,13 +144,13 @@ fn read_name_batch(dir_fd: i32, limit: usize) -> Result<Vec<CString>, String> {
 /// open can skip entries, so each batch is followed by a fresh enumeration
 /// until the directory is empty. Callers run this under the owner/lifecycle
 /// serialization; depth and total progress are still bounded (see
-/// [`REMOVE_MAX_DEPTH`]/[`REMOVE_MAX_ENTRIES`]) because a hostile writer inside
-/// the tree must not keep the lifecycle write lock forever, and a write error
-/// aborts instead of looping.
+/// [`BROWSER_TREE_MAX_DEPTH`]/[`BROWSER_TREE_MAX_ENTRIES`]) because a hostile
+/// writer inside the tree must not keep the lifecycle write lock forever, and
+/// a write error aborts instead of looping.
 #[cfg(test)]
 pub(crate) fn remove_dir_contents_fd(dir_fd: i32) -> Result<(), String> {
-    let mut budget = REMOVE_MAX_ENTRIES;
-    remove_dir_contents_bounded(dir_fd, 0, REMOVE_MAX_DEPTH, &mut budget)
+    let mut budget = BROWSER_TREE_MAX_ENTRIES;
+    remove_dir_contents_bounded(dir_fd, 0, BROWSER_TREE_MAX_DEPTH, &mut budget)
 }
 
 fn remove_dir_contents_bounded(
@@ -176,8 +178,10 @@ fn remove_dir_contents_bounded(
 }
 
 fn removal_depth_error(max_depth: usize) -> String {
+    // Retrying the DELETE endpoint cannot help here: it is the endpoint that
+    // hit this cap. Only the entry budget is retryable.
     format!(
-        "browser tree removal exceeded the maximum depth ({max_depth}); delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue"
+        "browser tree removal exceeded the maximum depth ({max_depth}); the profile cannot be removed automatically, clean up the browser profile directory manually"
     )
 }
 
@@ -189,11 +193,14 @@ fn removal_budget_error() -> String {
 /// removed recursively through directory FDs; symlinks are unlinked as links
 /// and their targets are never touched.
 pub(crate) fn remove_entry_at(parent_fd: i32, name: &CStr) -> Result<bool, String> {
-    let mut budget = REMOVE_MAX_ENTRIES;
-    remove_entry_at_bounded(parent_fd, name, 0, REMOVE_MAX_DEPTH, &mut budget)
+    let mut budget = BROWSER_TREE_MAX_ENTRIES;
+    remove_entry_at_bounded(parent_fd, name, 0, BROWSER_TREE_MAX_DEPTH, &mut budget)
 }
 
-fn remove_entry_at_bounded(
+/// [`remove_entry_at`] with a caller-owned depth and entry budget, so a
+/// caller that repeats removals (the legacy prune) shares one bound across
+/// all of them instead of resetting it per entry.
+pub(crate) fn remove_entry_at_bounded(
     parent_fd: i32,
     name: &CStr,
     depth: usize,
@@ -440,6 +447,12 @@ mod tests {
         let mut budget = 1_000;
         let error = remove_dir_contents_bounded(fd, 0, 2, &mut budget).unwrap_err();
         assert!(error.contains("maximum depth"), "{error}");
+        // Retrying the DELETE endpoint cannot help: it is what hit this cap.
+        assert!(
+            !error.contains("DELETE /api/sessions"),
+            "the depth error must not advise retrying the same DELETE: {error}"
+        );
+        assert!(error.contains("manually"), "{error}");
         // The bounded partial removal stops at the cap instead of recursing
         // further; a fresh unbounded call still cleans the tree.
         remove_dir_contents_fd(fd).unwrap();
@@ -457,7 +470,8 @@ mod tests {
         }
         let fd = open_dir_nofollow(&root).unwrap().unwrap();
         let mut budget = 3;
-        let error = remove_dir_contents_bounded(fd, 0, REMOVE_MAX_DEPTH, &mut budget).unwrap_err();
+        let error =
+            remove_dir_contents_bounded(fd, 0, BROWSER_TREE_MAX_DEPTH, &mut budget).unwrap_err();
         assert!(error.contains("entry budget"), "{error}");
         assert_eq!(budget, 0);
         // At most the budgeted names were removed; the rest is still there.

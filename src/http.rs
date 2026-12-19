@@ -857,12 +857,27 @@ fn route(
                     // the commit saw the row still present at its existence
                     // check and could install a context afterwards. This
                     // second bump invalidates it (the install re-check), so
-                    // no context for a deleted session survives.
+                    // no context for a deleted session survives. Skip the
+                    // bump when the id already exists again: that is a new
+                    // session and its fresh context must not be dropped (a
+                    // lookup error forgets: the anti-TOCTOU bump wins over
+                    // availability).
+                    let mut artifacts_error = None;
                     for tree_id in &deleted_ids {
-                        app.browser.forget_session(&username, tree_id);
-                        app.browser_artifacts.remove_session(&username, tree_id);
+                        let recreated =
+                            matches!(app.store.get_session(tree_id, &username), Ok(Some(_)));
+                        if !recreated {
+                            app.browser.forget_session(&username, tree_id);
+                        }
+                        if let Err(error) = app.browser_artifacts.remove_session(&username, tree_id)
+                        {
+                            artifacts_error.get_or_insert(error);
+                        }
                         app.browser_control.remove_session(&username, tree_id);
                         app.browser_frames.remove_session(&username, tree_id);
+                    }
+                    if let Some(error) = artifacts_error {
+                        return Err(HttpError::new(500, error));
                     }
                     app.store.audit_best_effort(
                         &username,

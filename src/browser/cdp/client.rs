@@ -370,6 +370,20 @@ impl CdpClient {
             let _ = sender.send(Err("browser CDP connection closed".to_string()));
         }
     }
+
+    /// Test-only handle with no browser behind it: a socketpair end keeps
+    /// `is_closed()` false so fast-path tests can install a Ready CDP context
+    /// without a real CDP server.
+    #[cfg(test)]
+    pub(crate) fn stub() -> Self {
+        let (stream, _peer) = UnixStream::pair().expect("CDP stub socketpair");
+        Self {
+            writer: Arc::new(Mutex::new(stream)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl Drop for CdpClient {

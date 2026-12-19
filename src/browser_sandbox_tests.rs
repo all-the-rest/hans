@@ -1111,7 +1111,10 @@ fn tree_disk_usage_counts_directory_blocks_and_is_bounded() {
     assert!(!error.is_transient(), "a depth error is not retryable");
     let error = error.to_string();
     assert!(error.contains("depth"), "{error}");
-    assert!(error.contains("delete stored browser data"), "{error}");
+    // The removal endpoint shares the depth bound, so it cannot fix this:
+    // only manual cleanup helps.
+    assert!(error.contains("manually"), "{error}");
+    assert!(!error.contains("DELETE /api/sessions"), "{error}");
 
     // Entries: a, b, file, c.
     assert!(crate::browser_profile_dirs::tree_disk_usage_with_limits(&root, 8, 4).is_ok());
