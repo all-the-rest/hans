@@ -297,10 +297,13 @@ impl BrowserManager {
         }
         // Only a policy/sandbox capability gap is sticky (Unsupported).
         // Generic "unavailable" text is not: a CDP socket or peer-credential
-        // error is transient and must stay retryable (Failed).
+        // error is transient and must stay retryable (Failed). A dead browser
+        // spawner thread is sticky: it lives in a `OnceLock` for the whole
+        // process, so a retry can never recover.
         let state = if error.starts_with(BROWSER_UNAVAILABLE_PREFIX)
             || error.contains("allowNetwork")
             || error.contains("sandbox")
+            || error.contains(crate::sandbox::BROWSER_SPAWNER_DEAD)
         {
             EngineState::Unsupported
         } else {

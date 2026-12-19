@@ -4,7 +4,7 @@ use hans::config::{SandboxConfig, SandboxRuntime};
 use hans::sandbox::{ExecOptions, Sandbox};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -39,11 +39,21 @@ fn sandbox(data_dir: PathBuf) -> Sandbox {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "hans-isolation-{name}-{}-{}",
-        std::process::id(),
-        hans::db::now_ms()
-    ))
+    // `mkdtemp` creates a unique 0700 directory atomically with a random
+    // suffix. These directories are chowned by root in the root-only tests,
+    // so a predictable (PID-derived) path could be pre-created as a symlink
+    // by a local user on a shared host.
+    let template = std::env::temp_dir().join(format!("hans-isolation-{name}-XXXXXX"));
+    let mut bytes = template.into_os_string().into_vec();
+    bytes.push(0);
+    let created = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+    assert!(
+        !created.is_null(),
+        "mkdtemp failed: {}",
+        std::io::Error::last_os_error()
+    );
+    bytes.pop();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
 }
 
 fn run(sandbox: &Sandbox, user: &str, command: &str) -> hans::sandbox::ExecResult {
@@ -352,6 +362,11 @@ fn uid_isolation_applies_when_root() {
         return;
     }
     let dir = temp_dir("uid");
+    // `mkdtemp` creates the root 0700; the dropped sandbox UID must traverse
+    // it to reach its workspace and data dirs. Inner directories keep their
+    // own permissions.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
     let store = hans::db::Store::open(&dir.join("db.sqlite")).unwrap();
     let store = std::sync::Arc::new(store);
     let base = 20000;
@@ -390,18 +405,38 @@ fn uid_isolation_applies_when_root() {
 
 fn make_shared(name: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let path = temp_dir(name).with_extension("shared");
-    std::fs::create_dir_all(&path).unwrap();
+    let path = temp_dir(name);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+/// `fchown` through an `O_NOFOLLOW` descriptor: a symlink planted at `path`
+/// is refused (`ELOOP`) instead of being followed to a foreign target.
+fn chown_nofollow(path: &Path, uid: u32, gid: u32) {
+    let text = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let fd = unsafe {
+        libc::open(
+            text.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    assert!(
+        fd >= 0,
+        "open {} without following links: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    let rc = unsafe { libc::fchown(fd, uid, gid) };
+    let error = std::io::Error::last_os_error();
+    unsafe { libc::close(fd) };
+    assert_eq!(rc, 0, "fchown {}: {error}", path.display());
 }
 
 /// When the suite runs as root the sandbox drops to UID 20000; a fixture owned
 /// by root must be handed over explicitly, as in `uid_isolation_applies_when_root`.
 fn chown_to_sandbox_uid(path: &Path) {
     if unsafe { libc::geteuid() } == 0 {
-        let text = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::chown(text.as_ptr(), 20000, 20000) }, 0);
+        chown_nofollow(path, 20000, 20000);
     }
 }
 
@@ -755,12 +790,11 @@ time.sleep(60)
         panic!("browser probe did not write {}", path.display());
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "hans-b-{}-{}",
-        std::process::id(),
-        hans::db::now_ms() % 1_000_000
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("browser-profile");
+    // `mkdtemp` creates the root 0700; the dropped sandbox UID must traverse
+    // it to reach the fake browser and the shared folder, so grant execute
+    // without listing. Everything below keeps its own permissions.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
     let shared = dir.join("shared");
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -862,8 +896,6 @@ time.sleep(60)
     std::fs::create_dir_all(&alice_profile).unwrap();
     std::fs::write(&alice_target, "alice-profile-secret").unwrap();
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         // Mirror the server's root-owned 0710/GID-999 browser parent so the
         // planted cross-user target lives in a real fixture, not in a directory
@@ -875,14 +907,13 @@ time.sleep(60)
         .unwrap();
         std::fs::set_permissions(&alice_profile, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&alice_target, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let parent_c = CString::new(alice_browser_parent.as_os_str().as_bytes()).unwrap();
-        assert_eq!(
-            unsafe { libc::chown(parent_c.as_ptr(), 0, hans::sandbox::BROWSER_TRAVERSAL_GID,) },
-            0
+        chown_nofollow(
+            &alice_browser_parent,
+            0,
+            hans::sandbox::BROWSER_TRAVERSAL_GID,
         );
         for (path, uid) in [(&alice_profile, 20000u32), (&alice_target, 20000u32)] {
-            let c = CString::new(path.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, uid) }, 0);
+            chown_nofollow(path, uid, uid);
         }
     }
     let started_bob = profiles
