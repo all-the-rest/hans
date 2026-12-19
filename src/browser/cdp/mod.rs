@@ -1,0 +1,16 @@
+//! Minimal Chrome DevTools Protocol WebSocket client over an `AF_UNIX`
+//! socket. No TCP loopback, no external WebSocket crate, no auto-discovery:
+//! the caller always supplies the derived socket path of the per-user profile.
+//!
+//! Split by concern: `framing` (RFC 6455), `peer` (`lstat` +
+//! `SO_PEERCRED`), `reader` (reader thread/writer) and `client`
+//! (handshake + request API).
+
+mod client;
+mod framing;
+mod peer;
+mod reader;
+
+pub use client::CdpClient;
+pub use framing::{encode_ws_frame, parse_ws_frame, websocket_accept, WsFrame};
+pub use reader::EventCallback;

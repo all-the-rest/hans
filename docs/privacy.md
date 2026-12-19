@@ -98,9 +98,12 @@ bleiben exklusiv dem Owner.
    `O_NOFOLLOW` und folgt keinen Links. Der CDP-Socket ist immer
    `<profile>/cdp.sock` (AF_UNIX, kein TCP-Listener, kein Tool-/Session-Pfad).
    Der Root-Server verbindet sich nur, wenn `lstat` dort einen echten Socket
-   der Sandbox-UID sieht (kein Symlink), und prüft nach dem Verbinden
-   `SO_PEERCRED` gegen dieselbe UID; ein fremder Peer wird ohne ein einziges
-   Handshake-Byte abgewiesen. Das gemeinsame `browser/`-Elternverzeichnis ist
+   der Sandbox-UID sieht (kein Symlink); weil der Pfad zwischen Prüfung und
+   `connect` getauscht werden kann, kann ein so ersetzter fremder Socket noch
+   kontaktiert werden, aber nach dem Verbinden prüft der Server
+   `SO_PEERCRED` gegen dieselbe UID und weist einen fremden Peer ohne ein
+   einziges Handshake-Byte ab. Ein `lstat`-Fehler nennt den OS-Grund, nie den
+   Pfad. Das gemeinsame `browser/`-Elternverzeichnis ist
    im Root-Betrieb root-owned `0710` mit reservierter Supplementary-GID `999`,
    die nur der Browser-Helper trägt, sodass `shell` es nicht durchqueren und
    sich nicht an den Socket hängen kann. **Restrisiko:** Browser-Prozesse

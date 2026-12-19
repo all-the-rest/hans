@@ -1271,6 +1271,12 @@ mod tests {
             state_after("browser CDP socket unavailable: connection refused"),
             EngineState::Failed
         );
+        // The spawner thread is initialized lazily without caching a failed
+        // spawn, so a retry can recover: keep it Failed, never sticky.
+        assert_eq!(
+            state_after("browser spawner thread is unavailable"),
+            EngineState::Failed
+        );
         // A sandbox/policy gap would fail identically on retry.
         assert_eq!(
             state_after("browser sandbox unavailable: local runtime"),

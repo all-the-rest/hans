@@ -593,26 +593,34 @@ struct BrowserSpawner {
 /// lives for the whole server process, so the parent-death signal fires only
 /// when the server process itself exits.
 fn browser_spawner() -> Result<&'static BrowserSpawner, String> {
-    static SPAWNER: OnceLock<Result<BrowserSpawner, String>> = OnceLock::new();
-    let result = SPAWNER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SpawnRequest>();
-        std::thread::Builder::new()
-            .name("hans-browser-spawner".to_string())
-            .spawn(move || {
-                while let Ok((mut command, reply)) = rx.recv() {
-                    let result = command
-                        .spawn()
-                        .map_err(|error| format!("cannot start browser sandbox helper: {error}"));
-                    let _ = reply.send(result);
-                }
-            })
-            .map_err(|error| format!("cannot start browser spawner thread: {error}"))?;
-        Ok(BrowserSpawner { tx: Mutex::new(tx) })
-    });
-    match result {
-        Ok(spawner) => Ok(spawner),
-        Err(error) => Err(error.clone()),
+    static SPAWNER: OnceLock<BrowserSpawner> = OnceLock::new();
+    // Serializes initialization so a failed thread spawn is not cached: the
+    // caller's Failed state retries after the TTL, and a transient resource
+    // shortage must not disable browsers for the whole process lifetime.
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(spawner) = SPAWNER.get() {
+        return Ok(spawner);
     }
+    let _guard = INIT.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(spawner) = SPAWNER.get() {
+        return Ok(spawner);
+    }
+    let (tx, rx) = mpsc::channel::<SpawnRequest>();
+    std::thread::Builder::new()
+        .name("hans-browser-spawner".to_string())
+        .spawn(move || {
+            while let Ok((mut command, reply)) = rx.recv() {
+                let result = command
+                    .spawn()
+                    .map_err(|error| format!("cannot start browser sandbox helper: {error}"));
+                let _ = reply.send(result);
+            }
+        })
+        .map_err(|error| format!("cannot start browser spawner thread: {error}"))?;
+    let _ = SPAWNER.set(BrowserSpawner { tx: Mutex::new(tx) });
+    SPAWNER
+        .get()
+        .ok_or_else(|| "browser spawner thread is unavailable".to_string())
 }
 
 fn spawn_browser_command(process: Command) -> Result<Child, String> {
