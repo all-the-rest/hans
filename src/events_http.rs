@@ -7,6 +7,12 @@ use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
+/// Connections per user per minute for `GET /api/events` (token bucket).
+pub const EVENTS_PER_MINUTE: u32 = 30;
+/// Refill window of the `GET /api/events` token bucket: one token every
+/// `EVENTS_WINDOW_MS / EVENTS_PER_MINUTE` milliseconds.
+pub const EVENTS_WINDOW_MS: u64 = 60_000;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle(
     app: &App,
@@ -17,8 +23,8 @@ pub(crate) fn handle(
 ) -> Result<(), HttpError> {
     if let Err(retry_after_ms) = app.limiter.check(
         &format!("events:{username}"),
-        30,
-        60_000,
+        EVENTS_PER_MINUTE,
+        EVENTS_WINDOW_MS,
         now_ms().max(0) as u64,
     ) {
         return send_rate_limited(stream, retry_after_ms, cookie);

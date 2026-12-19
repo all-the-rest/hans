@@ -78,6 +78,18 @@ fn write_private(path: &std::path::Path, contents: &[u8]) {
 /// `verify_password` reads the cost from the encoded string, so tests skip
 /// the deliberately expensive hashing at startup without changing what the
 /// production verifier does.
+///
+/// Plaintexts are `alice-password` and `bob-password` (as passed to
+/// [`login`]), salted with `hans-events-alice` / `hans-events-bob`, with
+/// r=8, p=1 and a 32-byte key. Regenerate with Python's hashlib, then paste as
+/// `scrypt$16$<salt>$<digest>`:
+///
+/// ```text
+/// base64.urlsafe_b64encode(
+///     hashlib.scrypt(b"alice-password", salt=b"hans-events-alice",
+///                    n=16, r=8, p=1, dklen=32)
+/// ).rstrip(b"=").decode()
+/// ```
 const ALICE_HASH: &str = "scrypt$16$hans-events-alice$Hl251NZzYViXFJcTKfdiLUndGBv_-jA7OZ1Abj8eQ6c";
 const BOB_HASH: &str = "scrypt$16$hans-events-bob$8IZxOt7UaKsVQn-nFkSi4sX-T12SiEnphPltP3AJMug";
 

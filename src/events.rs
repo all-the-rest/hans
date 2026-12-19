@@ -2,9 +2,10 @@
 //!
 //! Payloads carry ids, roles and statuses only — never message content,
 //! titles of foreign sessions, MCP config or secrets. Public/shared readers
-//! receive nothing on this bus (their turn SSE remains their channel); only
-//! the session owner is routed events. Nothing persists across a restart:
-//! sequence numbers reset and clients resync via `?since=`/`Last-Event-ID`.
+//! receive nothing about sessions shared with them on this bus (their turn
+//! SSE remains their channel); only the session owner is routed events.
+//! Nothing persists across a restart: sequence numbers reset and clients
+//! resync via `?since=`/`Last-Event-ID`.
 //! Restart detection is partial by design: `since` above the new generation's
 //! next seq is treated as a restart and answered with `resync_required`, but a
 //! stale `since` at or below it (inside the retained ring) looks exactly like a
@@ -32,7 +33,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-const RING_CAP: usize = 2048;
+/// Maximum retained replay envelopes per owner (`docs/events.md`).
+pub const RING_CAP: usize = 2048;
 const CHANNEL_CAP: usize = 256;
 /// Maximum live SSE subscriptions one owner may hold at once.
 pub const MAX_SUBS_PER_OWNER: usize = 8;
@@ -311,8 +313,16 @@ mod tests {
         let first = sub.rx.recv_timeout(WAIT).unwrap();
         assert_eq!(first["type"], "resync_required");
         // The resync envelope consumes a seq of its own (the ring is still
-        // intact behind it), so a client reconnecting at the new seq resumes.
+        // intact behind it), so a client reconnecting at the new seq resumes:
+        // it is not treated as a restart again, replays nothing and goes live.
         assert_eq!(first["seq"], last + 1);
+        let resumed = bus.subscribe("alice", Some(last + 1));
+        assert!(resumed.rx.recv_timeout(Duration::from_millis(50)).is_err());
+        bus.publish("alice", "session.updated", json!({}));
+        assert_eq!(
+            resumed.rx.recv_timeout(WAIT).unwrap()["type"],
+            "session.updated"
+        );
     }
 
     #[test]
@@ -358,6 +368,46 @@ mod tests {
         assert!(bus.try_subscribe("bob", None).is_ok());
         drop(subs);
         assert!(bus.try_subscribe("alice", None).is_ok());
+    }
+
+    #[test]
+    fn concurrent_publishers_share_one_consistent_ring_and_fan_out() {
+        // The bus is one mutex around seq allocation, ring insert and fan-out:
+        // many publishers at once must neither lose nor duplicate a seq, and
+        // one subscriber must still see every event exactly once.
+        let bus = Arc::new(EventBus::new());
+        let sub = bus.subscribe("alice", None);
+        let threads = 8;
+        let per_thread = 20;
+        let total = threads * per_thread;
+        assert!(total < CHANNEL_CAP, "the subscriber must never overflow");
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let bus = bus.clone();
+                std::thread::spawn(move || {
+                    for index in 0..per_thread {
+                        bus.publish("alice", "session.updated", json!({"index": index}));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("publisher thread");
+        }
+        let inner = lock(&bus.inner);
+        let ring = &inner.rings["alice"];
+        let seqs: Vec<u64> = ring.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(seqs, (1..=total as u64).collect::<Vec<_>>());
+        for (seq, event) in ring {
+            assert_eq!(event["seq"].as_u64(), Some(*seq));
+            assert_eq!(event["id"], format!("evt_{seq}"));
+        }
+        assert_eq!(inner.next_seq.get("alice").copied(), Some(total as u64));
+        drop(inner);
+        for expected in 1..=total as u64 {
+            let event = sub.rx.recv_timeout(WAIT).unwrap();
+            assert_eq!(event["seq"].as_u64(), Some(expected));
+        }
     }
 
     #[test]
