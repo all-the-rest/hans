@@ -7,17 +7,66 @@
 //! never the entries, so one update is visible to the HTTP router, the agent
 //! runtime and every automation that captured the startup config.
 //!
-//! Entries are complete `User` records (no partial patches). Readers clone the
-//! one record they need and drop the lock before doing anything else, so no
-//! caller can hold a guard across I/O or another user lookup.
+//! Entries are complete `User` records (no partial patches) and keep the order
+//! of the operator file: "first admin" means first in the file, not
+//! lexicographically first. Readers clone the one record they need and drop
+//! the lock before doing anything else, so no caller can hold a guard across
+//! I/O or another user lookup.
 
 use crate::config::User;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+#[derive(Default)]
+struct Entries {
+    users: BTreeMap<String, User>,
+    /// File order of `users` (the map only provides lookup).
+    order: Vec<String>,
+}
+
+impl Entries {
+    fn replace(&mut self, users: &[User]) {
+        self.users.clear();
+        self.order.clear();
+        for user in users {
+            self.upsert(user.clone());
+        }
+    }
+
+    fn upsert(&mut self, user: User) {
+        let name = user.username.clone();
+        if self.users.insert(name.clone(), user).is_none() {
+            self.order.push(name);
+        }
+    }
+
+    fn remove(&mut self, username: &str) -> Option<User> {
+        let removed = self.users.remove(username);
+        if removed.is_some() {
+            self.order.retain(|name| name != username);
+        }
+        removed
+    }
+
+    fn all(&self) -> Vec<User> {
+        self.order
+            .iter()
+            .filter_map(|name| self.users.get(name).cloned())
+            .collect()
+    }
+
+    fn by_external_id(&self, external_id: &str) -> Option<User> {
+        self.order
+            .iter()
+            .filter_map(|name| self.users.get(name))
+            .find(|user| user.external_id.as_deref() == Some(external_id))
+            .cloned()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct UserDirectory {
-    inner: Arc<RwLock<BTreeMap<String, User>>>,
+    inner: Arc<RwLock<Entries>>,
 }
 
 impl std::fmt::Debug for UserDirectory {
@@ -38,35 +87,33 @@ impl UserDirectory {
         directory
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, User>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Entries> {
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<String, User>> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Entries> {
         self.inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn get(&self, username: &str) -> Option<User> {
-        self.read().get(username).cloned()
+        self.read().users.get(username).cloned()
     }
 
     pub fn by_external_id(&self, external_id: &str) -> Option<User> {
-        self.read()
-            .values()
-            .find(|user| user.external_id.as_deref() == Some(external_id))
-            .cloned()
+        self.read().by_external_id(external_id)
     }
 
+    /// Users in operator-file order.
     pub fn all(&self) -> Vec<User> {
-        self.read().values().cloned().collect()
+        self.read().all()
     }
 
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.read().users.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -75,15 +122,11 @@ impl UserDirectory {
 
     /// Replace the whole directory (startup seed, config reload, admin write).
     pub fn replace(&self, users: &[User]) {
-        let mut slot = self.write();
-        slot.clear();
-        for user in users {
-            slot.insert(user.username.clone(), user.clone());
-        }
+        self.write().replace(users);
     }
 
     pub fn upsert(&self, user: User) {
-        self.write().insert(user.username.clone(), user);
+        self.write().upsert(user);
     }
 
     pub fn remove(&self, username: &str) -> Option<User> {
@@ -122,8 +165,11 @@ mod tests {
         clone.remove("alice");
         assert!(directory.get("alice").is_none());
 
-        directory.replace(&[user("carol", Some("ext-2"))]);
-        assert_eq!(clone.all().len(), 1);
-        assert_eq!(clone.by_external_id("ext-2").unwrap().username, "carol");
+        // File order is preserved: "first admin" is not lexicographic.
+        directory.replace(&[user("zed", Some("ext-2")), user("alice", None)]);
+        assert_eq!(clone.all().len(), 2);
+        assert_eq!(clone.by_external_id("ext-2").unwrap().username, "zed");
+        let names: Vec<String> = clone.all().into_iter().map(|user| user.username).collect();
+        assert_eq!(names, ["zed", "alice"]);
     }
 }

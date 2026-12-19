@@ -191,6 +191,16 @@ impl JobRegistry {
         }
     }
 
+    /// Forget an owner's job history on delete: a re-created name must not
+    /// list or wait on the old identity's jobs.
+    pub fn remove_owner(&self, owner: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .jobs
+            .remove(owner);
+    }
+
     fn prune(jobs: &mut Vec<Job>, now: i64) {
         jobs.retain(|job| {
             job.status == "running"
@@ -367,6 +377,16 @@ mod tests {
         assert_eq!(jobs[1].status, "finished");
         assert!(jobs[1].ended_at.is_some());
         assert!(registry.list("bob", 10).is_empty());
+    }
+
+    #[test]
+    fn remove_owner_forgets_jobs() {
+        let registry = JobRegistry::new();
+        registry.begin("alice", "turn", None, "one");
+        registry.begin("bob", "turn", None, "two");
+        registry.remove_owner("alice");
+        assert!(registry.list("alice", 10).is_empty());
+        assert_eq!(registry.list("bob", 10).len(), 1);
     }
 
     #[test]

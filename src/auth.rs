@@ -320,14 +320,18 @@ pub fn authenticate_with(
         if !basic_allowed(config) {
             return Err(AuthError::Unauthorized);
         }
-        let user = verify_user(config, &username, &password).ok_or(AuthError::Unauthorized)?;
+        // One read of the live record: a concurrent password rotation must
+        // not let the cookie be bound to a hash that was not the verified one.
+        let Some(record) = config.active_user(&username) else {
+            return Err(AuthError::Unauthorized);
+        };
+        if !verify_password(&password, &record.password_hash) {
+            return Err(AuthError::Unauthorized);
+        }
         let expires = now_ms / 1000 + COOKIE_TTL_SECONDS;
-        let fingerprint = config
-            .active_user(&user)
-            .map(|record| user_fingerprint(&record.password_hash))
-            .unwrap_or_default();
+        let fingerprint = user_fingerprint(&record.password_hash);
         return Ok(Auth {
-            username: user,
+            username: record.username,
             issue_cookie: sign_cookie(&config.secret, &username, &fingerprint, expires, now_ms)
                 .ok(),
             via: "password",

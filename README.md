@@ -625,10 +625,11 @@ Successful responses are `200 {"generation": N, "changedKeys": [...],
 events (`config.reloaded`) carry only the generation, top-level key names and
 outcome — never config values, file paths or secrets. A `users` reload treats
 the file as the source of truth and replaces the live directory (adds,
-removes, disables and re-enables exactly what the file says); it is the
-operator's explicit action, so the residual-name checks of the admin API do
-not run, but old cookies still cannot revive a re-created name because they
-are bound to the password hash. MCP servers are
+removes, disables and re-enables exactly what the file says). It is refused
+when a *newly added* name still has residual owner data (the name-derived key
+would decrypt the leftovers); existing names follow the file. Old cookies
+still cannot revive a re-created name because they are bound to the password
+hash. MCP servers are
 reconciled by name/settings: unchanged connections and runtime toggles are
 kept, changed servers restart disabled, removed servers leave tool offering
 and the call gate. A changed `models` catalogue rebuilds the provider registry
@@ -894,9 +895,9 @@ Provider status and runtime keys: `GET /api/me` reports sanitized per-model stat
 
 User provisioning (admin only): `POST /api/admin/users` accepts `{"username", "externalId"?, "role"?, "password"?, "disabled"?}`. `externalId` is a stable upstream account id and the idempotency key: a retry with an existing id returns that user (`200`, `created: false`) instead of a duplicate; a fresh create is `201`. Omitting `password` creates an SSO-only account with an unguessable random hash (never returned). `PATCH /api/admin/users/{name}` renames (`username`), changes `role`/`externalId`/`password`, or toggles `disabled`; `POST .../{name}/disable|enable` are the explicit toggles.
 
-Name reuse is never silent. Create refuses a name that still has owner state behind it (DB rows, workspace directory, sandbox UID/binding) with `409`; the same applies to the rename target. Rename itself is only allowed for an identity without data: its sessions are revoked and `sharing.allowedUsers` is rewritten to the new name, but owner-keyed rows (including sealed content bound to the old name) are not migrated. To change the name of an account that owns data, delete it (cascading wipe) and create the new one, or keep the old name. Session cookies are bound to a fingerprint of the account's password hash, so re-creating a removed name or changing its password invalidates every cookie issued before.
+Name reuse is never silent. Create refuses a name that still has owner state behind it (DB rows, workspace directory, sandbox UID/binding) with `409`; the same applies to the rename target, and a `users` config reload that would add such a name is rejected too. Rename is only allowed for an identity without data (owner-keyed rows, conversations, workspace) and while the name is not referenced by any `allowedUsers` allowlist; nothing is migrated. To change the name of an account that owns data, delete it (cascading wipe) and create the new one, or keep the old name. Session cookies are bound to a fingerprint of the account's password hash, so re-creating a removed name or changing its password invalidates every cookie issued before. Re-created names still share the name-derived data key, which is why leftover data must be refused rather than inherited.
 
-Disable fails every authentication path immediately (Basic, SSO header and already-issued cookies), revokes stored sessions, pauses the owner's automations and stops their user MCP servers, while keeping all data. `DELETE` always cascades (no "owns data" conflict): it first builds and validates the post-delete document (also removing the name from `sharing.allowedUsers`), hands operator-global MCP policy over to the successor operator owner when an admin is deleted, removes the account, and then wipes runtime/DB data. In-flight turns or shell jobs are not interrupted; if the wipe fails, the account is already gone and the leftover rows keep the name from being reused until an operator cleans them up. Unknown users are `404` for admins and non-admins always get `403`; the last enabled admin can be neither disabled, demoted nor deleted. Every mutation is audited with actor, action and target only, and the config file is written atomically `0600`.
+Disable fails every authentication path immediately (Basic, SSO header and already-issued cookies) but deletes no conversations; it pauses the owner's automations and stops their user MCP servers, while keeping all data. `DELETE` always cascades (no "owns data" conflict): it first builds and validates the post-delete document with every name-bound `allowedUsers` allowlist rewritten, hands operator-global MCP policy over to the successor operator owner when an admin is deleted, removes the account, then wipes runtime/DB data, purges owner-keyed in-memory state (events, jobs, attachments, MCP proposals, rate limits) and retires the sandbox UID permanently (never reused). In-flight turns or shell jobs are not interrupted; a post-wipe residual re-check reports `500` if they wrote rows again, and the name stays blocked until an operator cleans them up. Unknown users are `404` for admins and non-admins always get `403`; the last enabled admin can be neither disabled, demoted nor deleted. Every mutation is audited with actor, action and target only, and the config file is written atomically `0600`.
 
 ## Web UI and API
 

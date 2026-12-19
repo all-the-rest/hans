@@ -179,13 +179,29 @@ fn refresh_operator_owner(app: &App) {
 
 /// Pause every active automation of an owner. A disabled account must not
 /// keep running shell/prompt actions in the background; a deleted one must
-/// not write rows after the wipe.
-fn pause_automations(app: &App, username: &str) {
-    if let Ok(rows) = app.store.list_automations(username) {
-        for row in rows.iter().filter(|row| row.status == "active") {
-            let _ = app.store.set_automation_status(&row.id, username, "paused");
-        }
+/// not write rows after the wipe. Failures are reported, never swallowed.
+fn pause_automations(app: &App, username: &str) -> Result<(), UserAdminError> {
+    let rows = app
+        .store
+        .list_automations(username)
+        .map_err(|_| UserAdminError::Internal)?;
+    for row in rows.iter().filter(|row| row.status == "active") {
+        app.store
+            .set_automation_status(&row.id, username, "paused")
+            .map_err(|_| UserAdminError::Internal)?;
     }
+    Ok(())
+}
+
+/// Drop every owner-keyed in-memory registry entry on delete. Without this a
+/// re-created name could replay the old identity's events, jobs, attachments
+/// or MCP proposals, and inherit its rate-limit exhaustion.
+fn purge_runtime_state(app: &App, username: &str) {
+    app.events.remove_owner(username);
+    app.jobs.remove_owner(username);
+    app.attachments.remove_owner(username);
+    app.agent.mcp_proposals().remove_owner(username);
+    app.limiter.remove_owner(username);
 }
 
 fn admin_count(users: &[User], excluding: &str) -> usize {
@@ -212,15 +228,53 @@ fn check_external_id_free(app: &App, external: &str, except: &str) -> Result<(),
 }
 
 /// Whether a name still has owner state behind it. Reusing such a name would
-/// hand the old owner's rows/workspace to the new account.
-fn has_residual(app: &App, username: &str, ignore_sessions: bool) -> Result<bool, UserAdminError> {
-    crate::user_wipe::residual_state_except(
-        &app.store,
-        username,
-        &app.config.sandbox.data_dir,
-        ignore_sessions,
-    )
-    .map_err(|_| UserAdminError::Internal)
+/// hand the old owner's rows/workspace (and the name-derived DEK) to the new
+/// account.
+fn has_residual(app: &App, username: &str) -> Result<bool, UserAdminError> {
+    crate::user_wipe::residual_state(&app.store, username, &app.config.sandbox.data_dir)
+        .map_err(|_| UserAdminError::Internal)
+}
+
+/// Whether any name-bound `allowedUsers` list in the document (sharing,
+/// models, providers, decision provider) still names `name`.
+fn references_allowlist(value: &Value, name: &str) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            if key == "allowedUsers" {
+                child
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name)))
+            } else {
+                references_allowlist(child, name)
+            }
+        }),
+        Value::Array(items) => items.iter().any(|item| references_allowlist(item, name)),
+        _ => false,
+    }
+}
+
+/// Remove `name` from every `allowedUsers` list so a delete leaves a valid
+/// document instead of failing on an unknown-user reference.
+fn strip_allowlist_reference(value: &mut Value, name: &str) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if key == "allowedUsers" {
+                    if let Some(items) = child.as_array_mut() {
+                        items.retain(|item| item.as_str() != Some(name));
+                    }
+                } else {
+                    strip_allowlist_reference(child, name);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_allowlist_reference(item, name);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Sanitized list for `GET /api/admin/users`.

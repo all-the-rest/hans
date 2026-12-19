@@ -431,6 +431,32 @@ impl AttachmentRegistry {
         Ok(())
     }
 
+    /// Forget one owner on delete: drop their attachment records and active
+    /// slots, fail pending commands and clear their sequence number. A later
+    /// account with the same name starts without inherited attachments.
+    pub fn remove_owner(&self, owner: &str) {
+        let mut inner = lock(&self.inner);
+        let ids: Vec<String> = inner
+            .attachments
+            .iter()
+            .filter(|(_, record)| record.owner == owner)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut record) = inner.attachments.remove(&id) {
+                inner.active.remove(&(
+                    record.owner.clone(),
+                    record.session_id.clone(),
+                    record.surface.clone(),
+                ));
+                fail_pending(&mut record, ERR_ATTACHMENT_DISCONNECTED);
+            }
+        }
+        inner.next_seq.remove(owner);
+        drop(inner);
+        self.cv.notify_all();
+    }
+
     pub fn list(&self, owner: &str, session_id: &str) -> Vec<AttachmentSummary> {
         let mut inner = lock(&self.inner);
         self.sweep_locked(&mut inner, now_ms());
@@ -765,6 +791,24 @@ mod tests {
                 return event.as_ref().clone();
             }
         }
+    }
+
+    #[test]
+    fn remove_owner_forgets_attachments_and_sequence() {
+        let (registry, _) = setup(300);
+        registry
+            .attach("alice", "ses_1", "browser", 4, json!({}))
+            .unwrap();
+        registry
+            .attach("bob", "ses_1", "browser", 4, json!({}))
+            .unwrap();
+        registry.remove_owner("alice");
+        assert!(registry.list("alice", "ses_1").is_empty());
+        assert_eq!(registry.list("bob", "ses_1").len(), 1);
+        let again = registry
+            .attach("alice", "ses_1", "browser", 4, json!({}))
+            .unwrap();
+        assert_eq!(again.seq, 1, "a re-created name starts a fresh sequence");
     }
 
     #[test]

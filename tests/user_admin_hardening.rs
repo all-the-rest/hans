@@ -107,18 +107,19 @@ fn patch_fields_bind_cookies_and_protect_the_last_admin() {
         None,
     );
     assert_eq!(status, 200);
-    // Rename rewrites the sharing allowlist instead of failing validation.
-    let (status, body) = admin(
+    // A referenced name cannot be renamed: the live allowlists are
+    // restart-only, so a rename would leave a stale grant behind.
+    let (status, _) = admin(
         port,
         "PATCH",
         "/api/admin/users/carol",
         Some(&json!({"username": "carol4"}).to_string()),
     );
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 409);
     let written: Value =
         serde_json::from_str(&std::fs::read_to_string(server.dir.join("hans.json")).unwrap())
             .unwrap();
-    assert_eq!(written["sharing"]["allowedUsers"], json!(["carol4"]));
+    assert_eq!(written["sharing"]["allowedUsers"], json!(["carol"]));
     let _ = std::fs::remove_dir_all(&server.dir);
 }
 
@@ -137,6 +138,16 @@ fn rename_refuses_residual_state_and_recreate_gets_a_fresh_identity() {
         Some(&json!({"username": "carol", "password": "carol-pw"}).to_string()),
     );
     assert_eq!(status, 201);
+    // A cookie from before the delete must stay dead after a re-create.
+    let (status, _, headers) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&basic("carol", "carol-pw")),
+        None,
+    );
+    assert_eq!(status, 200);
+    let old_cookie = cookie_from(&headers);
     // Residual non-session state (e.g. a sandbox UID) blocks the rename.
     db(&server.dir)
         .execute(
@@ -170,7 +181,18 @@ fn rename_refuses_residual_state_and_recreate_gets_a_fresh_identity() {
         Some(&json!({"username": "carol", "password": "carol-pw"}).to_string()),
     );
     assert_eq!(status, 201);
-    // A clean identity can be renamed; its old cookie dies with the rename.
+    let (status, _, _) = request(
+        port,
+        "GET",
+        "/api/me",
+        Some(&format!("Cookie: {old_cookie}")),
+        None,
+    );
+    assert_eq!(
+        status, 401,
+        "a re-created name must not revive the old cookie"
+    );
+    // A clean identity can be renamed; its cookie dies with the rename.
     let (status, _, headers) = request(
         port,
         "GET",

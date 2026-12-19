@@ -139,8 +139,9 @@ impl Agent {
             "role": "system",
             "content": prompt,
         });
-        // Roles/users are restart-only, so this equals the startup value;
-        // reading it from the snapshot keeps one source of truth per step.
+        // Role *assignment* is hot (users reload / admin API), the
+        // role→permission map itself is restart-only; reading both from the
+        // live directory keeps one source of truth per step.
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
         // The stored subset is a hard cap: the pin narrows it further, and an

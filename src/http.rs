@@ -189,9 +189,14 @@ fn route(
             body["sharing"] = json!({
                 "enabled": grants_allowed,
                 "allowPublic": public_allowed,
+                // The sharing vector itself is restart-only, but a deleted
+                // target must disappear from the live view immediately.
                 "targets": app.config.sharing.allowed_users
                     .iter()
-                    .filter(|name| name.as_str() != username)
+                    .filter(|name| {
+                        name.as_str() != username
+                            && app.config.active_user(name.as_str()).is_some()
+                    })
                     .collect::<Vec<_>>(),
             });
             json_response(stream, 200, &body, cookie.as_deref())

@@ -67,6 +67,62 @@ fn delete_hands_operator_rows_over_and_updates_sharing() {
 }
 
 #[test]
+fn disable_pauses_automations_and_keeps_conversations() {
+    let server = start(
+        "disable",
+        json!([user("alice", "alice-password", "admin")]),
+        json!({"automations": {"enabled": true}}),
+    );
+    let port = server.port;
+    let (status, _) = admin(
+        port,
+        "POST",
+        "/api/admin/users",
+        Some(&json!({"username": "carol", "password": "carol-pw"}).to_string()),
+    );
+    assert_eq!(status, 201);
+    let carol = basic("carol", "carol-pw");
+    let (status, body, _) = request(port, "POST", "/api/sessions", Some(&carol), Some("{}"));
+    assert_eq!(status, 201, "{body}");
+    let session = json_body(&body)["id"].as_str().unwrap().to_string();
+    let automation = json!({
+        "name": "reminder",
+        "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
+        "action": {"type": "prompt", "prompt": "hello"},
+        "sessionId": session,
+    })
+    .to_string();
+    let (status, body, _) = request(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&carol),
+        Some(&automation),
+    );
+    assert_eq!(status, 201, "{body}");
+    let (status, _) = admin(port, "POST", "/api/admin/users/carol/disable", Some("{}"));
+    assert_eq!(status, 200);
+    let conn = db(&server.dir);
+    let conversations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE username = 'carol'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(conversations, 1, "disable must keep conversations");
+    let state: String = conn
+        .query_row(
+            "SELECT status FROM automations WHERE username = 'carol'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "paused", "disable must pause background work");
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
 fn disabled_principals_are_rejected_on_sso_even_with_auto_create() {
     let server = start(
         "sso",
