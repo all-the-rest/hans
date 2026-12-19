@@ -95,6 +95,28 @@ fn delete_refuses_to_widen_a_model_allowlist() {
 }
 
 #[test]
+fn delete_refuses_to_widen_a_legacy_provider_allowlist() {
+    let server = start(
+        "allowlist-legacy",
+        json!([
+            user("alice", "alice-password", "admin"),
+            user("carol", "carol-pw", "user")
+        ]),
+        json!({"provider": {"type": "fake", "allowedUsers": ["carol"]}}),
+    );
+    let (status, _) = admin(server.port, "DELETE", "/api/admin/users/carol", None);
+    assert_eq!(
+        status, 409,
+        "the legacy root provider block is enforced like providers/models"
+    );
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(server.dir.join("hans.json")).unwrap())
+            .unwrap();
+    assert_eq!(written["provider"]["allowedUsers"], json!(["carol"]));
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
 fn disable_pauses_automations_and_keeps_conversations() {
     let server = start(
         "disable",
