@@ -6,6 +6,7 @@ use base64::Engine;
 use hans::auth::hash_password;
 use hans::config::{load_config, Config};
 use hans::http::{bind, serve_listener, App};
+use hans::session_store::{PatchOutcome, SessionPatch};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -176,6 +177,24 @@ pub fn request(
 
 pub fn json_body(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+/// Test helper: write one session MCP subset through the same atomic PATCH
+/// path production uses (there is no separate widening-capable setter).
+pub fn set_subset(
+    store: &hans::db::Store,
+    id: &str,
+    expected: Option<&[String]>,
+    servers: &[String],
+) -> Result<PatchOutcome, String> {
+    store.patch_session(
+        id,
+        "alice",
+        SessionPatch {
+            mcp_servers: Some((expected, servers)),
+            ..Default::default()
+        },
+    )
 }
 
 pub fn detail(server: &TestServer, auth: &str, name: &str) -> (u16, Value) {

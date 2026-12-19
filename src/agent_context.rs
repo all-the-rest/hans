@@ -13,8 +13,11 @@
 //! so a PATCH is visible at the next step.
 //!
 //! One effective MCP subset is resolved per step (session cap ∩ pin) and
-//! carried in [`StepContext`]. The offer is frozen once a pin is adopted while
-//! dispatch keeps resolving, so dispatch never exceeds the offer.
+//! carried in [`StepContext`]. The offer is frozen on the first successful
+//! pinned step while dispatch keeps resolving, so dispatch never exceeds the
+//! offer. A failed session read fails closed and does not freeze the offer: a
+//! later successful read captures the subset instead. A vanished row fails
+//! closed like a failed read.
 //!
 //! #108: the session row also carries the owner-provided system prompt. It is
 //! re-read every step like the MCP subset (a PATCH applies at the next step),
@@ -22,7 +25,9 @@
 //! an instruction layer only: it never changes the tool catalogue. It applies
 //! in every prompt mode, including automation `systemPrompt: "default"`,
 //! because it is not the agent-specific part. Subagent sessions do not inherit
-//! it: each row carries its own prompt.
+//! it: each row carries its own prompt. Unlike the MCP subset (which fails
+//! closed), the prompt falls back to the turn snapshot when the read fails:
+//! it is not a capability and cannot widen the tool set.
 
 use super::{prompt_impl, Agent};
 use crate::agents;
@@ -128,13 +133,15 @@ impl Agent {
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
         // The stored subset is a hard cap: the pin narrows it further, and an
-        // empty stored list stays empty. A failed read fails closed.
+        // empty stored list stays empty. A failed read or a vanished row fails
+        // closed (no MCP servers) instead of reusing the turn snapshot.
         let read = match &fresh {
             Ok(Some(fresh)) => crate::mcp_subset::SessionRead::Stored(fresh.mcp_servers.clone()),
             Ok(None) => crate::mcp_subset::SessionRead::Missing,
             Err(_) => crate::mcp_subset::SessionRead::Failed,
         };
-        let session_subset = crate::mcp_subset::cap_after_read(read, session.mcp_servers.clone());
+        let may_freeze = read.may_freeze();
+        let session_subset = crate::mcp_subset::cap_after_read(read);
         let mcp_servers =
             crate::mcp_subset::effective(pins.mcp_servers.as_deref(), session_subset.as_deref());
         let tools = match &pins.tools {
@@ -151,7 +158,10 @@ impl Agent {
                     &permissions,
                     mcp_servers.as_deref(),
                 ));
-                if pins.is_pinned() {
+                // A failed read resolved the offer to "no MCP servers"; freezing
+                // it would let a later recovered read dispatch the pin's servers
+                // while the offer stays empty. Defer the capture one step.
+                if pins.is_pinned() && may_freeze {
                     pins.tools = Some(tools.clone());
                 }
                 tools

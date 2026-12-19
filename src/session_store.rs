@@ -5,7 +5,6 @@
 use crate::db::{now_ms, random_id, Message, Store};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
-use std::collections::HashSet;
 
 /// `(session_id, stored tool_calls, stored usage, stored model)` for an owned message.
 type ExistingMessage = (String, Option<String>, Option<String>, Option<String>);
@@ -36,15 +35,36 @@ pub enum PatchOutcome {
     McpConflict,
 }
 
-/// `requested ⊆ expected`: a stored selection may only narrow, never widen.
-fn ensure_subset(expected: &[String], requested: &[String]) -> Result<(), String> {
-    let cap: HashSet<&str> = expected.iter().map(String::as_str).collect();
-    if let Some(name) = requested.iter().find(|name| !cap.contains(name.as_str())) {
-        return Err(format!(
-            "mcpServers can only narrow: {name} is not in the stored selection"
-        ));
-    }
-    Ok(())
+/// One flags UPDATE shared by [`Store::set_session_flags`] and
+/// [`Store::patch_session`] (#55/#76): `None` leaves a flag untouched,
+/// archiving stamps `archived_at` once and unarchiving clears it.
+fn update_session_flags(
+    conn: &rusqlite::Connection,
+    id: &str,
+    username: &str,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+    now: i64,
+) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "UPDATE sessions SET
+           pinned = COALESCE(?1, pinned),
+           archived = COALESCE(?2, archived),
+           archived_at = CASE
+               WHEN ?2 IS NULL THEN archived_at
+               WHEN ?2 = 1 THEN COALESCE(archived_at, ?3)
+               ELSE NULL
+             END,
+           updated_at = ?3
+         WHERE id = ?4 AND username = ?5",
+        params![
+            pinned.map(|value| value as i32),
+            archived.map(|value| value as i32),
+            now,
+            id,
+            username
+        ],
+    )
 }
 
 impl Store {
@@ -251,6 +271,8 @@ impl Store {
     }
 
     /// Set the stored MCP subset for an owned session (#106, narrowing PATCH).
+    /// Test-only: production goes through [`Self::patch_session`], which runs
+    /// this CAS together with every other PATCH write in one transaction.
     /// The caller has already validated every name against the owner's live
     /// permissions. `expected` is the value the narrowing check ran against:
     /// the UPDATE is a compare-and-swap, so a concurrent change between read
@@ -258,6 +280,7 @@ impl Store {
     /// check is repeated here: with a stored cap, `servers` must be a subset
     /// of it, so no store caller can widen. Returns `false` for
     /// foreign/unknown sessions or a lost race.
+    #[cfg(test)]
     pub fn set_session_mcp_servers(
         &self,
         id: &str,
@@ -265,9 +288,7 @@ impl Store {
         expected: Option<&[String]>,
         servers: &[String],
     ) -> Result<bool, String> {
-        if let Some(expected) = expected {
-            ensure_subset(expected, servers)?;
-        }
+        crate::mcp_subset::ensure_narrowing(expected, servers)?;
         let text = serde_json::to_string(servers).map_err(|error| error.to_string())?;
         let expected = expected
             .map(serde_json::to_string)
@@ -316,9 +337,7 @@ impl Store {
         };
         let (mcp_text, expected) = match patch.mcp_servers {
             Some((expected, servers)) => {
-                if let Some(expected) = expected {
-                    ensure_subset(expected, servers)?;
-                }
+                crate::mcp_subset::ensure_narrowing(expected, servers)?;
                 (
                     Some(serde_json::to_string(servers).map_err(|e| e.to_string())?),
                     expected
@@ -372,26 +391,8 @@ impl Store {
             .map_err(|e| e.to_string())?;
         }
         if patch.pinned.is_some() || patch.archived.is_some() {
-            tx.execute(
-                "UPDATE sessions SET
-                   pinned = COALESCE(?1, pinned),
-                   archived = COALESCE(?2, archived),
-                   archived_at = CASE
-                       WHEN ?2 IS NULL THEN archived_at
-                       WHEN ?2 = 1 THEN COALESCE(archived_at, ?3)
-                       ELSE NULL
-                     END,
-                   updated_at = ?3
-                 WHERE id = ?4 AND username = ?5",
-                params![
-                    patch.pinned.map(|value| value as i32),
-                    patch.archived.map(|value| value as i32),
-                    now,
-                    id,
-                    username
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            update_session_flags(&tx, id, username, patch.pinned, patch.archived, now)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(prompt) = &prompt {
             tx.execute(
@@ -417,27 +418,8 @@ impl Store {
         archived: Option<bool>,
     ) -> Result<bool, String> {
         let now = now_ms();
-        let changes = self
-            .lock()
-            .execute(
-                "UPDATE sessions SET
-                   pinned = COALESCE(?1, pinned),
-                   archived = COALESCE(?2, archived),
-                   archived_at = CASE
-                       WHEN ?2 IS NULL THEN archived_at
-                       WHEN ?2 = 1 THEN COALESCE(archived_at, ?3)
-                       ELSE NULL
-                     END,
-                   updated_at = ?3
-                 WHERE id = ?4 AND username = ?5",
-                params![
-                    pinned.map(|value| value as i32),
-                    archived.map(|value| value as i32),
-                    now,
-                    id,
-                    username
-                ],
-            )
+        let conn = self.lock();
+        let changes = update_session_flags(&conn, id, username, pinned, archived, now)
             .map_err(|e| e.to_string())?;
         Ok(changes > 0)
     }

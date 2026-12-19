@@ -620,3 +620,81 @@ fn child_creation_cannot_race_parent_tree_delete_into_orphan() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn patch_session_guards_the_subset_and_reports_missing_or_conflict() {
+    use crate::session_store::{PatchOutcome, SessionPatch};
+    let path = std::env::temp_dir().join(format!("hans-db-{}.sqlite", random_id("patch")));
+    let store = Store::open(&path).unwrap();
+    let session = store.create_session("alice", "patch").unwrap();
+    let names = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
+    };
+    // First narrowing from "no stored subset" succeeds.
+    let requested = names(&["a", "b"]);
+    let outcome = store
+        .patch_session(
+            &session.id,
+            "alice",
+            SessionPatch {
+                mcp_servers: Some((None, &requested)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, PatchOutcome::Updated);
+    // The store's own narrowing guard rejects a name outside the expected
+    // value before any write (the HTTP layer checked first, this repeats it).
+    let expected = names(&["a", "b"]);
+    let widened = names(&["c"]);
+    let error = store
+        .patch_session(
+            &session.id,
+            "alice",
+            SessionPatch {
+                mcp_servers: Some((Some(&expected), &widened)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("can only narrow"), "{error}");
+    // A lost compare-and-swap is its own outcome, and it rolled back.
+    let stale = names(&["a"]);
+    let narrowed = names(&[]);
+    let outcome = store
+        .patch_session(
+            &session.id,
+            "alice",
+            SessionPatch {
+                mcp_servers: Some((Some(&stale), &narrowed)),
+                title: Some("must roll back"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, PatchOutcome::McpConflict);
+    let stored = store.get_session(&session.id, "alice").unwrap().unwrap();
+    assert_eq!(stored.mcp_servers, Some(names(&["a", "b"])));
+    assert_eq!(
+        stored.title, "patch",
+        "the CAS failure rolled the title back"
+    );
+    // The in-transaction Missing branch: unknown id and foreign owner.
+    for (id, username) in [("ses_does_not_exist", "alice"), (&session.id[..], "bob")] {
+        let outcome = store
+            .patch_session(
+                id,
+                username,
+                SessionPatch {
+                    title: Some("x"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, PatchOutcome::Missing, "{id} as {username}");
+    }
+    let _ = std::fs::remove_file(&path);
+}

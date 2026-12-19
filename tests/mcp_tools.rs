@@ -7,6 +7,7 @@
 use serde_json::{json, Value};
 
 use hans::run_pins::{RunPins, SystemPromptMode};
+use hans::session_store::PatchOutcome;
 
 #[path = "mcp_tools/fake.rs"]
 mod fake;
@@ -828,11 +829,7 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
 
     // PATCH is visible on the next step even though the turn started with an
     // older session snapshot.
-    server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", None, &[])
-        .unwrap();
+    set_subset(&server.app.store, &session.id, None, &[]).unwrap();
     let narrowed = server
         .app
         .agent
@@ -846,11 +843,13 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
         .store
         .create_agent_session("alice", "pinned-run", "general", None)
         .unwrap();
-    server
-        .app
-        .store
-        .set_session_mcp_servers(&pinned_session.id, "alice", None, &["fake".to_string()])
-        .unwrap();
+    set_subset(
+        &server.app.store,
+        &pinned_session.id,
+        None,
+        &["fake".to_string()],
+    )
+    .unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
     let pinned = server.app.agent.context_for_step_with_pins(
         &pinned_session,
@@ -927,17 +926,15 @@ fn session_mcp_write_is_a_compare_and_swap() {
         .store
         .create_agent_session("alice", "cas", "general", None)
         .unwrap();
-    assert!(server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", None, &["fake".to_string()])
-        .unwrap());
+    assert_eq!(
+        set_subset(&server.app.store, &session.id, None, &["fake".to_string()]).unwrap(),
+        PatchOutcome::Updated
+    );
     // The expected value is stale now: a blind overwrite would lose the race.
-    assert!(!server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", None, &[])
-        .unwrap());
+    assert_eq!(
+        set_subset(&server.app.store, &session.id, None, &[]).unwrap(),
+        PatchOutcome::McpConflict
+    );
     assert_eq!(
         server
             .app
@@ -949,17 +946,24 @@ fn session_mcp_write_is_a_compare_and_swap() {
         Some(vec!["fake".to_string()])
     );
     // With the current value the narrowing write succeeds.
-    assert!(server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", Some(&["fake".to_string()]), &[])
-        .unwrap());
+    assert_eq!(
+        set_subset(
+            &server.app.store,
+            &session.id,
+            Some(&["fake".to_string()]),
+            &[]
+        )
+        .unwrap(),
+        PatchOutcome::Updated
+    );
     // The store repeats the narrowing check: no caller can widen under a cap.
-    let error = server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", Some(&[]), &["fake".to_string()])
-        .unwrap_err();
+    let error = set_subset(
+        &server.app.store,
+        &session.id,
+        Some(&[]),
+        &["fake".to_string()],
+    )
+    .unwrap_err();
     assert!(error.contains("only narrow"), "{error}");
     assert_eq!(
         server
@@ -1125,6 +1129,53 @@ fn session_patch_accepts_an_own_user_server_and_rejects_a_foreign_owner() {
 }
 
 #[test]
+fn reordered_identical_subset_publishes_no_session_updated() {
+    let server = start("selperm", vec![read_tool()], json!([]));
+    // A second selectable server so a real permutation exists.
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/mcp/user-servers",
+        &alice(),
+        Some(&json!({"name": "mine", "url": "https://example.com/mcp"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        &alice(),
+        Some(&json!({"title": "perm"}).to_string()),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = json_body(&body)["id"].as_str().unwrap().to_string();
+    let sub = server.app.events.subscribe("alice", None);
+    let patch = |value: Value| {
+        request(
+            server.port,
+            "PATCH",
+            &format!("/api/sessions/{id}"),
+            &alice(),
+            Some(&value.to_string()),
+        )
+    };
+    let (status, body) = patch(json!({"mcpServers": ["fake", "mine"]}));
+    assert_eq!(status, 200, "{body}");
+    let event = sub.rx.try_recv().expect("a real change publishes");
+    assert_eq!(event["type"], "session.updated", "{event}");
+    assert_eq!(event["data"]["mcpServers"], json!(["fake", "mine"]));
+    // Same set, different order: no write and no event, and the stored order
+    // is unchanged (the request is not persisted as given).
+    let (status, body) = patch(json!({"mcpServers": ["mine", "fake"]}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["mcpServers"], json!(["fake", "mine"]));
+    assert!(
+        sub.rx.try_recv().is_err(),
+        "a permutation of the same names must not publish session.updated"
+    );
+}
+
+#[test]
 fn session_patch_rolls_back_every_write_when_a_later_one_fails() {
     let server = start("patchtx", vec![read_tool()], json!([]));
     let (status, body) = request(
@@ -1187,11 +1238,7 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
         .store
         .create_agent_session("alice", "cap", "general", None)
         .unwrap();
-    server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", None, &["fake".to_string()])
-        .unwrap();
+    set_subset(&server.app.store, &session.id, None, &["fake".to_string()]).unwrap();
 
     // 1. An empty pin with a non-empty session subset offers and allows nothing.
     let mut pins = RunPins::new(vec![], SystemPromptMode::Default);
@@ -1218,11 +1265,13 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
         .contains("not selected"));
 
     // 3. A non-empty pin cannot revive a server from an empty stored subset.
-    server
-        .app
-        .store
-        .set_session_mcp_servers(&session.id, "alice", Some(&["fake".to_string()]), &[])
-        .unwrap();
+    set_subset(
+        &server.app.store,
+        &session.id,
+        Some(&["fake".to_string()]),
+        &[],
+    )
+    .unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
     let context = server
         .app
@@ -1241,11 +1290,7 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
         .store
         .create_agent_session("alice", "both", "general", None)
         .unwrap();
-    server
-        .app
-        .store
-        .set_session_mcp_servers(&both.id, "alice", None, &["fake".to_string()])
-        .unwrap();
+    set_subset(&server.app.store, &both.id, None, &["fake".to_string()]).unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Agent);
     let context = server
         .app

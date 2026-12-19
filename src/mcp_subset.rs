@@ -123,35 +123,46 @@ pub fn changed(stored: Option<&[String]>, requested: &[String]) -> bool {
 pub enum SessionRead {
     /// The row exists: use its stored selection (possibly `None` = no cap).
     Stored(Option<Vec<String>>),
-    /// The row is gone: fall back to the turn snapshot.
+    /// The row is gone: fail closed like a failed read. A session deleted
+    /// mid-run must never keep (or widen back to) the turn snapshot.
     Missing,
     /// The read failed: fail closed, never fall back to a possibly wider
     /// snapshot.
     Failed,
 }
 
-/// Session cap for one step from a fresh read. A failed read returns an empty
-/// restriction (no MCP servers), so a narrowing PATCH can never be undone by a
-/// transient read error; only a missing row keeps the turn snapshot.
-pub fn cap_after_read(read: SessionRead, snapshot: Option<Vec<String>>) -> Option<Vec<String>> {
+impl SessionRead {
+    /// Whether this read may freeze a pinned run's offer. A failed read fails
+    /// closed for the step but must not capture the tool definitions: a later
+    /// successful read would resolve a wider subset than the frozen offer.
+    pub fn may_freeze(&self) -> bool {
+        !matches!(self, Self::Failed)
+    }
+}
+
+/// Session cap for one step from a fresh read. A failed read and a vanished
+/// row both return an empty restriction (no MCP servers), so neither a
+/// transient read error nor a concurrent delete can widen the cap.
+pub fn cap_after_read(read: SessionRead) -> Option<Vec<String>> {
     match read {
         SessionRead::Stored(stored) => stored,
-        SessionRead::Missing => snapshot,
-        SessionRead::Failed => Some(Vec::new()),
+        SessionRead::Missing | SessionRead::Failed => Some(Vec::new()),
     }
 }
 
 /// A session subset may only narrow what is already stored. A session without
 /// a stored subset starts from "everything permitted", so any validated list is
-/// a narrowing; a stored list can never be widened or cleared.
+/// a narrowing; a stored list can never be widened or cleared. One shared
+/// implementation for the HTTP pre-check and the store's in-transaction guard.
 pub fn ensure_narrowing(current: Option<&[String]>, requested: &[String]) -> Result<(), String> {
-    if let Some(current) = current {
-        if requested
-            .iter()
-            .any(|name| !current.iter().any(|existing| existing == name))
-        {
-            return Err("mcpServers can only narrow the session selection".to_string());
-        }
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let cap: HashSet<&str> = current.iter().map(String::as_str).collect();
+    if let Some(name) = requested.iter().find(|name| !cap.contains(name.as_str())) {
+        return Err(format!(
+            "mcpServers can only narrow: {name} is not in the stored selection"
+        ));
     }
     Ok(())
 }
@@ -253,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_session_read_fails_closed_instead_of_reusing_the_snapshot() {
+    fn a_failed_or_missing_session_read_fails_closed_instead_of_reusing_the_snapshot() {
         let names = |items: &[&str]| {
             items
                 .iter()
@@ -262,19 +273,21 @@ mod tests {
         };
         // The fresh row wins over the (possibly older, wider) snapshot.
         assert_eq!(
-            cap_after_read(SessionRead::Stored(Some(Vec::new())), Some(names(&["a"]))),
+            cap_after_read(SessionRead::Stored(Some(Vec::new()))),
             Some(Vec::new())
         );
-        // A vanished row keeps the turn snapshot.
         assert_eq!(
-            cap_after_read(SessionRead::Missing, Some(names(&["a"]))),
+            cap_after_read(SessionRead::Stored(Some(names(&["a"])))),
             Some(names(&["a"]))
         );
+        // A vanished row fails closed too: a session deleted mid-run must not
+        // keep the turn snapshot.
+        assert_eq!(cap_after_read(SessionRead::Missing), Some(Vec::new()));
         // A failed read denies everything instead of falling back.
-        assert_eq!(
-            cap_after_read(SessionRead::Failed, Some(names(&["a"]))),
-            Some(Vec::new())
-        );
-        assert_eq!(cap_after_read(SessionRead::Failed, None), Some(Vec::new()));
+        assert_eq!(cap_after_read(SessionRead::Failed), Some(Vec::new()));
+        // Only a successful read may freeze a pinned offer.
+        assert!(SessionRead::Stored(None).may_freeze());
+        assert!(SessionRead::Missing.may_freeze());
+        assert!(!SessionRead::Failed.may_freeze());
     }
 }
