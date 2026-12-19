@@ -137,7 +137,10 @@ struct ArtifactState {
     /// Per-owner generation bumped by [`BrowserArtifacts::remove_user`]. A
     /// capture reads it before taking the frame and the insert refuses when
     /// it changed, so a frame produced for deleted data cannot be re-inserted
-    /// after the deletion's cleanup.
+    /// after the deletion's cleanup. `BrowserManager` has a same-named
+    /// generation for in-memory contexts: the two are independent counters
+    /// (each owner deletion bumps both through separate `remove_user` calls),
+    /// never interchangeable.
     generations: BTreeMap<String, u64>,
 }
 
@@ -227,6 +230,16 @@ impl BrowserArtifacts {
         }
         let now = self.now();
         let connection = self.store.connection();
+        // One critical section under `state` covers the generation check,
+        // the expiry/eviction side effects, seq assignment and the insert: a
+        // frame captured before an owner deletion consumes no seq and evicts
+        // nothing before it is rejected. Lock order is connection -> state
+        // (like `remove_session`); `remove_user` takes `state` only to bump
+        // and prune, then releases it before its DELETE.
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generations.get(username).copied().unwrap_or(0) != generation {
+            return Err("frame discarded: the owner's browser data was deleted".to_string());
+        }
         connection
             .execute(
                 "DELETE FROM browser_artifacts
@@ -258,19 +271,6 @@ impl BrowserArtifacts {
         if bytes.saturating_add(jpeg.len() as u64) > self.max_bytes_per_session {
             return Err("frame exceeds the session byte budget".to_string());
         }
-        for (id, size, _) in &existing {
-            if count < self.max_per_session {
-                break;
-            }
-            connection
-                .execute(
-                    "DELETE FROM browser_artifacts WHERE id=?1 AND username=?2",
-                    params![id, username],
-                )
-                .map_err(|error| error.to_string())?;
-            count -= 1;
-            bytes = bytes.saturating_sub((*size).max(0) as u64);
-        }
         let frame_id = loop {
             let candidate = random_id("bfr_");
             let exists: bool = connection
@@ -290,44 +290,55 @@ impl BrowserArtifacts {
             .crypto()
             .encrypt_ns(username, FRAME_NAMESPACE, &encoded)?;
         let expires_at = now.saturating_add(self.ttl_seconds.saturating_mul(1000) as i64);
-        // Check the capture's generation and insert atomically: `remove_user`
-        // bumps the generation and then deletes rows, so a late frame is
-        // either rejected here or deleted there, never left behind.
-        let seq = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if state.generations.get(username).copied().unwrap_or(0) != generation {
-                return Err("frame discarded: the owner's browser data was deleted".to_string());
+        // Evict only after every check that can still fail without touching
+        // stored frames (caps, frame id, encryption) has passed.
+        for (id, size, _) in &existing {
+            if count < self.max_per_session {
+                break;
             }
-            let entry = state
-                .seq
-                .entry((username.to_string(), session_id.to_string()))
-                .or_insert(0);
-            *entry = entry.saturating_add(1);
-            let seq = *entry;
             connection
                 .execute(
-                    "INSERT INTO browser_artifacts
-                       (id, username, session_id, tab_id, attachment_id, bytes, byte_len,
-                        seq, width, height, created_at, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![
-                        frame_id,
-                        username,
-                        session_id,
-                        tab_id,
-                        attachment_id,
-                        sealed,
-                        jpeg.len() as i64,
-                        seq as i64,
-                        width as i64,
-                        height as i64,
-                        now,
-                        expires_at,
-                    ],
+                    "DELETE FROM browser_artifacts WHERE id=?1 AND username=?2",
+                    params![id, username],
                 )
                 .map_err(|error| error.to_string())?;
-            seq
-        };
+            count -= 1;
+            bytes = bytes.saturating_sub((*size).max(0) as u64);
+        }
+        let seq_key = (username.to_string(), session_id.to_string());
+        let seq = state
+            .seq
+            .get(&seq_key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        connection
+            .execute(
+                "INSERT INTO browser_artifacts
+                   (id, username, session_id, tab_id, attachment_id, bytes, byte_len,
+                    seq, width, height, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    frame_id,
+                    username,
+                    session_id,
+                    tab_id,
+                    attachment_id,
+                    sealed,
+                    jpeg.len() as i64,
+                    seq as i64,
+                    width as i64,
+                    height as i64,
+                    now,
+                    expires_at,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        // The seq is committed to the map only after the row exists, so a
+        // failed insert never consumes one.
+        state.seq.insert(seq_key, seq);
+        drop(state);
+        drop(connection);
         let meta = FrameMeta {
             frame_id: frame_id.clone(),
             tab_id: tab_id.to_string(),
@@ -339,7 +350,6 @@ impl BrowserArtifacts {
             created_at: now,
             expires_at,
         };
-        drop(connection);
         self.events
             .publish(username, "browser.frame", meta.event_json(session_id));
         Ok(meta)
@@ -448,7 +458,10 @@ impl BrowserArtifacts {
             .unwrap_or(0)
     }
 
-    pub fn remove_user(&self, username: &str) -> usize {
+    /// Bump the owner generation, then delete every stored frame of the
+    /// owner. The generation bump is what makes a late insert fail; the
+    /// DELETE error is returned instead of being reported as "zero rows".
+    pub fn remove_user(&self, username: &str) -> Result<usize, String> {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             *state.generations.entry(username.to_string()).or_insert(0) += 1;
@@ -460,7 +473,7 @@ impl BrowserArtifacts {
                 "DELETE FROM browser_artifacts WHERE username=?1",
                 params![username],
             )
-            .unwrap_or(0)
+            .map_err(|error| error.to_string())
     }
 
     /// Test seam for expiry assertions without sleeping for the real TTL.
@@ -767,7 +780,7 @@ mod tests {
                 current(&artifacts),
             )
             .unwrap();
-        assert_eq!(artifacts.remove_user("alice"), 1);
+        assert_eq!(artifacts.remove_user("alice").unwrap(), 1);
         assert!(artifacts.sealed_bytes(&third.frame_id).is_none());
         // Session deletion cascades through the schema FK without a helper.
         let fourth = artifacts
@@ -854,7 +867,7 @@ mod tests {
         // completes before the frame is inserted (the pump's capture/insert
         // gap that is not covered by the drive lock).
         let captured = artifacts.owner_generation("alice");
-        assert_eq!(artifacts.remove_user("alice"), 0);
+        assert_eq!(artifacts.remove_user("alice").unwrap(), 0);
         assert!(artifacts
             .insert_frame("alice", "ses_1", "tab-1", "att_1", &jpeg, 640, 360, captured)
             .is_err());
@@ -865,6 +878,58 @@ mod tests {
         assert!(artifacts
             .insert_frame("alice", "ses_1", "tab-1", "att_1", &jpeg, 640, 360, fresh)
             .is_ok());
+    }
+
+    #[test]
+    fn a_late_frame_evicts_nothing_and_consumes_no_seq() {
+        let (_, _, artifacts, _) = fixture("late-side-effects");
+        let jpeg = tiny_jpeg(b"late");
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(
+                artifacts
+                    .insert_frame(
+                        "alice",
+                        "ses_1",
+                        "tab-1",
+                        "att_1",
+                        &jpeg,
+                        640,
+                        360,
+                        current(&artifacts),
+                    )
+                    .unwrap()
+                    .frame_id,
+            );
+        }
+        let stale = current(&artifacts);
+        {
+            // The window between remove_user's generation bump and its DELETE.
+            let mut state = artifacts.state.lock().unwrap();
+            *state.generations.entry("alice".to_string()).or_insert(0) += 1;
+        }
+        assert!(artifacts
+            .insert_frame("alice", "ses_1", "tab-1", "att_1", &jpeg, 640, 360, stale)
+            .is_err());
+        // The rejected frame evicted nothing: all three rows survive.
+        assert_eq!(artifacts.count_for_session("alice", "ses_1"), 3);
+        for id in &ids {
+            assert!(artifacts.sealed_bytes(id).is_some());
+        }
+        // ...and no seq was consumed: the next accepted insert continues.
+        let next = artifacts
+            .insert_frame(
+                "alice",
+                "ses_1",
+                "tab-1",
+                "att_1",
+                &jpeg,
+                640,
+                360,
+                current(&artifacts),
+            )
+            .unwrap();
+        assert_eq!(next.seq, 4);
     }
 
     #[test]

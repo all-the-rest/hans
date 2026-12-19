@@ -1,0 +1,313 @@
+use super::*;
+use crate::browser::engine::{Context, EngineState, ResolvedProfile};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct CountingSource {
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl ProfileSource for CountingSource {
+    fn ensure_ready(
+        &self,
+        _username: &str,
+        _session_id: &str,
+        _args: &[String],
+    ) -> Result<ResolvedProfile, String> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Err("not expected in these tests".to_string())
+    }
+    fn touch(&self, _username: &str, _session_id: &str) {}
+    fn stop(&self, _username: &str) -> Result<bool, String> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+    fn remove_user(&self, _username: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn stop_all(&self) -> usize {
+        0
+    }
+}
+
+fn test_config(browser: Value) -> Arc<crate::config::Config> {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-manager-unit-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut value = json!({
+        "secret": "0123456789abcdef0123456789abcdef",
+        "db": dir.join("hans.db"),
+        "users": [{"username": "alice", "passwordHash": "scrypt$1$a$b", "role": "admin"}],
+        "provider": {"type": "fake"},
+        "sandbox": {"dataDir": dir.join("sandboxes")},
+        "browser": browser,
+    });
+    if value["browser"]["engine"] == "mcp" {
+        // The strict browser config requires the named server to exist.
+        value["mcp"] = json!({
+            "servers": [{
+                "name": "browser-mcp",
+                "url": "http://127.0.0.1:1/mcp",
+                "principalSecret": "secret",
+                "permission": "browser"
+            }],
+            "agents": {"general": ["browser-mcp"]}
+        });
+    }
+    Arc::new(
+        crate::config::validate_config(&value, &dir.join("hans.json").to_string_lossy()).unwrap(),
+    )
+}
+
+fn manager_with(browser: Value) -> (BrowserManager, Arc<CountingSource>) {
+    let config = test_config(browser);
+    let source = Arc::new(CountingSource {
+        starts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    let manager = BrowserManager::with_test_source(
+        config.clone(),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+        source.clone(),
+        Duration::from_millis(10),
+        Arc::new(|| 0),
+    );
+    (manager, source)
+}
+
+fn install_context(manager: &BrowserManager, session: &str, last_used: u64) {
+    manager.inner.lock().unwrap().contexts.insert(
+        ("alice".to_string(), session.to_string()),
+        Arc::new(Mutex::new(Context {
+            state: EngineState::Ready,
+            last_used_ms: last_used,
+            ..Default::default()
+        })),
+    );
+}
+
+#[test]
+fn contended_reap_keeps_expired_context_for_the_next_tick() {
+    let (manager, source) = manager_with(json!({"idleTTL": 1, "sandbox": {"idleTTL": 1}}));
+    install_context(&manager, "ses_1", 0);
+    let drive = manager.acquire_drive_lock("alice");
+    let guard = drive.lock().unwrap();
+    manager.reap_idle(1_000_000);
+    assert_eq!(
+        manager.context_count(),
+        1,
+        "a contended tick must keep the context so the next tick retries"
+    );
+    assert_eq!(source.stops.load(Ordering::SeqCst), 0);
+    drop(guard);
+    manager.reap_idle(1_000_000);
+    assert_eq!(manager.context_count(), 0);
+    assert_eq!(source.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn manager_idle_ttl_never_outlives_the_profile_sandbox_ttl() {
+    let (manager, _source) = manager_with(json!({"idleTTL": 300, "sandbox": {"idleTTL": 1}}));
+    install_context(&manager, "ses_1", 0);
+    manager.reap_idle(2_000);
+    assert_eq!(
+        manager.context_count(),
+        0,
+        "the profile TTL must not stop the process under a Ready context"
+    );
+}
+
+#[test]
+fn transient_cdp_errors_stay_retryable_but_capability_gaps_are_sticky() {
+    let (manager, _source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let mut inner = manager.inner.lock().unwrap();
+    let reservation = Reservation {
+        forget_epoch: 0,
+        owner_generation: 0,
+    };
+    let mut state_after = |error: &str| {
+        manager.record_failure(&mut inner, &key, error, reservation);
+        let context = inner.contexts.get(&key).unwrap().clone();
+        let state = context.lock().unwrap().state;
+        state
+    };
+    // A peer-credential read failure is transient: retry, don't stick.
+    assert_eq!(
+        state_after("browser CDP peer credentials unavailable"),
+        EngineState::Failed
+    );
+    assert_eq!(
+        state_after("browser CDP socket unavailable: connection refused"),
+        EngineState::Failed
+    );
+    // The spawner thread is initialized lazily without caching a failed
+    // spawn, so a retry can recover: keep it Failed, never sticky.
+    assert_eq!(
+        state_after("browser spawner thread is unavailable"),
+        EngineState::Failed
+    );
+    // A sandbox/policy gap would fail identically on retry.
+    assert_eq!(
+        state_after("browser sandbox unavailable: local runtime"),
+        EngineState::Unsupported
+    );
+    assert_eq!(
+        state_after("sandbox.allowNetwork is false"),
+        EngineState::Unsupported
+    );
+}
+
+#[test]
+fn forget_epoch_invalidates_a_start_that_reserved_before_the_drop() {
+    let (manager, _source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    manager.forget_session("alice", "ses_1");
+    let current = {
+        let inner = manager.inner.lock().unwrap();
+        inner.forgotten.get(&key).copied().unwrap_or(0)
+    };
+    assert_ne!(
+        reservation.forget_epoch, current,
+        "the drop must be visible to the start"
+    );
+    // Draining the reservation prunes the tombstone again.
+    {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.release(&mut inner, "alice");
+    }
+    assert!(manager.inner.lock().unwrap().forgotten.is_empty());
+}
+
+#[test]
+fn a_start_reserving_after_the_drop_is_stopped_by_session_existence() {
+    let (manager, _source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    // Keep one drive in flight so `forget_session` records a tombstone,
+    // then reserve again: this second start reads the bumped epoch as its
+    // baseline and the epoch comparison alone would accept it.
+    let _first = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    manager.forget_session("alice", "ses_1");
+    let second = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    let inner = manager.inner.lock().unwrap();
+    assert!(
+        !inner.install_allowed(&key, second, false),
+        "the deleted session row must win over the post-drop baseline"
+    );
+    assert!(
+        inner.install_allowed(&key, second, true),
+        "a failed deletion keeps the session usable"
+    );
+}
+
+#[test]
+fn owner_generation_invalidates_a_start_that_reserved_before_the_delete() {
+    let (manager, source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    manager.remove_user("alice").unwrap();
+    {
+        let inner = manager.inner.lock().unwrap();
+        assert!(
+            !inner.install_allowed(&key, reservation, true),
+            "a call waiting on the drive lock must not recreate the profile"
+        );
+    }
+    // The stale start is refused before it reaches the source.
+    let drive = manager.acquire_drive_lock("alice");
+    let _drive = drive.lock().unwrap();
+    assert_eq!(
+        manager.ensure_context("alice", "ses_1", reservation),
+        Err(BROWSER_START_ERROR.to_string())
+    );
+    assert_eq!(source.starts.load(Ordering::SeqCst), 0);
+    // A reservation taken after the deletion is new activity.
+    let fresh = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    assert!(manager
+        .inner
+        .lock()
+        .unwrap()
+        .install_allowed(&key, fresh, true));
+}
+
+#[test]
+fn a_forgotten_session_never_regains_a_context_through_a_failure() {
+    let (manager, _source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let mut inner = manager.inner.lock().unwrap();
+    inner.forgotten.insert(key.clone(), 1);
+    manager.record_failure(
+        &mut inner,
+        &key,
+        "browser start refused",
+        Reservation {
+            forget_epoch: 0,
+            owner_generation: 0,
+        },
+    );
+    assert!(!inner.contexts.contains_key(&key));
+}
+
+#[test]
+fn a_failure_after_the_owner_generation_bump_is_not_installed() {
+    let (manager, _source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    manager.remove_user("alice").unwrap();
+    let mut inner = manager.inner.lock().unwrap();
+    manager.record_failure(&mut inner, &key, "browser start refused", reservation);
+    assert!(
+        !inner.contexts.contains_key(&key),
+        "a call that reserved before the owner deletion must not install a Failed context"
+    );
+}
+
+#[test]
+fn a_ready_context_fast_path_does_not_read_the_store() {
+    // The MCP backend takes the Ready fast path without a CDP client.
+    let (mut manager, _source) = manager_with(json!({"engine": "mcp", "server": "browser-mcp"}));
+    install_context(&manager, "ses_1", 0);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let counted = checks.clone();
+    manager.set_session_check(Arc::new(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager
+            .reserve(&mut inner, "alice", &("alice".into(), "ses_1".into()))
+            .unwrap()
+    };
+    manager
+        .ensure_context("alice", "ses_1", reservation)
+        .unwrap();
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        0,
+        "a Ready context must not pay for the reservation pre-check's store read"
+    );
+}

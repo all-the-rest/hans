@@ -146,9 +146,10 @@ pub(crate) fn handle(
                 let removal = app.browser.clear_owner_data(username);
                 // After the drive-locked deletion: the artifact generation
                 // rejects a frame captured before it, so nothing captured for
-                // the deleted profile can survive here.
-                let _ = app.browser_artifacts.remove_user(username);
-                if removal.is_err() {
+                // the deleted profile can survive here. A DELETE error is a
+                // real cleanup failure, not "zero rows".
+                let artifacts = app.browser_artifacts.remove_user(username);
+                if removal.is_err() || artifacts.is_err() {
                     app.store
                         .audit_best_effort(username, "browser.profile", "delete-failed", ip);
                     return Err(HttpError::new(500, "browser data cleanup failed"));
