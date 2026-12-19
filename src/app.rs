@@ -225,10 +225,10 @@ impl App {
             // *new* name that still has owner rows/workspace: the name-derived
             // DEK would decrypt the leftovers for the new account. Existing
             // names stay governed by the file (role/disabled/password).
+            let live_users = self.config.user_list();
             if changed_keys.iter().any(|key| key == "users") {
-                let live = self.config.user_list();
                 for user in config.user_list() {
-                    if live.iter().any(|old| old.username == user.username) {
+                    if live_users.iter().any(|old| old.username == user.username) {
                         continue;
                     }
                     if crate::user_wipe::residual_state(
@@ -260,11 +260,31 @@ impl App {
             // Users are a hot key: publish the file's directory into the
             // shared handle so auth/permissions see it together with the
             // snapshot swap (admin-API writes update the same handle).
+            // Removed names lose their in-memory owner state at this last,
+            // infallible point: a re-added name must not replay old events or
+            // inherit old jobs, attachments, proposals or rate limits.
+            if changed_keys.iter().any(|key| key == "users") {
+                let next = config.user_list();
+                for old in live_users
+                    .iter()
+                    .filter(|old| !next.iter().any(|user| user.username == old.username))
+                {
+                    crate::users_admin::purge_runtime_state(self, &old.username);
+                }
+            }
             self.config.runtime_users.replace(&config.user_list());
             Ok(())
         });
         // The lock is released here; dropping the guards stops the connections.
         drop(retired);
+        // A users reload can change the first enabled admin; the operator-owned
+        // tool policy attach must follow the live directory, not the startup
+        // owner. Done after the lock release: the attach syncs MCP state.
+        if let ReloadOutcome::Applied { changed_keys, .. } = &outcome {
+            if changed_keys.iter().any(|key| key == "users") {
+                crate::users_admin::refresh_operator_owner(self);
+            }
+        }
         outcome
     }
 

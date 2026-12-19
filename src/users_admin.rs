@@ -172,7 +172,7 @@ fn commit(app: &App, root: Value) -> Result<Vec<User>, UserAdminError> {
 /// Point the live per-tool policy attach at the current operator owner. Runs
 /// after every mutation that can change the first enabled admin (delete,
 /// rename, disable, enable).
-fn refresh_operator_owner(app: &App) {
+pub(crate) fn refresh_operator_owner(app: &App) {
     let owner = crate::mcp_policy_store::operator_owner(&app.config);
     app.mcp.set_tool_policy(app.store.clone(), owner);
 }
@@ -196,7 +196,7 @@ fn pause_automations(app: &App, username: &str) -> Result<(), UserAdminError> {
 /// Drop every owner-keyed in-memory registry entry on delete. Without this a
 /// re-created name could replay the old identity's events, jobs, attachments
 /// or MCP proposals, and inherit its rate-limit exhaustion.
-fn purge_runtime_state(app: &App, username: &str) {
+pub(crate) fn purge_runtime_state(app: &App, username: &str) {
     app.events.remove_owner(username);
     app.jobs.remove_owner(username);
     app.attachments.remove_owner(username);
@@ -253,6 +253,38 @@ fn references_allowlist(value: &Value, name: &str) -> bool {
     }
 }
 
+/// Whether removing `name` from an `allowedUsers` list would empty it. For a
+/// provider/model an empty list means *unrestricted*, so deleting the last
+/// allowed user would silently grant the model to everyone.
+fn would_widen_allowlist(list: &Value, name: &str) -> bool {
+    list.as_array().is_some_and(|items| {
+        !items.is_empty() && items.iter().all(|item| item.as_str() == Some(name))
+    })
+}
+
+/// Whether stripping `name` would widen a provider/model allowlist somewhere
+/// in this subtree. Only lists under `providers`/`models` are restrictions:
+/// an empty `sharing.allowedUsers` grants nothing.
+fn widens_allowlist(value: &Value, name: &str, restricted: bool) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            if key == "allowedUsers" {
+                restricted && would_widen_allowlist(child, name)
+            } else {
+                widens_allowlist(
+                    child,
+                    name,
+                    restricted || key == "providers" || key == "models",
+                )
+            }
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| widens_allowlist(item, name, restricted)),
+        _ => false,
+    }
+}
+
 /// Remove `name` from every `allowedUsers` list so a delete leaves a valid
 /// document instead of failing on an unknown-user reference.
 fn strip_allowlist_reference(value: &mut Value, name: &str) {
@@ -280,4 +312,26 @@ fn strip_allowlist_reference(value: &mut Value, name: &str) {
 /// Sanitized list for `GET /api/admin/users`.
 pub fn list_users(app: &App) -> Value {
     json!({"data": app.config.user_list().iter().map(public_user).collect::<Vec<_>>()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stripping_an_allowlist_only_conflicts_when_it_would_widen() {
+        let widens = |value: Value| widens_allowlist(&value, "carol", false);
+        assert!(widens(
+            json!({"providers": {"p": {"allowedUsers": ["carol"]}}})
+        ));
+        assert!(widens(
+            json!({"models": [{"id": "m", "provider": {"allowedUsers": ["carol"]}}]})
+        ));
+        assert!(!widens(
+            json!({"providers": {"p": {"allowedUsers": ["carol", "dave"]}}})
+        ));
+        assert!(!widens(json!({"providers": {"p": {"allowedUsers": []}}})));
+        // Sharing is not a restriction: an empty list grants nothing.
+        assert!(!widens(json!({"sharing": {"allowedUsers": ["carol"]}})));
+    }
 }

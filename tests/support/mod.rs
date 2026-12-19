@@ -16,6 +16,9 @@ pub struct TestServer {
     pub port: u16,
     shutdown: Arc<AtomicBool>,
     pub dir: PathBuf,
+    /// Shared handle of the served app (every field is an `Arc`), for tests
+    /// that inspect in-memory owner state.
+    pub app: App,
 }
 
 impl Drop for TestServer {
@@ -146,6 +149,13 @@ pub fn start(name: &str, users: Value, extra: Value) -> TestServer {
         "sso": {}
     });
     merge(&mut value, extra);
+    // The legacy `provider` block is mutually exclusive with the
+    // `providers`/`models` shapes used by the allowlist tests.
+    if value.get("providers").is_some() || value.get("models").is_some() {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("provider");
+        }
+    }
     std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
     #[cfg(unix)]
     {
@@ -158,11 +168,13 @@ pub fn start(name: &str, users: Value, extra: Value) -> TestServer {
     let (listener, port) = bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
-    std::thread::spawn(move || serve_listener(app, listener, flag));
+    let served = app.clone();
+    std::thread::spawn(move || serve_listener(served, listener, flag));
     TestServer {
         port,
         shutdown,
         dir,
+        app,
     }
 }
 

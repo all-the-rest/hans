@@ -204,10 +204,12 @@ details are re-encrypted in the same transaction as sessions and
 messages), and in owner cleanup: deleting all of a user's policy data
 removes instructions, rules and handoffs (`policy_store::wipe_user_policy`),
 and deleting a session cascades its handoffs. There is no separate
-wipe endpoint today; session deletion is the user-facing path. No
-user-removal surface exists yet; any future user removal MUST call
-`wipe_user_policy` for that user **and** `App::wipe_user_data` (browser
-profiles/processes first, then the sandbox base tree).
+wipe endpoint today; session deletion is the user-facing path. User
+removal goes through the admin API (`DELETE /api/admin/users/{name}`,
+#131), which calls `App::wipe_user_data` (browser profiles/processes
+first, then the sandbox base tree) and the generic owner wipe
+(`user_wipe::wipe_store`), which removes these three tables as well;
+`wipe_user_policy` remains for narrower callers.
 
 ## Residual risk
 

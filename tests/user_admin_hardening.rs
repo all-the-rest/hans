@@ -124,6 +124,55 @@ fn patch_fields_bind_cookies_and_protect_the_last_admin() {
 }
 
 #[test]
+fn rename_purges_runtime_state_of_both_names() {
+    let server = start(
+        "rename-purge",
+        json!([
+            user("alice", "alice-password", "admin"),
+            user("carol", "carol-pw", "user")
+        ]),
+        json!({}),
+    );
+    let port = server.port;
+    // Old identity: a replay ring entry and a live SSE subscriber.
+    server
+        .app
+        .events
+        .publish("carol", "session.created", json!({"sessionId": "ses_old"}));
+    let live = server.app.events.subscribe("carol", None);
+    // A stale in-memory identity under the rename target.
+    server.app.events.publish(
+        "carol2",
+        "session.created",
+        json!({"sessionId": "ses_ghost"}),
+    );
+    let (status, body) = admin(
+        port,
+        "PATCH",
+        "/api/admin/users/carol",
+        Some(&json!({"username": "carol2"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    // The old subscriber is disconnected...
+    assert!(matches!(
+        live.rx.recv_timeout(std::time::Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    // ...and neither name can replay the old ring (since=0).
+    for name in ["carol", "carol2"] {
+        let replay = server.app.events.subscribe(name, Some(0));
+        assert!(
+            replay
+                .rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "{name} must not replay old events after the rename"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
 fn rename_refuses_residual_state_and_recreate_gets_a_fresh_identity() {
     let server = start(
         "rename",

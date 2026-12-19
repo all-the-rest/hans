@@ -83,15 +83,6 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
     constant_time_eq(&expected, &derived)
 }
 
-pub fn verify_user(config: &Config, username: &str, password: &str) -> Option<String> {
-    let user = config.active_user(username)?;
-    if verify_password(password, &user.password_hash) {
-        Some(user.username)
-    } else {
-        None
-    }
-}
-
 fn hmac(secret: &str, payload: &str) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key");
     mac.update(b"hans-session-v1");
@@ -330,10 +321,17 @@ pub fn authenticate_with(
         }
         let expires = now_ms / 1000 + COOKIE_TTL_SECONDS;
         let fingerprint = user_fingerprint(&record.password_hash);
+        let issue_cookie = sign_cookie(
+            &config.secret,
+            &record.username,
+            &fingerprint,
+            expires,
+            now_ms,
+        )
+        .ok();
         return Ok(Auth {
             username: record.username,
-            issue_cookie: sign_cookie(&config.secret, &username, &fingerprint, expires, now_ms)
-                .ok(),
+            issue_cookie,
             via: "password",
         });
     }

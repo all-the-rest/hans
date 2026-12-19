@@ -711,11 +711,13 @@ pub fn mark_handoff_handled(
 /// Owner-wipe cleanup for the policy layer: instructions, rules and
 /// handoffs for one user. (Session deletion also cascades handoffs.)
 ///
-/// No user-removal surface exists yet; any future user-removal MUST call
-/// `App::wipe_user_data` (which stops/removes browser processes and the
-/// sandbox base tree) as well as this function, so neither sealed policy
-/// rows, credential-equivalent browser profiles nor workspace data outlive
-/// their owner.
+/// User removal goes through the admin API (#131): `DELETE
+/// /api/admin/users/{name}` calls `App::wipe_user_data` (stopping/removing
+/// browser processes and the sandbox base tree) and the generic owner wipe
+/// (`user_wipe::wipe_store`), which deletes these three tables as well. This
+/// function stays for narrower callers, so neither sealed policy rows,
+/// credential-equivalent browser profiles nor workspace data outlive their
+/// owner.
 pub fn wipe_user_policy(store: &Store, username: &str) -> Result<(), String> {
     let conn = store.lock();
     conn.execute(
