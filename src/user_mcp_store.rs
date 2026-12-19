@@ -72,29 +72,70 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
          );
          CREATE INDEX IF NOT EXISTS user_mcp_servers_user_idx
            ON user_mcp_servers(username, name);
-         CREATE TABLE IF NOT EXISTS user_mcp_sequence (
-           id INTEGER PRIMARY KEY CHECK (id = 1),
+         CREATE TABLE IF NOT EXISTS user_mcp_owner_sequence (
+           username TEXT PRIMARY KEY,
            next INTEGER NOT NULL
          );",
     )
-    .map_err(|error| format!("cannot initialise user MCP schema: {error}"))
+    .map_err(|error| format!("cannot initialise user MCP schema: {error}"))?;
+    migrate_global_sequence(conn)
 }
 
-/// Monotonic row version. It lives in its own single-row table so a physical
-/// delete (or `wipe_user`/`delete_all`) can never hand the same version to a
-/// recreated row: every write consumes the next value. The value is also at
-/// least the wall clock, so it stays a sensible `updatedAt`, and it never goes
-/// backwards when the clock does.
-fn bump_version(conn: &Connection, now: i64) -> Result<i64, String> {
+/// Pre-per-owner sequence databases keep one global counter. Fold it into
+/// every owner's counter (never below an existing row's version) before
+/// dropping it, so an upgraded database cannot hand out a version twice.
+fn migrate_global_sequence(conn: &Connection) -> Result<(), String> {
+    let legacy: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'user_mcp_sequence')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("cannot inspect user MCP sequence: {error}"))?;
+    if !legacy {
+        return Ok(());
+    }
+    let floor: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(next), 0) FROM user_mcp_sequence",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("cannot read user MCP sequence: {error}"))?;
     conn.execute(
-        "INSERT INTO user_mcp_sequence (id, next) VALUES (1, ?1)
-         ON CONFLICT(id) DO UPDATE SET next = MAX(?1, next + 1)",
-        params![now],
+        "INSERT INTO user_mcp_owner_sequence (username, next)
+         SELECT username, MAX(MAX(?1, updated_at + 1))
+         FROM user_mcp_servers WHERE username IS NOT NULL GROUP BY username
+         ON CONFLICT(username) DO UPDATE SET next = MAX(next, excluded.next)",
+        params![floor],
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("cannot migrate user MCP sequence: {error}"))?;
+    conn.execute("DROP TABLE user_mcp_sequence", [])
+        .map_err(|error| format!("cannot drop user MCP sequence: {error}"))?;
+    Ok(())
+}
+
+/// Monotonic per-owner row version, in one atomic upsert statement so a
+/// second process can never hand out the same value. It lives in its own
+/// table so a physical delete (or `wipe_user`/`delete_all`) can never hand the
+/// same version to a recreated row: every write consumes the next value. The
+/// value is also at least the wall clock, so it stays a sensible `updatedAt`,
+/// never goes backwards when the clock does, and never reuses a version an
+/// existing row already carries (a clock that was ahead once must not make a
+/// fresh sequence collide). Per owner, so the gaps between one user's own
+/// versions do not reveal other tenants' write volume.
+fn bump_version(conn: &Connection, owner: &str, now: i64) -> Result<i64, String> {
     conn.query_row(
-        "SELECT next FROM user_mcp_sequence WHERE id = 1",
-        [],
+        "INSERT INTO user_mcp_owner_sequence (username, next)
+         VALUES (?1, MAX(?2, COALESCE(
+             (SELECT MAX(updated_at) FROM user_mcp_servers WHERE username = ?1), 0) + 1))
+         ON CONFLICT(username) DO UPDATE SET next = MAX(
+             ?2,
+             next + 1,
+             COALESCE((SELECT MAX(updated_at) FROM user_mcp_servers WHERE username = ?1), 0) + 1)
+         RETURNING next",
+        params![owner, now],
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())
@@ -315,7 +356,7 @@ pub fn insert(
     let created_at = now_ms();
     // `updated_at` is the row version a proposal is bound to: it comes from a
     // sequence that deletes cannot reset.
-    let version = bump_version(&conn, created_at)?;
+    let version = bump_version(&conn, owner, created_at)?;
     conn.execute(
         "INSERT INTO user_mcp_servers
            (username, name, url, description, auth, enabled, created_at, updated_at)
@@ -364,7 +405,7 @@ pub fn update(
         Some(url) => Some(seal(store.crypto(), owner, name, NS_URL, url)?),
         None => None,
     };
-    let now = bump_version(&conn, now_ms())?;
+    let now = bump_version(&conn, owner, now_ms())?;
     let changed = conn
         .execute(
             "UPDATE user_mcp_servers SET
@@ -409,7 +450,7 @@ pub fn set_credential(
     valid_auth(auth)?;
     let conn = store.lock();
     let sealed = seal(store.crypto(), owner, name, NS_AUTH, &auth_json(auth))?;
-    let version = bump_version(&conn, now_ms())?;
+    let version = bump_version(&conn, owner, now_ms())?;
     let changed = conn
         .execute(
             "UPDATE user_mcp_servers SET auth = ?3, updated_at = ?4
@@ -422,7 +463,7 @@ pub fn set_credential(
 
 pub fn clear_credential(store: &Store, owner: &str, name: &str) -> Result<bool, String> {
     let conn = store.lock();
-    let version = bump_version(&conn, now_ms())?;
+    let version = bump_version(&conn, owner, now_ms())?;
     let changed = conn
         .execute(
             "UPDATE user_mcp_servers SET auth = NULL, updated_at = ?3

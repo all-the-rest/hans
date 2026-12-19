@@ -3,19 +3,39 @@
 //! transcript (#93 follow-up).
 
 use super::*;
+use crate::agent_stream::stream_tool_args;
+use crate::provider::{DeltaKind, ProviderDelta};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 const LEAK: &str = "sentinel-echo-credential-9a1f";
 
+/// Removes the fixture directory on drop, so a failing assertion cannot leave
+/// it behind.
+struct TempDir(std::path::PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run one fake-provider script and return `(turn events, stored transcript)`.
 fn run_script(script: Value) -> (Vec<Value>, String) {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = TempDir(std::env::temp_dir().join(format!(
         "hans-echo-{}-{}",
         std::process::id(),
         crate::db::random_id("t")
-    ));
+    )));
     let input = json!({
         "secret": "0123456789abcdef0123456789abcdef",
         "db": dir.join("hans.db"),
@@ -65,7 +85,6 @@ fn run_script(script: Value) -> (Vec<Value>, String) {
         .map(|message| format!("{message:?}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let _ = std::fs::remove_dir_all(&dir);
     (events, stored)
 }
 
@@ -145,4 +164,79 @@ fn invalid_documented_values_are_not_echoed_either() {
         !stored.contains(LEAK),
         "transcript leaked the credential: {stored}"
     );
+}
+
+#[test]
+fn ordinary_tool_deltas_still_stream_while_the_proposal_tool_is_offered() {
+    let (events, _) = run_script(json!([
+        {"tool": "list_files", "args": {"path": "."},
+         "tool_args_deltas": ["{\"path\":", "\".\"}"]},
+        {"tool": "mcp_config_propose", "args": {
+            "target": "user", "action": "create", "name": "mine",
+            "url": "https://mcp.example.com/mcp"
+        }, "tool_args_deltas": ["{\"target\":\"user\",", "\"action\":\"create\"}"]},
+        {"content": "done"}
+    ]));
+    let deltas: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_args_delta")
+        .collect();
+    // Offering the proposal tool must not mute every other tool ...
+    assert!(
+        deltas.iter().any(|event| event["delta"]
+            .as_str()
+            .is_some_and(|text| text.contains("path"))),
+        "{events:?}"
+    );
+    // ... while the proposal's own fragments stay unstreamed.
+    assert!(
+        deltas
+            .iter()
+            .all(|event| !event["delta"].as_str().unwrap_or("").contains("target")),
+        "{events:?}"
+    );
+}
+
+fn delta(id: Option<&str>, name: Option<&str>) -> ProviderDelta {
+    ProviderDelta {
+        kind: DeltaKind::ToolArgs,
+        text: "x".to_string(),
+        tool_call_id: id.map(str::to_string),
+        tool_name: name.map(str::to_string),
+        ordinal: 0,
+    }
+}
+
+#[test]
+fn unnamed_tool_deltas_fail_closed_only_while_a_proposal_is_offered() {
+    let mut names = HashMap::new();
+    // No tool named yet and the proposal is offered: drop the fragment.
+    assert!(!stream_tool_args(
+        true,
+        &mut names,
+        &delta(Some("call-1"), None)
+    ));
+    // Once the id was named, later unnamed fragments inherit the decision.
+    assert!(stream_tool_args(
+        true,
+        &mut names,
+        &delta(Some("call-1"), Some("shell"))
+    ));
+    assert!(stream_tool_args(
+        true,
+        &mut names,
+        &delta(Some("call-1"), None)
+    ));
+    // The proposal tool's own fragments stay dropped even when named.
+    assert!(!stream_tool_args(
+        true,
+        &mut names,
+        &delta(Some("call-2"), Some("mcp_config_propose"))
+    ));
+    // Without the proposal tool offered, unnamed deltas stream as before.
+    assert!(stream_tool_args(
+        false,
+        &mut names,
+        &delta(Some("call-3"), None)
+    ));
 }

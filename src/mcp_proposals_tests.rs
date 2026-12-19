@@ -336,6 +336,30 @@ fn per_owner_cap_ignores_applied_and_expired_tombstones() {
 }
 
 #[test]
+fn tombstone_slate_is_bounded_per_owner() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    for index in 0..(MAX_TOMBSTONES_PER_OWNER + 5) {
+        let id = format!("prop_{index}");
+        registry.propose(proposal(&id, "alice", now), now).unwrap();
+        registry.force_expire(&id);
+    }
+    // Any access bounds the slate; only expired tombstones are evicted.
+    let _ = registry.list("alice", now);
+    assert_eq!(registry.entry_count(), MAX_TOMBSTONES_PER_OWNER);
+    // Active proposals and other owners are unaffected by the bound.
+    registry
+        .propose(proposal("prop_active", "alice", now), now)
+        .unwrap();
+    registry
+        .propose(proposal("prop_bob", "bob", now), now)
+        .unwrap();
+    registry.force_expire("prop_bob");
+    let _ = registry.list("alice", now);
+    assert_eq!(registry.entry_count(), MAX_TOMBSTONES_PER_OWNER + 2);
+}
+
+#[test]
 fn deny_is_a_no_op_and_expiry_is_reported() {
     let registry = McpProposalRegistry::new();
     let now = 1_000;

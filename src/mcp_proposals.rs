@@ -29,9 +29,20 @@ pub(crate) const PROPOSAL_GRACE_MS: i64 = 10 * 60 * 1000;
 /// An apply that never recorded an outcome (panic) holds the entry in
 /// `Applying` for at most this long; a later confirmation recovers it to
 /// `Pending` instead of waiting for the TTL. Kept far below the TTL.
+///
+/// The window cannot distinguish a crashed apply from one that is merely slow:
+/// a recovered claim can overlap an apply still running past this timeout. That
+/// is safe because every apply path re-checks the live pre-state and converges
+/// on an already-written state, and the recovered claim gets a fresh fence, so
+/// the late finish is ignored.
 pub(crate) const APPLY_STUCK_MS: i64 = 60 * 1000;
 /// Bounded per owner so a proposal loop cannot grow memory without limit.
 pub(crate) const MAX_ENTRIES_PER_OWNER: usize = 32;
+/// Applied and expired entries stay as tombstones (idempotent repeat, `410`
+/// promise) and do not count against [`MAX_ENTRIES_PER_OWNER`]. This separate
+/// ceiling bounds that slate independently of the propose rate and TTL; past
+/// it the oldest tombstones are dropped early and answer `404`.
+pub(crate) const MAX_TOMBSTONES_PER_OWNER: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProposalTarget {

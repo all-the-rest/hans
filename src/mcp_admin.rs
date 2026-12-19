@@ -352,13 +352,20 @@ fn is_unique_local(v6: Ipv6Addr) -> bool {
     v6.segments()[0] & 0xfe00 == 0xfc00
 }
 
-/// Create one API-managed operator server. The caller holds
-/// `CONFIG_WRITE_LOCK`; on success the operator config, the policy seed and
-/// the runtime registration are updated exactly like the #62 route.
-pub(crate) fn create_server_locked(app: &App, server: &NewServer) -> Result<(), AdminWriteError> {
-    if app.mcp.server_config(&server.name).is_some() {
-        return Err(AdminWriteError::Conflict("MCP server already exists"));
-    }
+/// Complete the cross-store invariants shared by every path that creates an
+/// API-managed operator server: the bidirectional user-name reservation, the
+/// policy seed and the runtime registration. `persist` runs after the seed and
+/// before the registration - the normal create writes the config there, the
+/// crash-retry convergence has nothing left to persist. An existing runtime
+/// registration is left alone, so a retry is idempotent.
+pub(crate) fn ensure_created_server<F>(
+    app: &App,
+    server: &NewServer,
+    persist: F,
+) -> Result<(), AdminWriteError>
+where
+    F: FnOnce() -> Result<(), AdminWriteError>,
+{
     // The reservation is bidirectional. A name held by ANY user's server is
     // an operator-name conflict too; the response is the same fixed 409 for
     // every owner, so no existence (or owner) leaks.
@@ -366,10 +373,6 @@ pub(crate) fn create_server_locked(app: &App, server: &NewServer) -> Result<(), 
         Ok(true) => return Err(AdminWriteError::Conflict("MCP server already exists")),
         Ok(false) => {}
         Err(_) => return Err(AdminWriteError::Invalid),
-    }
-    let mut root = load_root_value(&app.config)?;
-    if apply_create_to_root(&mut root, entry_value(server)).is_err() {
-        return Err(AdminWriteError::Invalid);
     }
     // Seed policy state before persisting/registering so the first sync
     // is pending-review, not bootstrap; on failure abort with neither
@@ -379,11 +382,29 @@ pub(crate) fn create_server_locked(app: &App, server: &NewServer) -> Result<(), 
     if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner).is_err() {
         return Err(AdminWriteError::Invalid);
     }
-    write_root_value(&app.config, &app.config_store, &root)?;
-    app.mcp
-        .add_server(manager_config(server), &["general"])
-        .map_err(|_| AdminWriteError::Invalid)?;
+    persist()?;
+    if app.mcp.server_config(&server.name).is_none() {
+        app.mcp
+            .add_server(manager_config(server), &["general"])
+            .map_err(|_| AdminWriteError::Invalid)?;
+    }
     Ok(())
+}
+
+/// Create one API-managed operator server. The caller holds
+/// `CONFIG_WRITE_LOCK`; on success the operator config, the policy seed and
+/// the runtime registration are updated exactly like the #62 route.
+pub(crate) fn create_server_locked(app: &App, server: &NewServer) -> Result<(), AdminWriteError> {
+    if app.mcp.server_config(&server.name).is_some() {
+        return Err(AdminWriteError::Conflict("MCP server already exists"));
+    }
+    ensure_created_server(app, server, || {
+        let mut root = load_root_value(&app.config)?;
+        if apply_create_to_root(&mut root, entry_value(server)).is_err() {
+            return Err(AdminWriteError::Invalid);
+        }
+        write_root_value(&app.config, &app.config_store, &root)
+    })
 }
 
 /// Remove one API-managed operator server and its runtime registration.

@@ -316,6 +316,75 @@ fn user_create_crash_retry_converges_and_keeps_one_audit_row() {
 }
 
 #[test]
+fn user_update_crash_retry_converges_and_keeps_one_audit_row() {
+    let (app, _dir) = fixture("user-update-retry");
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "update", "name": "mine", "enabled": false}),
+    )
+    .unwrap();
+    // Simulate the panic window: the row was updated, the outcome never
+    // recorded. A retry must converge instead of answering 409 and losing
+    // the per-resource audit row.
+    crate::user_mcp_store::update(
+        &app.store,
+        "alice",
+        "mine",
+        &UserServerPatch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["status"], "applied");
+    assert_eq!(audit_count(&app, "mcp.user_server.update"), 1);
+}
+
+#[test]
+fn user_delete_crash_retry_converges_and_keeps_one_audit_row() {
+    let (app, _dir) = fixture("user-delete-retry");
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "delete", "name": "mine"}),
+    )
+    .unwrap();
+    // Same panic window for a delete: the row is gone, the outcome is not.
+    assert!(crate::user_mcp_store::delete(&app.store, "alice", "mine").unwrap());
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["status"], "applied");
+    assert_eq!(audit_count(&app, "mcp.user_server.delete"), 1);
+}
+
+#[test]
 fn user_create_retry_with_a_different_row_is_409() {
     let (app, _dir) = fixture("user-create-drift");
     let (id, view) = propose(
@@ -454,6 +523,74 @@ fn operator_create_identical_via_admin_route_keeps_one_audit_row() {
     // The admin route's own audit row.
     app.store.audit_best_effort(
         "alice",
+        crate::mcp_admin::AUDIT_CREATE,
+        "search",
+        Some("127.0.0.1"),
+    );
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(audit_count(&app, "mcp.server.create"), 1);
+}
+
+#[test]
+fn operator_create_after_admin_create_delete_is_not_suppressed() {
+    let (app, _dir) = fixture("recreate-after-delete");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "search", "https://mcp.example.com/mcp", None);
+        crate::mcp_admin::delete_server_locked(&app, "search").unwrap();
+    }
+    // The direct route's create and delete rows, both after the proposal.
+    // Explicit, strictly increasing timestamps: the dedupe anchor is a
+    // timestamp, so rows landing in the same millisecond would treat the
+    // pre-delete create as post-delete and suppress the genuine re-create.
+    {
+        let conn = app.store.lock();
+        let base = crate::db::now_ms() + 10;
+        for (action, at) in [
+            (crate::mcp_admin::AUDIT_CREATE, base),
+            (crate::mcp_admin::AUDIT_DELETE, base + 10),
+        ] {
+            conn.execute(
+                "INSERT INTO audit_log (username, action, detail, ip, created_at)
+                 VALUES ('alice', ?1, 'search', '127.0.0.1', ?2)",
+                (action, at),
+            )
+            .unwrap();
+        }
+    }
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    // The re-create is a new change: its row must not be suppressed by the
+    // pre-delete create row.
+    assert_eq!(audit_count(&app, "mcp.server.create"), 2);
+}
+
+#[test]
+fn operator_create_convergence_dedupes_across_admins() {
+    let (app, _dir) = fixture("cross-admin-dedupe");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "search", "https://mcp.example.com/mcp", None);
+    }
+    // The admin route's row was written by a different admin: a retry as
+    // alice must still recognize it as the same resource change.
+    app.store.audit_best_effort(
+        "bob",
         crate::mcp_admin::AUDIT_CREATE,
         "search",
         Some("127.0.0.1"),

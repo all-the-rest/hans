@@ -8,7 +8,7 @@
 
 use super::{
     McpProposal, ProposalState, ProposalTarget, APPLY_STUCK_MS, MAX_ENTRIES_PER_OWNER,
-    PROPOSAL_GRACE_MS,
+    MAX_TOMBSTONES_PER_OWNER, PROPOSAL_GRACE_MS,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -82,6 +82,36 @@ impl McpProposalRegistry {
         inner
             .entries
             .retain(|_, entry| entry.expires_at + PROPOSAL_GRACE_MS > now);
+        Self::bound_tombstones(inner, now);
+    }
+
+    /// Applied and expired entries are tombstones: they no longer count
+    /// against the proposal cap, so without a separate ceiling a propose loop
+    /// could retain them for TTL + grace without limit. Keep the newest
+    /// [`MAX_TOMBSTONES_PER_OWNER`] per owner; an evicted one answers `404`
+    /// early, exactly like a reaped one. In-flight applies are never evicted.
+    fn bound_tombstones(inner: &mut Inner, now: i64) {
+        let mut tombstones: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+        for (id, entry) in &inner.entries {
+            let is_tombstone = entry.state == ProposalState::Applied
+                || (entry.state != ProposalState::Applying && !Self::active(entry, now));
+            if is_tombstone {
+                tombstones
+                    .entry(entry.owner.clone())
+                    .or_default()
+                    .push((entry.expires_at, id.clone()));
+            }
+        }
+        for (_, mut entries) in tombstones {
+            let excess = entries.len().saturating_sub(MAX_TOMBSTONES_PER_OWNER);
+            if excess == 0 {
+                continue;
+            }
+            entries.sort_unstable();
+            for (_, id) in entries.into_iter().take(excess) {
+                inner.entries.remove(&id);
+            }
+        }
     }
 
     /// A confirmation that panicked mid-apply never called `finish`; after
@@ -305,6 +335,11 @@ impl McpProposalRegistry {
             .get(id)
             .filter(|entry| entry.owner == owner)
             .map(|entry| entry.target)
+    }
+
+    #[cfg(test)]
+    pub fn entry_count(&self) -> usize {
+        self.lock().entries.len()
     }
 
     #[cfg(test)]
