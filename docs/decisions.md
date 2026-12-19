@@ -533,11 +533,14 @@ Socket wird zwar noch kontaktiert, aber `SO_PEERCRED` bleibt nach dem
 Verbindungsaufbau verbindlich und weist ihn vor dem ersten WebSocket-Byte ab.
 Ein `lstat`-Fehler nennt den OS-Grund (`ENOENT`/`EACCES`), aber nie den Pfad;
 nur ein vorhandener, falsch typisierter oder fremd besessener Socket erhält den
-festen `rejected`-Text. Der `connect` selbst ist blockierend ohne eigenes
-Timeout; ein Socket mit vollem Backlog kann den Thread, der den
-Per-Owner-Drive-Lock hält, vor der Credential-Prüfung aufhalten (bekanntes,
-dokumentiertes Restrisiko, nicht durch die UID-Prüfung abgedeckt; ein
-Non-Blocking-Connect mit `poll` vor `SO_PEERCRED` ist der geplante Follow-up).
+festen `rejected`-Text. Der `connect` läuft non-blocking mit `poll(POLLOUT)`
+unter demselben Timeout wie der Handshake: Ein Socket mit vollem Backlog kann
+den Thread, der den Per-Owner-Drive-Lock hält, so nicht mehr unbegrenzt vor
+der Credential-Prüfung aufhalten. Da ein voller Backlog `POLLOUT` auch ohne
+Peer melden kann, bestätigt `getpeername` den abgeschlossenen
+Verbindungsaufbau, bevor `SO_PEERCRED` läuft; danach wird der Socket wieder
+auf blockierend gestellt, damit die Read/Write-Timeouts des Handshakes
+wirksam bleiben.
 
 Die Kernel-Grenze über echte UIDs hinweg ist weiterhin nicht auf
 unprivilegierten Hosts verifiziert: `tests/isolation.rs::browser_profile_isolation`

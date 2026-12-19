@@ -581,6 +581,12 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
 
 type SpawnRequest = (Command, mpsc::Sender<Result<Child, String>>);
 
+/// Fixed error text for a spawner thread that is gone for the rest of the
+/// process lifetime. The spawner lives in a `OnceLock` that caches only a
+/// successfully created thread, so after it dies the channel can never be
+/// reconnected: the manager classifies this as sticky instead of retrying.
+pub(crate) const BROWSER_SPAWNER_DEAD: &str = "browser spawner thread is dead";
+
 struct BrowserSpawner {
     tx: Mutex<mpsc::Sender<SpawnRequest>>,
 }
@@ -631,10 +637,10 @@ fn spawn_browser_command(process: Command) -> Result<Child, String> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .send((process, reply_tx))
-        .map_err(|_| "browser spawner thread is unavailable".to_string())?;
+        .map_err(|_| format!("{BROWSER_SPAWNER_DEAD}; restart the server"))?;
     reply_rx
         .recv()
-        .map_err(|_| "browser spawner thread closed before spawning".to_string())?
+        .map_err(|_| format!("{BROWSER_SPAWNER_DEAD} before spawning"))?
 }
 
 impl Sandbox {

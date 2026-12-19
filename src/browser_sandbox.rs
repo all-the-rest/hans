@@ -323,7 +323,11 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 struct TestLaunch {
     pub username: String,
     pub session_id: String,
+    /// Simulated sandbox IDs from [`test_launch_ids`] - never the real
+    /// process UID/GID, because the in-process spawner does not drop
+    /// privileges.
     pub uid: u32,
+    /// See [`TestLaunch::uid`].
     pub gid: u32,
     pub profile_dir: PathBuf,
     pub socket_path: PathBuf,
@@ -398,7 +402,10 @@ fn current_ids() -> (u32, u32) {
 
 /// Simulated launch shape of the in-process test spawner: always a dedicated
 /// non-root UID/GID, regardless of the privileges the suite runs with, so
-/// `sudo cargo test` does not collapse the shape to root (0/0).
+/// `sudo cargo test` does not collapse the shape to root (0/0). This is
+/// documentation of the fixture, not a real identity: no privilege drop
+/// happens in-process, and real UID separation is only exercised by the
+/// root-gated `tests/isolation.rs` browser test.
 #[cfg(test)]
 fn test_launch_ids() -> (u32, u32) {
     (20000, 20000)

@@ -1,13 +1,28 @@
 use super::super::framing::{encode_ws_frame, parse_ws_frame, WsFrame};
 use super::*;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStringExt;
 
 fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Unique `0700` directory under the temporary directory. `mkdtemp` creates it
+/// atomically with a random suffix, so a local user on a shared host cannot
+/// pre-create the path as a symlink that the root-only tests would `chown`
+/// through (a PID-derived path is predictable).
 fn socket_dir(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("{name}-{}", std::process::id()))
+    let template = std::env::temp_dir().join(format!("{name}-XXXXXX"));
+    let mut bytes = template.into_os_string().into_vec();
+    bytes.push(0);
+    let created = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+    assert!(
+        !created.is_null(),
+        "mkdtemp failed: {}",
+        std::io::Error::last_os_error()
+    );
+    bytes.pop();
+    std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
 }
 
 /// A non-blocking listener lets a rejection test prove that no
@@ -218,9 +233,10 @@ fn connect_accepts_a_second_process_with_the_expected_uid() {
         (current_uid(), unsafe { libc::getegid() })
     };
     let dir = socket_dir("hans-cdp-second-process");
-    let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("cdp.sock");
     let ready = dir.join("ready");
+    // A stale socket from an earlier run would make the child's bind fail.
+    let _ = std::fs::remove_file(&path);
     if is_root {
         let c_dir = CString::new(dir.as_os_str().as_bytes()).unwrap();
         assert_eq!(
@@ -228,7 +244,7 @@ fn connect_accepts_a_second_process_with_the_expected_uid() {
             0
         );
     }
-    let mut command = Command::new("/usr/bin/python3");
+    let mut command = Command::new("python3");
     command
         .arg("-c")
         .arg(SECOND_PROCESS_CDP)
@@ -248,7 +264,15 @@ fn connect_accepts_a_second_process_with_the_expected_uid() {
             });
         }
     }
-    let mut child = command.spawn().expect("spawn the second CDP process");
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping second-process accept test: python3 is not available");
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        Err(error) => panic!("spawn the second CDP process: {error}"),
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready.exists() {
         assert!(
@@ -267,6 +291,52 @@ fn connect_accepts_a_second_process_with_the_expected_uid() {
     drop(client);
     let status = child.wait().expect("wait for the second CDP process");
     assert!(status.success(), "second CDP process failed: {status}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn connect_times_out_instead_of_blocking_on_a_full_listen_backlog() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixListener;
+    let dir = socket_dir("hans-cdp-backlog");
+    let path = dir.join("cdp.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    // A zero backlog admits at most one queued connection; the connect after
+    // that stays pending until the listener accepts.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    // Fill the queue from a thread: a blocking connect would wait here, so the
+    // main thread must never hang on it (the listener is dropped at the end).
+    let (filler_sender, filler_receiver) = std::sync::mpsc::channel();
+    let filler_path = path.clone();
+    std::thread::spawn(move || {
+        let _ = filler_sender.send(UnixStream::connect(&filler_path).ok());
+    });
+    // Either the filler filled the queue or the queue was already full: in
+    // both cases the next connect cannot complete.
+    let _filler = filler_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .ok()
+        .flatten();
+    // The measured connect must return from its own timeout instead of
+    // blocking until the listener accepts.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let connect_path = path.clone();
+    std::thread::spawn(move || {
+        let outcome = CdpClient::connect(
+            &connect_path,
+            current_uid(),
+            Duration::from_millis(200),
+            Arc::new(|_| {}),
+        );
+        let _ = sender.send(outcome.err());
+    });
+    let error = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("connect must be bounded by its timeout");
+    assert_eq!(
+        error.as_deref(),
+        Some("browser CDP socket connect timed out")
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -293,8 +363,7 @@ fn callback_panic_closes_reader_and_fails_pending_calls() {
 #[test]
 fn ping_is_answered_with_pong() {
     use std::os::unix::net::UnixListener;
-    let dir = std::env::temp_dir().join(format!("hans-cdp-pong-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = socket_dir("hans-cdp-pong");
     let path = dir.join("cdp.sock");
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();

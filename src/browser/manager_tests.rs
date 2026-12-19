@@ -145,11 +145,17 @@ fn transient_cdp_errors_stay_retryable_but_capability_gaps_are_sticky() {
         state_after("browser CDP socket unavailable: connection refused"),
         EngineState::Failed
     );
-    // The spawner thread is initialized lazily without caching a failed
-    // spawn, so a retry can recover: keep it Failed, never sticky.
+    // A spawner thread that could not be created is not cached (the
+    // OnceLock stays empty), so the next call retries: keep it retryable.
     assert_eq!(
-        state_after("browser spawner thread is unavailable"),
+        state_after("cannot start browser spawner thread: Resource temporarily unavailable"),
         EngineState::Failed
+    );
+    // Once the process-lifetime spawner thread is dead, a retry can never
+    // recover: sticky, not retryable.
+    assert_eq!(
+        state_after(crate::sandbox::BROWSER_SPAWNER_DEAD),
+        EngineState::Unsupported
     );
     // A sandbox/policy gap would fail identically on retry.
     assert_eq!(

@@ -82,10 +82,13 @@ fn fixture(
 fn spawn_fake_browser(launch: &TestLaunch) -> Result<Box<dyn BrowserProcess>, String> {
     assert!(!launch.username.is_empty());
     assert!(valid_session_id(&launch.session_id));
-    // The test spawner runs in-process: the launch shape is simulated as a
-    // dedicated non-root UID/GID even when the suite runs as root.
+    // The test spawner runs in-process without a UID drop: `launch.uid`/`gid`
+    // are the simulated shape from `test_launch_ids`, not the real process
+    // IDs. This assertion only pins the documented simulation; real UID
+    // separation is covered by the root-gated `tests/isolation.rs` browser
+    // test.
     assert_eq!((launch.uid, launch.gid), test_launch_ids());
-    assert_ne!(launch.uid, 0, "the test shape must never be root");
+    assert_ne!(launch.uid, 0, "the simulated shape must never be root");
     assert_eq!(
         launch.socket_path.parent(),
         Some(launch.profile_dir.as_path())
@@ -1288,6 +1291,15 @@ fn production_profile_source_maps_the_profile_uid_to_the_expected_peer_uid() {
         profiles: profiles.clone(),
     };
     let first = source.ensure_ready("alice", "ses_1", &[]).unwrap();
+    // In this in-process fixture the profile UID is the simulated shape from
+    // `test_launch_ids`: `expected_peer_uid` is never the real process UID, so
+    // a future CDP-through-profile test must not treat it as a real
+    // credential boundary (the root-gated CDP tests cover that).
+    assert_eq!(
+        first.expected_peer_uid,
+        test_launch_ids().0,
+        "the simulated fixture always reports the documented UID"
+    );
     assert_eq!(
         first.expected_peer_uid,
         profiles.profile("alice").unwrap().uid,

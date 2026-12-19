@@ -23,6 +23,7 @@ mod browser;
 mod ensure;
 mod spawn;
 use base::{chown_tree, make_secure_base_dir};
+pub(crate) use browser::BROWSER_SPAWNER_DEAD;
 pub use browser::{
     browser_exec_main, BrowserLaunch, BROWSER_SOCKET_NAME, BROWSER_TRAVERSAL_GID,
     MAX_UNIX_SOCKET_PATH_BYTES,
