@@ -122,15 +122,15 @@ pub struct BrowserArtifacts {
 }
 
 /// Serializes sequence assignment, the owner generation and the row insert
-/// that must be atomic with them. Actual lock order: `insert_frame` and
-/// `remove_session` already hold the SQLite connection guard and then take
-/// `state`; `remove_user` takes `state` only to bump the generation and prune
-/// the seq map, releases it, and only then takes the connection for the
-/// DELETE. No path waits for the connection while holding `state`, so the
-/// connection → `state` order cannot deadlock. The generation check and the
-/// insert are atomic under `state`: a concurrent `remove_user` either bumps
-/// before the check (the insert is rejected) or waits for `state` and deletes
-/// the inserted row afterwards.
+/// that must be atomic with them. Actual lock order: every mutator takes the
+/// SQLite connection guard first and `state` second. `insert_frame` and
+/// `remove_user` hold `state` across their row statements; `remove_session`
+/// takes it after its DELETE while still holding the connection. No path
+/// waits for the connection while holding `state`, so the connection → `state`
+/// order cannot deadlock. The generation check and the insert are atomic
+/// under `state`: a concurrent `remove_user` either bumps before the check
+/// (the insert is rejected) or waits for `state` and deletes the inserted row
+/// afterwards.
 #[derive(Default)]
 struct ArtifactState {
     seq: BTreeMap<(String, String), u64>,
@@ -228,6 +228,14 @@ impl BrowserArtifacts {
         if !self.store.crypto().enabled() {
             return Err("browser frames require encryption".to_string());
         }
+        // Seal before taking the connection and state locks: encryption needs
+        // only the owner key, so it must not lengthen the critical section
+        // that serializes seq assignment and the row insert.
+        let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let sealed = self
+            .store
+            .crypto()
+            .encrypt_ns(username, FRAME_NAMESPACE, &encoded)?;
         let now = self.now();
         let connection = self.store.connection();
         // One critical section under `state` covers the generation check,
@@ -284,14 +292,9 @@ impl BrowserArtifacts {
                 break candidate;
             }
         };
-        let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
-        let sealed = self
-            .store
-            .crypto()
-            .encrypt_ns(username, FRAME_NAMESPACE, &encoded)?;
         let expires_at = now.saturating_add(self.ttl_seconds.saturating_mul(1000) as i64);
         // Evict only after every check that can still fail without touching
-        // stored frames (caps, frame id, encryption) has passed.
+        // stored frames (caps, frame id) has passed.
         for (id, size, _) in &existing {
             if count < self.max_per_session {
                 break;
@@ -430,19 +433,22 @@ impl BrowserArtifacts {
             .unwrap_or(0)
     }
 
-    pub fn remove_session(&self, username: &str, session_id: &str) -> usize {
+    /// Delete one session's frames. The DELETE error is returned instead of
+    /// being reported as "zero rows"; the seq entry is only pruned after the
+    /// rows are actually gone, so a failed delete cannot restart ordering.
+    pub fn remove_session(&self, username: &str, session_id: &str) -> Result<usize, String> {
         let connection = self.store.connection();
         let removed = connection
             .execute(
                 "DELETE FROM browser_artifacts WHERE username=?1 AND session_id=?2",
                 params![username, session_id],
             )
-            .unwrap_or(0);
+            .map_err(|error| error.to_string())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state
             .seq
             .remove(&(username.to_string(), session_id.to_string()));
-        removed
+        Ok(removed)
     }
 
     /// Generation of the owner's frame data, read before a capture starts.
@@ -461,19 +467,24 @@ impl BrowserArtifacts {
     /// Bump the owner generation, then delete every stored frame of the
     /// owner. The generation bump is what makes a late insert fail; the
     /// DELETE error is returned instead of being reported as "zero rows".
+    ///
+    /// `state` is held across the DELETE (lock order stays connection ->
+    /// state, like [`Self::insert_frame`]): a frame that starts after the
+    /// bump cannot insert between the bump and the DELETE and then be deleted
+    /// by it, and a failed DELETE leaves the surviving rows with their seq
+    /// history instead of restarting at 1.
     pub fn remove_user(&self, username: &str) -> Result<usize, String> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            *state.generations.entry(username.to_string()).or_insert(0) += 1;
-            state.seq.retain(|(owner, _), _| owner != username);
-        }
         let connection = self.store.connection();
-        connection
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        *state.generations.entry(username.to_string()).or_insert(0) += 1;
+        let removed = connection
             .execute(
                 "DELETE FROM browser_artifacts WHERE username=?1",
                 params![username],
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        state.seq.retain(|(owner, _), _| owner != username);
+        Ok(removed)
     }
 
     /// Test seam for expiry assertions without sleeping for the real TTL.
@@ -771,7 +782,7 @@ mod tests {
                 current(&artifacts),
             )
             .unwrap();
-        assert_eq!(artifacts.remove_session("alice", "ses_1"), 1);
+        assert_eq!(artifacts.remove_session("alice", "ses_1").unwrap(), 1);
         assert_eq!(artifacts.count_for_session("alice", "ses_1"), 0);
         let third = artifacts
             .insert_frame(
@@ -883,6 +894,70 @@ mod tests {
         assert!(artifacts
             .insert_frame("alice", "ses_1", "tab-1", "att_1", &jpeg, 640, 360, fresh)
             .is_ok());
+    }
+
+    #[test]
+    fn a_failed_owner_delete_keeps_the_seq_history_and_the_generation_bump() {
+        let (store, _, artifacts, _) = fixture("failed-remove-user");
+        let meta = artifacts
+            .insert_frame(
+                "alice",
+                "ses_1",
+                "tab-1",
+                "att_1",
+                &tiny_jpeg(b"kept"),
+                640,
+                360,
+                current(&artifacts),
+            )
+            .unwrap();
+        assert_eq!(meta.seq, 1);
+        let generation = current(&artifacts);
+        // Force the owner DELETE to fail: the rows survive, so the seq map
+        // must not be pruned (a restart at 1 would duplicate seqs) while the
+        // generation bump still rejects captures from before the delete.
+        store
+            .connection()
+            .execute_batch("DROP TABLE browser_artifacts")
+            .unwrap();
+        assert!(artifacts.remove_user("alice").is_err());
+        let state = artifacts.state.lock().unwrap();
+        assert_eq!(
+            state.seq.get(&("alice".to_string(), "ses_1".to_string())),
+            Some(&1)
+        );
+        assert_eq!(
+            state.generations.get("alice").copied(),
+            Some(generation + 1)
+        );
+    }
+
+    #[test]
+    fn a_failed_session_delete_returns_the_error_and_keeps_the_seq_entry() {
+        let (store, _, artifacts, _) = fixture("failed-remove-session");
+        artifacts
+            .insert_frame(
+                "alice",
+                "ses_1",
+                "tab-1",
+                "att_1",
+                &tiny_jpeg(b"kept"),
+                640,
+                360,
+                current(&artifacts),
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("DROP TABLE browser_artifacts")
+            .unwrap();
+        assert!(artifacts.remove_session("alice", "ses_1").is_err());
+        let state = artifacts.state.lock().unwrap();
+        assert_eq!(
+            state.seq.get(&("alice".to_string(), "ses_1".to_string())),
+            Some(&1),
+            "a failed DELETE must not reset the seq history"
+        );
     }
 
     #[test]

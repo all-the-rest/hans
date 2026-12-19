@@ -333,7 +333,22 @@ impl BrowserManager {
         // Fast path: clone the entry out of the map so no source call or CDP
         // work ever runs while the map lock is held. No store read happens
         // here: the reservation is re-validated just before the start loop.
-        let existing = lock(&self.inner).contexts.get(&key).cloned();
+        // The entry is only reused by a reservation from the same forget
+        // epoch and owner generation: after a session/owner deletion a Ready
+        // context may belong to a recreated session, and reusing it for the
+        // stale reservation would skip the install_allowed re-check below.
+        let existing = {
+            let inner = lock(&self.inner);
+            let same_generation = inner.forgotten.get(&key).copied().unwrap_or(0)
+                == reservation.forget_epoch
+                && inner.owner_generations.get(&key.0).copied().unwrap_or(0)
+                    == reservation.owner_generation;
+            if same_generation {
+                inner.contexts.get(&key).cloned()
+            } else {
+                None
+            }
+        };
         if let Some(shared) = existing {
             let mut context = lock_context(&shared);
             match context.state {
@@ -839,6 +854,13 @@ impl BrowserManager {
     /// session's context, so the drop bumps a forget epoch: the start compares
     /// it under `inner` and refuses to resurrect the context. With no
     /// in-flight drive there is nothing to invalidate.
+    ///
+    /// Every in-process session deletion calls this. Out-of-process retention
+    /// pruning does not: the owner's persistent browser profile deliberately
+    /// survives, and the idle reaper bounds the leftover context. The Ready
+    /// fast path in [`Self::ensure_context`] therefore compares the
+    /// reservation's forget epoch and owner generation instead of trusting a
+    /// map entry alone.
     pub fn forget_session(&self, username: &str, session_id: &str) {
         let mut inner = lock(&self.inner);
         let key = (username.to_string(), session_id.to_string());
