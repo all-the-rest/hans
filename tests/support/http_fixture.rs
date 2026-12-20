@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 /// the read timeout before its heartbeat.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Upper bound for one event frame: shorter than the 15 s ping interval, so a
+/// stream that only delivers heartbeats fails instead of hanging forever.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct TestServer {
     pub port: u16,
     /// The same bus the listener serves: tests fill a ring directly when the
@@ -317,29 +321,29 @@ impl Sse {
         }
     }
 
-    /// Next event frame as JSON (skips `: ping` comment frames).
+    /// Next event frame as JSON (skips `: ping` comment frames), failing after
+    /// [`FRAME_TIMEOUT`]: a lost event must not hang on heartbeats.
     pub fn next_event(&mut self) -> Value {
+        let deadline = Instant::now() + FRAME_TIMEOUT;
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "no event within {FRAME_TIMEOUT:?}");
+            self.stream.set_read_timeout(Some(remaining)).unwrap();
             let frame = self.read_frame("\n\n");
             for line in frame.lines() {
                 if let Some(data) = line.strip_prefix("data: ") {
+                    self.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
                     return serde_json::from_str(data).unwrap();
                 }
             }
         }
     }
 
-    /// Asserts that no `data:` frame arrives within a short window; heartbeat
-    /// comments are tolerated. Used to prove a foreign owner's event is not
-    /// delivered.
-    pub fn assert_no_event(&mut self, context: &str) {
-        let deadline = Instant::now() + Duration::from_millis(400);
+    /// Reads until the socket stays quiet for `window`, appending whatever
+    /// arrives to the buffer, then restores [`READ_TIMEOUT`].
+    fn read_for(&mut self, window: Duration) {
+        let deadline = Instant::now() + window;
         loop {
-            assert!(
-                !self.pending.windows(5).any(|window| window == b"data:"),
-                "{context}: unexpected frame: {:?}",
-                String::from_utf8_lossy(&self.pending)
-            );
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -355,9 +359,41 @@ impl Sse {
                 {
                     break
                 }
-                Err(error) => panic!("{context}: read failed: {error}"),
+                Err(error) => panic!("read failed: {error}"),
             }
         }
         self.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    }
+
+    /// Asserts that no `data:` frame arrives within a short window; heartbeat
+    /// comments are tolerated. Used to prove a foreign owner's event is not
+    /// delivered.
+    ///
+    /// Timing assumption: this proves absence only for what the server would
+    /// have sent within the 400 ms window. Every publish it guards against is
+    /// synchronous (the HTTP request returns after the bus insert) and runs on
+    /// loopback, so a delivered frame arrives far sooner; the 15 s heartbeat
+    /// falls outside the window and is tolerated anyway.
+    pub fn assert_no_event(&mut self, context: &str) {
+        self.read_for(Duration::from_millis(400));
+        assert!(
+            !self.pending.windows(5).any(|window| window == b"data:"),
+            "{context}: unexpected frame: {:?}",
+            String::from_utf8_lossy(&self.pending)
+        );
+    }
+
+    /// Drains for the same short window and fails only on frames naming a
+    /// `foreign` id; same-owner frames stay tolerated because one request may
+    /// publish several events.
+    pub fn assert_no_foreign_event(&mut self, foreign: &[&str], context: &str) {
+        self.read_for(Duration::from_millis(400));
+        let pending = String::from_utf8_lossy(&self.pending);
+        for id in foreign {
+            assert!(
+                !pending.contains(id),
+                "{context}: foreign id {id} in {pending:?}"
+            );
+        }
     }
 }
