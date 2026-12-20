@@ -30,6 +30,7 @@ struct Behavior {
     sse_delay_after_first: Option<Duration>,
     probe_status: Option<u16>,
     abort_status: Option<u16>,
+    prompt_error_status: Option<u16>,
     stall_error_body: Option<Duration>,
 }
 
@@ -200,6 +201,15 @@ fn start(behavior: Behavior) -> Fake {
                     if behavior.prompt_status_first == Some(404) && n == 0 {
                         let _ =
                             stream.write_all(json_reply(404, &json!({"error": "gone"})).as_bytes());
+                        return;
+                    }
+                    if let Some(status) = behavior.prompt_error_status {
+                        write_error(
+                            &mut stream,
+                            status,
+                            &json!({"error": {"code": "server_error"}}),
+                            behavior.stall_error_body,
+                        );
                         return;
                     }
                     if let Some(delay) = behavior.prompt_delay {
@@ -571,6 +581,37 @@ fn abort_error_body_respects_the_timeout_cap() {
     assert!(fake.aborts.load(Ordering::Relaxed) >= 1);
     assert!(
         started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn cancelled_message_error_body_returns_aborted_within_the_request_deadline() {
+    let fake = start(Behavior {
+        prompt_error_status: Some(500),
+        stall_error_body: Some(Duration::from_secs(10)),
+        ..Behavior::default()
+    });
+    let provider = create_provider(&config(&fake.url, 500));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let started = std::time::Instant::now();
+    let result = provider.chat_for_session(
+        "s",
+        "alice",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        &cancel,
+        &mut |_| {},
+    );
+    assert_eq!(result.unwrap_err(), "aborted");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
         "{:?}",
         started.elapsed()
     );

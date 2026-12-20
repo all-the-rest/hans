@@ -145,6 +145,7 @@ fn call(
     body: Option<&Value>,
     timeout_cap_ms: Option<u64>,
     session_key: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<CallResponse, CallError> {
     let deadline =
         Instant::now() + Duration::from_millis(effective_timeout_ms(config, timeout_cap_ms));
@@ -189,7 +190,14 @@ fn call(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let body = read_error_body_until(response.into_reader(), deadline, || false);
+            let interrupted = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            let body = read_error_body_until(response.into_reader(), deadline, interrupted);
+            if interrupted() {
+                return Err(CallError {
+                    upstream: None,
+                    message: "aborted".to_string(),
+                });
+            }
             let upstream = UpstreamError::from_body(status, &body, retry_after);
             Ok(CallResponse {
                 status,
@@ -607,6 +615,7 @@ impl OpenCodeProvider {
             Some(&json!({})),
             Some(2_000),
             None,
+            None,
         );
     }
 
@@ -622,6 +631,7 @@ impl OpenCodeProvider {
             Some(&json!({"title": "hans"})),
             None,
             None,
+            Some(cancel),
         )
         .map_err(|error| error.sanitized())?;
         if response.status >= 400 {
@@ -697,8 +707,16 @@ impl OpenCodeProvider {
                 return Err("aborted".to_string());
             }
             let url = format!("{}/session/{session_id}/message", self.base());
-            let response = call("POST", &url, &self.config, Some(&body), None, session_key)
-                .map_err(|error| error.sanitized())?;
+            let response = call(
+                "POST",
+                &url,
+                &self.config,
+                Some(&body),
+                None,
+                session_key,
+                Some(cancel),
+            )
+            .map_err(|error| error.sanitized())?;
             if matches!(response.status, 404 | 410) && attempt == 0 && session_key.is_some() {
                 session_id = self.recreate_session(session_key, cancel)?;
                 continue;
@@ -853,7 +871,7 @@ fn probe_with_cap(config: &ProviderConfig, cap_ms: u64) -> Value {
     }
     let timeout = config.timeout_ms.min(cap_ms).max(1);
     let url = format!("{base}/version");
-    let outcome = call("GET", &url, config, None, Some(timeout), None);
+    let outcome = call("GET", &url, config, None, Some(timeout), None, None);
     match outcome {
         Ok(response) if response.status < 400 => {
             let deadline = Instant::now() + Duration::from_millis(timeout.max(200));
@@ -872,7 +890,7 @@ fn probe_with_cap(config: &ProviderConfig, cap_ms: u64) -> Value {
         Ok(_) | Err(_) => {
             // Fall back to /config once (some builds expose only that).
             let url = format!("{base}/config");
-            match call("GET", &url, config, None, Some(timeout), None) {
+            match call("GET", &url, config, None, Some(timeout), None, None) {
                 Ok(response) if response.status < 400 => {
                     let deadline = Instant::now() + Duration::from_millis(timeout.max(200));
                     let cancel = AtomicBool::new(false);
