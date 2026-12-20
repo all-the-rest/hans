@@ -1,6 +1,7 @@
 //! Small in-memory token-bucket limiter.
 //!
-//! Keys are caller-defined (`login:<ip>`, `messages:<user>`, `tools:<user>`).
+//! Keys are caller-defined (`login:<ip>`, `messages:<user>`, `tools:<user>`,
+//! `tools:<user>:observability`).
 //! Buckets refill continuously and are pruned once they have been idle for a
 //! full window and are back at capacity, so long-running servers do not
 //! accumulate one entry per address forever.

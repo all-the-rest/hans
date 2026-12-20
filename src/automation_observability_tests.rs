@@ -6,6 +6,7 @@ use crate::automation_observability::{
     observability_call, ObservabilityConfig, ObservabilityContext,
 };
 use crate::automation_observability_store::{CounterDay, DAY_MS};
+use crate::automation_store::NewAutomation;
 use crate::db::{now_ms, Store};
 use crate::events::EventBus;
 use crate::ratelimit::RateLimiter;
@@ -29,16 +30,23 @@ fn store() -> (PathBuf, Arc<Store>) {
     let store =
         Arc::new(Store::open_with_crypto(&path, crate::crypto::Crypto::new([7u8; 32])).unwrap());
     // Writes re-check the owner row inside their transaction (emit-after-delete
-    // guard), so the fixtures these unit tests emit for must exist.
+    // guard), so the fixtures these unit tests emit for must exist. Go through
+    // the store API instead of raw SQL so the tests do not re-couple to the
+    // automations table shape.
     for (id, owner) in [("aut_observability_test", "alice"), ("aut_other", "alice")] {
         store
-            .lock()
-            .execute(
-                "INSERT INTO automations
-                   (id, username, session_id, next_due_at, created_at, updated_at)
-                 VALUES (?1, ?2, 'ses_observability', 0, 0, 0)",
-                rusqlite::params![id, owner],
-            )
+            .insert_automation(NewAutomation {
+                id: id.to_string(),
+                username: owner,
+                session_id: "ses_observability",
+                name: "observability fixture",
+                trigger: &json!({"type": "every", "seconds": 3600}),
+                action: &json!({"type": "code", "source": "return {};"}),
+                tz: "UTC",
+                next_due_at: 0,
+                expires_at: None,
+                args: &json!({}),
+            })
             .unwrap();
     }
     (path, store)

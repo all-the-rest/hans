@@ -39,9 +39,15 @@ throws `ToolError: observability is disabled`.
   are not defined there (decision: no chat-side observability globals).
 - Emissions are rate limited in their own bucket, separate from the shared
   tool bucket: a chatty script can be dropped but never starves a later
-  `shell`/`invoke_function` call in the same run. A write re-checks that the
-  automation still exists inside its transaction, so deleting an automation
-  is final even for a run that was already claimed.
+  `shell`/`invoke_function` call in the same run. The bucket uses the same
+  configured `limits.toolCallsPerMinute` value but is independent per
+  owner; there is deliberately no separate observability limit knob. A
+  write re-checks that the automation still exists inside its transaction,
+  so deleting an automation is final for stored rows even for a run that
+  was already claimed. The live bus event is published after the commit: a
+  delete committing in that window can still deliver one non-secret,
+  owner-scoped event for the deleted id (clients treat an event for an
+  unknown id as stale).
 
 Example:
 

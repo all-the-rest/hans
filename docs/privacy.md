@@ -371,7 +371,11 @@ Feldwerte; Logs gehen nicht auf den Bus. Lesen ist owner-scoped (fremde ID
 → `404`); `GET …/stats` und `…/events` liefern entschlüsselte Werte nur dem
 Owner. Das Löschen einer Automation entfernt ihre Observability-Zeilen in
 derselben Transaktion, und ein Schreibvorgang prüft die Owner-Zeile in
-seiner Transaktion erneut (kein Emit nach Delete).
+seiner Transaktion erneut (keine Zeile nach Delete). Das Bus-Event wird
+erst nach dem Commit publiziert: Committet ein Delete genau dazwischen,
+kann für die gelöschte ID noch genau ein nicht-geheimes, owner-scoped
+Event zugestellt werden - die Zeilen sind endgültig, das Event ist
+best effort.
 
 Persistierte Funktionen (#44) speichern ihren Quelltext in derselben
 Verschlüsselung (Owner-Key, AEAD-AAD = Benutzername); Name, Projekt-Scope,

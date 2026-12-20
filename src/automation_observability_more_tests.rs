@@ -126,6 +126,83 @@ fn counter_name_limit_rejects_new_names_but_keeps_existing() {
 }
 
 #[test]
+fn the_redundant_counter_owner_index_is_dropped_on_existing_databases() {
+    let (path, store) = store();
+    // An older database still carries the index the schema no longer
+    // creates; opening it again must drop it, not only fresh databases.
+    store
+        .lock()
+        .execute(
+            "CREATE INDEX automation_counters_owner_idx \
+               ON automation_counters(username, automation_id)",
+            [],
+        )
+        .unwrap();
+    drop(store);
+    let reopened = Store::open_with_crypto(&path, crate::crypto::Crypto::new([7u8; 32])).unwrap();
+    let remaining: i64 = reopened
+        .lock()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+              WHERE type='index' AND name='automation_counters_owner_idx'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0, "the obsolete index is dropped on open");
+}
+
+#[test]
+fn read_snapshots_are_consistent_and_gone_after_delete() {
+    let (_path, store) = store();
+    let events = Arc::new(EventBus::new());
+    let context = context(&store, &events, ObservabilityConfig::default(), 1000);
+    assert!(recorded(emit(
+        &context,
+        "counter",
+        json!(["mail.decision"])
+    )));
+    assert!(recorded(emit(
+        &context,
+        "event",
+        json!(["mail.classified"])
+    )));
+    let snapshot = store
+        .automation_stats("alice", "aut_observability_test", true)
+        .unwrap()
+        .expect("owner automation exists");
+    assert_eq!(snapshot.counters.len(), 1);
+    assert_eq!(snapshot.summary.total, 1);
+    assert!(!snapshot.counter_days.is_empty());
+    let (rows, has_more) = store
+        .automation_events_page("alice", "aut_observability_test", 1, None, None, None)
+        .unwrap()
+        .expect("owner automation exists");
+    assert_eq!(rows.len(), 1);
+    assert!(!has_more);
+    // Foreign owner and deleted automation answer the same `None`.
+    assert!(store
+        .automation_stats("bob", "aut_observability_test", false)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .automation_events_page("bob", "aut_observability_test", 10, None, None, None)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .delete_automation("aut_observability_test", "alice")
+        .unwrap());
+    assert!(store
+        .automation_stats("alice", "aut_observability_test", false)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .automation_events_page("alice", "aut_observability_test", 10, None, None, None)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn emissions_use_their_own_bucket_and_never_starve_tools() {
     let (_path, store) = store();
     let events = Arc::new(EventBus::new());

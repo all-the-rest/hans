@@ -211,6 +211,43 @@ fn code_action_neither_calls_a_provider_nor_creates_a_session() {
 }
 
 #[test]
+fn plan_agent_switched_after_creation_blocks_the_code_run() {
+    let fixture = fixture(true);
+    let session = fixture
+        .store
+        .create_session("alice", "code automation")
+        .unwrap();
+    let body = json!({
+        "name": "counter",
+        "trigger": {"type": "every", "seconds": 15},
+        "action": {"type": "code", "source": "return {};"},
+        "sessionId": session.id,
+    });
+    let created = fixture
+        .runtime
+        .create("alice", &session, &body, None)
+        .unwrap();
+    // The creation gate saw a normal session; the producing session then
+    // turns read-only (`plan`). The run-time re-authorization must refuse the
+    // shell-backed code action instead of trusting the stored row.
+    fixture
+        .store
+        .set_session_agent(&session.id, "plan")
+        .unwrap();
+    let after = fixture.runtime.run_now(&created.id, "alice", None).unwrap();
+    assert_eq!(after.last_outcome.as_deref(), Some("error"));
+    assert!(
+        after
+            .last_output
+            .as_deref()
+            .unwrap_or("")
+            .contains("shell permission"),
+        "{:?}",
+        after.last_output
+    );
+}
+
+#[test]
 fn done_result_ends_the_schedule() {
     let fixture = fixture(true);
     let session = fixture.store.create_session("alice", "done").unwrap();

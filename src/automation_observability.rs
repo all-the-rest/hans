@@ -22,7 +22,9 @@
 //! `observability is disabled`, but a rate-limited or failed write returns
 //! `false` instead of aborting the run.
 
-use crate::automation_observability_store::{NewAutomationEvent, KIND_EVENT, KIND_LOG};
+use crate::automation_observability_store::{
+    NewAutomationEvent, WriteOutcome, KIND_EVENT, KIND_LOG,
+};
 use crate::db::{now_ms, Store};
 use crate::events::EventBus;
 use crate::ratelimit::RateLimiter;
@@ -223,7 +225,10 @@ impl ObservabilityContext {
     /// Consume one token of the owner's observability bucket. Over the limit
     /// the emission is dropped, not raised. Emissions use their own bucket
     /// (not the shared `tools:<owner>` one) so a chatty script can never
-    /// starve a later `shell`/`invoke_function` call in the same run.
+    /// starve a later `shell`/`invoke_function` call in the same run. The
+    /// bucket size is the same configured `limits.toolCallsPerMinute` value;
+    /// there is deliberately no separate knob (decision: one limit setting
+    /// for all tool-like calls, but independent buckets).
     fn rate_limited(&self) -> bool {
         self.limiter
             .check(
@@ -293,7 +298,8 @@ fn emit_log(context: &ObservabilityContext, values: &[Value]) -> ParsedResult {
         .store
         .record_automation_event(&event, keep, retention)
     {
-        Ok(()) => Ok(HostValue::from_json(&json!(true))),
+        Ok(WriteOutcome::Written(())) => Ok(HostValue::from_json(&json!(true))),
+        Ok(WriteOutcome::AutomationGone) => Ok(HostValue::from_json(&json!(false))),
         Err(error) => {
             eprintln!("hans: cannot record automation log: {error}");
             Ok(HostValue::from_json(&json!(false)))
@@ -326,7 +332,7 @@ fn emit_event(context: &ObservabilityContext, values: &[Value]) -> ParsedResult 
         .store
         .record_automation_event(&event, keep, retention)
     {
-        Ok(()) => {
+        Ok(WriteOutcome::Written(())) => {
             context.events.publish(
                 &context.username,
                 "automation.event",
@@ -338,6 +344,7 @@ fn emit_event(context: &ObservabilityContext, values: &[Value]) -> ParsedResult 
             );
             Ok(HostValue::from_json(&json!(true)))
         }
+        Ok(WriteOutcome::AutomationGone) => Ok(HostValue::from_json(&json!(false))),
         Err(error) => {
             eprintln!("hans: cannot record automation event: {error}");
             Ok(HostValue::from_json(&json!(false)))
@@ -374,7 +381,7 @@ fn emit_counter(context: &ObservabilityContext, values: &[Value]) -> ParsedResul
         context.config.counter_max_names,
         context.config.counter_retention_days,
     ) {
-        Ok(total) => {
+        Ok(WriteOutcome::Written(total)) => {
             context.events.publish(
                 &context.username,
                 "automation.counter",
@@ -388,6 +395,7 @@ fn emit_counter(context: &ObservabilityContext, values: &[Value]) -> ParsedResul
             );
             Ok(HostValue::from_json(&json!(true)))
         }
+        Ok(WriteOutcome::AutomationGone) => Ok(HostValue::from_json(&json!(false))),
         Err(error) => {
             eprintln!("hans: cannot record automation counter: {error}");
             Ok(HostValue::from_json(&json!(false)))
