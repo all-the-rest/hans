@@ -1,39 +1,57 @@
-//! Per-plugin session and turn views (`PluginSession`, `PluginTurn`).
+//! Per-plugin session, command and turn views (`PluginSession`,
+//! `PluginCommand`, `PluginTurn`).
 //!
 //! Split out of `plugins.rs` to stay under the reviewable-size target. The
-//! public path is unchanged: `plugins.rs` re-exports both types.
+//! public path is unchanged: `plugins.rs` re-exports the types.
+//!
+//! Every view is owner-bound and capability-checked: a plugin only sees its
+//! own state row, and the store/sandbox handles behind the hooks are handed
+//! out only through accessors whose caller checked the declared capability.
 
 use crate::db::{Session, Store};
 use crate::plugins::{Capability, SessionPlugin};
 use crate::sandbox::Sandbox;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// Owner-bound view of a session handed to one plugin. The plugin name is
 /// fixed here, so a plugin can only ever read or write its own state row.
+/// The actor is always the session owner, never a caller-supplied name.
 pub struct PluginSession<'a> {
-    pub store: &'a Store,
-    pub session: &'a Session,
-    pub username: &'a str,
-    pub plugin: &'static dyn SessionPlugin,
+    store: &'a Arc<Store>,
+    session: &'a Session,
+    plugin: &'a dyn SessionPlugin,
 }
 
 impl<'a> PluginSession<'a> {
-    pub fn new(
-        store: &'a Store,
-        session: &'a Session,
-        username: &'a str,
-        plugin: &'static dyn SessionPlugin,
-    ) -> Self {
+    pub fn new(store: &'a Arc<Store>, session: &'a Session, plugin: &'a dyn SessionPlugin) -> Self {
         Self {
             store,
             session,
-            username,
             plugin,
         }
     }
 
-    pub fn name(&self) -> &'static str {
-        self.plugin.manifest().name
+    pub fn name(&self) -> &str {
+        &self.plugin.manifest().name
+    }
+
+    pub fn session(&self) -> &Session {
+        self.session
+    }
+
+    /// The authenticated actor: derived from the session, so a plugin can
+    /// never act as another user.
+    pub fn username(&self) -> &str {
+        &self.session.username
+    }
+
+    pub fn plugin(&self) -> &'a dyn SessionPlugin {
+        self.plugin
+    }
+
+    pub(crate) fn store(&self) -> &'a Arc<Store> {
+        self.store
     }
 
     /// Capability check shared by every helper.
@@ -47,11 +65,6 @@ impl<'a> PluginSession<'a> {
                 capability.as_str()
             ))
         }
-    }
-
-    /// State is sealed to the session owner, not to whoever is acting.
-    fn owner(&self) -> &str {
-        &self.session.username
     }
 
     pub fn load(&self) -> Result<Option<Value>, String> {
@@ -70,7 +83,7 @@ impl<'a> PluginSession<'a> {
             self.store,
             self.name(),
             &self.session.id,
-            self.owner(),
+            self.username(),
             value,
         )
     }
@@ -81,7 +94,7 @@ impl<'a> PluginSession<'a> {
             self.store,
             self.name(),
             &self.session.id,
-            self.owner(),
+            self.username(),
             value,
             expected_updated_at,
         )
@@ -94,24 +107,56 @@ impl<'a> PluginSession<'a> {
 
     pub fn audit(&self, action: &str) -> Result<(), String> {
         self.require(Capability::Audit)?;
-        self.store
-            .audit_best_effort(self.username, action, &self.session.id, None);
+        self.store.audit_best_effort(
+            self.username(),
+            &namespaced_audit(self.name(), action),
+            &self.session.id,
+            None,
+        );
         Ok(())
     }
 }
 
-/// One after-turn invocation. Sandbox access and event emission go through
-/// methods that check the matching capability.
-pub struct PluginTurn<'a> {
-    pub session: PluginSession<'a>,
-    sandbox: &'a Sandbox,
+/// Audit rows are namespaced and bounded: a plugin can never write a row that
+/// looks like a core action, and a huge action cannot bloat the log.
+pub(crate) fn namespaced_audit(plugin: &str, action: &str) -> String {
+    let clean: String = action
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let clean = clean.trim_matches('_');
+    if clean.is_empty() {
+        format!("plugin.{plugin}")
+    } else {
+        format!("plugin.{plugin}.{clean}")
+    }
+}
+
+/// A plugin frame is always wrapped: the outer type is the host's, so a plugin
+/// cannot impersonate a core frame (`done`, `error`, `goal`, ...).
+pub(crate) fn plugin_frame(plugin: &str, frame: &Value) -> Value {
+    json!({"type": "plugin", "plugin": plugin, "frame": frame})
+}
+
+/// One command invocation, narrowed to what the declared capabilities allow.
+/// It deliberately carries no automation runtime and no raw `CommandContext`.
+pub struct PluginCommand<'a> {
+    session: PluginSession<'a>,
+    sandbox: &'a Arc<Sandbox>,
     emit: &'a mut dyn FnMut(&Value) -> bool,
 }
 
-impl<'a> PluginTurn<'a> {
+impl<'a> PluginCommand<'a> {
     pub(crate) fn new(
         session: PluginSession<'a>,
-        sandbox: &'a Sandbox,
+        sandbox: &'a Arc<Sandbox>,
         emit: &'a mut dyn FnMut(&Value) -> bool,
     ) -> Self {
         Self {
@@ -121,14 +166,120 @@ impl<'a> PluginTurn<'a> {
         }
     }
 
+    pub fn session(&self) -> &PluginSession<'a> {
+        &self.session
+    }
+
+    pub fn require(&self, capability: Capability) -> Result<(), String> {
+        self.session.require(capability)
+    }
+
+    pub(crate) fn store(&self) -> &'a Arc<Store> {
+        self.session.store()
+    }
+
     pub fn sandbox(&self) -> Result<&'a Sandbox, String> {
-        self.session.require(Capability::SandboxExec)?;
+        self.require(Capability::SandboxExec)?;
+        Ok(self.sandbox.as_ref())
+    }
+
+    /// The shared sandbox, for a plugin runtime that must keep it in a
+    /// `'static` host function after this command view is gone.
+    pub(crate) fn sandbox_arc(&self) -> Result<&'a Arc<Sandbox>, String> {
+        self.require(Capability::SandboxExec)?;
         Ok(self.sandbox)
     }
 
-    /// Emit one client event on the command/turn SSE stream. Returns `false`
-    /// when the client is gone; a plugin should then stop early.
-    pub fn emit(&mut self, event: &Value) -> bool {
+    pub(crate) fn raw_emit(&mut self, event: &Value) -> bool {
         (self.emit)(event)
     }
+
+    /// One client event, wrapped under the plugin's namespace.
+    pub fn emit(&mut self, event: &Value) -> bool {
+        let wrapped = plugin_frame(self.session.name(), event);
+        self.raw_emit(&wrapped)
+    }
+}
+
+/// One after-turn invocation. Sandbox access, prompt enqueueing and event
+/// emission go through methods that check the matching capability.
+pub struct PluginTurn<'a> {
+    session: PluginSession<'a>,
+    sandbox: &'a Arc<Sandbox>,
+    emit: &'a mut dyn FnMut(&Value) -> bool,
+    queue_max_depth: u32,
+}
+
+impl<'a> PluginTurn<'a> {
+    pub(crate) fn new(
+        session: PluginSession<'a>,
+        sandbox: &'a Arc<Sandbox>,
+        emit: &'a mut dyn FnMut(&Value) -> bool,
+        queue_max_depth: u32,
+    ) -> Self {
+        Self {
+            session,
+            sandbox,
+            emit,
+            queue_max_depth,
+        }
+    }
+
+    pub fn session(&self) -> &PluginSession<'a> {
+        &self.session
+    }
+
+    pub fn sandbox(&self) -> Result<&'a Sandbox, String> {
+        self.session.require(Capability::SandboxExec)?;
+        Ok(self.sandbox.as_ref())
+    }
+
+    /// The shared sandbox, for a plugin runtime that must keep it in a
+    /// `'static` host function after this turn view is gone.
+    pub(crate) fn sandbox_arc(&self) -> &'a Arc<Sandbox> {
+        self.sandbox
+    }
+
+    pub(crate) fn raw_emit(&mut self, event: &Value) -> bool {
+        (self.emit)(event)
+    }
+
+    /// Emit one client event on the command/turn SSE stream, wrapped under
+    /// the plugin's namespace. Returns `false` when the client is gone; a
+    /// plugin should then stop early.
+    pub fn emit(&mut self, event: &Value) -> bool {
+        let wrapped = plugin_frame(self.session.name(), event);
+        self.raw_emit(&wrapped)
+    }
+
+    pub(crate) fn queue_max_depth(&self) -> u32 {
+        self.queue_max_depth
+    }
+
+    /// Queue a synthetic owner prompt in this session's normal queue, exactly
+    /// like a user message sent while the session is busy. Returns its id.
+    pub fn enqueue_prompt(&mut self, text: &str) -> Result<String, String> {
+        self.session.require(Capability::TurnHook)?;
+        enqueue_prompt(
+            self.session.store(),
+            self.session.username(),
+            &self.session.session().id,
+            text,
+            self.queue_max_depth,
+        )
+    }
+}
+
+/// Owner-scoped queue enqueue shared by the turn view and `hans.enqueue`.
+pub(crate) fn enqueue_prompt(
+    store: &Store,
+    username: &str,
+    session_id: &str,
+    text: &str,
+    max_depth: u32,
+) -> Result<String, String> {
+    let (entry, _) = store
+        .enqueue_queue(username, session_id, text, None, max_depth)
+        .map_err(|error| error.to_string())?;
+    Ok(entry.id)
 }

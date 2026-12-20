@@ -1,25 +1,23 @@
-//! Built-in session plugin API (issue #142).
+//! Session plugin API (issues #142, #143).
 //!
-//! Plugins are Rust modules compiled into the binary and registered in
-//! [`builtin`]. There is no dynamic loading, no WASM and no new dependency:
-//! the manifest is a declaration, the trait is the public surface, and each
-//! capability gates whether a hook can even be reached. Built-in code is
-//! trusted code; capabilities are an API contract, not a sandbox between
-//! plugins.
+//! A plugin is either native Rust code compiled into the binary or a
+//! psychoscript program run by [`crate::psycho_plugin`]. The manifest is a
+//! declaration, the trait is the public surface, and each capability gates
+//! whether a hook can even be reached. Owner isolation is enforced by the data
+//! model (`session_plugin_state` is sealed to the session owner), not by
+//! capabilities alone.
 //!
 //! See `docs/plugins.md` for the manifest, enable/disable config, the
-//! capability model, versioning and the state storage contract.
+//! capability model, versioning, the runtime contract and state storage.
 
 use crate::commands::CommandSpec;
-use crate::config_plugins::PluginsConfig;
-use crate::db::{Session, Store};
-use crate::sandbox::Sandbox;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Version of this plugin API. A breaking change to [`SessionPlugin`],
 /// [`PluginManifest`] or the state/HTTP contract bumps this; additive changes
-/// keep it. Plugins are compiled in, so there is no ABI negotiation - the
-/// constant documents the contract clients and operators can rely on.
+/// keep it. Every manifest carries the version it was written for
+/// (`api_version`), and a manifest newer than this constant is refused.
 pub const PUBLIC_API_VERSION: &str = "1";
 
 /// What a plugin is allowed to expose. Every hook is additionally gated by
@@ -33,7 +31,7 @@ pub enum Capability {
     SessionState,
     /// A labelled section appended to the system prompt.
     PromptSection,
-    /// Observation after a successful turn, including emitting client events.
+    /// Observation after a successful turn, including enqueueing a prompt.
     TurnHook,
     /// Owner-scoped JSON over `GET /api/sessions/:id/plugins/{name}`.
     Rpc,
@@ -41,6 +39,10 @@ pub enum Capability {
     SandboxExec,
     /// Writing audit rows for plugin actions.
     Audit,
+    /// Writing notes to the transcript and emitting client events.
+    Emit,
+    /// Extra fields in the owner's `GET /api/sessions/:id` view.
+    SessionView,
 }
 
 impl Capability {
@@ -53,41 +55,116 @@ impl Capability {
             Self::Rpc => "rpc",
             Self::SandboxExec => "sandboxExec",
             Self::Audit => "audit",
+            Self::Emit => "emit",
+            Self::SessionView => "sessionView",
         }
+    }
+
+    /// The manifest name, or `None` for an unknown capability.
+    pub fn named(name: &str) -> Option<Self> {
+        [
+            Self::Commands,
+            Self::SessionState,
+            Self::PromptSection,
+            Self::TurnHook,
+            Self::Rpc,
+            Self::SandboxExec,
+            Self::Audit,
+            Self::Emit,
+            Self::SessionView,
+        ]
+        .into_iter()
+        .find(|capability| capability.as_str() == name)
     }
 }
 
-/// Static description of one plugin. `enabled_by_default` is only the
-/// fallback; an operator's `plugins.<name>.enabled` wins.
-#[derive(Debug)]
+/// Description of one plugin. `enabled_by_default` is only the fallback; an
+/// operator's `plugins.<name>.enabled` wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub description: &'static str,
-    pub capabilities: &'static [Capability],
+    pub name: String,
+    pub version: String,
+    /// The [`PUBLIC_API_VERSION`] the plugin was written against.
+    pub api_version: String,
+    pub description: String,
+    pub capabilities: Vec<Capability>,
     pub enabled_by_default: bool,
 }
 
 impl PluginManifest {
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+            api_version: PUBLIC_API_VERSION.to_string(),
+            description: String::new(),
+            capabilities: Vec::new(),
+            enabled_by_default: false,
+        }
+    }
+
+    pub fn with_capabilities(mut self, capabilities: impl IntoIterator<Item = Capability>) -> Self {
+        self.capabilities = capabilities.into_iter().collect();
+        self
+    }
+
     pub fn supports(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
     }
 }
 
+/// Fail-closed manifest checks shared by every plugin kind: a stable name,
+/// a supported API version and no duplicated capabilities.
+pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
+    let name = manifest.name.as_str();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "plugin name must match [A-Za-z0-9._-]{{1,64}}: {name:?}"
+        ));
+    }
+    if manifest.version.is_empty() || manifest.version.len() > 64 {
+        return Err(format!("plugin '{name}' must have a 1..64 byte version"));
+    }
+    let api: u32 = manifest
+        .api_version
+        .parse()
+        .map_err(|_| format!("plugin '{name}' has an invalid apiVersion"))?;
+    let current: u32 = PUBLIC_API_VERSION.parse().unwrap_or(1);
+    if api == 0 || api > current {
+        return Err(format!(
+            "plugin '{name}' requires apiVersion {api}, but this host supports {PUBLIC_API_VERSION}"
+        ));
+    }
+    for (index, capability) in manifest.capabilities.iter().enumerate() {
+        if manifest.capabilities[..index].contains(capability) {
+            return Err(format!(
+                "plugin '{name}' declares '{}' twice",
+                capability.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One labelled block of plugin-provided prompt text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromptSection {
-    pub label: &'static str,
+    pub label: String,
     pub text: String,
 }
 
 /// The public surface a session plugin implements. Every method has a safe
 /// default, so a plugin only overrides what its manifest declares.
 pub trait SessionPlugin: Send + Sync {
-    fn manifest(&self) -> &'static PluginManifest;
+    fn manifest(&self) -> &PluginManifest;
 
-    fn commands(&self) -> &'static [CommandSpec] {
-        &[]
+    fn commands(&self) -> Vec<CommandSpec> {
+        Vec::new()
     }
 
     fn prompt_section(
@@ -109,191 +186,53 @@ pub trait SessionPlugin: Send + Sync {
     ) -> Result<Value, String> {
         Err("unknown rpc method".to_string())
     }
-}
 
-pub use crate::plugin_session::{PluginSession, PluginTurn};
-
-struct Entry {
-    plugin: &'static dyn SessionPlugin,
-    enabled: bool,
-}
-
-/// The registry built from the compiled-in plugins and the operator config.
-pub struct Plugins {
-    entries: Vec<Entry>,
-}
-
-impl Plugins {
-    /// Built-ins in declaration order, with the config's enabled overrides.
-    pub fn from_config(config: &PluginsConfig) -> Result<Self, String> {
-        Self::from_builtin(builtin(), config)
-    }
-
-    fn from_builtin(
-        builtins: &'static [&'static dyn SessionPlugin],
-        config: &PluginsConfig,
-    ) -> Result<Self, String> {
-        let mut entries = Vec::with_capacity(builtins.len());
-        for plugin in builtins {
-            let manifest = plugin.manifest();
-            let enabled = config.is_enabled(manifest.name, manifest.enabled_by_default);
-            entries.push(Entry {
-                plugin: *plugin,
-                enabled,
-            });
-        }
-        for name in config.entries.keys() {
-            if !entries
-                .iter()
-                .any(|entry| entry.plugin.manifest().name == name)
-            {
-                return Err(format!("plugins.{name} is not a known plugin"));
-            }
-        }
-        Ok(Self { entries })
-    }
-
-    /// Every compiled-in plugin, enabled or not.
-    pub fn all(&self) -> impl Iterator<Item = &'static dyn SessionPlugin> + '_ {
-        self.entries.iter().map(|entry| entry.plugin)
-    }
-
-    /// A compiled-in plugin by name, enabled or not. Callers that serve a
-    /// request use [`Self::active`].
-    pub fn get(&self, name: &str) -> Option<&'static dyn SessionPlugin> {
-        self.entries
-            .iter()
-            .find(|entry| entry.plugin.manifest().name == name)
-            .map(|entry| entry.plugin)
-    }
-
-    pub fn enabled(&self, name: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.enabled && entry.plugin.manifest().name == name)
-    }
-
-    /// Enabled plugin by name: the only lookup that may serve a request.
-    pub fn active(&self, name: &str) -> Option<&'static dyn SessionPlugin> {
-        self.entries
-            .iter()
-            .find(|entry| entry.enabled && entry.plugin.manifest().name == name)
-            .map(|entry| entry.plugin)
-    }
-
-    fn enabled_plugins(&self) -> impl Iterator<Item = &'static dyn SessionPlugin> + '_ {
-        self.entries
-            .iter()
-            .filter(|entry| entry.enabled)
-            .map(|entry| entry.plugin)
-    }
-
-    /// Slash commands of enabled plugins that declare `Commands`, in
-    /// built-in order. Core commands are resolved first by `commands::run`.
-    pub fn commands(&self) -> Vec<&'static CommandSpec> {
-        self.enabled_plugins()
-            .filter(|plugin| plugin.manifest().supports(Capability::Commands))
-            .flat_map(|plugin| plugin.commands().iter())
-            .collect()
-    }
-
-    pub fn command(&self, name: &str) -> Option<&'static CommandSpec> {
-        self.commands().into_iter().find(|spec| spec.name == name)
-    }
-
-    pub fn prompt_sections(
+    /// Dispatch one of this plugin's own commands. The spec has already been
+    /// resolved to this plugin, so a runtime-backed plugin knows its identity.
+    fn run_command(
         &self,
-        store: &Store,
-        session: &Session,
-        username: &str,
-    ) -> Result<Vec<PromptSection>, String> {
-        let mut sections = Vec::new();
-        for plugin in self.enabled_plugins() {
-            if !plugin.manifest().supports(Capability::PromptSection) {
-                continue;
-            }
-            let plugin_session = PluginSession::new(store, session, username, plugin);
-            match plugin.prompt_section(&plugin_session) {
-                Ok(Some(section)) => sections.push(section),
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(format!(
-                        "plugin '{}' prompt section failed: {error}",
-                        plugin.manifest().name
-                    ))
-                }
-            }
-        }
-        Ok(sections)
+        _view: &mut PluginCommand<'_>,
+        _name: &str,
+        _args: &str,
+    ) -> Result<(), String> {
+        Err("plugin command dispatch is not implemented".to_string())
     }
 
-    /// Run every enabled turn hook. Errors are returned as note texts: the
-    /// caller writes them to the transcript, the turn stream never fails.
-    pub fn after_turn(
+    /// Whether this plugin's stored state must keep the session from being
+    /// deleted by retention (an active mechanism, like an active goal).
+    fn pins_session(&self, _state: &Value) -> bool {
+        false
+    }
+
+    /// Extra owner-only fields for `GET /api/sessions/:id`, keyed by field
+    /// name. Errors are skipped, never fatal.
+    fn session_view(
         &self,
-        store: &Store,
-        sandbox: &Sandbox,
-        session: &Session,
-        username: &str,
-        emit: &mut dyn FnMut(&Value) -> bool,
-    ) -> Vec<String> {
-        let mut notes = Vec::new();
-        for plugin in self.enabled_plugins() {
-            if !plugin.manifest().supports(Capability::TurnHook) {
-                continue;
-            }
-            let plugin_session = PluginSession::new(store, session, username, plugin);
-            let mut turn = PluginTurn::new(plugin_session, sandbox, &mut *emit);
-            if let Err(error) = plugin.after_turn(&mut turn) {
-                notes.push(format!(
-                    "Plugin '{}' failed after the turn: {error}",
-                    plugin.manifest().name
-                ));
-            }
-        }
-        notes
-    }
-
-    pub fn rpc(
-        &self,
-        store: &Store,
-        session: &Session,
-        username: &str,
-        name: &str,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value, String> {
-        let plugin = self
-            .active(name)
-            .ok_or_else(|| format!("unknown plugin: {name}"))?;
-        if !plugin.manifest().supports(Capability::Rpc) {
-            return Err(format!("plugin '{name}' does not expose RPC"));
-        }
-        let plugin_session = PluginSession::new(store, session, username, plugin);
-        plugin.rpc(&plugin_session, method, params)
+        _session: &PluginSession<'_>,
+    ) -> Result<Option<(String, Value)>, String> {
+        Ok(None)
     }
 }
 
-impl Default for Plugins {
-    fn default() -> Self {
-        Self::from_config(&PluginsConfig::default()).unwrap_or_else(|_| Self {
-            entries: Vec::new(),
-        })
-    }
+pub use crate::plugin_session::{PluginCommand, PluginSession, PluginTurn};
+pub use plugin_registry::Plugins;
+
+#[path = "plugin_registry.rs"]
+mod plugin_registry;
+
+/// The compiled-in native plugins. Psychoscript plugins are loaded by
+/// [`crate::psycho_plugin::load_all`] from the embedded sources and the
+/// operator directory.
+pub fn builtin() -> Vec<Arc<dyn SessionPlugin>> {
+    Vec::new()
 }
 
-/// The compiled-in plugin list. Adding a plugin is one entry here plus its
-/// module; the registry order is the order hooks run in.
-pub fn builtin() -> &'static [&'static dyn SessionPlugin] {
-    &[]
-}
-
-/// Manifest of a compiled-in plugin, used by config validation.
-pub fn builtin_manifest(name: &str) -> Option<&'static PluginManifest> {
+/// Manifest of a compiled-in native plugin, used by config validation.
+pub fn builtin_manifest(name: &str) -> Option<PluginManifest> {
     builtin()
         .iter()
         .find(|plugin| plugin.manifest().name == name)
-        .map(|plugin| plugin.manifest())
+        .map(|plugin| plugin.manifest().clone())
 }
 
 #[cfg(test)]

@@ -1,0 +1,46 @@
+// hans-plugin: {"name":"example","version":"1.0.0","apiVersion":"1","description":"Example plugin exercising every capability","capabilities":["commands","sessionState","promptSection","turnHook","rpc","sandboxExec","audit","emit","sessionView"],"entries":["command","promptSection","afterTurn","rpc","pinsSession"]}
+
+// Example session plugin (#143). It is disabled by default; enable it with
+// {"plugins":{"example":{"enabled":true}}}.
+//
+// Top level only defines functions: the host runs it once to probe the
+// exported entries, with no capability globals bound.
+
+function command(args, ctx) {
+  const state = hans.state.load() || { count: 0 };
+  const count = state.count + 1;
+  hans.state.save({ count: count, last: args });
+  hans.audit("command");
+  hans.note("example: command #" + count + " (" + args + ") for " + ctx.session.agent);
+  hans.emit({ type: "example", count: count });
+  if (args.indexOf("exec ") === 0) {
+    const result = hans.exec(args.slice(5));
+    hans.note("example: exec exit " + result.code + ": " + result.stdout.trim());
+  }
+}
+
+function promptSection(state) {
+  if (!state) {
+    return null;
+  }
+  return "The example plugin has seen " + (state.count || 0) + " command(s).";
+}
+
+function afterTurn(ctx) {
+  const state = hans.state.load() || { count: 0 };
+  state.turns = (state.turns || 0) + 1;
+  hans.state.save(state);
+  hans.note("example: turn finished for " + ctx.session.id);
+}
+
+function rpc(method, params) {
+  if (method !== "get") {
+    throw new Error("unknown method: " + method);
+  }
+  return { state: hans.state.load(), agent: hans.session.agent, params: params };
+}
+
+// Optional retention pin: while this is true the session is kept.
+function pinsSession(state) {
+  return !!state && state.pin === true;
+}

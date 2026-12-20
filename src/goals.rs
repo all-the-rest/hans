@@ -568,8 +568,8 @@ mod tests {
     }
 
     fn context<'a>(
-        store: &'a Store,
-        sandbox: &'a Sandbox,
+        store: &'a std::sync::Arc<Store>,
+        sandbox: &'a std::sync::Arc<Sandbox>,
         session: &'a Session,
         emit: &'a mut dyn FnMut(&Value) -> bool,
     ) -> CommandContext<'a> {
@@ -669,9 +669,9 @@ mod tests {
 
     #[test]
     fn state_machine_only_verifies_through_a_check() {
-        let store = store("machine");
+        let store = std::sync::Arc::new(store("machine"));
         let session = store.list_sessions("alice").unwrap().remove(0);
-        let sandbox = sandbox();
+        let sandbox = std::sync::Arc::new(sandbox());
         let mut events = Vec::new();
         let mut emit = |event: &Value| -> bool {
             events.push(event.clone());

@@ -27,9 +27,21 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            state TEXT NOT NULL,
            updated_at INTEGER NOT NULL,
            PRIMARY KEY(session_id, plugin)
+         );
+         CREATE TABLE IF NOT EXISTS session_plugin_state_seq (
+           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+           plugin TEXT NOT NULL,
+           updated_at INTEGER NOT NULL,
+           PRIMARY KEY(session_id, plugin)
          );",
     )
     .map_err(|e| format!("cannot initialise session_plugin_state: {e}"))
+}
+
+/// AEAD namespace binding a sealed row to its owner, session and plugin:
+/// a row copied to another owner, session or plugin name fails to decrypt.
+pub(crate) fn namespace(session_id: &str, plugin: &str) -> String {
+    format!("plugin:{session_id}:{plugin}")
 }
 
 /// Re-encrypt every plugin row with a new key, inside the caller's transaction.
@@ -48,8 +60,9 @@ pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), S
         rows
     };
     for (session_id, plugin, owner, sealed) in &rows {
-        let plaintext = old.decrypt(owner, sealed)?;
-        let resealed = new.encrypt(owner, &plaintext)?;
+        let ns = namespace(session_id, plugin);
+        let plaintext = old.decrypt_ns(owner, &ns, sealed)?;
+        let resealed = new.encrypt_ns(owner, &ns, &plaintext)?;
         conn.execute(
             "UPDATE session_plugin_state SET state = ?1
               WHERE session_id = ?2 AND plugin = ?3",
@@ -69,6 +82,28 @@ fn encode(value: &Value) -> Result<String, String> {
         ));
     }
     Ok(plain)
+}
+
+/// The session owner the caller must already be scoped to.
+fn session_owner(conn: &Connection, session_id: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT username FROM sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// A write or clear must never act on a row whose owner is not the session
+/// owner. The message stays generic: it must not leak another user's name.
+fn require_owner(conn: &Connection, session_id: &str, owner: &str) -> Result<(), String> {
+    if session_owner(conn, session_id)? == owner {
+        Ok(())
+    } else {
+        Err(format!(
+            "plugin state in session {session_id} belongs to another owner"
+        ))
+    }
 }
 
 /// Corrupt or undecryptable rows are a hard error, never an absent value.
@@ -96,7 +131,17 @@ pub fn load_stamped(
     let Some((owner, updated_at, sealed)) = row else {
         return Ok(None);
     };
-    let plain = store.crypto().decrypt(&owner, &sealed)?;
+    // The row's owner must be the session owner the caller already scoped to;
+    // a copied row is an error, never silently read as the session's state.
+    let session_owner = session_owner(&store.connection(), session_id)?;
+    if owner != session_owner {
+        return Err(format!(
+            "plugin state for '{plugin}' in session {session_id} belongs to another owner"
+        ));
+    }
+    let plain = store
+        .crypto()
+        .decrypt_ns(&owner, &namespace(session_id, plugin), &sealed)?;
     let value = serde_json::from_str(&plain)
         .map_err(|e| format!("corrupt plugin state for '{plugin}' in session {session_id}: {e}"))?;
     Ok(Some((value, updated_at)))
@@ -108,16 +153,37 @@ fn next_stamp(previous: i64) -> i64 {
     now_ms().max(previous.saturating_add(1))
 }
 
+/// The last stamp ever handed out for the key, from the live row or its
+/// tombstone: a `clear` must not let a later write reuse an old stamp.
 fn previous_stamp(conn: &Connection, plugin: &str, session_id: &str) -> Result<i64, String> {
     conn.query_row(
-        "SELECT updated_at FROM session_plugin_state
-          WHERE session_id = ?1 AND plugin = ?2",
+        "SELECT MAX(stamp) FROM (
+           SELECT updated_at AS stamp FROM session_plugin_state
+            WHERE session_id = ?1 AND plugin = ?2
+           UNION ALL
+           SELECT updated_at FROM session_plugin_state_seq
+            WHERE session_id = ?1 AND plugin = ?2)",
         params![session_id, plugin],
-        |row| row.get(0),
+        |row| row.get::<_, Option<i64>>(0),
     )
-    .optional()
     .map_err(|e| e.to_string())
     .map(|value| value.unwrap_or(0))
+}
+
+fn record_stamp(
+    conn: &Connection,
+    plugin: &str,
+    session_id: &str,
+    stamp: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO session_plugin_state_seq (session_id, plugin, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id, plugin) DO UPDATE SET updated_at = excluded.updated_at",
+        params![session_id, plugin, stamp],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Write the row and return its new version stamp.
@@ -129,8 +195,11 @@ pub fn save(
     value: &Value,
 ) -> Result<i64, String> {
     let plain = encode(value)?;
-    let sealed = store.crypto().encrypt(owner, &plain)?;
     let conn = store.connection();
+    require_owner(&conn, session_id, owner)?;
+    let sealed = store
+        .crypto()
+        .encrypt_ns(owner, &namespace(session_id, plugin), &plain)?;
     let stamp = next_stamp(previous_stamp(&conn, plugin, session_id)?);
     conn.execute(
         "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
@@ -140,6 +209,7 @@ pub fn save(
         params![session_id, plugin, owner, sealed, stamp],
     )
     .map_err(|e| e.to_string())?;
+    record_stamp(&conn, plugin, session_id, stamp)?;
     Ok(stamp)
 }
 
@@ -155,10 +225,16 @@ pub fn save_if_current(
     expected_updated_at: i64,
 ) -> Result<bool, String> {
     let plain = encode(value)?;
-    let sealed = store.crypto().encrypt(owner, &plain)?;
-    let stamp = next_stamp(expected_updated_at);
-    let changed = store
-        .connection()
+    let conn = store.connection();
+    require_owner(&conn, session_id, owner)?;
+    let sealed = store
+        .crypto()
+        .encrypt_ns(owner, &namespace(session_id, plugin), &plain)?;
+    // The tombstone is the floor: a stamp a clear already used is never
+    // handed out again, even when the caller expected an older one.
+    let floor = previous_stamp(&conn, plugin, session_id)?;
+    let stamp = next_stamp(expected_updated_at.max(floor));
+    let changed = conn
         .execute(
             "UPDATE session_plugin_state SET owner = ?1, state = ?2, updated_at = ?3
               WHERE session_id = ?4 AND plugin = ?5 AND updated_at = ?6",
@@ -172,17 +248,32 @@ pub fn save_if_current(
             ],
         )
         .map_err(|e| e.to_string())?;
+    if changed == 1 {
+        record_stamp(&conn, plugin, session_id, stamp)?;
+    }
     Ok(changed == 1)
 }
 
 pub fn clear(store: &Store, plugin: &str, session_id: &str) -> Result<(), String> {
-    store
-        .connection()
-        .execute(
-            "DELETE FROM session_plugin_state WHERE session_id = ?1 AND plugin = ?2",
+    let conn = store.connection();
+    let row_owner: Option<String> = conn
+        .query_row(
+            "SELECT owner FROM session_plugin_state WHERE session_id = ?1 AND plugin = ?2",
             params![session_id, plugin],
+            |row| row.get(0),
         )
+        .optional()
         .map_err(|e| e.to_string())?;
+    if let Some(row_owner) = row_owner {
+        require_owner(&conn, session_id, &row_owner)?;
+    }
+    let stamp = next_stamp(previous_stamp(&conn, plugin, session_id)?);
+    conn.execute(
+        "DELETE FROM session_plugin_state WHERE session_id = ?1 AND plugin = ?2",
+        params![session_id, plugin],
+    )
+    .map_err(|e| e.to_string())?;
+    record_stamp(&conn, plugin, session_id, stamp)?;
     Ok(())
 }
 

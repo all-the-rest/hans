@@ -108,6 +108,8 @@ pub mod provider_config;
 pub mod provider_opencode;
 pub mod provider_status;
 pub mod provider_stream;
+pub mod psycho_plugin;
+pub(crate) mod psycho_plugin_host;
 pub mod queue_http;
 pub mod queue_store;
 pub mod ratelimit;

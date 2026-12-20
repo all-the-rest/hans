@@ -1204,7 +1204,23 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
 
     let automations = crate::automations::parse_config(&Value::Object(root.clone()))?;
     let functions = crate::functions::parse_config(&Value::Object(root.clone()))?;
-    let plugins = crate::config_plugins::parse_config(root.get("plugins"))?;
+    // Operator-installed psychoscript plugins live next to the database, so
+    // the whole deployment moves with one directory. The block still only
+    // enables/disables; the sources are read at startup (restart-only).
+    let plugins_directory = db
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("plugins");
+    let plugins = crate::config_plugins::parse_config(
+        root.get("plugins"),
+        Some(&plugins_directory),
+        crate::psycho_plugin::PluginLimits {
+            timeout_ms: code_timeout_ms as u64,
+            max_heap_bytes: code_max_heap_bytes as u64,
+            max_output_bytes: code_max_output_bytes as usize,
+            max_value_depth: 32,
+        },
+    )?;
     let storage = crate::kv_store::parse_config(&Value::Object(root.clone()))?;
     let retention = crate::config_retention::parse_config(input)?;
     let attachments = crate::config_attachments::parse_config(root.get("attachments"))?;

@@ -75,6 +75,9 @@ pub struct Agent {
     /// In-memory agent-proposed MCP configuration changes (#93), shared by
     /// the tool and the HTTP confirmation surface.
     proposals: Arc<crate::mcp_proposals::McpProposalRegistry>,
+    /// The one app-wide plugin registry, so prompt sections do not rebuild a
+    /// second registry per step.
+    plugins: Arc<crate::plugins::Plugins>,
 }
 
 impl Agent {
@@ -112,7 +115,12 @@ impl Agent {
             jobs: None,
             browser: None,
             proposals: Arc::new(crate::mcp_proposals::McpProposalRegistry::new()),
+            plugins: Arc::new(crate::plugins::Plugins::default()),
         }
+    }
+
+    pub fn set_plugins(&mut self, plugins: Arc<crate::plugins::Plugins>) {
+        self.plugins = plugins;
     }
 
     pub fn set_models(&mut self, models: Option<Arc<crate::models::ModelRegistry>>) {
