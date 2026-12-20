@@ -7,11 +7,14 @@
 use serde_json::Value;
 use std::fmt;
 use std::io::{ErrorKind, Read};
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Cap for the error body we inspect; everything beyond is discarded.
 pub const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_RAW_CODE_CHARS: usize = 128;
+/// How often a cancellable error-body read checks the cancel flag.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A sanitized upstream failure. Fields are private: the only code that can
 /// leave this type is the fixed vocabulary below, never the raw upstream text.
@@ -157,6 +160,39 @@ pub fn classify_code(raw: &str) -> Option<&'static str> {
 /// echoed (their text is not a number the caller can act on directly).
 pub fn retry_after_seconds(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
+}
+
+/// Cancellable error-body read for a transport whose blocking read cannot be
+/// interrupted: the reader runs on a detached thread while the caller polls
+/// `cancelled` every [`CANCEL_POLL_INTERVAL`]. Returns `None` on cancellation;
+/// the receiver is dropped and the thread ends at its own transport deadline
+/// (never joined, and its result never reaches an error string).
+pub fn read_error_body_cancellable(
+    reader: impl Read + Send + 'static,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_error_body_until(reader, deadline, || false));
+    });
+    loop {
+        if cancelled() {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining.min(CANCEL_POLL_INTERVAL)) {
+            Ok(bytes) => return Some(bytes),
+            Err(RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    // The reader thread is bounded by the same deadline; give
+                    // it one poll interval to hand over what it read.
+                    return receiver.recv_timeout(CANCEL_POLL_INTERVAL).ok();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Some(Vec::new()),
+        }
+    }
 }
 
 /// Deadline- and cancellation-bounded error-body read: timeout/would-block
@@ -328,5 +364,24 @@ mod tests {
         });
         assert!(bytes.is_empty());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cancellable_error_body_read_returns_promptly() {
+        struct Sleeper(Duration);
+        impl Read for Sleeper {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(self.0);
+                Ok(0)
+            }
+        }
+        let started = Instant::now();
+        let outcome = read_error_body_cancellable(
+            Sleeper(Duration::from_secs(2)),
+            started + Duration::from_secs(2),
+            || started.elapsed() >= Duration::from_millis(10),
+        );
+        assert!(outcome.is_none());
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

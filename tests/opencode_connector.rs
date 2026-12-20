@@ -587,13 +587,13 @@ fn abort_error_body_respects_the_timeout_cap() {
 }
 
 #[test]
-fn cancelled_message_error_body_returns_aborted_within_the_request_deadline() {
+fn cancelled_message_error_body_returns_aborted_promptly() {
     let fake = start(Behavior {
         prompt_error_status: Some(500),
         stall_error_body: Some(Duration::from_secs(10)),
         ..Behavior::default()
     });
-    let provider = create_provider(&config(&fake.url, 500));
+    let provider = create_provider(&config(&fake.url, 10_000));
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     std::thread::spawn(move || {

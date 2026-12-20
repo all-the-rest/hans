@@ -24,7 +24,9 @@
 
 use crate::config::ProviderConfig;
 use crate::provider::{ChatResponse, DeltaKind, Provider, ProviderDelta, Usage, SESSION_HEADER};
-use crate::provider_error::{read_error_body_until, retry_after_seconds, UpstreamError};
+use crate::provider_error::{
+    read_error_body_cancellable, read_error_body_until, retry_after_seconds, UpstreamError,
+};
 use crate::USER_AGENT;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -190,9 +192,25 @@ fn call(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let interrupted = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-            let body = read_error_body_until(response.into_reader(), deadline, interrupted);
-            if interrupted() {
+            let body = match cancel {
+                // A blocking socket read cannot be interrupted in place, so
+                // the cancellable path reads on a detached thread and polls.
+                Some(flag) => {
+                    match read_error_body_cancellable(response.into_reader(), deadline, || {
+                        flag.load(Ordering::Relaxed)
+                    }) {
+                        Some(body) => body,
+                        None => {
+                            return Err(CallError {
+                                upstream: None,
+                                message: "aborted".to_string(),
+                            })
+                        }
+                    }
+                }
+                None => read_error_body_until(response.into_reader(), deadline, || false),
+            };
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err(CallError {
                     upstream: None,
                     message: "aborted".to_string(),
