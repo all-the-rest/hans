@@ -283,6 +283,25 @@ fn operator_names_are_reserved_and_kill_switch_stops_offering() {
 }
 
 #[test]
+fn deferred_stop_of_taken_servers_spares_a_concurrent_reconcile() {
+    let manager = super::super::McpManager::empty();
+    manager.reconcile_user_servers(vec![("alice".to_string(), config("one"), false)]);
+    // Disable detaches the owner's entries under the config lock.
+    let retired = manager.take_user_servers("alice");
+    assert!(manager.user_server_names("alice").is_empty());
+    // A concurrent enable reconciles the persisted row back before the
+    // detached connections are stopped.
+    manager.reconcile_user_servers(vec![("alice".to_string(), config("one"), false)]);
+    drop(retired);
+    assert_eq!(
+        manager.user_server_names("alice"),
+        vec!["one".to_string()],
+        "the deferred stop must only cover the detached entries"
+    );
+    assert_eq!(manager.remove_user_servers("alice"), 1);
+}
+
+#[test]
 fn reconcile_keeps_unchanged_rows_and_stops_retired_ones() {
     let manager = super::super::McpManager::empty();
     manager.reconcile_user_servers(vec![("alice".to_string(), config("one"), false)]);

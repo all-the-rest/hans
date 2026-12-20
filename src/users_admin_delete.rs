@@ -13,12 +13,25 @@ use super::*;
 /// re-check is best effort: it catches rows that exist at that moment and the
 /// delete reports `500`, but a writer that commits afterwards re-opens the
 /// window, because the data key is derived from the name. The name stays
-/// blocked while residual rows exist; an operator must clean them up.
+/// reserved while the cleanup runs and is blocked afterwards while residual
+/// rows exist; an operator must clean them up.
 pub fn delete_user(
     app: &App,
     actor: &str,
     target: &str,
     ip: Option<&str>,
+) -> Result<(), UserAdminError> {
+    delete_user_with(app, actor, target, ip, &mut || {})
+}
+
+/// [`delete_user`] with a test seam invoked after the durable account change
+/// and the config-lock release, before the destructive cleanup starts.
+fn delete_user_with(
+    app: &App,
+    actor: &str,
+    target: &str,
+    ip: Option<&str>,
+    after_commit: &mut dyn FnMut(),
 ) -> Result<(), UserAdminError> {
     let guard = config_write_guard();
     let current = app.config.user(target).ok_or(UserAdminError::NotFound)?;
@@ -50,27 +63,28 @@ pub fn delete_user(
     let parsed = crate::config::validate_config(&root, "user-admin-delete")
         .map_err(|_| UserAdminError::Internal)?;
     let successor = crate::mcp_policy_store::operator_owner_from(&parsed.user_list());
+    // Reserve the name before the durable removal: from here until the wipe
+    // finished, create/SSO/rename/reload must not re-provision it. Otherwise a
+    // fresh account could inherit the old identity's rows while the delete is
+    // still destroying them (the data key is derived from the name).
+    let deleting = app.deleting.begin(target);
     // `mcp_tool_servers`/`mcp_tools` are operator-global, sealed to the
-    // operator owner: re-seal them to the successor instead of letting the
+    // operator owner: hand them to the successor instead of letting the
     // tenant wipe destroy global server policy, tool modes and payloads.
-    // Only when the departing user actually holds that role - the handover
-    // moves every row owned by its `old` argument, so an unguarded rollback
-    // could steal the live operator's rows for an unrelated account.
-    let departing_operator = crate::mcp_policy_store::operator_owner(&app.config) == target;
-    if departing_operator {
+    // This follows the rows actually owned by the departing account, not her
+    // current role: a disabled or demoted former operator still owns rows
+    // sealed to her name, and a later bootstrap would otherwise approve
+    // previously blocked tools.
+    let moved =
         crate::mcp_operator_handover::handover_operator_rows(&app.store, target, &successor)
             .map_err(|_| UserAdminError::Internal)?;
-    }
     if let Err(error) = commit(app, root) {
         // The handover is a separate transaction from the config write. If the
-        // write fails, the target is still the live owner, so re-seal the rows
-        // back instead of leaving them readable only by the successor. A
-        // failed rollback is audited as a separate cleanup row (the account
-        // and its data are untouched; operator MCP rows may be mis-sealed).
-        if departing_operator
-            && crate::mcp_operator_handover::handover_operator_rows(&app.store, &successor, target)
-                .is_err()
-        {
+        // write fails, restore exactly the rows that moved: the successor's own
+        // policy rows must stay sealed to her. A failed rollback is audited as
+        // a separate cleanup row (the account and its data are untouched;
+        // operator MCP rows may be mis-sealed).
+        if crate::mcp_operator_handover::rollback_operator_handover(&app.store, &moved).is_err() {
             app.store.audit_best_effort(
                 actor,
                 "user.delete.cleanup",
@@ -93,8 +107,10 @@ pub fn delete_user(
     refresh_operator_owner(app);
     // Teardown (MCP stop_all can wait `mcp.timeoutMs`, browser/sandbox work,
     // file tree) must not hold the config write lock: the reload path releases
-    // it for the same reason. The durable account change above is complete.
+    // it for the same reason. The durable account change above is complete and
+    // the name stays reserved through `deleting` until the cleanup below ends.
     drop(guard);
+    after_commit();
     failed |= pause_automations(app, target).is_err();
     failed |= app.wipe_user_data(target).is_err();
     failed |= crate::user_wipe::wipe_store(&app.store, target).is_err();
@@ -102,10 +118,12 @@ pub fn delete_user(
     let residual =
         crate::user_wipe::residual_state(&app.store, target, &app.config.sandbox.data_dir);
     let Some(detail) = cleanup_detail(target, residual, failed) else {
+        drop(deleting);
         return Ok(());
     };
     app.store
         .audit_best_effort(actor, "user.delete.cleanup", &detail, ip);
+    drop(deleting);
     Err(UserAdminError::Internal)
 }
 
@@ -123,27 +141,5 @@ fn cleanup_detail(target: &str, residual: Result<bool, String>, failed: bool) ->
 }
 
 #[cfg(test)]
-mod tests {
-    use super::cleanup_detail;
-
-    #[test]
-    fn cleanup_outcomes_keep_unknown_distinct_from_residual() {
-        assert_eq!(cleanup_detail("u", Ok(false), false), None);
-        assert_eq!(
-            cleanup_detail("u", Ok(false), true).as_deref(),
-            Some("u:failed")
-        );
-        assert_eq!(
-            cleanup_detail("u", Ok(true), false).as_deref(),
-            Some("u:residual")
-        );
-        assert_eq!(
-            cleanup_detail("u", Err("locked".to_string()), false).as_deref(),
-            Some("u:unknown")
-        );
-        assert_eq!(
-            cleanup_detail("u", Err("locked".to_string()), true).as_deref(),
-            Some("u:unknown")
-        );
-    }
-}
+#[path = "users_admin_delete_tests.rs"]
+mod tests;

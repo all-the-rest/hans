@@ -37,6 +37,11 @@ pub fn create_user(
     if app.config.user(&input.username).is_some() {
         return Err(UserAdminError::Conflict("user already exists"));
     }
+    // The account row is gone but its cleanup still runs: reusing the name now
+    // would inherit rows that the delete is about to destroy.
+    if app.deleting.contains(&input.username) {
+        return Err(UserAdminError::Conflict("user is being deleted"));
+    }
     // A removed name can leave rows, a workspace or a sandbox binding behind.
     // Creating the name again would silently inherit all of it.
     if has_residual(app, &input.username)? {
@@ -85,6 +90,9 @@ pub fn provision_sso_user(
             Ok(user)
         };
     }
+    if app.deleting.contains(username) {
+        return Err(UserAdminError::Conflict("user is being deleted"));
+    }
     // The common path is an existing SSO user: return before hashing. Only a
     // genuinely new account pays scrypt, and never while holding the lock.
     drop(_guard);
@@ -97,6 +105,9 @@ pub fn provision_sso_user(
         } else {
             Ok(user)
         };
+    }
+    if app.deleting.contains(username) {
+        return Err(UserAdminError::Conflict("user is being deleted"));
     }
     if has_residual(app, username)? {
         return Err(UserAdminError::Conflict(

@@ -42,6 +42,9 @@ pub fn update_user(
             if app.config.user(name).is_some() {
                 return Err(UserAdminError::Conflict("user already exists"));
             }
+            if app.deleting.contains(name) {
+                return Err(UserAdminError::Conflict("user is being deleted"));
+            }
             // No silent inheritance in either direction: the new name must be
             // clean, and the old identity must not keep data that would be
             // stranded (and inherited by a later account of the same name).
@@ -146,13 +149,15 @@ pub fn update_user(
     };
     refresh_operator_owner(app);
     let reenabled = current.disabled && !updated.disabled;
+    // Detach the owner's runtime entries while the config write lock is still
+    // held: a concurrent enable that reconciles the persisted rows after the
+    // release must not be stopped by this disable's deferred drop. Stopping
+    // them can wait for an in-flight RPC (`mcp.timeoutMs`), so the returned
+    // guards are dropped only after the lock, like the reload path's retired
+    // connections.
+    let retired = (disabling && effects.is_ok()).then(|| app.mcp.take_user_servers(target));
     drop(_guard);
-    if disabling && effects.is_ok() {
-        // Stopping user MCP servers can wait for an in-flight RPC
-        // (`mcp.timeoutMs`), so it runs after the config lock is released,
-        // like the reload path's retired connections.
-        app.mcp.remove_user_servers(target);
-    }
+    drop(retired);
     if reenabled {
         // Disable removed the runtime entries; re-register the persisted rows.
         effects = effects.and(

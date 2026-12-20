@@ -13,7 +13,8 @@
 //! Name reuse is never silent: create/rename refuse a name with residual
 //! owner state (DB rows, workspace, sandbox binding), and rename additionally
 //! refuses an identity that still owns data because the data would stay
-//! behind under the old name. Delete is the only way to release a name.
+//! behind under the old name. Delete is the only way to release a name, and
+//! the name stays reserved (see [`DeletingUsers`]) until its cleanup finished.
 
 use crate::admin_providers::config_write_guard;
 use crate::auth::hash_password;
@@ -25,11 +26,14 @@ use serde_json::{json, Map, Value};
 mod create;
 #[path = "users_admin_delete.rs"]
 mod delete;
+#[path = "users_admin_reservation.rs"]
+mod reservation;
 #[path = "users_admin_update.rs"]
 mod update;
 
 pub use create::{create_user, provision_sso_user};
 pub use delete::delete_user;
+pub use reservation::{DeletingGuard, DeletingUsers};
 pub use update::update_user;
 
 /// One user as returned by the API: never a password hash or other secret.

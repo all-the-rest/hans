@@ -7,8 +7,34 @@ use super::*;
 use crate::run_pins::{RunPins, SystemPromptMode};
 use std::sync::Arc;
 
+/// Never starts a browser: the offer/gate logic only needs a manager whose
+/// backend is available, not a live context.
+struct TestProfileSource;
+
+impl crate::browser::engine::ProfileSource for TestProfileSource {
+    fn ensure_ready(
+        &self,
+        _username: &str,
+        _session_id: &str,
+        _args: &[String],
+    ) -> Result<crate::browser::engine::ResolvedProfile, String> {
+        Err("no browser context is started in these tests".to_string())
+    }
+    fn touch(&self, _username: &str, _session_id: &str) {}
+    fn stop(&self, _username: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn remove_user(&self, _username: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn stop_all(&self) -> usize {
+        0
+    }
+}
+
 /// Local-sandbox agent with one catalogue model `m1` (upstream
-/// `gpt-6.3-astra`) and the configured plugin registry.
+/// `gpt-6.3-astra`), the configured plugin registry and an available browser
+/// backend (so capability merging is exercised, not just the base catalogue).
 fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::Store>, Agent) {
     let dir = std::env::temp_dir().join(format!(
         "hans-agent-context-{tag}-{}-{}",
@@ -23,6 +49,12 @@ fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::S
         "models": [{"id": "m1", "provider": "main", "model": "gpt-6.3-astra"}],
         "agent": {"maxSteps": 2, "historyMessages": 10},
         "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
+        // The external MCP browser backend needs no local browser binary;
+        // the server is configured but never connected in this test.
+        "browser": {"enabled": true, "engine": "mcp", "server": "browser-mcp"},
+        "mcp": {"servers": [{"name": "browser-mcp", "url": "http://127.0.0.1:1/mcp",
+                "permission": "browser", "principalSecret": "secret"}],
+                "agents": {}, "timeoutMs": 1000},
     });
     let config = crate::config::validate_config(&input, "agent-context-test").unwrap();
     let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
@@ -30,6 +62,13 @@ fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::S
     let sandbox = Arc::new(
         crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
     );
+    let browser = Arc::new(crate::browser::BrowserManager::with_test_source(
+        Arc::new(config.clone()),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+        Arc::new(TestProfileSource),
+        std::time::Duration::from_millis(10),
+        Arc::new(|| 0),
+    ));
     let mut agent = Agent::new(
         store.clone(),
         sandbox,
@@ -46,6 +85,7 @@ fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::S
     agent.set_plugins(Arc::new(
         crate::plugins::Plugins::from_config(&config.plugins).unwrap(),
     ));
+    agent.browser = Some(browser);
     (dir, store, agent)
 }
 
@@ -99,32 +139,42 @@ fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
 #[test]
 fn a_plan_step_offers_only_read_tools() {
     let (dir, store, agent) = test_agent("plan-tools", 33001);
-    let session = store
-        .create_agent_session("alice", "plan step", "plan", None)
-        .unwrap();
-    let context = agent.context_for_step(&session, "alice", 0, None);
-    let names: Vec<&str> = context
-        .tools
-        .iter()
-        .map(|definition| {
-            definition["function"]["name"]
-                .as_str()
-                .expect("tool definition without a name")
-        })
-        .collect();
+    let tool_names = |agent_id: &str| -> Vec<String> {
+        let session = store
+            .create_agent_session("alice", "step", agent_id, None)
+            .unwrap();
+        agent
+            .context_for_step(&session, "alice", 0, None)
+            .tools
+            .iter()
+            .map(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .expect("tool definition without a name")
+                    .to_string()
+            })
+            .collect()
+    };
+    // The fixture makes the browser capability available to `general`; a
+    // merge-restriction regression for `plan` would therefore be visible.
+    let general = tool_names("general");
+    assert!(
+        general.iter().any(|name| name.starts_with("browser_")),
+        "general must get the browser surface: {general:?}"
+    );
+    let names = tool_names("plan");
     assert!(!names.is_empty());
     for name in &names {
         assert!(
-            crate::agents::READ_TOOLS.contains(name),
+            crate::agents::READ_TOOLS.contains(&name.as_str()),
             "plan must not get {name}"
         );
     }
-    // The real per-step offer path must never carry a write tool (this
-    // fixture has no browser or MCP servers, so it exercises the base
-    // catalogue through the same merge).
+    // The real per-step offer path must never carry a write or browser tool.
     assert!(!names
         .iter()
-        .any(|name| crate::agents::WRITE_TOOLS.contains(name)));
+        .any(|name| crate::agents::WRITE_TOOLS.contains(&name.as_str())));
+    assert!(!names.iter().any(|name| name.starts_with("browser_")));
     drop(agent);
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
