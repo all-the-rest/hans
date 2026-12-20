@@ -110,8 +110,69 @@ fn store_error(error: impl std::fmt::Display) -> QueueError {
 
 type QueueRow = (String, String, Option<String>, i64);
 
-fn seal_text(store: &Store, username: &str, text: &str) -> Result<String, String> {
-    store.crypto().encrypt(username, text)
+/// Enqueue inside the caller's transaction. The owner check, the depth cap
+/// and the insert are one unit, so a caller can pair them atomically with
+/// another write on the same connection (`hans.enqueueIfCurrent`).
+pub(crate) fn enqueue_in(
+    conn: &Connection,
+    crypto: &Crypto,
+    username: &str,
+    session_id: &str,
+    text: &str,
+    model: Option<&str>,
+    max_depth: u32,
+) -> Result<(QueueEntry, usize), QueueError> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return Err(QueueError::InvalidText);
+    }
+    let sealed = crypto
+        .encrypt(username, text)
+        .map_err(|_| QueueError::InvalidText)?;
+    let id = random_id("que_");
+    let owned: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
+            params![session_id, username],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    if !owned {
+        return Err(QueueError::NotFound);
+    }
+    let pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_queue
+              WHERE username = ?1 AND session_id = ?2 AND status = 'pending'",
+            params![username, session_id],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    if pending >= i64::from(max_depth) {
+        return Err(QueueError::Full);
+    }
+    let last: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(created_at) FROM session_queue
+              WHERE username = ?1 AND session_id = ?2 AND status = 'pending'",
+            params![username, session_id],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    let created_at = now_ms().max(last.map(|value| value + 1).unwrap_or(0));
+    conn.execute(
+        "INSERT INTO session_queue (id, username, session_id, text, model, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+        params![id, username, session_id, sealed, model, created_at],
+    )
+    .map_err(store_error)?;
+    let entry = QueueEntry {
+        id,
+        text: text.to_string(),
+        model: model.map(str::to_string),
+        created_at,
+    };
+    Ok((entry, (pending as usize) + 1))
 }
 
 impl Store {
@@ -127,61 +188,26 @@ impl Store {
         model: Option<&str>,
         max_depth: u32,
     ) -> Result<(QueueEntry, usize), QueueError> {
-        let text = text.trim();
-        if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-            return Err(QueueError::InvalidText);
-        }
-        let sealed = seal_text(self, username, text).map_err(|_| QueueError::InvalidText)?;
-        let id = random_id("que_");
         let mut conn = self.lock();
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
-        let owned: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND username = ?2)",
-                params![session_id, username],
-                |row| row.get(0),
-            )
-            .map_err(store_error)?;
-        if !owned {
-            return Err(QueueError::NotFound);
+        let result = enqueue_in(
+            &transaction,
+            self.crypto(),
+            username,
+            session_id,
+            text,
+            model,
+            max_depth,
+        );
+        match result {
+            Ok(done) => {
+                transaction.commit().map_err(store_error)?;
+                Ok(done)
+            }
+            Err(error) => Err(error),
         }
-        let pending: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM session_queue
-                  WHERE username = ?1 AND session_id = ?2 AND status = 'pending'",
-                params![username, session_id],
-                |row| row.get(0),
-            )
-            .map_err(store_error)?;
-        if pending >= i64::from(max_depth) {
-            return Err(QueueError::Full);
-        }
-        let last: Option<i64> = transaction
-            .query_row(
-                "SELECT MAX(created_at) FROM session_queue
-                  WHERE username = ?1 AND session_id = ?2 AND status = 'pending'",
-                params![username, session_id],
-                |row| row.get(0),
-            )
-            .map_err(store_error)?;
-        let created_at = now_ms().max(last.map(|value| value + 1).unwrap_or(0));
-        transaction
-            .execute(
-                "INSERT INTO session_queue (id, username, session_id, text, model, status, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-                params![id, username, session_id, sealed, model, created_at],
-            )
-            .map_err(store_error)?;
-        transaction.commit().map_err(store_error)?;
-        let entry = QueueEntry {
-            id,
-            text: text.to_string(),
-            model: model.map(str::to_string),
-            created_at,
-        };
-        Ok((entry, (pending as usize) + 1))
     }
 
     /// Pending entries oldest-first, opened for the owner. A foreign

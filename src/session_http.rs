@@ -315,21 +315,28 @@ pub(crate) fn get_session(
             // and even when the goal plugin is disabled.
             object.entry("goal").or_insert(Value::Null);
         }
-    } else if let Some((key, value)) = app.plugins.session_view_for(&app.store, &session, "goal") {
+    } else {
         // Compatibility (#144): `goal` was ordinary session payload for
         // shared readers before the plugin port (like agent/model/system
         // prompt). Keep exactly that one field; every other plugin view stays
-        // owner-only. A key that is not `goal` (or that would replace an
-        // existing payload field) is never inserted.
+        // owner-only. A corrupt goal is an error for shared readers too (the
+        // pre-port code answered 500), never a masked null.
+        let goal = app
+            .plugins
+            .session_view_for_checked(&app.store, &session, "goal")
+            .map_err(|error| HttpError::new(500, format!("goal state is corrupt: {error}")))?;
         if let Some(object) = body.as_object_mut() {
-            if key == "goal" && !object.contains_key(&key) {
-                object.insert(key, value);
-            } else {
-                object.insert("goal".to_string(), Value::Null);
+            match goal {
+                // A key that is not `goal` (or that would replace an existing
+                // payload field) is never inserted.
+                Some((key, value)) if key == "goal" && !object.contains_key(&key) => {
+                    object.insert(key, value);
+                }
+                _ => {
+                    object.insert("goal".to_string(), Value::Null);
+                }
             }
         }
-    } else if let Some(object) = body.as_object_mut() {
-        object.insert("goal".to_string(), Value::Null);
     }
     json_response(stream, 200, &body, cookie)
 }
