@@ -98,16 +98,22 @@ struct Reservation {
 }
 
 impl Inner {
+    /// Whether `reservation` still matches the session's forget epoch and the
+    /// owner's generation. One definition for both users (the install check
+    /// and the Ready fast path) so the two cannot drift apart.
+    fn reservation_current(&self, key: &Key, reservation: Reservation) -> bool {
+        self.forgotten.get(key).copied().unwrap_or(0) == reservation.forget_epoch
+            && self.owner_generations.get(&key.0).copied().unwrap_or(0)
+                == reservation.owner_generation
+    }
+
     /// Whether a reserved start may install its context. `session_exists` is
     /// read from the store by the caller outside this lock. A tombstone with
     /// the reservation's own epoch still means the start reserved after the
     /// session was dropped, so existence is the authority there; a differing
     /// epoch means the drop happened during the start.
     fn install_allowed(&self, key: &Key, reservation: Reservation, session_exists: bool) -> bool {
-        session_exists
-            && self.forgotten.get(key).copied().unwrap_or(0) == reservation.forget_epoch
-            && self.owner_generations.get(&key.0).copied().unwrap_or(0)
-                == reservation.owner_generation
+        session_exists && self.reservation_current(key, reservation)
     }
 }
 
@@ -331,17 +337,15 @@ impl BrowserManager {
         // Fast path: clone the entry out of the map so no source call or CDP
         // work ever runs while the map lock is held. No store read happens
         // here: the reservation is re-validated just before the start loop.
-        // The entry is only reused by a reservation from the same forget
-        // epoch and owner generation: after a session/owner deletion a Ready
-        // context may belong to a recreated session, and reusing it for the
-        // stale reservation would skip the install_allowed re-check below.
+        // The check below is a snapshot, not a hold: `inner` is released
+        // before the context lock, so a deletion racing in between is not
+        // observed here. That is deliberate - the fast path is an
+        // availability shortcut for a Ready context of the same owner, never
+        // an authorization; a start that has to install re-checks under
+        // `inner` via install_allowed below.
         let existing = {
             let inner = lock(&self.inner);
-            let same_generation = inner.forgotten.get(&key).copied().unwrap_or(0)
-                == reservation.forget_epoch
-                && inner.owner_generations.get(&key.0).copied().unwrap_or(0)
-                    == reservation.owner_generation;
-            if same_generation {
+            if inner.reservation_current(&key, reservation) {
                 inner.contexts.get(&key).cloned()
             } else {
                 None

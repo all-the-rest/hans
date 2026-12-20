@@ -42,7 +42,10 @@ const REMOVE_NAME_BATCH: usize = 128;
 /// Shared hard bounds for every recursive browser-tree operation (removal and
 /// the disk-usage walk in `browser_profile_dirs`). One definition keeps the
 /// walk and the removal from drifting apart: the walk must never accept a
-/// tree the removal cannot delete. Removal runs while the global browser
+/// tree the removal cannot delete. Both descend the same root depth: the walk
+/// is rooted at `browser/` (its contents are depth 0) and
+/// [`remove_browser_tree_in_base`] removes the `browser` entry with its
+/// contents also starting at depth 0. Removal runs while the global browser
 /// lifecycle write lock is held, so total progress is bounded; the depth cap
 /// also keeps the recursive descent from exhausting the server stack on a
 /// hostile tree.
@@ -178,32 +181,60 @@ fn remove_dir_contents_bounded(
 }
 
 fn removal_depth_error(max_depth: usize) -> String {
-    // Retrying the DELETE endpoint cannot help here: it is the endpoint that
-    // hit this cap. Only the entry budget is retryable.
+    // Retrying the DELETE endpoint cannot help here: every run hits the same
+    // depth cap. Only the entry budget is retryable.
     format!(
         "browser tree removal exceeded the maximum depth ({max_depth}); the profile cannot be removed automatically, clean up the browser profile directory manually"
     )
 }
 
 fn removal_budget_error() -> String {
-    "browser tree removal exceeded the entry budget; delete stored browser data (DELETE /api/sessions/:id/browser/profile) to continue".to_string()
+    // Each run removes up to one budget, so retrying the deletion makes
+    // progress; manual cleanup of the profile directory also works.
+    "browser tree removal exceeded the entry budget; retry the owner deletion (each run removes up to the budget) or clean up the browser profile directory manually".to_string()
 }
 
 /// Delete one direct child entry without following symlinks. Directories are
 /// removed recursively through directory FDs; symlinks are unlinked as links
-/// and their targets are never touched.
-pub(crate) fn remove_entry_at(parent_fd: i32, name: &CStr) -> Result<bool, String> {
-    let mut budget = BROWSER_TREE_MAX_ENTRIES;
-    remove_entry_at_bounded(parent_fd, name, 0, BROWSER_TREE_MAX_DEPTH, &mut budget)
-}
-
-/// [`remove_entry_at`] with a caller-owned depth and entry budget, so a
+/// and their targets are never touched. The entry's contents are depth 1
+/// relative to the parent; [`remove_entry_at_rooted`] is the walk-aligned
+/// variant used for the whole `browser/` tree.
+///
+/// Caller-owned depth and entry budget, so a
 /// caller that repeats removals (the legacy prune) shares one bound across
 /// all of them instead of resetting it per entry.
 pub(crate) fn remove_entry_at_bounded(
     parent_fd: i32,
     name: &CStr,
     depth: usize,
+    max_depth: usize,
+    budget: &mut u64,
+) -> Result<bool, String> {
+    remove_entry_at_inner(parent_fd, name, depth, depth + 1, max_depth, budget)
+}
+
+/// Remove one entry whose directory contents are the root of a bounded walk
+/// (contents depth 0), matching [`BROWSER_TREE_MAX_DEPTH`]'s definition for
+/// `tree_disk_usage` rooted at the same directory: a tree the walk accepts is
+/// removable.
+fn remove_entry_at_rooted(
+    parent_fd: i32,
+    name: &CStr,
+    max_depth: usize,
+    budget: &mut u64,
+) -> Result<bool, String> {
+    remove_entry_at_inner(parent_fd, name, 0, 0, max_depth, budget)
+}
+
+/// `depth` bounds the named entry itself; `contents_depth` is the depth of
+/// its direct children. They differ because callers root their walk either at
+/// the parent (contents are one level deeper) or at the entry (contents are
+/// depth 0).
+fn remove_entry_at_inner(
+    parent_fd: i32,
+    name: &CStr,
+    depth: usize,
+    contents_depth: usize,
     max_depth: usize,
     budget: &mut u64,
 ) -> Result<bool, String> {
@@ -243,7 +274,7 @@ pub(crate) fn remove_entry_at_bounded(
                 "cannot open browser subdirectory without following symlinks: {error}"
             ));
         }
-        let result = remove_dir_contents_bounded(child, depth + 1, max_depth, budget);
+        let result = remove_dir_contents_bounded(child, contents_depth, max_depth, budget);
         unsafe { libc::close(child) };
         result?;
         if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
@@ -276,7 +307,8 @@ pub(crate) fn remove_browser_tree_in_base(base: &Path) -> Result<bool, String> {
         return Ok(false);
     };
     let name = CString::new("browser").map_err(|_| "invalid browser parent name")?;
-    let removed = remove_entry_at(base_fd, &name);
+    let mut budget = BROWSER_TREE_MAX_ENTRIES;
+    let removed = remove_entry_at_rooted(base_fd, &name, BROWSER_TREE_MAX_DEPTH, &mut budget);
     unsafe { libc::close(base_fd) };
     removed
 }
@@ -397,87 +429,5 @@ pub(crate) fn binary_accessible_for_ids(binary: &Path, uid: u32, gid: u32) -> Re
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hans-browser-paths-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn recursive_removal_streams_in_batches_and_removes_everything() {
-        let dir = temp_dir("batched-remove");
-        let root = dir.join("tree");
-        std::fs::create_dir_all(root.join("nested")).unwrap();
-        for index in 0..(REMOVE_NAME_BATCH * 3 + 7) {
-            std::fs::write(root.join(format!("file-{index}")), b"x").unwrap();
-        }
-        for index in 0..REMOVE_NAME_BATCH {
-            std::fs::create_dir_all(root.join("nested").join(format!("dir-{index}"))).unwrap();
-        }
-        let fd = open_dir_nofollow(&root).unwrap().unwrap();
-        // One batch never buffers more than the requested number of names.
-        assert_eq!(read_name_batch(fd, 4).unwrap().len(), 4);
-        remove_dir_contents_fd(fd).unwrap();
-        unsafe { libc::close(fd) };
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn recursive_removal_stops_at_the_depth_cap() {
-        let dir = temp_dir("depth-cap");
-        let root = dir.join("tree");
-        let mut deep = root.clone();
-        for index in 0..6 {
-            deep = deep.join(format!("level-{index}"));
-        }
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(deep.join("leaf"), b"x").unwrap();
-        let fd = open_dir_nofollow(&root).unwrap().unwrap();
-        let mut budget = 1_000;
-        let error = remove_dir_contents_bounded(fd, 0, 2, &mut budget).unwrap_err();
-        assert!(error.contains("maximum depth"), "{error}");
-        // Retrying the DELETE endpoint cannot help: it is what hit this cap.
-        assert!(
-            !error.contains("DELETE /api/sessions"),
-            "the depth error must not advise retrying the same DELETE: {error}"
-        );
-        assert!(error.contains("manually"), "{error}");
-        // The bounded partial removal stops at the cap instead of recursing
-        // further; a fresh unbounded call still cleans the tree.
-        remove_dir_contents_fd(fd).unwrap();
-        unsafe { libc::close(fd) };
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn recursive_removal_stops_at_the_entry_budget() {
-        let dir = temp_dir("entry-budget");
-        let root = dir.join("tree");
-        std::fs::create_dir_all(&root).unwrap();
-        for index in 0..5 {
-            std::fs::write(root.join(format!("file-{index}")), b"x").unwrap();
-        }
-        let fd = open_dir_nofollow(&root).unwrap().unwrap();
-        let mut budget = 3;
-        let error =
-            remove_dir_contents_bounded(fd, 0, BROWSER_TREE_MAX_DEPTH, &mut budget).unwrap_err();
-        assert!(error.contains("entry budget"), "{error}");
-        assert_eq!(budget, 0);
-        // At most the budgeted names were removed; the rest is still there.
-        assert!(std::fs::read_dir(&root).unwrap().count() >= 2);
-        remove_dir_contents_fd(fd).unwrap();
-        unsafe { libc::close(fd) };
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
+#[path = "browser_paths_tests.rs"]
+mod tests;

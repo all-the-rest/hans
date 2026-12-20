@@ -97,7 +97,8 @@ implemented, sign-in handoff is not.
   running browser can exceed the cap between measurements. Legacy pre-#105
   session directories are pruned on every start (idempotently)
   without touching `profile/` or following symlinks; leftovers count toward
-  the cap until owner deletion. Exactly one
+  the cap until owner deletion (which removes up to its per-run bounds) or
+  manual cleanup. Exactly one
   browser process runs per user, with starts/stops serialized and CDP drives
   serialized across that user's sessions. Per-user/global concurrency caps
   apply. Sessions of one user deliberately share the profile/process (the

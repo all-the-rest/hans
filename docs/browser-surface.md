@@ -124,13 +124,15 @@ retried once, then fails closed (process stopped, data
 kept, profile marked failed) instead of counting as under-cap; permanent
 depth/budget/validation errors fail closed without a retry. Over-cap data is
 kept. A running browser can still grow past the cap between measurements (the
-walk runs at most every 5 s per user). A tree that exceeds the walk depth or
-entry budget also fails the start fail-closed; the error names owner deletion
-as the remedy. On every start (idempotently), legacy pre-#105 per-session
-directories under `browser/` are removed through the same no-follow deletion
-(never touching `profile/` and never following symlinks); leftover entries
-still count toward the cap and can be removed with the owner deletion
-endpoint, while enumeration errors fail the start. A per-user
+walk runs at most every 5 s per user). A tree that exceeds the walk depth
+fails the start fail-closed and the error names manual profile-directory
+cleanup; an entry-budget error can be retried (each run removes up to the
+budget) or cleaned up manually. On every start (idempotently), legacy pre-#105
+per-session directories under `browser/` are removed through the same
+no-follow deletion (never touching `profile/` and never following symlinks);
+leftover entries still count toward the cap and are removed by the owner
+deletion endpoint (up to its per-run depth/entry bounds), while enumeration
+errors fail the start. A per-user
 lifecycle lock serializes start/stop/reap/deletion for one user, and the
 browser manager's per-owner drive lock serializes CDP use across sessions of
 that user, so exactly one browser process runs per user. `DELETE

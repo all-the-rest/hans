@@ -77,13 +77,15 @@ bleiben exklusiv dem Owner.
    Profilverzeichnis selbst wird vor der Cap-Prüfung geöffnet, validiert und
    gesichert). Ein laufender Browser kann den Cap zwischen Messungen (der
    Walk läuft höchstens alle 5 s pro Benutzer) weiter überschreiten. Ein Baum
-   jenseits des Tiefen- oder Eintrags-Limits lässt den Start ebenfalls
-   fail-closed scheitern; die Fehlermeldung nennt die Owner-Löschung als
-   Ausweg. Bei jedem Start (idempotent) werden Alt-Verzeichnisse aus dem
+   jenseits des Tiefen-Limits lässt den Start ebenfalls fail-closed
+   scheitern; die Fehlermeldung nennt das manuelle Aufräumen des
+   Profil-Verzeichnisses. Ein Eintrags-Budget-Fehler ist wiederholbar (jeder
+   Lauf entfernt bis zu einem Budget) oder manuell zu räumen. Bei jedem Start
+   (idempotent) werden Alt-Verzeichnisse aus dem
    Pre-#105-Session-Layout unter `browser/` symlink-sicher entfernt
    (`profile/` bleibt unberührt); Reste zählen weiter gegen den Cap und
-   lassen sich über die Owner-Löschung entfernen, Enumerationsfehler
-   scheitern am Start. Cookies/Logins sind wie Passwörter zu behandeln (keine Saved
+   werden über die Owner-Löschung entfernt (bis zu deren per-Lauf-Grenzen),
+   Enumerationsfehler scheitern am Start. Cookies/Logins sind wie Passwörter zu behandeln (keine Saved
    Logins, keine Backups/Exports durch Hans); eine Verschlüsselung at rest
    ist bewusst nicht Teil von #105. Der `--browser`-
    Helper leert die Umgebung auf feste Variablen plus explizit allowlistete
