@@ -31,6 +31,36 @@ impl Handover {
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty() && self.servers.is_empty()
     }
+
+    /// Re-seal one tool row from the successor back to the departing owner,
+    /// guarded by the current owner so a row that moved again stays put.
+    fn restore_tool(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        crypto: &crate::crypto::Crypto,
+        server: &str,
+        tool: &str,
+        live: &str,
+        approved: &str,
+    ) -> Result<(), String> {
+        let reseal = |sealed: &str| -> Result<String, String> {
+            if sealed.is_empty() {
+                return Ok(String::new());
+            }
+            let plain = crypto.decrypt(&self.to, sealed)?;
+            crypto.encrypt(&self.from, &plain)
+        };
+        let live = reseal(live)?;
+        let approved = reseal(approved)?;
+        transaction
+            .execute(
+                "UPDATE mcp_tools SET owner = ?1, sealed_live = ?2, sealed_approved = ?3
+                  WHERE server = ?4 AND tool = ?5 AND owner = ?6",
+                params![self.from, live, approved, server, tool, self.to],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 pub fn handover_operator_rows(
@@ -126,6 +156,11 @@ pub fn rollback_operator_handover(store: &Store, moved: &Handover) -> Result<(),
         .map_err(|error| error.to_string())?;
     let crypto = store.crypto();
     for (server, tool) in &moved.tools {
+        // Tools of a transferred server are handled below together with every
+        // row discovered after the handover.
+        if moved.servers.iter().any(|candidate| candidate == server) {
+            continue;
+        }
         let row: Option<(String, String)> = transaction
             .query_row(
                 "SELECT sealed_live, sealed_approved FROM mcp_tools
@@ -135,27 +170,33 @@ pub fn rollback_operator_handover(store: &Store, moved: &Handover) -> Result<(),
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some((live, approved)) = row else {
-            continue;
-        };
-        let reseal = |sealed: &str| -> Result<String, String> {
-            if sealed.is_empty() {
-                return Ok(String::new());
-            }
-            let plain = crypto.decrypt(&moved.to, sealed)?;
-            crypto.encrypt(&moved.from, &plain)
-        };
-        let live = reseal(&live)?;
-        let approved = reseal(&approved)?;
-        transaction
-            .execute(
-                "UPDATE mcp_tools SET owner = ?1, sealed_live = ?2, sealed_approved = ?3
-                  WHERE server = ?4 AND tool = ?5 AND owner = ?6",
-                params![moved.from, live, approved, server, tool, moved.to],
-            )
-            .map_err(|error| error.to_string())?;
+        if let Some((live, approved)) = row {
+            moved.restore_tool(&transaction, crypto, server, tool, &live, &approved)?;
+        }
     }
     for server in &moved.servers {
+        // A concurrent tools/list sync between handover and rollback inserts
+        // rows sealed to the successor. Restore every current tool of this
+        // server, not only the recorded ones, so the server owner and its tool
+        // owners can never diverge.
+        let rows: Vec<(String, String, String)> = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT tool, sealed_live, sealed_approved FROM mcp_tools
+                      WHERE server = ?1 AND owner = ?2",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map(params![server, moved.to], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?
+        };
+        for (tool, live, approved) in rows {
+            moved.restore_tool(&transaction, crypto, server, &tool, &live, &approved)?;
+        }
         transaction
             .execute(
                 "UPDATE mcp_tool_servers SET owner = ?1 WHERE server = ?2 AND owner = ?3",
@@ -282,6 +323,58 @@ mod tests {
         };
         assert_eq!(server_owner("files"), "alice");
         assert_eq!(server_owner("other"), "bob");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rollback_restores_a_tool_discovered_after_the_handover() {
+        let (store, dir) = fixture("discovered", 13);
+        insert(&store, "alice", "files", "read", "{\"tool\":\"read\"}");
+        let moved = handover_operator_rows(&store, "alice", "bob").unwrap();
+        let crypto = store.crypto();
+        // A concurrent `tools/list` sync inserts a new tool while the server
+        // row is owned by the successor, after the handover record was taken.
+        let sealed = crypto.encrypt("bob", "{\"tool\":\"new\"}").unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO mcp_tools
+                 (server, tool, owner, sealed_live, sealed_approved, updated_at)
+                 VALUES ('files', 'new', 'bob', ?1, '', 1)",
+                params![sealed],
+            )
+            .unwrap();
+        rollback_operator_handover(&store, &moved).unwrap();
+        let conn = store.lock();
+        let server_owner: String = conn
+            .query_row(
+                "SELECT owner FROM mcp_tool_servers WHERE server='files'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(server_owner, "alice");
+        let rows: Vec<(String, String, String)> = {
+            let mut statement = conn
+                .prepare("SELECT tool, owner, sealed_live FROM mcp_tools WHERE server='files' ORDER BY tool")
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let pairs: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(tool, owner, _)| (tool.as_str(), owner.as_str()))
+            .collect();
+        assert_eq!(pairs, [("new", "alice"), ("read", "alice")]);
+        for (tool, _, sealed) in rows {
+            assert!(
+                crypto.decrypt("alice", &sealed).is_ok(),
+                "{tool} must be sealed to the restored owner"
+            );
+        }
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);
     }

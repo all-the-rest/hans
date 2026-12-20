@@ -37,18 +37,10 @@ pub fn create_user(
     if app.config.user(&input.username).is_some() {
         return Err(UserAdminError::Conflict("user already exists"));
     }
-    // The account row is gone but its cleanup still runs: reusing the name now
-    // would inherit rows that the delete is about to destroy.
-    if app.deleting.contains(&input.username) {
-        return Err(UserAdminError::Conflict("user is being deleted"));
-    }
-    // A removed name can leave rows, a workspace or a sandbox binding behind.
-    // Creating the name again would silently inherit all of it.
-    if has_residual(app, &input.username)? {
-        return Err(UserAdminError::Conflict(
-            "username still has data from a previous account",
-        ));
-    }
+    // The account row may be gone while its cleanup still runs, or a removed
+    // identity can leave rows behind: `commit` re-checks the whole document,
+    // this is the early refusal before loading it.
+    check_new_username(app, &input.username)?;
     let role = input.role.clone().unwrap_or_else(|| "user".to_string());
     if !role_exists(app, &role) {
         return Err(UserAdminError::Invalid("unknown role"));
@@ -90,9 +82,8 @@ pub fn provision_sso_user(
             Ok(user)
         };
     }
-    if app.deleting.contains(username) {
-        return Err(UserAdminError::Conflict("user is being deleted"));
-    }
+    // Fast refusal before paying scrypt; `commit` re-checks the document.
+    check_new_username(app, username)?;
     // The common path is an existing SSO user: return before hashing. Only a
     // genuinely new account pays scrypt, and never while holding the lock.
     drop(_guard);
@@ -105,14 +96,6 @@ pub fn provision_sso_user(
         } else {
             Ok(user)
         };
-    }
-    if app.deleting.contains(username) {
-        return Err(UserAdminError::Conflict("user is being deleted"));
-    }
-    if has_residual(app, username)? {
-        return Err(UserAdminError::Conflict(
-            "username still has data from a previous account",
-        ));
     }
     let user = User {
         username: username.to_string(),

@@ -236,28 +236,17 @@ impl App {
             // names stay governed by the file (role/disabled/password).
             let live_users = self.config.user_list();
             if changed_keys.iter().any(|key| key == "users") {
-                for user in config.user_list() {
-                    if live_users.iter().any(|old| old.username == user.username) {
-                        continue;
-                    }
-                    // The file must not re-add a name whose delete is still
-                    // cleaning up: the reload would resurrect the identity
-                    // while the wipe destroys its rows.
-                    if self.deleting.contains(&user.username) {
-                        return Err(
-                            "users reload would re-add a user that is being deleted".to_string()
-                        );
-                    }
-                    if crate::user_wipe::residual_state(
-                        &self.store,
-                        &user.username,
-                        &config.sandbox.data_dir,
-                    )
-                    .map_err(|_| "cannot check user residual state".to_string())?
-                    {
-                        return Err("users reload would inherit residual owner data".to_string());
-                    }
-                }
+                // Same central guard as every user-document commit: the file
+                // must not re-add a name whose delete is still cleaning up
+                // (or one that still owns data).
+                crate::users_admin::check_new_users(self, &config.user_list()).map_err(
+                    |error| match error {
+                        crate::users_admin::UserAdminError::Conflict(message) => {
+                            message.to_string()
+                        }
+                        _ => "cannot check user residual state".to_string(),
+                    },
+                )?;
             }
             // Rebuilding providers is only needed for catalogue changes; an
             // mcp/toolGates reload keeps existing provider/session state.

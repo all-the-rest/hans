@@ -179,9 +179,42 @@ fn load_root(app: &App) -> Result<Value, UserAdminError> {
     })
 }
 
-/// Validate the whole document, persist it atomically and publish the parsed
-/// user list. The caller holds `CONFIG_WRITE_LOCK`.
+/// Refuse one name that is not live yet but is being deleted or still owns
+/// data. The single implementation behind every provisioning path.
+fn check_new_username(app: &App, username: &str) -> Result<(), UserAdminError> {
+    if app.deleting.contains(username) {
+        return Err(UserAdminError::Conflict("user is being deleted"));
+    }
+    if has_residual(app, username)? {
+        return Err(UserAdminError::Conflict(
+            "username still has data from a previous account",
+        ));
+    }
+    Ok(())
+}
+
+/// Central guard for every user document (commit and reload): a name that is
+/// not live yet must be clean. Without it an unrelated update could load a
+/// file that a reload rejected and commit it wholesale, resurrecting a name
+/// whose delete is still running.
+pub(crate) fn check_new_users(app: &App, users: &[User]) -> Result<(), UserAdminError> {
+    let live = app.config.user_list();
+    for user in users {
+        if live.iter().any(|old| old.username == user.username) {
+            continue;
+        }
+        check_new_username(app, &user.username)?;
+    }
+    Ok(())
+}
+
+/// Validate the whole document, guard every newly introduced name, persist it
+/// atomically and publish the parsed user list. The caller holds
+/// `CONFIG_WRITE_LOCK`.
 fn commit(app: &App, root: Value) -> Result<Vec<User>, UserAdminError> {
+    let parsed = crate::config::validate_config(&root, "user-admin")
+        .map_err(|_| UserAdminError::Internal)?;
+    check_new_users(app, &parsed.user_list())?;
     crate::mcp_admin::write_root_value(&app.config, &app.config_store, &root).map_err(|error| {
         match error {
             crate::mcp_admin::AdminWriteError::Unavailable => UserAdminError::Unavailable,
@@ -193,8 +226,6 @@ fn commit(app: &App, root: Value) -> Result<Vec<User>, UserAdminError> {
             crate::mcp_admin::AdminWriteError::Write => UserAdminError::Internal,
         }
     })?;
-    let parsed = crate::config::validate_config(&root, "user-admin")
-        .map_err(|_| UserAdminError::Internal)?;
     sync_directory(app, &parsed.initial_users);
     Ok(parsed.user_list())
 }

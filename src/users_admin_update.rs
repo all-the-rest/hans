@@ -42,17 +42,11 @@ pub fn update_user(
             if app.config.user(name).is_some() {
                 return Err(UserAdminError::Conflict("user already exists"));
             }
-            if app.deleting.contains(name) {
-                return Err(UserAdminError::Conflict("user is being deleted"));
-            }
             // No silent inheritance in either direction: the new name must be
-            // clean, and the old identity must not keep data that would be
-            // stranded (and inherited by a later account of the same name).
-            if has_residual(app, name)? {
-                return Err(UserAdminError::Conflict(
-                    "target username still has data from a previous account",
-                ));
-            }
+            // clean (also re-checked by `commit`), and the old identity must
+            // not keep data that would be stranded (and inherited by a later
+            // account of the same name).
+            check_new_username(app, name)?;
             if has_residual(app, target)? {
                 return Err(UserAdminError::Conflict(
                     "rename requires an identity without data; delete the old account instead",
