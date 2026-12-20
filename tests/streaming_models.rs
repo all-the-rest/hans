@@ -19,6 +19,7 @@ use std::time::Duration;
 struct Stub {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    agents: Arc<Mutex<Vec<String>>>,
 }
 
 fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
@@ -26,6 +27,8 @@ fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let sink = requests.clone();
+    let agents = Arc::new(Mutex::new(Vec::new()));
+    let agent_sink = agents.clone();
     std::thread::spawn(move || {
         for (index, stream) in listener.incoming().enumerate() {
             let Ok(stream) = stream else { continue };
@@ -45,6 +48,16 @@ fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
                 continue;
             };
             let header = String::from_utf8_lossy(&data[..header_end]).into_owned();
+            let agent = header
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("user-agent")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            agent_sink.lock().unwrap().push(agent);
             let length = header
                 .lines()
                 .find_map(|line| {
@@ -87,7 +100,20 @@ fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
             let _ = stream.write_all(response.as_bytes());
         }
     });
-    Stub { url, requests }
+    Stub {
+        url,
+        requests,
+        agents,
+    }
+}
+
+fn assert_hans_user_agent(stub: &Stub) {
+    let agents = stub.agents.lock().unwrap();
+    assert!(!agents.is_empty(), "no request reached the stub");
+    for agent in agents.iter() {
+        assert_eq!(agent, hans::USER_AGENT);
+        assert!(!agent.contains("ureq/"), "HTTP library UA leaked: {agent}");
+    }
 }
 
 fn openai_frames(with_usage: bool) -> Vec<String> {
@@ -203,6 +229,7 @@ fn openai_stream_tool_args_and_usage() {
     assert_eq!(response.tool_calls[0].arguments["command"], "pwd");
     assert_eq!(response.usage["prompt_tokens"], 11);
     assert_eq!(stub.requests.lock().unwrap()[0]["stream"], true);
+    assert_hans_user_agent(&stub);
 }
 
 #[test]
@@ -293,6 +320,7 @@ fn anthropic_stream_text_thinking_and_tool_args() {
     assert_eq!(usage.output_tokens, Some(9));
     assert_eq!(usage.cache_read_tokens, Some(2));
     assert_eq!(stub.requests.lock().unwrap()[0]["stream"], true);
+    assert_hans_user_agent(&stub);
 }
 
 #[test]

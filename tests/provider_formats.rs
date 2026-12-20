@@ -31,43 +31,65 @@ impl Stub {
 }
 
 /// One-shot HTTP server that records method, path, headers and JSON body.
-#[rustfmt::skip]
 fn stub(status: u16, reply: &str) -> Stub {
+    stub_many(status, reply, 1, &[])
+}
+
+/// HTTP stub serving `count` requests; `extra_headers` are added to every
+/// response (for example `Retry-After`).
+#[rustfmt::skip]
+fn stub_many(status: u16, reply: &str, count: usize, extra_headers: &[(&str, &str)]) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (sink, reply) = (seen.clone(), reply.to_string());
+    let extra: Vec<(String, String)> = extra_headers.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
     std::thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else { return };
-        let (mut data, mut buffer) = (Vec::new(), [0u8; 4096]);
-        let header_end = loop {
-            let count = stream.read(&mut buffer).unwrap_or(0);
-            if count == 0 { return; }
-            data.extend_from_slice(&buffer[..count]);
-            if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") { break at + 4; }
-        };
-        let header = String::from_utf8_lossy(&data[..header_end]).to_string();
-        let mut lines = header.lines();
-        let mut start = lines.next().unwrap_or("").split_whitespace();
-        let (method, path) = (start.next().unwrap_or("").to_string(), start.next().unwrap_or("").to_string());
-        let mut headers = BTreeMap::new();
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') { headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string()); }
+        for _ in 0..count {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let (mut data, mut buffer) = (Vec::new(), [0u8; 4096]);
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 { return; }
+                data.extend_from_slice(&buffer[..read]);
+                if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") { break at + 4; }
+            };
+            let header = String::from_utf8_lossy(&data[..header_end]).to_string();
+            let mut lines = header.lines();
+            let mut start = lines.next().unwrap_or("").split_whitespace();
+            let (method, path) = (start.next().unwrap_or("").to_string(), start.next().unwrap_or("").to_string());
+            let mut headers = BTreeMap::new();
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') { headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string()); }
+            }
+            let length = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            while data.len() < header_end + length {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 { break; }
+                data.extend_from_slice(&buffer[..read]);
+            }
+            let end = (header_end + length).min(data.len());
+            let body = serde_json::from_slice(&data[header_end..end]).unwrap_or(Value::Null);
+            sink.lock().unwrap().push(SeenRequest { method, path, headers, body });
+            let reason = if status == 200 { "OK" } else { "ERROR" };
+            let mut response = format!("HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", reply.len());
+            for (name, value) in &extra { response.push_str(&format!("{name}: {value}\r\n")); }
+            response.push_str("\r\n");
+            response.push_str(&reply);
+            let _ = stream.write_all(response.as_bytes());
         }
-        let length = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        while data.len() < header_end + length {
-            let count = stream.read(&mut buffer).unwrap_or(0);
-            if count == 0 { break; }
-            data.extend_from_slice(&buffer[..count]);
-        }
-        let end = (header_end + length).min(data.len());
-        let body = serde_json::from_slice(&data[header_end..end]).unwrap_or(Value::Null);
-        sink.lock().unwrap().push(SeenRequest { method, path, headers, body });
-        let reason = if status == 200 { "OK" } else { "ERROR" };
-        let response = format!("HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", reply.len(), reply);
-        let _ = stream.write_all(response.as_bytes());
     });
     Stub { url, seen }
+}
+
+fn assert_hans_user_agent(request: &SeenRequest) {
+    let agent = request
+        .headers
+        .get("user-agent")
+        .map(String::as_str)
+        .unwrap_or("");
+    assert_eq!(agent, hans::USER_AGENT);
+    assert!(!agent.contains("ureq/"), "HTTP library UA leaked: {agent}");
 }
 
 fn provider(kind: &str, url: &str) -> ProviderConfig {
@@ -127,6 +149,7 @@ fn case_openai_roundtrip_baseline() {
     )
     .unwrap();
     let request = only(&stub);
+    assert_hans_user_agent(&request);
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/chat/completions");
     assert_eq!(request.headers["authorization"], "Bearer unit-test-key");
@@ -170,6 +193,7 @@ fn case_anthropic_text_and_tool_use_roundtrip() {
     )
     .unwrap();
     let request = only(&stub);
+    assert_hans_user_agent(&request);
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/v1/messages");
     assert_eq!(request.headers["x-api-key"], "unit-test-key");
@@ -256,6 +280,7 @@ fn case_jev_choice_renders_compact_json_without_tool_call() {
     )
     .unwrap();
     let request = only(&stub);
+    assert_hans_user_agent(&request);
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/v1/systemone");
     assert_eq!(request.headers["authorization"], "Bearer unit-test-key");
@@ -341,6 +366,89 @@ fn case_jev_noul_score_and_box_answers_render_as_json() {
         assert!(response.tool_calls.is_empty());
         assert_eq!(only(&stub).path, "/v1/systemone");
     }
+}
+
+/// Issue #146: the conversation id travels on chat turns only.
+#[test]
+fn chat_turns_carry_session_header_but_plain_chat_does_not() {
+    let stub = stub_many(
+        200,
+        &json!({"choices": [{"message": {"content": "ok"}}]}).to_string(),
+        4,
+        &[],
+    );
+    let provider = create_provider(&provider("openai", &stub.url));
+    let messages = [json!({"role": "user", "content": "hi"})];
+    for key in ["session-a", "session-a", "session-b"] {
+        provider
+            .chat_for_session(
+                key,
+                "alice",
+                &messages,
+                &[],
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+    }
+    provider
+        .chat(&messages, &[], &AtomicBool::new(false))
+        .unwrap();
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 4);
+    let header = |index: usize| requests[index].headers.get("x-opencode-session").cloned();
+    assert_eq!(header(0).as_deref(), Some("session-a"));
+    assert_eq!(header(1).as_deref(), Some("session-a"));
+    assert_eq!(header(2).as_deref(), Some("session-b"));
+    assert_eq!(
+        header(3),
+        None,
+        "decision/embedding-style chat stays exempt"
+    );
+    for request in &requests {
+        assert_hans_user_agent(request);
+    }
+}
+
+/// Issue #147: sanitized structured upstream failures.
+#[test]
+fn upstream_failures_keep_status_code_and_retry_after_without_body_text() {
+    let marker = "UPSTREAM-BODY-MARKER";
+    let messages = [json!({"role": "user", "content": "hi"})];
+    let error_for = |status: u16, body: Value, retry: Option<&str>| {
+        let extra: Vec<(&str, &str)> = retry
+            .map(|value| vec![("retry-after", value)])
+            .unwrap_or_default();
+        let stub = stub_many(status, &body.to_string(), 1, &extra);
+        chat(&provider("openai", &stub.url), &messages, &[]).unwrap_err()
+    };
+    let quota = error_for(
+        429,
+        json!({"error": {"code": "insufficient_quota", "message": marker}}),
+        Some("7"),
+    );
+    assert!(quota.contains("HTTP 429"), "{quota}");
+    assert!(quota.contains("code insufficient_quota"), "{quota}");
+    assert!(quota.contains("retry-after 7s"), "{quota}");
+    assert!(!quota.contains(marker), "{quota}");
+    assert!(!quota.contains("unit-test-key"), "{quota}");
+
+    let plain = error_for(429, json!({"error": {"message": marker}}), None);
+    assert!(plain.contains("code rate_limit"), "{plain}");
+    assert!(!plain.contains("insufficient_quota"), "{plain}");
+    assert!(!plain.contains(marker), "{plain}");
+
+    for status in [402u16, 403] {
+        let error = error_for(
+            status,
+            json!({"error": {"code": "insufficient_quota"}}),
+            None,
+        );
+        assert!(error.contains(&format!("HTTP {status}")), "{error}");
+        assert!(error.contains("code insufficient_quota"), "{error}");
+    }
+    let payment = error_for(402, json!({"error": {"message": marker}}), None);
+    assert!(payment.contains("code quota_exceeded"), "{payment}");
 }
 
 fn base_config() -> Value {

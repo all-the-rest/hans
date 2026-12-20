@@ -1,5 +1,7 @@
 use crate::config::ProviderConfig;
 use crate::db::ToolCall;
+use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
+use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
@@ -168,19 +170,25 @@ fn text(value: Option<&Value>) -> String {
 }
 
 /// Shared JSON POST. Diagnostics never echo the upstream body (it may
-/// reflect the configured key or other secrets): only a fixed status
-/// message is returned, and the body is capped at 16 MiB.
+/// reflect the configured key or other secrets): only the status, a
+/// sanitized upstream code and a retry hint are returned, and the body is
+/// capped at 16 MiB.
 const MAX_PROVIDER_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[rustfmt::skip]
 fn http_json(url: &str, config: &ProviderConfig, headers: &[(&str, &str)], body: &Value) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(config.timeout_ms)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(config.timeout_ms))
+        .user_agent(USER_AGENT)
+        .build();
     let mut request = agent.post(url).set("content-type", "application/json");
     for (name, value) in headers { request = request.set(name, value); }
     let response = match request.send_string(&body.to_string()) {
         Ok(response) => response,
-        Err(ureq::Error::Status(status, _response)) => {
-            return Err(format!("provider request failed (HTTP {status})"));
+        Err(ureq::Error::Status(status, response)) => {
+            let retry_after = response.header("retry-after").and_then(retry_after_seconds);
+            let upstream = UpstreamError::from_body(status, &read_error_body(response.into_reader()), retry_after);
+            return Err(format!("provider request failed ({})", upstream.detail()));
         }
         Err(_error) => return Err("provider request failed".to_string()),
     };
@@ -326,16 +334,17 @@ impl RemoteProvider {
     pub(crate) fn config(&self) -> &ProviderConfig {
         &self.config
     }
-}
 
-#[rustfmt::skip]
-impl Provider for RemoteProvider {
-    fn chat(&self, messages: &[Value], tools: &[Value], cancel: &AtomicBool) -> Result<ChatResponse, String> {
+    /// Shared non-streaming request. `session_key` is set only for chat
+    /// turns (issue #146); decision and embedding calls use `chat` and
+    /// therefore never carry the per-conversation header.
+    #[rustfmt::skip]
+    pub(crate) fn chat_with(&self, session_key: Option<&str>, messages: &[Value], tools: &[Value], cancel: &AtomicBool) -> Result<ChatResponse, String> {
         if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
         let base = self.config.base_url.as_deref().unwrap_or("");
         let key = self.config.api_key.clone().unwrap_or_default();
         let auth = format!("Bearer {key}");
-        let (url, body, headers) = match self.config.kind.as_str() {
+        let (url, body, mut headers) = match self.config.kind.as_str() {
             "anthropic" => {
                 let root = if base.is_empty() { "https://api.anthropic.com" } else { base };
                 let (system, converted) = anthropic_messages(messages);
@@ -362,6 +371,7 @@ impl Provider for RemoteProvider {
                 (format!("{}/chat/completions",base.trim_end_matches('/')), body, vec![("authorization",auth.as_str())])
             }
         };
+        if let Some(session_key) = session_key { headers.push(("x-opencode-session", session_key)); }
         let payload = http_json(&url, &self.config, &headers, &body)?;
         if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
         match self.config.kind.as_str() {
@@ -370,19 +380,20 @@ impl Provider for RemoteProvider {
             _ => parse_openai(&payload),
         }
     }
+}
 
-    fn chat_stream(
-        &self,
-        messages: &[Value],
-        tools: &[Value],
-        cancel: &AtomicBool,
-        on_delta: &mut dyn FnMut(&ProviderDelta),
-    ) -> Result<ChatResponse, String> {
-        match self.config.kind.as_str() {
-            "openai" | "anthropic" => self.chat_stream_impl(messages, tools, cancel, on_delta),
-            // system-one/jev and unknown kinds keep the default trait method.
-            _ => Provider::chat_stream(self, messages, tools, cancel, on_delta),
-        }
+#[rustfmt::skip]
+impl Provider for RemoteProvider {
+    fn chat(&self, messages: &[Value], tools: &[Value], cancel: &AtomicBool) -> Result<ChatResponse, String> {
+        self.chat_with(None, messages, tools, cancel)
+    }
+
+    fn chat_for_session(&self, session_key: &str, _user: &str, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, String> {
+        self.chat_stream_impl(Some(session_key), messages, tools, cancel, on_delta)
+    }
+
+    fn chat_stream(&self, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, String> {
+        self.chat_stream_impl(None, messages, tools, cancel, on_delta)
     }
 }
 
