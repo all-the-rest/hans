@@ -12,7 +12,7 @@
 //! [`crate::psycho_plugin_host`].
 
 use crate::commands::CommandSpec;
-use crate::plugin_session::{PluginCommand, PluginSession, PluginTurn};
+use crate::plugin_session::{sanitize_note, PluginCommand, PluginSession, PluginTurn};
 use crate::plugins::{Capability, PluginManifest, PromptSection, SessionPlugin};
 use crate::psycho_plugin_host::{session_facts, Bindings};
 use psychoscript::{Clock, Code, Compiled, Limits, Outcome, ProgramOptions, Runtime};
@@ -170,6 +170,11 @@ fn load_one(source: &str, origin: &str, limits: PluginLimits) -> Result<Arc<Psyc
 }
 
 fn check_outcome(outcome: Outcome) -> Result<Value, String> {
+    // Console output never reaches the client: forward it to the server log,
+    // one bounded printable line each.
+    for line in outcome.log_lines() {
+        eprintln!("hans: plugin log: {}", sanitize_note(&line));
+    }
     match outcome.json() {
         Ok(_) if outcome.truncated => {
             Err("plugin output exceeded the configured limit".to_string())
@@ -247,7 +252,7 @@ impl SessionPlugin for PsychoPlugin {
         if !self.has(loader::Entry::AfterTurn) {
             return Ok(());
         }
-        let bindings = Bindings::from_turn(turn, &self.manifest);
+        let bindings = Bindings::from_turn(turn, &self.manifest)?;
         let ctx = json!({"session": session_facts(turn.session().session())});
         let result = self.execute("afterTurn", ctx, json!({}), Some(&bindings));
         for event in bindings.take_events() {
@@ -267,7 +272,8 @@ impl SessionPlugin for PsychoPlugin {
         if !self.has(loader::Entry::Rpc) {
             return Err("unknown rpc method".to_string());
         }
-        let bindings = Bindings::from_session(session, &self.manifest);
+        // `get` is read-only: only state reads and session facts are bound.
+        let bindings = Bindings::from_rpc(session, &self.manifest);
         self.execute(
             "rpc",
             json!({"method": method, "params": params}),

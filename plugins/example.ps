@@ -31,6 +31,11 @@ function afterTurn(ctx) {
   state.turns = (state.turns || 0) + 1;
   hans.state.save(state);
   hans.note("example: turn finished for " + ctx.session.id);
+  // One bounded follow-up after the first turn. The host allows at most one
+  // hans.enqueue per turn hook, so a plugin cannot loop paid turns forever.
+  if (state.turns === 1) {
+    hans.enqueue("example: follow up after the first turn");
+  }
 }
 
 function rpc(method, params) {

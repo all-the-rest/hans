@@ -93,7 +93,10 @@ since 2026-11-29, ceiling 5 — every commit carries `Verify:`), and
 Releases build only from a `v*` tag (`.github/workflows/release.yml`:
 `./scripts/build-release.sh`, tarball + SHA-256, `ghcr.io` image). The
 `Dockerfile` must copy `ui-blocks/` into the build context — it is a path
-dependency of the root crate, and the release build fails without it.
+dependency of the root crate, and the release build fails without it. It must
+also copy `plugins/`, because `src/psycho_plugin_loader.rs` embeds
+`plugins/example.ps` with `include_str!`; the release build cannot compile
+without that directory.
 `clients/mobile/` (iOS/Android WebView shells) has static checks only;
 SDK/signing builds and real-device smokes are not gates — do not claim
 them as verified.

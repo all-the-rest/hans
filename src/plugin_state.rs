@@ -8,6 +8,11 @@
 //! starting from a blank state would let a plugin overwrite evidence of the
 //! damage. Every write gets a strictly increasing `updated_at`, so an
 //! optimistic [`save_if_current`] can never undo a newer owner write.
+//!
+//! The AEAD namespace (`plugin:<session>:<plugin>`) changed during the
+//! unreleased stage-1 plugin work. There is no migration: no released build
+//! ever wrote the old namespace, so any development row encrypted under it
+//! must be cleared (it fails to decrypt and is reported as a hard error).
 
 use crate::crypto::Crypto;
 use crate::db::{now_ms, Store};
@@ -106,6 +111,30 @@ fn require_owner(conn: &Connection, session_id: &str, owner: &str) -> Result<(),
     }
 }
 
+/// A write must also never rewrite an existing row of another owner: the
+/// UPSERT would otherwise silently take it over. Reads, writes and clears
+/// share the same owner rule.
+fn require_row_owner(
+    conn: &Connection,
+    plugin: &str,
+    session_id: &str,
+    owner: &str,
+) -> Result<(), String> {
+    require_owner(conn, session_id, owner)?;
+    let row_owner: Option<String> = conn
+        .query_row(
+            "SELECT owner FROM session_plugin_state WHERE session_id = ?1 AND plugin = ?2",
+            params![session_id, plugin],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(row_owner) = row_owner {
+        require_owner(conn, session_id, &row_owner)?;
+    }
+    Ok(())
+}
+
 /// Corrupt or undecryptable rows are a hard error, never an absent value.
 pub fn load(store: &Store, plugin: &str, session_id: &str) -> Result<Option<Value>, String> {
     Ok(load_stamped(store, plugin, session_id)?.map(|(value, _)| value))
@@ -196,7 +225,7 @@ pub fn save(
 ) -> Result<i64, String> {
     let plain = encode(value)?;
     let conn = store.connection();
-    require_owner(&conn, session_id, owner)?;
+    require_row_owner(&conn, plugin, session_id, owner)?;
     let sealed = store
         .crypto()
         .encrypt_ns(owner, &namespace(session_id, plugin), &plain)?;
@@ -215,7 +244,8 @@ pub fn save(
 
 /// Save only if the row still has the version the check started from. An
 /// owner's clear or newer write during a slow check must win, never be undone
-/// by a result computed from the old state.
+/// by a result computed from the old state. Returns the new stamp, or `None`
+/// when the row changed (or was cleared) in the meantime.
 pub fn save_if_current(
     store: &Store,
     plugin: &str,
@@ -223,10 +253,10 @@ pub fn save_if_current(
     owner: &str,
     value: &Value,
     expected_updated_at: i64,
-) -> Result<bool, String> {
+) -> Result<Option<i64>, String> {
     let plain = encode(value)?;
     let conn = store.connection();
-    require_owner(&conn, session_id, owner)?;
+    require_row_owner(&conn, plugin, session_id, owner)?;
     let sealed = store
         .crypto()
         .encrypt_ns(owner, &namespace(session_id, plugin), &plain)?;
@@ -250,8 +280,10 @@ pub fn save_if_current(
         .map_err(|e| e.to_string())?;
     if changed == 1 {
         record_stamp(&conn, plugin, session_id, stamp)?;
+        Ok(Some(stamp))
+    } else {
+        Ok(None)
     }
-    Ok(changed == 1)
 }
 
 pub fn clear(store: &Store, plugin: &str, session_id: &str) -> Result<(), String> {

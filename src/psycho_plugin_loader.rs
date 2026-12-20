@@ -164,9 +164,13 @@ pub(super) fn compile(source: &str) -> Result<Compiled, String> {
     if let Some(compiled) = cache.get(&program) {
         return Ok(compiled.clone());
     }
-    let compiled = Runtime::make()
-        .compile(&program)
-        .map_err(|diagnostic| format!("{}: {}", diagnostic.kind, diagnostic.message_lossy()))?;
+    let compiled = Runtime::make().compile(&program).map_err(|diagnostic| {
+        let mut message = format!("{}: {}", diagnostic.kind, diagnostic.message_lossy());
+        if let Some((line, column)) = diagnostic.location {
+            message.push_str(&format!(" (line {line}:{column})"));
+        }
+        message
+    })?;
     cache.insert(program, compiled.clone());
     Ok(compiled)
 }
@@ -197,27 +201,44 @@ fn directory_sources(directory: &Path) -> Result<Vec<(PathBuf, String)>, String>
     Ok(sources)
 }
 
-/// Load the embedded plugins plus every `*.ps` in the operator directory, in
-/// name order. A duplicate or invalid plugin is a configuration error.
+/// Load the embedded plugins first, then every `*.ps` in the operator
+/// directory in name order. A directory file that is byte-identical to an
+/// embedded source is skipped: with `HANS_DB=./x.db` the operator directory is
+/// the repository's own `plugins/`, and the same plugin must not load twice. A
+/// duplicate name with a different source or an invalid plugin is a
+/// configuration error.
 pub fn load_all(
     directory: Option<&Path>,
     limits: PluginLimits,
 ) -> Result<Vec<Arc<dyn SessionPlugin>>, String> {
     let mut plugins = Vec::new();
     for embedded in EMBEDDED {
-        plugins.push(super::load_one(
+        let plugin = super::load_one(
             embedded.source,
             &format!("embedded:{}", embedded.name),
             limits,
-        )?);
+        )?;
+        if plugin.manifest.name != embedded.name {
+            return Err(format!(
+                "embedded plugin {} declares name '{}'",
+                embedded.name, plugin.manifest.name
+            ));
+        }
+        plugins.push(plugin);
     }
     if let Some(directory) = directory {
         for (path, source) in directory_sources(directory)? {
-            let plugin = super::load_one(&source, &path.display().to_string(), limits)?;
             let stem = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("");
+            if EMBEDDED
+                .iter()
+                .any(|embedded| embedded.name == stem && embedded.source == source)
+            {
+                continue;
+            }
+            let plugin = super::load_one(&source, &path.display().to_string(), limits)?;
             if plugin.manifest.name != stem {
                 return Err(format!(
                     "plugin file {} must declare name '{stem}'",

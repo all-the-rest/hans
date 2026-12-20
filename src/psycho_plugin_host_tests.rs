@@ -1,0 +1,209 @@
+//! Host-global and effect tests for the psychoscript plugin runtime
+//! (`psycho_plugin_host.rs`). A `#[path]` child of `psycho_plugin_tests`.
+
+use super::*;
+use serde_json::Value;
+
+fn command(plugin: &PsychoPlugin, store: &Arc<Store>, session: &crate::db::Session, args: &str) {
+    let sandbox = sandbox();
+    let mut emit = |_event: &Value| true;
+    let mut view = PluginCommand::new(
+        PluginSession::new(store, session, plugin),
+        &sandbox,
+        &mut emit,
+    );
+    plugin
+        .run_command(&mut view, &plugin.manifest().name, args)
+        .unwrap();
+}
+
+const NARROW: &str = r#"// hans-plugin: {"name":"narrow","version":"1.0.0","apiVersion":"1","capabilities":["commands","emit"],"entries":["command"]}
+function command(args, ctx) {
+  hans.emit({
+    type: "narrow",
+    exec: typeof hans.exec,
+    state: typeof hans.state,
+    audit: typeof hans.audit,
+    enqueue: typeof hans.enqueue,
+    note: typeof hans.note,
+    emit: typeof hans.emit,
+    session: typeof hans.session
+  });
+}
+"#;
+
+#[test]
+fn undeclared_capabilities_are_absent_globals() {
+    let (store, session) = store_with_session("narrow");
+    let plugin = load(NARROW);
+    let sandbox = sandbox();
+    let events = Mutex::new(Vec::new());
+    let mut emit = |event: &Value| {
+        events.lock().unwrap().push(event.clone());
+        true
+    };
+    {
+        let mut view = PluginCommand::new(
+            PluginSession::new(&store, &session, plugin.as_ref()),
+            &sandbox,
+            &mut emit,
+        );
+        plugin.run_command(&mut view, "narrow", "").unwrap();
+    }
+    let events = events.lock().unwrap();
+    let frame = &events[0];
+    for absent in ["exec", "state", "audit", "enqueue"] {
+        assert_eq!(
+            frame[absent], "undefined",
+            "{absent} must be absent, not a refusing function"
+        );
+    }
+    assert_eq!(frame["note"], "function");
+    assert_eq!(frame["emit"], "function");
+    assert_eq!(frame["session"], "object");
+}
+
+const EFFECTS: &str = r#"// hans-plugin: {"name":"effects","version":"1.0.0","apiVersion":"1","capabilities":["commands","audit","emit"],"entries":["command"]}
+function command(args, ctx) {
+  hans.audit("ran");
+  hans.note("owner-bound note");
+}
+"#;
+
+#[test]
+fn effects_are_attributed_to_the_session_owner() {
+    let (store, session) = store_with_session("owner");
+    let plugin = load(EFFECTS);
+    command(&plugin, &store, &session, "");
+    let audit_owner: String = store
+        .connection()
+        .query_row(
+            "SELECT username FROM audit_log WHERE action = 'plugin.effects.ran'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit_owner, "alice");
+    let messages = store.list_messages(&session.id, "alice", 10).unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.content.contains("owner-bound note")));
+}
+
+const ENQUEUE: &str = r#"// hans-plugin: {"name":"enqueue","version":"1.0.0","apiVersion":"1","capabilities":["turnHook"],"entries":["afterTurn"]}
+function afterTurn(ctx) { hans.enqueue("follow up"); }
+"#;
+
+#[test]
+fn turn_hook_can_enqueue_an_owner_scoped_prompt() {
+    let (store, session) = store_with_session("enqueue");
+    let plugin = load(ENQUEUE);
+    let sandbox = sandbox();
+    let mut emit = |_event: &Value| true;
+    {
+        let mut turn = PluginTurn::new(
+            PluginSession::new(&store, &session, plugin.as_ref()),
+            &sandbox,
+            &mut emit,
+            4,
+        );
+        plugin.after_turn(&mut turn).unwrap();
+    }
+    let queued = store.list_pending_queue("alice", &session.id).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text, "follow up");
+    assert!(store
+        .list_pending_queue("bob", &session.id)
+        .unwrap()
+        .is_empty());
+}
+
+const ENQUEUE_TWICE: &str = r#"// hans-plugin: {"name":"twice","version":"1.0.0","apiVersion":"1","capabilities":["turnHook"],"entries":["afterTurn"]}
+function afterTurn(ctx) {
+  hans.enqueue("first");
+  hans.enqueue("second");
+}
+"#;
+
+#[test]
+fn enqueue_is_capped_per_turn_hook() {
+    let (store, session) = store_with_session("enqueue-cap");
+    let plugin = load(ENQUEUE_TWICE);
+    let sandbox = sandbox();
+    let mut emit = |_event: &Value| true;
+    let error = {
+        let mut turn = PluginTurn::new(
+            PluginSession::new(&store, &session, plugin.as_ref()),
+            &sandbox,
+            &mut emit,
+            4,
+        );
+        plugin.after_turn(&mut turn).unwrap_err()
+    };
+    assert!(error.contains("limited"), "{error}");
+    let queued = store.list_pending_queue("alice", &session.id).unwrap();
+    assert_eq!(queued.len(), 1, "only the first enqueue is accepted");
+    assert_eq!(queued[0].text, "first");
+}
+
+const CAS: &str = r#"// hans-plugin: {"name":"cas","version":"1.0.0","apiVersion":"1","capabilities":["commands","sessionState","rpc","emit"],"entries":["command","rpc"]}
+function command(args, ctx) {
+  const parts = args.split(" ");
+  if (parts[0] === "save") {
+    hans.state.save({ n: Number(parts[1]) });
+  } else if (parts[0] === "cas") {
+    const result = hans.state.saveIfCurrent({ n: Number(parts[1]) }, Number(parts[2]));
+    hans.note("cas:" + String(result));
+  }
+}
+function rpc(method, params) { return hans.state.loadStamped(); }
+"#;
+
+#[test]
+fn state_cas_round_trips_and_a_stale_stamp_never_wins() {
+    let (store, session) = store_with_session("cas");
+    let plugin = load(CAS);
+    assert_eq!(
+        plugin
+            .rpc(
+                &PluginSession::new(&store, &session, plugin.as_ref()),
+                "get",
+                &json!({})
+            )
+            .unwrap(),
+        Value::Null,
+        "loadStamped is null without a row"
+    );
+
+    command(&plugin, &store, &session, "save 1");
+    let (value, stamp) = crate::plugin_state::load_stamped(&store, "cas", &session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, json!({"n": 1}));
+
+    // The stamp that was read wins.
+    command(&plugin, &store, &session, &format!("cas 2 {stamp}"));
+    let (value, next) = crate::plugin_state::load_stamped(&store, "cas", &session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, json!({"n": 2}));
+    assert!(next > stamp);
+
+    // A result computed from the old stamp loses against the newer row.
+    command(&plugin, &store, &session, &format!("cas 9 {stamp}"));
+    let (value, unchanged) = crate::plugin_state::load_stamped(&store, "cas", &session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, json!({"n": 2}));
+    assert_eq!(unchanged, next);
+
+    let stamped = plugin
+        .rpc(
+            &PluginSession::new(&store, &session, plugin.as_ref()),
+            "get",
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(stamped["state"], json!({"n": 2}));
+    assert_eq!(stamped["stamp"], next);
+}

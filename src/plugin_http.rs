@@ -13,6 +13,9 @@ use std::net::TcpStream;
 
 type HandlerResult = Result<(), HttpError>;
 
+/// Plugin RPC reads per user per minute, like the other per-user routes.
+pub const RPC_PER_MINUTE: u32 = 60;
+
 pub(crate) fn get_plugin(
     app: &App,
     stream: &mut TcpStream,
@@ -21,6 +24,21 @@ pub(crate) fn get_plugin(
     username: &str,
     plugin_name: &str,
 ) -> HandlerResult {
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("plugin_rpc:{username}"),
+        RPC_PER_MINUTE,
+        60_000,
+        crate::db::now_ms().max(0) as u64,
+    ) {
+        crate::http_io::audit_rate_limited(
+            app,
+            &format!("plugin.rpc:{username}"),
+            username,
+            "plugin.rpc",
+            None,
+        );
+        return crate::http_io::send_rate_limited(stream, retry_after_ms, cookie);
+    }
     // Owner scope first, before the plugin is even looked at.
     let Some(session) = app
         .store
