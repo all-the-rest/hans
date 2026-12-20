@@ -1,6 +1,6 @@
 //! HTTP routes of the operator MCP admin surface (#62), split from
 //! `mcp_admin.rs` (ratchet): they map the shared core outcomes to the
-//! fixed responses and never echo a request value.
+//! fixed responses and never echo a credential or config value.
 
 use super::{
     create_server_locked, delete_server_locked, validate_create_body, AUDIT_CREATE, AUDIT_DELETE,

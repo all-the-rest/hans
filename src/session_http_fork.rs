@@ -1,7 +1,8 @@
 //! `POST /api/sessions/:id/fork` (#55/#129), split out of `session_http.rs`
 //! for the ratchet paydown. The order of the guards is part of the contract:
-//! scope first (an invisible id is a `404` and takes no token), then the
-//! cheap body `400`s, then the fork limiter, then the fork transaction.
+//! scope first (an invisible id is a `404`, a readable session owned by
+//! somebody else is a `403`; neither takes a token), then the cheap body
+//! `400`s, then the fork limiter, then the fork transaction.
 
 use super::{bad_request, owned_session, send_scope_error, HandlerResult, FORK_PER_MINUTE};
 use crate::http::{json_response, send_rate_limited, App, HttpError};

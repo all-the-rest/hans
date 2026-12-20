@@ -18,8 +18,10 @@ Inside an automation `code` action (in addition to `state`, `now`, `runs`,
 | `counter` | `counter(name, delta = 1)` | add to a named counter aggregate |
 
 All three return `true` when the emission was recorded and `false` when it
-was dropped (rate limit or storage error) - a dropped emission never
-throws, so observability can never break a run. Invalid arguments throw a
+was dropped (rate limit, storage error, or the owning automation was deleted
+concurrently - the write re-checks the automation row inside its
+transaction) - a dropped emission never throws, so observability can never
+break a run. Invalid arguments throw a
 `TypeError`; with `automations.observabilityEnabled: false` every call
 throws `ToolError: observability is disabled`.
 

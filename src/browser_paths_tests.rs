@@ -76,6 +76,7 @@ fn recursive_removal_stops_at_the_entry_budget() {
     // Each run removes up to the budget, so a retry helps; manual cleanup
     // also works. The endpoint path is never named in the error.
     assert!(!error.contains("DELETE /api/sessions"), "{error}");
+    assert!(error.contains("retry the owner deletion"), "{error}");
     assert!(error.contains("manually"), "{error}");
     assert_eq!(budget, 0);
     // At most the budgeted names were removed; the rest is still there.

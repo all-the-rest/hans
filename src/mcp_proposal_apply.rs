@@ -119,6 +119,11 @@ fn apply_operator(
                 // row exists exactly once instead of discarding the proposal.
                 None => {
                     app.mcp.remove_server(&proposal.name);
+                    // The converging arm skips `delete_server_locked`, so an
+                    // operator policy row left behind by a crash after the
+                    // config write would survive. Best effort and idempotent:
+                    // a missing row is not an error.
+                    let _ = crate::mcp_policy_store::delete_server(&app.store, &proposal.name);
                 }
             }
             audit_once(app, proposal, username, ip).map_err(|_| ApplyError::Internal)?;

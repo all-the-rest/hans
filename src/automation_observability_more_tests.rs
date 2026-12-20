@@ -130,11 +130,12 @@ fn the_redundant_counter_owner_index_is_dropped_on_existing_databases() {
     let (path, store) = store();
     // An older database still carries the index the schema no longer
     // creates; opening it again must drop it, not only fresh databases.
+    // The historical DDL included `name` as a third column.
     store
         .lock()
         .execute(
             "CREATE INDEX automation_counters_owner_idx \
-               ON automation_counters(username, automation_id)",
+               ON automation_counters(username, automation_id, name)",
             [],
         )
         .unwrap();

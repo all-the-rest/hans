@@ -16,7 +16,7 @@
 //! The bus is a single-process, single-lock structure: sequence allocation,
 //! ring insert, replay snapshot and subscriber registration all happen under
 //! one lock hold, so no event is lost between replay and live delivery.
-//! Payloads larger than [`MAX_EVENT_DATA_BYTES`] are replaced by a bounded
+//! Payloads larger than `MAX_EVENT_DATA_BYTES` are replaced by a bounded
 //! placeholder so a stray content payload can never bloat the ring.
 //!
 //! Reserved event types for later waves: `session.created|updated|deleted`,
@@ -37,13 +37,13 @@ use std::time::Duration;
 pub const RING_CAP: usize = 2048;
 /// Bounded live channel per subscription (`docs/events.md`): a slow consumer
 /// is dropped instead of blocking the bus.
-pub const CHANNEL_CAP: usize = 256;
+pub(crate) const CHANNEL_CAP: usize = 256;
 /// Maximum live SSE subscriptions one owner may hold at once.
 pub const MAX_SUBS_PER_OWNER: usize = 8;
 /// Maximum serialized size of an event payload (`docs/events.md`); larger
 /// payloads are replaced by a placeholder (the event contract is ids/status
 /// metadata only).
-pub const MAX_EVENT_DATA_BYTES: usize = 8192;
+pub(crate) const MAX_EVENT_DATA_BYTES: usize = 8192;
 
 type Subscriber = (u64, String, mpsc::SyncSender<Arc<Value>>);
 type RingEntry = (u64, Arc<Value>);

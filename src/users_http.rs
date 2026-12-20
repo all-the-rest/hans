@@ -149,8 +149,14 @@ fn create(
     };
     // Remember the requested shape: an idempotent retry returns the existing
     // account, and the caller deserves to see which requested fields differ
-    // instead of silently believing everything matched.
-    let requested = (input.username.clone(), input.role.clone(), input.disabled);
+    // instead of silently believing everything matched. `disabled` counts
+    // only when the body actually set it - the parser defaults an omitted
+    // field to `false`, which must not read as "requested enabled".
+    let requested = (
+        input.username.clone(),
+        input.role.clone(),
+        body.get("disabled").map(|_| input.disabled),
+    );
     match create_user(app, actor, input, ip) {
         Ok((user, created)) => {
             let status = if created { 201 } else { 200 };
@@ -163,7 +169,10 @@ fn create(
                 if requested.1.as_deref().is_some_and(|role| role != user.role) {
                     mismatch.push("role");
                 }
-                if requested.2 != user.disabled {
+                if requested
+                    .2
+                    .is_some_and(|disabled| disabled != user.disabled)
+                {
                     mismatch.push("disabled");
                 }
                 payload["mismatch"] = json!(mismatch);

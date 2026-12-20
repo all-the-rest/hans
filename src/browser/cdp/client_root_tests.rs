@@ -1,6 +1,9 @@
-//! Root-only CDP client tests: real cross-UID `SO_PEERCRED` checks and
-//! privileged `chown` fixtures. Included as a submodule of `client_tests`, so
-//! it shares `socket_dir`/`assert_no_bytes`; never contains a production path.
+//! Privileged CDP client tests: real cross-UID `SO_PEERCRED` checks and
+//! `chown` fixtures. The cross-UID rejection test is root-only; the
+//! second-process accept test also runs unprivileged (same UID) and only
+//! switches to the sandbox UID as root. Included as a submodule of
+//! `client_tests`, so it shares `socket_dir`/`assert_no_bytes`; never
+//! contains a production path.
 
 use super::*;
 

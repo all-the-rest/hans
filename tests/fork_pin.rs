@@ -20,6 +20,7 @@ struct Fixture {
     dir: PathBuf,
     store: Arc<Store>,
     events: Arc<hans::events::EventBus>,
+    limiter: Arc<hans::ratelimit::RateLimiter>,
     secret: String,
 }
 
@@ -63,6 +64,7 @@ fn fixture() -> Fixture {
     let app = hans::http::App::create(cfg, &mut |_| {}).unwrap();
     let store = app.store.clone();
     let events = app.events.clone();
+    let limiter = app.limiter.clone();
     let (listener, port) = hans::http::bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
@@ -73,6 +75,7 @@ fn fixture() -> Fixture {
         dir,
         store,
         events,
+        limiter,
         secret,
     }
 }
@@ -366,18 +369,21 @@ fn foreign_fork_404_does_not_consume_fork_quota() {
         )
     };
 
-    // Drain bob's fork bucket with requests that pass the cheap validation:
-    // an unknown boundary is a 400, but it reaches the fork transaction and
-    // therefore consumes a token. The bucket refills continuously, so drain
-    // until it answers 429 instead of assuming an exact request count.
+    // Drain bob's fork bucket directly on the shared limiter instead of
+    // paying one scrypt password verification per HTTP request. The bucket
+    // refills continuously, so consume until it rejects.
     let mut attempts = 0;
-    loop {
-        let (status, _) = fork(&own.id, &bob, "{\"beforeMessageId\":999999}");
+    while f
+        .limiter
+        .check(
+            "session_fork:bob",
+            hans::session_http::FORK_PER_MINUTE,
+            60_000,
+            now_ms().max(0) as u64,
+        )
+        .is_ok()
+    {
         attempts += 1;
-        if status == 429 {
-            break;
-        }
-        assert_eq!(status, 400);
         assert!(attempts < 200, "fork bucket never drained");
     }
     assert!(attempts >= hans::session_http::FORK_PER_MINUTE);

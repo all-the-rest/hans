@@ -113,8 +113,11 @@ fn stats_note(
 /// overrides and isolates - Trojan Source). Everything else stays literal,
 /// including combining marks, variation selectors and ZWJ emoji sequences:
 /// `escape_debug` would escape those too, but they are printable text that
-/// users expect to see unchanged. Surrogates (Cs) cannot occur in a Rust
-/// `str`. Quotes and backslash stay literal as well.
+/// users expect to see unchanged. Other non-bidi Cf characters (tag
+/// characters, zero-width space, BOM) also stay literal by contract: they do
+/// not reorder or hide the surrounding text, and escaping tag sequences would
+/// mangle legitimate emoji (e.g. subdivision flags). Surrogates (Cs) cannot
+/// occur in a Rust `str`. Quotes and backslash stay literal as well.
 fn control_safe(text: &str) -> String {
     text.chars()
         .map(|c| {

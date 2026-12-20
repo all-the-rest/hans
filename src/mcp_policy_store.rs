@@ -223,23 +223,25 @@ pub fn server_initialized(store: &Store, server: &str) -> Result<bool, String> {
 
 type ToolRow = (String, i64, String, i64, i64, String, String, String);
 
-/// Create the server row if absent (operator owner), so the next sync is
-/// non-bootstrap (pending-review). INSERT OR IGNORE keeps an existing owner.
 /// Whether a policy server row exists for `server` (owner-scoped read).
 pub fn server_row_exists(store: &Store, server: &str) -> bool {
     let conn = store.lock();
     server_owner(&conn, server).ok().flatten().is_some()
 }
 
-pub fn ensure_server_row(store: &Store, server: &str, owner: &str) -> Result<(), String> {
-    store
+/// Create the server row if absent (operator owner), so the next sync is
+/// non-bootstrap (pending-review). INSERT OR IGNORE keeps an existing owner.
+/// Returns whether this call actually inserted the row, so a caller can undo
+/// only its own seed.
+pub fn ensure_server_row(store: &Store, server: &str, owner: &str) -> Result<bool, String> {
+    let inserted = store
         .lock()
         .execute(
             "INSERT OR IGNORE INTO mcp_tool_servers (server, owner, updated_at) VALUES (?1, ?2, ?3)",
             params![server, owner, now_ms()],
         )
         .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(inserted > 0)
 }
 
 /// Plaintext classification column for one tool, or None for unknown.

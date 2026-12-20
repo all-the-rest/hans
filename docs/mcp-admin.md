@@ -167,7 +167,7 @@ free text; the automation `systemPrompt` below is the enum):
   and subagent children store the effective intersection below.
 
 The **effective** subset of one step is the intersection of the stored session
-subset and the run pin (`pin ∩ session`), with an absent side meaning "no
+subset and the run pin (`session ∩ pin`), with an absent side meaning "no
 restriction": no pin and no stored subset is unrestricted within the agent
 allowlist, an empty stored subset stays empty even with a non-empty pin, and a
 pin can never bring back a server the session dropped. The same value gates
@@ -346,8 +346,9 @@ row is read under the shared config write lock so its version cannot change
 between reads. A user update therefore never overwrites a newer row,
 and an operator delete never removes a recreated same-named server. An
 operator delete whose root entry is already gone converges on the deleted
-state (a crash retry after the config write) instead of a `500` left pending,
-and the per-resource audit row is still written exactly once. Transient
+state (a crash retry after the config write) instead of a `409` that
+discards the proposal, and the per-resource audit row is still written
+exactly once. Transient
 store/config errors (database error, quota race) answer `500` and leave the
 proposal pending for a retry; only genuine gone/changed outcomes answer
 `409`. A failed per-resource audit write is treated the same way: the

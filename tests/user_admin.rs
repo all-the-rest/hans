@@ -147,6 +147,16 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
         None,
     );
     assert_eq!(status, 401, "disable must revoke an already issued cookie");
+    // An omitted `disabled` is not a request: the idempotent retry must not
+    // report a mismatch just because the existing account is disabled.
+    let (status, body, _) = admin_request(
+        server.port,
+        "POST",
+        "/api/admin/users",
+        Some(&json!({"username": "carol2", "externalId": "bff-9"}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["mismatch"], json!([]), "{body}");
 
     // Enable again, create data, then delete: the account and its rows go.
     let (status, _, _) = admin_request(

@@ -712,10 +712,11 @@ impl Sandbox {
             return Err(format!("browser sandbox unavailable: {problem}"));
         }
         if launch.uid < 1000 || launch.gid < 1000 {
-            return Err(
-                "browser sandbox requires dedicated UID/GID >= 1000 (never root/system IDs)"
-                    .to_string(),
-            );
+            // A permanent configuration gap, not a transient launch failure:
+            // the prefix keeps the manager's state sticky (`Unsupported`).
+            return Err(crate::browser_sandbox::unavailable(
+                "browser sandbox requires dedicated UID/GID >= 1000 (never root/system IDs)",
+            ));
         }
         validate_env_names(launch.env_allowlist)?;
         if !crate::config::valid_username(launch.username) {
@@ -755,9 +756,10 @@ impl Sandbox {
                 continue;
             }
             if let Some(reason) = crate::config_browser::forbidden_env_name_reason(name) {
-                return Err(format!(
+                // A rejected name is a permanent configuration error.
+                return Err(crate::browser_sandbox::unavailable(format!(
                     "browser sandbox env allowlist rejects {name}: {reason}"
-                ));
+                )));
             }
             if selected.iter().any(|(seen, _)| seen == name) {
                 continue;

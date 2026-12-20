@@ -395,18 +395,18 @@ Der eigentliche Pin liegt auf der gelieferten Inbox-Nachricht: der Lauf
 löst Subset und Prompt-Modus einmal gegen die Live-Registry auf
 (zurückgezogene Server fallen heraus, nichts wird erweitert) und der
 konsumierende Turn fixiert seine MCP-Tool-Definitionen beim ersten
-erfolgreichen gepinnten Step (ein fehlgeschlagener Session-Read verschiebt die
-Fixierung). Ein Config-Reload kann sie damit nicht austauschen und der
+erfolgreichen gepinnten Step (ein fehlgeschlagener oder verschwundener
+Session-Read verschiebt die Fixierung). Ein Config-Reload kann sie damit nicht austauschen und der
 Prompt wechselt nicht; Subagenten-Kinder erben nur die Metadaten des Pins,
 nie die aufgelösten Definitionen. `systemPrompt` ist auf den gelieferten Turn
 beschränkt: Kinder erben das MCP-Subset, aber nie den Prompt-Modus - auch
 `default` entfernt nie den Prompt des Kind-Agenten. `plan` bleibt read-only und
 sieht auch mit Pin keine MCP-Tools.
 
-Das effektive Subset ist eine Schnittmenge, keine Vereinigung: das
-gespeicherte Session-Subset ist die harte Obergrenze, der Pin verengt
-darüber hinaus. Fehlt eine Seite, gilt die andere; ein gespeichertes `[]`
-bleibt `[]`, auch mit nicht-leerem Pin. Dieselbe Regel gilt für Kinder und
+Das effektive Subset ist eine Schnittmenge, keine Vereinigung: der Pin
+verengt das gespeicherte Session-Subset und das Session-Subset verengt den
+Pin - keine Seite erweitert die andere. Fehlt eine Seite, gilt die andere;
+ein gespeichertes `[]` bleibt `[]`, auch mit nicht-leerem Pin. Dieselbe Regel gilt für Kinder und
 Subagenten (`parent ∩ pin`, nie `pin.or(parent)`), Forks erben das
 gespeicherte Session-Subset. Der Wert wird pro Step einmal aufgelöst und
 sowohl für das Tool-Angebot als auch für die Dispatch-Gates (Browser und
@@ -555,7 +555,8 @@ statt in einem permanenten `Unsupported`: Bei `ENOTCONN`/`EINTR` wird
 `connect` erneut ausgelöst, sodass ein geleerter Backlog den Aufbau noch
 innerhalb des Timeouts abschließen kann; bleibt er voll, läuft die Zeit ab.
 Ein Pfad mit eingebettetem NUL-Byte wird zusätzlich direkt in
-`connect_with_timeout` abgelehnt (Defense-in-Depth vor der `lstat`-Prüfung).
+`connect_with_timeout` abgelehnt (Defense-in-Depth zusätzlich zur
+`lstat`-Prüfung).
 
 Die Kernel-Grenze über echte UIDs hinweg ist weiterhin nicht auf
 unprivilegierten Hosts verifiziert: `tests/isolation.rs::browser_profile_isolation`

@@ -100,8 +100,9 @@ sees that metadata, share grantees and public viewers do not. The consuming
 turn keeps them: its MCP tool definitions are captured on the first
 successful pinned step (a failed session read defers the capture; a vanished
 row never captures), so a config reload cannot swap them. The pin is
-intersected with the session's own stored subset (the session is the hard cap,
-the pin narrows further); a pin delivered mid-run applies from the next step
+intersected with the session's own stored subset (the pin narrows the session
+subset and the session subset narrows the pin - neither widens the other); a
+pin delivered mid-run applies from the next step
 and later pins never replace it. The frozen offer is not a per-server
 availability pin: dispatch still re-resolves the live registry, so only the
 effective subset (session ∩ pin) is a hard cap. The pin's scope ends at the
