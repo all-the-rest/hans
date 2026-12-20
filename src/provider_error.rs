@@ -173,9 +173,16 @@ pub fn read_error_body_cancellable(
     cancelled: impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(read_error_body_until(reader, deadline, || false));
-    });
+    let spawned = std::thread::Builder::new()
+        .name("hans-provider-error-body".to_string())
+        .spawn(move || {
+            let _ = sender.send(read_error_body_until(reader, deadline, || false));
+        });
+    if spawned.is_err() {
+        // No thread available: keep the status classification with an empty
+        // body instead of panicking or pretending the turn was cancelled.
+        return Some(Vec::new());
+    }
     loop {
         if cancelled() {
             return None;
@@ -186,8 +193,13 @@ pub fn read_error_body_cancellable(
             Err(RecvTimeoutError::Timeout) => {
                 if Instant::now() >= deadline {
                     // The reader thread is bounded by the same deadline; give
-                    // it one poll interval to hand over what it read.
-                    return receiver.recv_timeout(CANCEL_POLL_INTERVAL).ok();
+                    // it one poll interval to hand over what it read. `None`
+                    // stays reserved for observed cancellation, so a reader
+                    // that is still blocked must not erase the HTTP status.
+                    let bytes = receiver
+                        .recv_timeout(CANCEL_POLL_INTERVAL)
+                        .unwrap_or_default();
+                    return if cancelled() { None } else { Some(bytes) };
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return Some(Vec::new()),
@@ -363,6 +375,28 @@ mod tests {
             started.elapsed() >= Duration::from_millis(10)
         });
         assert!(bytes.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cancellable_error_body_read_keeps_result_after_deadline_without_cancel() {
+        struct Slow(Duration);
+        impl Read for Slow {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(self.0);
+                Ok(0)
+            }
+        }
+        let started = Instant::now();
+        let outcome = read_error_body_cancellable(
+            Slow(Duration::from_millis(300)),
+            started + Duration::from_millis(20),
+            || false,
+        );
+        assert!(
+            outcome.is_some(),
+            "a non-cancelled read must keep a result for status classification"
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
