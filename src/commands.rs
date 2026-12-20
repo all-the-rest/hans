@@ -6,17 +6,17 @@ use crate::goals::Goal;
 use crate::plugins::Plugins;
 use crate::sandbox::Sandbox;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub struct CommandContext<'a> {
-    pub store: &'a Store,
-    pub sandbox: &'a Sandbox,
+    pub store: &'a Arc<Store>,
+    pub sandbox: &'a Arc<Sandbox>,
     pub session: &'a Session,
     pub username: &'a str,
     /// Only the HTTP layer has the full runtime; standalone tests pass `None`.
     pub automation: Option<Arc<crate::automations::AutomationRuntime>>,
-    /// Enabled built-in plugins; `None` in tests that only exercise core
-    /// commands.
+    /// Enabled plugins; `None` in tests that only exercise core commands.
     pub plugins: Option<&'a Plugins>,
     pub emit: &'a mut dyn FnMut(&Value) -> bool,
 }
@@ -32,11 +32,36 @@ impl CommandContext<'_> {
     }
 }
 
+/// One command handler: a plain function pointer, so core commands stay a
+/// const table. Plugin commands are dispatched by name instead (their
+/// dispatch needs the plugin identity).
+pub type CommandFn = fn(&mut CommandContext<'_>, &str) -> Result<(), String>;
+
+/// One command. Core commands carry a plain function; plugin commands leave
+/// `run` empty because their dispatch needs the plugin identity, which
+/// `Plugins::run_command` supplies.
+#[derive(Clone, Debug)]
 pub struct CommandSpec {
-    pub name: &'static str,
-    pub usage: &'static str,
-    pub summary: &'static str,
-    pub run: fn(&mut CommandContext<'_>, &str) -> Result<(), String>,
+    pub name: Cow<'static, str>,
+    pub usage: Cow<'static, str>,
+    pub summary: Cow<'static, str>,
+    pub run: Option<CommandFn>,
+}
+
+impl CommandSpec {
+    pub const fn core(
+        name: &'static str,
+        usage: &'static str,
+        summary: &'static str,
+        run: CommandFn,
+    ) -> Self {
+        Self {
+            name: Cow::Borrowed(name),
+            usage: Cow::Borrowed(usage),
+            summary: Cow::Borrowed(summary),
+            run: Some(run),
+        }
+    }
 }
 
 fn help(ctx: &mut CommandContext<'_>, _args: &str) -> Result<(), String> {
@@ -52,32 +77,27 @@ fn help(ctx: &mut CommandContext<'_>, _args: &str) -> Result<(), String> {
     ctx.note(&lines.join("\n"))
 }
 
-/// Adding a slash command is one entry here plus its implementation.
+/// Adding a core slash command is one entry here plus its implementation.
 pub const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        name: "goal",
-        usage: "goal <text>",
-        summary: "Set, show, pause, resume, verify or clear the session goal",
-        run: crate::goals::command,
-    },
-    CommandSpec {
-        name: "automation",
-        usage: "automation list|create|stats|events|status|pause|resume|run|delete",
-        summary: "Manage background automations (when enabled)",
-        run: crate::automations::command,
-    },
-    CommandSpec {
-        name: "function",
-        usage: "function list|create|delete",
-        summary: "Manage persisted functions (when enabled)",
-        run: crate::functions::command,
-    },
-    CommandSpec {
-        name: "help",
-        usage: "help",
-        summary: "List available commands",
-        run: help,
-    },
+    CommandSpec::core(
+        "goal",
+        "goal <text>",
+        "Set, show, pause, resume, verify or clear the session goal",
+        crate::goals::command,
+    ),
+    CommandSpec::core(
+        "automation",
+        "automation list|create|stats|events|status|pause|resume|run|delete",
+        "Manage background automations (when enabled)",
+        crate::automations::command,
+    ),
+    CommandSpec::core(
+        "function",
+        "function list|create|delete",
+        "Manage persisted functions (when enabled)",
+        crate::functions::command,
+    ),
+    CommandSpec::core("help", "help", "List available commands", help),
 ];
 
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
@@ -86,8 +106,17 @@ pub fn find(name: &str) -> Option<&'static CommandSpec> {
 
 /// Core commands win over plugin commands with the same name.
 pub fn run(ctx: &mut CommandContext<'_>, name: &str, args: &str) -> Result<(), String> {
-    let spec = find(name)
-        .or_else(|| ctx.plugins.and_then(|plugins| plugins.command(name)))
-        .ok_or_else(|| format!("unknown command: /{name}"))?;
-    (spec.run)(ctx, args)
+    if let Some(spec) = find(name) {
+        let run = spec
+            .run
+            .ok_or_else(|| format!("command /{name} has no handler"))?;
+        return run(ctx, args);
+    }
+    let plugins = ctx.plugins;
+    if let Some(plugins) = plugins {
+        if plugins.command_owner(name).is_some() {
+            return plugins.run_command(ctx, name, args);
+        }
+    }
+    Err(format!("unknown command: /{name}"))
 }

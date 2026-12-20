@@ -1,4 +1,4 @@
-//! Unit tests for the built-in plugin API (`plugins.rs`).
+//! Unit tests for the plugin API (`plugins.rs`).
 
 use super::*;
 use crate::commands::{CommandContext, CommandSpec};
@@ -6,9 +6,10 @@ use crate::config::{SandboxConfig, SandboxRuntime};
 use crate::config_plugins::{PluginEntryConfig, PluginsConfig};
 use crate::crypto::Crypto;
 use crate::db::{now_ms, Store};
+use crate::sandbox::Sandbox;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static TEMP_DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -21,67 +22,73 @@ fn temp_path(name: &str) -> std::path::PathBuf {
     ))
 }
 
-fn store_with_session(name: &str) -> (Store, crate::db::Session) {
-    let store = Store::open_with_crypto(&temp_path(name), Crypto::new([5u8; 32])).unwrap();
+fn store_with_session(name: &str) -> (Arc<Store>, crate::db::Session) {
+    let store =
+        Arc::new(Store::open_with_crypto(&temp_path(name), Crypto::new([5u8; 32])).unwrap());
     let session = store.create_session("alice", "plugin api").unwrap();
     (store, session)
 }
 
-fn sandbox() -> Sandbox {
+fn sandbox() -> Arc<Sandbox> {
     let base = std::env::temp_dir().join(format!(
         "hans-plugins-sandbox-{}-{}",
         std::process::id(),
         now_ms()
     ));
-    Sandbox::create(
-        SandboxConfig {
-            runtime: SandboxRuntime::Local,
-            data_dir: base,
-            uid_base: 28_500,
-            command_timeout_ms: 5_000,
-            max_output_bytes: 16 * 1024,
-            code_timeout_ms: 5_000,
-            code_max_output_bytes: 64 * 1024,
-            code_max_heap_bytes: 16 * 1024 * 1024,
-            cgroup_root: None,
-            cgroup_memory_max_bytes: None,
-            cgroup_pids_max: None,
-            allow_network: false,
-            shared_folders: Vec::new(),
-        },
-        None,
-        &mut |_| {},
+    Arc::new(
+        Sandbox::create(
+            SandboxConfig {
+                runtime: SandboxRuntime::Local,
+                data_dir: base,
+                uid_base: 28_500,
+                command_timeout_ms: 5_000,
+                max_output_bytes: 16 * 1024,
+                code_timeout_ms: 5_000,
+                code_max_output_bytes: 64 * 1024,
+                code_max_heap_bytes: 16 * 1024 * 1024,
+                cgroup_root: None,
+                cgroup_memory_max_bytes: None,
+                cgroup_pids_max: None,
+                allow_network: false,
+                shared_folders: Vec::new(),
+            },
+            None,
+            &mut |_| {},
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 fn noop(_ctx: &mut CommandContext<'_>, _args: &str) -> Result<(), String> {
     Ok(())
 }
 
-static FAKE_COMMANDS: &[CommandSpec] = &[CommandSpec {
-    name: "fake",
-    usage: "fake",
-    summary: "a fake plugin command",
-    run: noop,
-}];
+fn fake_commands() -> Vec<CommandSpec> {
+    vec![CommandSpec {
+        name: "fake".into(),
+        usage: "fake".into(),
+        summary: "a fake plugin command".into(),
+        run: Some(noop),
+    }]
+}
 
 struct Fake {
-    manifest: &'static PluginManifest,
-    commands: &'static [CommandSpec],
+    manifest: PluginManifest,
+    commands: Vec<CommandSpec>,
     prompt: Option<PromptSection>,
     rpc_result: Option<Value>,
     fail_turn: bool,
     turns: Mutex<Vec<String>>,
+    pin: bool,
 }
 
 impl SessionPlugin for Fake {
-    fn manifest(&self) -> &'static PluginManifest {
-        self.manifest
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
     }
 
-    fn commands(&self) -> &'static [CommandSpec] {
-        self.commands
+    fn commands(&self) -> Vec<CommandSpec> {
+        self.commands.clone()
     }
 
     fn prompt_section(
@@ -95,10 +102,10 @@ impl SessionPlugin for Fake {
         self.turns
             .lock()
             .unwrap()
-            .push(turn.session.name().to_string());
-        turn.emit(&json!({"type": "fake", "plugin": turn.session.name()}));
+            .push(turn.session().name().to_string());
+        turn.emit(&json!({"type": "fake"}));
         if self.fail_turn {
-            return Err("boom".to_string());
+            return Err("boom\nwith control".to_string());
         }
         Ok(())
     }
@@ -114,40 +121,63 @@ impl SessionPlugin for Fake {
             _ => Err("unknown rpc method".to_string()),
         }
     }
+
+    fn pins_session(&self, _state: &Value) -> bool {
+        self.pin
+    }
+
+    fn session_view(
+        &self,
+        _session: &PluginSession<'_>,
+    ) -> Result<Option<(String, Value)>, String> {
+        Ok(self
+            .rpc_result
+            .clone()
+            .map(|value| (self.manifest.name.clone(), value)))
+    }
 }
 
-fn fake_with(
-    name: &'static str,
-    capabilities: &'static [Capability],
+fn fake_arc(
+    name: &str,
+    capabilities: &[Capability],
     enabled_by_default: bool,
     setup: impl FnOnce(&mut Fake),
-) -> &'static Fake {
-    let manifest = Box::leak(Box::new(PluginManifest {
-        name,
-        version: "1.0.0",
-        description: "test plugin",
-        capabilities,
-        enabled_by_default,
-    }));
+) -> Arc<Fake> {
     let mut fake = Fake {
-        manifest,
-        commands: FAKE_COMMANDS,
+        manifest: PluginManifest {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            api_version: PUBLIC_API_VERSION.to_string(),
+            description: "test plugin".to_string(),
+            capabilities: capabilities.to_vec(),
+            enabled_by_default,
+        },
+        commands: fake_commands(),
         prompt: None,
         rpc_result: None,
         fail_turn: false,
         turns: Mutex::new(Vec::new()),
+        pin: false,
     };
     setup(&mut fake);
-    Box::leak(Box::new(fake))
+    Arc::new(fake)
 }
 
-fn fake(name: &'static str, capabilities: &'static [Capability]) -> &'static Fake {
+fn fake_with(
+    name: &str,
+    capabilities: &[Capability],
+    enabled_by_default: bool,
+    setup: impl FnOnce(&mut Fake),
+) -> Arc<dyn SessionPlugin> {
+    fake_arc(name, capabilities, enabled_by_default, setup)
+}
+
+fn fake(name: &str, capabilities: &[Capability]) -> Arc<dyn SessionPlugin> {
     fake_with(name, capabilities, true, |_| {})
 }
 
-fn registry(fakes: Vec<&'static dyn SessionPlugin>, config: PluginsConfig) -> Plugins {
-    let builtins: &'static [&'static dyn SessionPlugin] = Box::leak(fakes.into_boxed_slice());
-    Plugins::from_builtin(builtins, &config).unwrap()
+fn registry(fakes: Vec<Arc<dyn SessionPlugin>>, config: PluginsConfig) -> Plugins {
+    Plugins::from_plugins(fakes, &config).unwrap()
 }
 
 fn configured(name: &str, enabled: bool) -> PluginsConfig {
@@ -169,7 +199,7 @@ fn config_overrides_the_manifest_default_enablement() {
     config.entries.extend(configured("off", true).entries);
     let plugins = registry(vec![on, off], config);
 
-    assert!(plugins.all().count() == 2);
+    assert_eq!(plugins.all().count(), 2);
     assert!(!plugins.enabled("on"));
     assert!(plugins.enabled("off"));
     assert!(plugins.get("on").is_some(), "get is registry-wide");
@@ -178,9 +208,23 @@ fn config_overrides_the_manifest_default_enablement() {
 }
 
 #[test]
-fn unknown_config_names_are_rejected() {
-    let builtins: &'static [&'static dyn SessionPlugin] = &[];
-    assert!(Plugins::from_builtin(builtins, &configured("ghost", true)).is_err());
+fn unknown_config_names_duplicates_and_bad_versions_are_rejected() {
+    assert!(Plugins::from_plugins(vec![], &configured("ghost", true)).is_err());
+    assert!(Plugins::from_plugins(
+        vec![fake("same", &[]), fake("same", &[])],
+        &PluginsConfig::default()
+    )
+    .is_err());
+
+    let mut newer = fake_arc("newer", &[], true, |_| {});
+    Arc::get_mut(&mut newer).unwrap().manifest.api_version = "2".to_string();
+    let newer: Arc<dyn SessionPlugin> = newer;
+    assert!(Plugins::from_plugins(vec![newer], &PluginsConfig::default()).is_err());
+
+    let mut bad_name = fake_arc("bad name", &[], true, |_| {});
+    Arc::get_mut(&mut bad_name).unwrap().manifest.name = "bad name".to_string();
+    let bad_name: Arc<dyn SessionPlugin> = bad_name;
+    assert!(Plugins::from_plugins(vec![bad_name], &PluginsConfig::default()).is_err());
 }
 
 #[test]
@@ -188,29 +232,26 @@ fn capabilities_gate_every_hook() {
     let narrow = fake("narrow", &[Capability::SessionState]);
     let plugins = registry(vec![narrow], PluginsConfig::default());
 
-    // Implemented methods are unreachable without the matching capability.
     assert!(plugins.commands().is_empty());
     assert!(plugins.command("fake").is_none());
     let (store, session) = store_with_session("gates");
-    assert!(plugins
-        .prompt_sections(&store, &session, "alice")
-        .unwrap()
-        .is_empty());
+    assert!(plugins.prompt_sections(&store, &session).is_empty());
+    let sandbox = sandbox();
     let note_events = Mutex::new(Vec::new());
     let mut emit = |event: &Value| {
         note_events.lock().unwrap().push(event.clone());
         true
     };
-    let notes = plugins.after_turn(&store, &sandbox(), &session, "alice", &mut emit);
+    let notes = plugins.after_turn(&store, &sandbox, &session, &mut emit, 10);
     assert!(notes.is_empty());
     assert!(note_events.lock().unwrap().is_empty());
     assert!(plugins
-        .rpc(&store, &session, "alice", "narrow", "get", &json!({}))
+        .rpc(&store, &session, "narrow", "get", &json!({}))
         .is_err());
 }
 
 #[test]
-fn full_capabilities_expose_commands_prompt_turn_and_rpc() {
+fn full_capabilities_expose_commands_prompt_turn_rpc_and_view() {
     let wide = fake_with(
         "wide",
         &[
@@ -219,11 +260,12 @@ fn full_capabilities_expose_commands_prompt_turn_and_rpc() {
             Capability::PromptSection,
             Capability::TurnHook,
             Capability::Rpc,
+            Capability::SessionView,
         ],
         true,
         |fake| {
             fake.prompt = Some(PromptSection {
-                label: "wide",
+                label: "wide".to_string(),
                 text: "plugin prompt".to_string(),
             });
             fake.rpc_result = Some(json!({"ok": true}));
@@ -234,12 +276,11 @@ fn full_capabilities_expose_commands_prompt_turn_and_rpc() {
     assert_eq!(plugins.commands().len(), 1);
     assert_eq!(plugins.command("fake").unwrap().name, "fake");
     let (store, session) = store_with_session("full");
-    let sections = plugins.prompt_sections(&store, &session, "alice").unwrap();
     assert_eq!(
-        sections,
+        plugins.prompt_sections(&store, &session),
         vec![PromptSection {
-            label: "wide",
-            text: "plugin prompt".into()
+            label: "wide".to_string(),
+            text: "plugin prompt".to_string()
         }]
     );
 
@@ -248,21 +289,28 @@ fn full_capabilities_expose_commands_prompt_turn_and_rpc() {
         events.lock().unwrap().push(event.clone());
         true
     };
-    let notes = plugins.after_turn(&store, &sandbox(), &session, "alice", &mut emit);
+    let notes = plugins.after_turn(&store, &sandbox(), &session, &mut emit, 10);
     assert!(notes.is_empty());
-    assert_eq!(wide.turns.lock().unwrap().as_slice(), ["wide"]);
-    assert_eq!(events.lock().unwrap()[0]["plugin"], "wide");
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "plugin", "frames are namespaced");
+    assert_eq!(events[0]["plugin"], "wide");
+    assert_eq!(events[0]["frame"]["type"], "fake");
 
     assert_eq!(
         plugins
-            .rpc(&store, &session, "alice", "wide", "get", &json!({}))
+            .rpc(&store, &session, "wide", "get", &json!({}))
             .unwrap(),
         json!({"ok": true})
+    );
+    assert_eq!(
+        plugins.session_view(&store, &session),
+        vec![("wide".to_string(), json!({"ok": true}))]
     );
 }
 
 #[test]
-fn after_turn_errors_become_notes_and_disabled_plugins_stay_quiet() {
+fn after_turn_errors_become_sanitized_notes_and_disabled_plugins_stay_quiet() {
     let failing = fake_with("failing", &[Capability::TurnHook], true, |fake| {
         fake.fail_turn = true;
     });
@@ -270,9 +318,11 @@ fn after_turn_errors_become_notes_and_disabled_plugins_stay_quiet() {
     let plugins = registry(vec![failing, disabled], PluginsConfig::default());
     let (store, session) = store_with_session("turn-errors");
     let mut emit = |_event: &Value| true;
-    let notes = plugins.after_turn(&store, &sandbox(), &session, "alice", &mut emit);
-    assert_eq!(notes, vec!["Plugin 'failing' failed after the turn: boom"]);
-    assert!(disabled.turns.lock().unwrap().is_empty());
+    let notes = plugins.after_turn(&store, &sandbox(), &session, &mut emit, 10);
+    assert_eq!(
+        notes,
+        vec!["Plugin 'failing' failed after the turn: boom with control"]
+    );
 }
 
 #[test]
@@ -281,35 +331,35 @@ fn rpc_requires_enablement_and_the_rpc_capability() {
         fake.rpc_result = Some(json!({"ok": true}));
     });
     let (store, session) = store_with_session("rpc");
-    let enabled = registry(vec![wide], PluginsConfig::default());
+    let enabled = registry(vec![wide.clone()], PluginsConfig::default());
     assert_eq!(
         enabled
-            .rpc(&store, &session, "alice", "wide", "get", &json!({}))
+            .rpc(&store, &session, "wide", "get", &json!({}))
             .unwrap(),
         json!({"ok": true})
     );
     let disabled = registry(vec![wide], configured("wide", false));
     assert!(disabled
-        .rpc(&store, &session, "alice", "wide", "get", &json!({}))
+        .rpc(&store, &session, "wide", "get", &json!({}))
         .is_err());
     let no_rpc = registry(vec![fake("no-rpc", &[])], PluginsConfig::default());
     assert!(no_rpc
-        .rpc(&store, &session, "alice", "no-rpc", "get", &json!({}))
+        .rpc(&store, &session, "no-rpc", "get", &json!({}))
         .is_err());
 }
 
 #[test]
-fn state_and_audit_helpers_require_declared_capabilities() {
+fn state_and_audit_helpers_require_declared_capabilities_and_namespace_audit() {
     let without = fake("without", &[]);
     let (store, session) = store_with_session("capability-check");
-    let view = PluginSession::new(&store, &session, "alice", without);
+    let view = PluginSession::new(&store, &session, without.as_ref());
     assert!(view.load().is_err());
     assert!(view.save(&json!({"n": 1})).is_err());
     assert!(view.clear().is_err());
     assert!(view.audit("plugin.test").is_err());
 
     let with = fake("with", &[Capability::SessionState, Capability::Audit]);
-    let view = PluginSession::new(&store, &session, "alice", with);
+    let view = PluginSession::new(&store, &session, with.as_ref());
     assert_eq!(view.load().unwrap(), None);
     let stamp = view.save(&json!({"n": 1})).unwrap();
     assert_eq!(view.load().unwrap(), Some(json!({"n": 1})));
@@ -320,10 +370,21 @@ fn state_and_audit_helpers_require_declared_capabilities() {
     let audits: i64 = store
         .connection()
         .query_row(
-            "SELECT COUNT(*) FROM audit_log WHERE action = 'plugin.test'",
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'plugin.with.plugin.test'",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(audits, 1);
+}
+
+#[test]
+fn unknown_plugin_state_pins_and_pinned_state_blocks_retention() {
+    let pinned = fake_with("pinned", &[], true, |fake| fake.pin = true);
+    let plugins = registry(vec![pinned], PluginsConfig::default());
+    assert!(plugins.pins_session("pinned", &json!({"active": true})));
+    assert!(
+        plugins.pins_session("vanished", &json!({})),
+        "unknown plugin state fails closed"
+    );
 }

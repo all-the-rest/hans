@@ -283,6 +283,18 @@ pub(crate) fn get_session(
     let goal = crate::goals::load(&app.store, &session.id).map_err(|e| HttpError::new(500, e))?;
     body["goal"] = serde_json::to_value(goal).unwrap_or(Value::Null);
     if session.username == username {
+        // Owner-only plugin fields (the goal stays core until #144, then
+        // moves into this generic map without a route change). A plugin can
+        // add fields but never replace one the core already set.
+        if let Some(object) = body.as_object_mut() {
+            for (key, value) in app.plugins.session_view(&app.store, &session) {
+                if object.contains_key(&key) {
+                    eprintln!("hans: plugin session field '{key}' is already taken");
+                    continue;
+                }
+                object.insert(key, value);
+            }
+        }
         body["pendingAutomations"] = json!(app
             .store
             .pending_inbox_count(&session.id, username)

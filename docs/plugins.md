@@ -1,49 +1,79 @@
-# Session plugins (#142)
+# Session plugins (#142, #143)
 
 Session plugins are the extensible surface for session mechanisms (the goal
 mechanism is the first planned plugin, ported in a later stage). A plugin can
 register slash commands, keep per-session state, contribute a prompt section,
-observe the end of a turn and expose an owner-scoped RPC value.
+observe the end of a turn, add fields to the session view and expose an
+owner-scoped RPC value.
 
 ## Where plugins live
 
-Plugins are **built-in Rust modules compiled into the `hans` binary**. There is
-no dynamic loading, no WASM, no plugin file on disk and no new dependency:
-adding a plugin means adding a module, implementing `SessionPlugin` and listing
-it in `Plugins::builtin()` in `src/plugins.rs`. The registry order of that list
-is the order hooks run in.
+A plugin is a **psychoscript program** with a manifest header, run by the
+host in `src/psycho_plugin.rs`. psychoscript is already a Hans dependency
+(`vendor/psychoscript`, also used by Code Mode and automations); there is no
+dynamic library loading, no WASM and no additional crate.
+
+Sources are loaded from two places:
+
+- **Embedded**: `plugins/<name>.ps` in the repository, compiled into the
+  binary with `include_str!` (see `EMBEDDED` in `src/psycho_plugin_loader.rs`).
+  `plugins/example.ps` is the embedded example.
+- **Operator directory**: `<db dir>/plugins/<name>.ps`. The directory is next
+  to the SQLite database, so one deployment moves with one directory. It is
+  optional; a missing directory means embedded sources only. The file stem
+  must equal the manifest name.
+
+Both kinds go through the same manifest validation; a duplicate name or an
+invalid plugin is a startup error. Native Rust plugins implementing
+`SessionPlugin` can still be listed in `Plugins::builtin()`, but the shipped
+mechanisms are psychoscript programs.
 
 Core files:
 
 | File | Contents |
 |---|---|
-| `src/plugins.rs` | `Capability`, `PluginManifest`, `PromptSection`, `SessionPlugin`, the `Plugins` registry, `PUBLIC_API_VERSION`, `builtin()` |
-| `src/plugin_session.rs` | `PluginSession` (state/audit helpers) and `PluginTurn` (sandbox/emit), re-exported from `plugins` |
+| `src/plugins.rs` | `Capability`, `PluginManifest`, `PromptSection`, `SessionPlugin`, `PUBLIC_API_VERSION`, `builtin()` |
+| `src/plugin_registry.rs` | the `Plugins` registry (re-exported from `plugins`) |
+| `src/plugin_session.rs` | `PluginSession`, `PluginCommand`, `PluginTurn` |
 | `src/plugin_state.rs` | encrypted per-session state storage (`session_plugin_state`) |
 | `src/plugin_http.rs` | owner-scoped `GET /api/sessions/:id/plugins/{name}` |
 | `src/config_plugins.rs` | strict `plugins` config block |
+| `src/psycho_plugin.rs` | psychoscript runtime: manifest, entries, limits, hooks |
+| `src/psycho_plugin_host.rs` | per-invocation `hans.*` host globals |
+| `src/psycho_plugin_loader.rs` | source loading, compile cache, embedded directory |
+| `plugins/example.ps` | embedded example plugin |
 
 ## Manifest
 
-Every plugin returns one static manifest:
+Every plugin returns one static manifest. For a psychoscript plugin it is the
+first header line:
+
+```js
+// hans-plugin: {"name":"example","version":"1.0.0","apiVersion":"1","capabilities":["commands"],"entries":["command"]}
+```
 
 | Field | Meaning |
 |---|---|
-| `name` | Stable key: config name, command namespace, state row key and HTTP path segment (`[A-Za-z0-9._-]`). |
+| `name` | Stable key: config name, command namespace, state row key and HTTP path segment (`[A-Za-z0-9._-]`, max 64). |
 | `version` | The plugin's own version string (informational; no ABI negotiation). |
-| `description` | Short human-readable summary. |
-| `capabilities` | The declared `Capability` list. Every hook is gated by it. |
-| `enabled_by_default` | Fallback when the operator config says nothing. |
+| `apiVersion` | The `PUBLIC_API_VERSION` the plugin was written for. A newer version is refused at startup. |
+| `description` | Short human-readable summary (optional). |
+| `capabilities` | The declared capability names. Every hook is gated by it. |
+| `entries` | The functions the source exports: `command`, `promptSection`, `afterTurn`, `rpc`, `pinsSession`. |
+| `enabledByDefault` | Fallback when the operator config says nothing (optional, default `false`). |
+
+Unknown manifest fields, unknown capabilities and unknown entries are startup
+errors. A capability that needs an entry (`commands`, `promptSection`,
+`turnHook`, `rpc`) must list it, and an entry must have its capability.
 
 ## Enable/disable
 
-The block is keyed by manifest name; today `builtin()` is empty, so the
-example shows the shape for the goal plugin that lands in a later stage:
+The block is keyed by manifest name:
 
 ```json
 {
   "plugins": {
-    "goal": { "enabled": false }
+    "example": { "enabled": true }
   }
 }
 ```
@@ -62,29 +92,120 @@ example shows the shape for the goal plugin that lands in a later stage:
 | Capability | Gates |
 |---|---|
 | `Commands` | Slash commands on the command endpoint and in `/help`. |
-| `SessionState` | `PluginSession::load/load_stamped/save/save_if_current/clear` for this plugin's own row. |
-| `PromptSection` | `prompt_section()` and its prompt block. |
-| `TurnHook` | `after_turn()` after a successful turn, including emitting client events. |
-| `Rpc` | `rpc()` and `GET /api/sessions/:id/plugins/{name}`. |
-| `SandboxExec` | `PluginTurn::sandbox()`: running owner commands in the normal sandbox. |
-| `Audit` | `PluginSession::audit()`: writing an audit row for a plugin action. |
+| `SessionState` | `hans.state.load/save/clear`, `pinsSession`, and the Rust `PluginSession` state helpers for this plugin's own row. |
+| `PromptSection` | `promptSection(state)` and its prompt block. |
+| `TurnHook` | `afterTurn(ctx)` after a successful turn, including `hans.enqueue`. |
+| `Rpc` | `rpc(method, params)` and `GET /api/sessions/:id/plugins/{name}`. |
+| `SandboxExec` | `hans.exec(command)` in a command or turn entry: running owner commands in the normal sandbox. |
+| `Audit` | `hans.audit(action)`: writing a namespaced audit row for a plugin action. |
+| `Emit` | `hans.note(text)` and `hans.emit(frame)`: transcript notes and client events. |
+| `SessionView` | Extra owner-only fields in `GET /api/sessions/:id`, from the `get` RPC (requires `Rpc`). |
 
-A hook that is implemented without its capability is never called. Helpers
-that need a capability return an error instead of silently doing nothing.
+A hook that is implemented without its capability is never called. Host
+functions of undeclared capabilities are **absent** (`typeof hans.exec ===
+"undefined"`), not functions that refuse. Helpers that need a capability
+return an error instead of silently doing nothing.
 
-Capabilities are an **API contract, not a sandbox between plugins**: all
-plugins are compiled into the same trusted binary. They document what a plugin
-may reach and keep a plugin from accidentally using a surface it did not
-declare. Owner isolation is enforced by the data model, not by capabilities:
-state is sealed to the session owner, commands and RPC only run for the owner.
+Capabilities are an **API contract, not a sandbox between plugins**: every
+plugin runs in the same trusted host process. They document what a plugin may
+reach and keep a plugin from accidentally using a surface it did not declare.
+Owner isolation is enforced by the data model, not by capabilities: state is
+sealed to the session owner, commands and RPC only run for the owner.
 
 ## Versioning
 
 `plugins::PUBLIC_API_VERSION` is the version of the plugin contract (`"1"`).
-Additive changes keep the number; a breaking change to the trait, manifest or
-state/HTTP contract bumps it. Because plugins are compiled in, there is no ABI
-handshake at runtime - the constant documents what plugin code and API clients
-can rely on. A plugin's own `version` is independent and informational.
+Additive changes keep the number; a breaking change to the trait, manifest,
+host globals or state/HTTP contract bumps it. Every manifest names the version
+it targets (`apiVersion`) and a manifest newer than the host is refused at
+startup. A plugin's own `version` is independent and informational.
+
+## Runtime contract
+
+One plugin source plus a fixed dispatcher is compiled once and cached; every
+event runs one entry as a fresh psychoscript program with JSON arguments:
+
+| Entry | Called as | Must return |
+|---|---|---|
+| `command` | `command(args, ctx)` | `null` |
+| `promptSection` | `promptSection(state)` | `null` or a prompt string |
+| `afterTurn` | `afterTurn(ctx)` | `null` |
+| `rpc` | `rpc(method, params)` | any JSON value |
+| `pinsSession` | `pinsSession(state)` | a boolean |
+
+Rules:
+
+- **No live callbacks across runs.** Function values cannot leave a run, so
+  the host never holds a plugin function between events. State lives in the
+  host store; each entry starts from a fresh program.
+- **Only declared globals.** The `hans` object contains `session` (read-only
+  `{id, agent}`) plus the functions of the declared capabilities. A command
+  gets `hans.exec` only with `SandboxExec`; a turn gets `hans.enqueue` only
+  with `TurnHook`; `hans.state` only with `SessionState`, and so on.
+- **Limits.** Each invocation runs with the configured code limits: CPU
+  timeout, heap, output bytes and value depth (from the sandbox's Code Mode
+  limits, with safe defaults). A timeout or an oversized result is an error.
+- **Fail-soft at the edges.** A command or turn error is reported to the
+  caller (a fixed HTTP `500` for RPC; a sanitized note for a turn hook) and
+  never breaks the command stream or the turn. A failing prompt section or
+  session-view field is skipped.
+- **No ambient access.** A plugin cannot read files, open sockets, spawn
+  processes or start timers. Everything goes through the host functions:
+  `hans.exec` uses the owner's normal sandbox policy, state is this plugin's
+  own row, and notes/events/audit rows are attributed to the session owner.
+
+`hans.emit` frames are wrapped as
+`{"type":"plugin","plugin":"<name>","frame":<original>}`, so a plugin cannot
+impersonate a core frame. Audit actions are prefixed `plugin.<name>.`. The
+`hans.enqueue` function queues an owner-scoped synthetic prompt in the
+session's normal queue, respecting `queue_max_depth`.
+
+### Complete example plugin
+
+```js
+// hans-plugin: {"name":"example","version":"1.0.0","apiVersion":"1","description":"Example plugin exercising every capability","capabilities":["commands","sessionState","promptSection","turnHook","rpc","sandboxExec","audit","emit","sessionView"],"entries":["command","promptSection","afterTurn","rpc","pinsSession"]}
+
+function command(args, ctx) {
+  const state = hans.state.load() || { count: 0 };
+  const count = state.count + 1;
+  hans.state.save({ count: count, last: args });
+  hans.audit("command");
+  hans.note("example: command #" + count + " (" + args + ") for " + ctx.session.agent);
+  hans.emit({ type: "example", count: count });
+  if (args.indexOf("exec ") === 0) {
+    const result = hans.exec(args.slice(5));
+    hans.note("example: exec exit " + result.code + ": " + result.stdout.trim());
+  }
+}
+
+function promptSection(state) {
+  if (!state) {
+    return null;
+  }
+  return "The example plugin has seen " + (state.count || 0) + " command(s).";
+}
+
+function afterTurn(ctx) {
+  const state = hans.state.load() || { count: 0 };
+  state.turns = (state.turns || 0) + 1;
+  hans.state.save(state);
+  hans.note("example: turn finished for " + ctx.session.id);
+}
+
+function rpc(method, params) {
+  if (method !== "get") {
+    throw new Error("unknown method: " + method);
+  }
+  return { state: hans.state.load(), agent: hans.session.agent, params: params };
+}
+
+// Optional retention pin: while this is true the session is kept.
+function pinsSession(state) {
+  return !!state && state.pin === true;
+}
+```
+
+Enable it with `{"plugins":{"example":{"enabled":true}}}`.
 
 ## State storage
 
@@ -101,23 +222,31 @@ session_plugin_state(
 )
 ```
 
+plus `session_plugin_state_seq(session_id, plugin, updated_at)`, a tombstone
+of the last stamp handed out.
+
 - **Encryption**: `state` is ChaCha20-Poly1305 sealed with the session owner's
-  key; the owner name is the associated data. `load` decrypts with the row's
-  owner. A copied or tampered row fails to decrypt.
+  key; the AEAD namespace binds owner, session and plugin name
+  (`plugin:<session>:<plugin>`). A row copied to another owner, session or
+  plugin fails to decrypt.
+- **Owner check**: the row owner must be the session owner; a mismatch is an
+  error, never silently read as the session's state.
 - **Hard errors**: a corrupt or undecryptable row is an error, never "absent".
   A plugin never silently starts from a blank state over damaged data.
 - **Size bound**: `MAX_PLUGIN_STATE_BYTES` (64 KiB) of serialized JSON is
   validated before encryption; an oversized write is rejected and leaves the
   previous value untouched.
-- **Versions**: every write gets a strictly monotonic `updated_at`.
-  `save` returns the new stamp; `load_stamped` returns value and stamp;
-  `save_if_current(value, expected)` only writes when the row still has that
-  stamp, so an owner's clear or newer write can never be undone by a result
-  computed from stale state.
+- **Versions**: every write gets a strictly monotonic `updated_at`, kept
+  monotonic across `clear` by the tombstone. `save` returns the new stamp;
+  `load_stamped` returns value and stamp; `save_if_current(value, expected)`
+  only writes when the row still has that stamp, so an owner's clear or newer
+  write can never be undone by a result computed from stale state.
 - **Retention / wipe**: state lives exactly as long as its session
   (`ON DELETE CASCADE`) and is deleted with the owner's rows on user wipe. It
-  is not archived separately. `hans keys rotate` re-encrypts it with the rest
-  of the database.
+  is not archived separately. A plugin whose state pins the session (for
+  example an active mechanism) blocks session retention; unknown plugin state
+  fails closed and keeps the session. `hans keys rotate` re-encrypts the rows
+  with the rest of the database.
 
 ## Surfaces
 
@@ -133,18 +262,27 @@ session_plugin_state(
   then every enabled `TurnHook` plugin. A plugin error becomes a `note` in the
   transcript and on the SSE stream; it never fails the turn.
 - **RPC**: `GET /api/sessions/:id/plugins/{name}` (authenticated, owner-only)
-  maps to `rpc(session, "get", {})` and returns the plugin's JSON unchanged.
-  A foreign or unknown session, an unknown or disabled plugin and a plugin
-  without `Rpc` are all a uniform `404`. A plugin error is a fixed `500
-  plugin request failed`; details never reach the response.
+  maps to `rpc(method, params)` with method `get` and empty params, and returns
+  the plugin's JSON unchanged. `get` is a read-only convention: a plugin must
+  not mutate state from it. A foreign or unknown session, an unknown or
+  disabled plugin and a plugin without `Rpc` are all a uniform `404`. A plugin
+  error is a fixed `500 plugin request failed`; details never reach the
+  response.
+- **Session view**: for the owner, `GET /api/sessions/:id` gains one field per
+  enabled `SessionView` plugin, keyed by plugin name and computed from its
+  `get` RPC. Failing plugins are skipped, and a field name the core response
+  already uses (for example `goal`) is never replaced.
 
 ## How to add a plugin
 
-1. Add a module (for example `src/plugins/goal.rs`) with a `static
-   PluginManifest` and a type implementing `SessionPlugin`.
-2. Override only the hooks you need and declare exactly their capabilities.
-3. Register the instance in `Plugins::builtin()`.
-4. Set `enabled_by_default` deliberately (a mechanism that changes turns
-   should default on only with an owner decision).
-5. Test the plugin's commands, state, prompt section, turn hook and RPC with
-   the registry helpers; keep owner isolation in the tests.
+1. Write `plugins/<name>.ps` (operator-installed plugins go to
+   `<db dir>/plugins/<name>.ps`) with a manifest header and the entries for
+   exactly the capabilities you declare.
+2. Keep top-level code to declarations: the host probes the source once with
+   no capability globals bound.
+3. Use only the `hans.*` functions of your capabilities; never assume another
+   plugin's state or a caller-supplied identity.
+4. Set `enabledByDefault` deliberately (a mechanism that changes turns should
+   default on only with an owner decision) and document the enable snippet.
+5. Test the plugin's commands, state, prompt section, turn hook, RPC and
+   session view with the registry helpers; keep owner isolation in the tests.

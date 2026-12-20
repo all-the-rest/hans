@@ -33,7 +33,7 @@ pub struct App {
     pub gates: Arc<crate::gates::ConfigGate>,
     pub models: Arc<crate::models::ModelRegistry>,
     pub jobs: Arc<crate::jobs::JobRegistry>,
-    /// Built-in session plugins, enabled per the `plugins` config block.
+    /// Session plugins, enabled per the `plugins` config block.
     pub plugins: Arc<crate::plugins::Plugins>,
 }
 
@@ -147,6 +147,7 @@ impl App {
         );
         agent.set_models(Some(models.clone()));
         agent.set_events(events.clone());
+        agent.set_plugins(plugins.clone());
         agent.set_jobs(Some(jobs.clone()));
         agent.browser = Some(browser.clone());
         let gates = Arc::new(crate::gates::ConfigGate::new(

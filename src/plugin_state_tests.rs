@@ -95,9 +95,29 @@ fn conditional_save_cannot_resurrect_a_cleared_or_newer_state() {
 }
 
 #[test]
+fn clear_then_save_never_reuses_a_stamp() {
+    let (store, session) = store("tombstone");
+    let first = save(&store, "p", &session.id, "alice", &json!({"n": 1})).unwrap();
+    clear(&store, "p", &session.id).unwrap();
+    let second = save(&store, "p", &session.id, "alice", &json!({"n": 2})).unwrap();
+    assert!(
+        second > first,
+        "the tombstone keeps the stamp monotonic across clear"
+    );
+
+    // A check result computed before the clear cannot resurrect the old row.
+    clear(&store, "p", &session.id).unwrap();
+    assert!(!save_if_current(&store, "p", &session.id, "alice", &json!({"n": 9}), second).unwrap());
+    assert_eq!(load(&store, "p", &session.id).unwrap(), None);
+}
+
+#[test]
 fn corrupt_or_foreign_owner_rows_are_hard_errors() {
     let (store, session) = store("corrupt");
-    let sealed = store.crypto().encrypt("alice", "{not json").unwrap();
+    let sealed = store
+        .crypto()
+        .encrypt_ns("alice", &namespace(&session.id, "p"), "{not json")
+        .unwrap();
     store
         .connection()
         .execute(
@@ -109,7 +129,10 @@ fn corrupt_or_foreign_owner_rows_are_hard_errors() {
     assert!(load(&store, "p", &session.id).is_err());
 
     // A row copied to another owner no longer decrypts: the owner is AAD.
-    let sealed = store.crypto().encrypt("alice", "{\"ok\":true}").unwrap();
+    let sealed = store
+        .crypto()
+        .encrypt_ns("alice", &namespace(&session.id, "q"), "{\"ok\":true}")
+        .unwrap();
     store
         .connection()
         .execute(
@@ -119,6 +142,10 @@ fn corrupt_or_foreign_owner_rows_are_hard_errors() {
         )
         .unwrap();
     assert!(load(&store, "q", &session.id).is_err());
+
+    // Writes and clears are owner-checked too, not only reads.
+    assert!(save(&store, "r", &session.id, "bob", &json!({})).is_err());
+    assert!(clear(&store, "q", &session.id).is_err());
 }
 
 #[test]

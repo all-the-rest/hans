@@ -167,10 +167,13 @@ pub(crate) fn stream_messages(
                 crate::goals::auto_verify(&app.store, &app.sandbox, session, username, &mut emit);
             // Plugin turn hooks run after the core goal check; every error is
             // a note in the transcript, never a failed stream.
-            for note in
-                app.plugins
-                    .after_turn(&app.store, &app.sandbox, session, username, &mut emit)
-            {
+            for note in app.plugins.after_turn(
+                &app.store,
+                &app.sandbox,
+                session,
+                &mut emit,
+                app.config.queue_max_depth,
+            ) {
                 let _ = crate::goals::emit_note(&app.store, session, username, &note, &mut emit);
             }
         }

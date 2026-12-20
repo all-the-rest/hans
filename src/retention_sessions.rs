@@ -24,6 +24,7 @@ use crate::goals::{Goal, GoalStatus};
 use crate::retention::table_has_column;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -43,6 +44,7 @@ pub struct SessionPruneReport {
     pub remaining_today: u64,
     pub blockers: BTreeMap<String, u64>,
     pub skipped_undecryptable_goals: u64,
+    pub skipped_undecryptable_plugin_state: u64,
     pub applied: bool,
 }
 
@@ -201,6 +203,48 @@ fn evaluate_tree(
         }
     }
 
+    // Plugin state: a plugin that declares a session as pinned (an active
+    // mechanism, like an active goal) keeps the tree. Unknown plugin state
+    // fails closed, so a removed plugin cannot silently release a session.
+    let plugin_sql = format!(
+        "{TREE_CTE}
+         SELECT s.session_id, s.plugin, s.owner, s.state FROM session_plugin_state s
+          WHERE s.session_id IN (SELECT id FROM tree)"
+    );
+    let plugin_rows: Vec<(String, String, String, String)> = {
+        let mut statement = conn
+            .prepare(&plugin_sql)
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![root, owner], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    if !plugin_rows.is_empty() {
+        let plugins = crate::plugins::Plugins::from_config(&config.plugins)
+            .map_err(|error| format!("cannot load plugins for retention: {error}"))?;
+        for (session_id, plugin, row_owner, sealed) in plugin_rows {
+            if row_owner != owner {
+                return Ok(TreeVerdict::Skipped("pluginOwnerMismatch"));
+            }
+            let namespace = crate::plugin_state::namespace(&session_id, &plugin);
+            let plain = match crypto.decrypt_ns(&row_owner, &namespace, &sealed) {
+                Ok(plain) => plain,
+                Err(_) => return Ok(TreeVerdict::Skipped("undecryptablePluginState")),
+            };
+            let state: Value = match serde_json::from_str(&plain) {
+                Ok(state) => state,
+                Err(_) => return Ok(TreeVerdict::Skipped("undecryptablePluginState")),
+            };
+            if plugins.pins_session(&plugin, &state) {
+                return Ok(TreeVerdict::Blocked("activePlugin"));
+            }
+        }
+    }
+
     for (table, reason) in [
         ("session_queue", "pendingQueue"),
         ("session_inbox", "pendingInbox"),
@@ -345,6 +389,9 @@ pub fn prune_archived_sessions(
                     *report.blockers.entry(reason.to_string()).or_default() += 1;
                     if reason == "undecryptableGoal" {
                         report.skipped_undecryptable_goals += 1;
+                    }
+                    if reason == "undecryptablePluginState" {
+                        report.skipped_undecryptable_plugin_state += 1;
                     }
                 }
             }

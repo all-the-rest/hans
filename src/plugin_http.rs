@@ -35,7 +35,7 @@ pub(crate) fn get_plugin(
     if !plugin.manifest().supports(Capability::Rpc) {
         return Err(HttpError::new(404, "Not found"));
     }
-    let plugin_session = PluginSession::new(&app.store, &session, username, plugin);
+    let plugin_session = PluginSession::new(&app.store, &session, plugin);
     let value = plugin
         .rpc(&plugin_session, "get", &json!({}))
         .map_err(|_| HttpError::new(500, "plugin request failed"))?;

@@ -549,6 +549,7 @@ fn goal_command_sequence_follows_the_documented_transitions() {
     use hans::goals::{command, load, GoalStatus};
     use hans::sandbox::Sandbox;
     use serde_json::Value as JsonValue;
+    use std::sync::Arc;
 
     let op = gens::tuple((
         gens::u8_range(0..=5),
@@ -585,6 +586,8 @@ fn goal_command_sequence_follows_the_documented_transitions() {
         let texts = ["alpha", "beta goal", "ship v1"];
         let verify_cmds = ["true", "false", "none", "exit 3"];
 
+        let store = Arc::new(store);
+        let sandbox = Arc::new(sandbox);
         let run = |&(kind, idx, cmd_idx, flag): &(u8, u8, u8, bool)| {
             let before = load(&store, &session.id).unwrap();
             let args = match kind {
