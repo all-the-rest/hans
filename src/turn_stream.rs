@@ -65,6 +65,7 @@ pub(crate) fn stream_command(
             session,
             username,
             automation: Some(app.automation.clone()),
+            plugins: Some(&app.plugins),
             emit: &mut emit,
         };
         crate::commands::run(&mut ctx, name, arguments)
@@ -164,6 +165,14 @@ pub(crate) fn stream_messages(
         Ok(_) => {
             let _ =
                 crate::goals::auto_verify(&app.store, &app.sandbox, session, username, &mut emit);
+            // Plugin turn hooks run after the core goal check; every error is
+            // a note in the transcript, never a failed stream.
+            for note in
+                app.plugins
+                    .after_turn(&app.store, &app.sandbox, session, username, &mut emit)
+            {
+                let _ = crate::goals::emit_note(&app.store, session, username, &note, &mut emit);
+            }
         }
         Err(error) => {
             if !cancel.load(Ordering::Relaxed) {

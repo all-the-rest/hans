@@ -607,6 +607,7 @@ fn goal_command_sequence_follows_the_documented_transitions() {
                 session: &session,
                 username: "alice",
                 automation: None,
+                plugins: None,
                 emit: &mut emit,
             };
             command(&mut ctx, &args).unwrap();

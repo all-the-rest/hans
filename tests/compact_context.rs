@@ -492,6 +492,7 @@ fn compact_agent_history_goals_automation_subagent_and_rekey() {
             session: &session,
             username: "alice",
             automation: None,
+            plugins: None,
             emit: &mut sink,
         };
         hans::commands::run(&mut ctx, "goal", "ship the widget").unwrap();

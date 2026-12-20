@@ -33,6 +33,8 @@ pub struct App {
     pub gates: Arc<crate::gates::ConfigGate>,
     pub models: Arc<crate::models::ModelRegistry>,
     pub jobs: Arc<crate::jobs::JobRegistry>,
+    /// Built-in session plugins, enabled per the `plugins` config block.
+    pub plugins: Arc<crate::plugins::Plugins>,
 }
 
 impl App {
@@ -132,6 +134,7 @@ impl App {
             .map(|(_, provider)| provider)
             .unwrap_or_else(|| Arc::new(crate::provider::NoProvider));
         let jobs = Arc::new(crate::jobs::JobRegistry::with_events(events.clone()));
+        let plugins = Arc::new(crate::plugins::Plugins::from_config(&config.plugins)?);
         let mut agent = Agent::new(
             store.clone(),
             sandbox.clone(),
@@ -185,6 +188,7 @@ impl App {
             gates,
             models,
             jobs,
+            plugins,
         })
     }
 
