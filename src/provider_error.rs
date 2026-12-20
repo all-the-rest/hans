@@ -7,7 +7,7 @@
 use serde_json::Value;
 use std::fmt;
 use std::io::{ErrorKind, Read};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Cap for the error body we inspect; everything beyond is discarded.
 pub const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
@@ -75,14 +75,16 @@ pub fn default_code(status: u16) -> &'static str {
 /// one is tried.
 pub fn code_from_body(body: &[u8]) -> Option<String> {
     let payload: Value = serde_json::from_slice(body).ok()?;
-    let raw = payload
-        .pointer("/error/code")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| payload.pointer("/error/type").and_then(Value::as_str))
-        .or_else(|| payload.get("code").and_then(Value::as_str))?;
-    let raw: String = raw.trim().chars().take(MAX_RAW_CODE_CHARS).collect();
-    (!raw.is_empty()).then_some(raw)
+    fn nonempty(value: Option<&Value>) -> Option<&str> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    let raw = nonempty(payload.pointer("/error/code"))
+        .or_else(|| nonempty(payload.pointer("/error/type")))
+        .or_else(|| nonempty(payload.get("code")))?;
+    Some(raw.chars().take(MAX_RAW_CODE_CHARS).collect())
 }
 
 /// Fold a free-form upstream code into the fixed vocabulary.
@@ -97,17 +99,17 @@ pub fn classify_code(raw: &str) -> Option<&'static str> {
         .filter(|token| !token.is_empty())
         .collect();
     let has = |needles: &[&str]| tokens.iter().any(|token| needles.contains(token));
-    if has(&["quota", "exhausted", "credit", "credits", "balance"]) {
+    // Quota only on explicit exhaustion signals: `resource_exhausted` is a
+    // resource limit, not an exhausted quota.
+    let quota = (has(&["quota"]) && has(&["insufficient", "exceeded", "exhausted", "hard"]))
+        || (has(&["credit", "credits"]) && has(&["balance", "low", "exhausted", "insufficient"]))
+        || (has(&["billing"]) && has(&["hard", "limit"]));
+    if quota {
         return Some("quota_exhausted");
     }
-    if has(&[
-        "rate",
-        "ratelimit",
-        "throttle",
-        "throttled",
-        "throttling",
-        "limit",
-    ]) {
+    if has(&["rate", "ratelimit", "throttle", "throttled", "throttling"])
+        || (has(&["too"]) && has(&["many"]))
+    {
         return Some("rate_limited");
     }
     if has(&[
@@ -154,18 +156,18 @@ pub fn retry_after_seconds(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
 }
 
-/// Read at most [`MAX_ERROR_BODY_BYTES`] of an error response within `timeout`.
-pub fn read_error_body(reader: impl Read, timeout: Duration) -> Vec<u8> {
-    read_error_body_until(reader, Instant::now() + timeout)
-}
-
-/// Deadline-bounded error-body read: timeout/would-block reads are retried
-/// until the wall-clock deadline, then whatever was read so far is returned.
-pub fn read_error_body_until(mut reader: impl Read, deadline: Instant) -> Vec<u8> {
+/// Deadline- and cancellation-bounded error-body read: timeout/would-block
+/// reads are retried only while the wall-clock deadline has not expired and
+/// `cancelled` is false, then whatever was read so far is returned.
+pub fn read_error_body_until(
+    mut reader: impl Read,
+    deadline: Instant,
+    mut cancelled: impl FnMut() -> bool,
+) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     while (bytes.len() as u64) < MAX_ERROR_BODY_BYTES {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || cancelled() {
             break;
         }
         match reader.read(&mut chunk) {
@@ -175,6 +177,11 @@ pub fn read_error_body_until(mut reader: impl Read, deadline: Instant) -> Vec<u8
                 bytes.extend_from_slice(&chunk[..count.min(remaining)]);
             }
             Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                // Stop once the transport deadline has passed instead of
+                // spinning on repeated timeouts.
+                if Instant::now() >= deadline || cancelled() {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
@@ -186,6 +193,7 @@ pub fn read_error_body_until(mut reader: impl Read, deadline: Instant) -> Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn type_fallback_when_code_is_present_but_not_a_string() {
@@ -225,6 +233,32 @@ mod tests {
             "quota_exhausted"
         );
         assert_eq!(code(402, b"{}"), "billing");
+        // Ambiguous resource limits are not exhausted quota.
+        assert_eq!(
+            code(429, br#"{"error":{"code":"resource_exhausted"}}"#),
+            "rate_limited"
+        );
+        assert_eq!(
+            code(400, br#"{"error":{"code":"context_limit_exceeded"}}"#),
+            "other"
+        );
+        assert_ne!(
+            code(429, br#"{"error":{"code":"context_limit_exceeded"}}"#),
+            "quota_exhausted"
+        );
+        // Positive quota fixtures, including billing/credit exhaustion.
+        assert_eq!(
+            code(429, br#"{"error":{"code":"quota_exceeded"}}"#),
+            "quota_exhausted"
+        );
+        assert_eq!(
+            code(429, br#"{"error":{"code":"billing_hard_limit_reached"}}"#),
+            "quota_exhausted"
+        );
+        assert_eq!(
+            code(429, br#"{"error":{"code":"credit_balance_too_low"}}"#),
+            "quota_exhausted"
+        );
         let quota =
             UpstreamError::from_body(429, br#"{"error":{"code":"insufficient_quota"}}"#, Some(30));
         assert_eq!(
@@ -247,19 +281,40 @@ mod tests {
             .contains(marker));
         assert_eq!(retry_after_seconds(" 7 "), Some(7));
         assert_eq!(retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        // Whitespace-only nested fields must not suppress a later candidate.
+        assert_eq!(
+            code_from_body(br#"{"error":{"code":"   ","type":"\t"},"code":"rate_limit"}"#)
+                .as_deref(),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            code_from_body(br#"{"error":{"code":null,"type":"   "},"code":"top_code"}"#).as_deref(),
+            Some("top_code")
+        );
+    }
+
+    struct Stalled;
+    impl Read for Stalled {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(ErrorKind::WouldBlock))
+        }
     }
 
     #[test]
     fn error_body_read_stops_at_deadline() {
-        struct Stalled;
-        impl Read for Stalled {
-            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from(ErrorKind::WouldBlock))
-            }
-        }
         let started = Instant::now();
-        let bytes = read_error_body_until(Stalled, started + Duration::from_millis(20));
+        let bytes = read_error_body_until(Stalled, started + Duration::from_millis(20), || false);
         assert!(bytes.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn error_body_read_stops_on_cancellation() {
+        let started = Instant::now();
+        let bytes = read_error_body_until(Stalled, started + Duration::from_secs(5), || {
+            started.elapsed() >= Duration::from_millis(10)
+        });
+        assert!(bytes.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

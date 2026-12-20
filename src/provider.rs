@@ -1,13 +1,13 @@
 use crate::config::ProviderConfig;
 use crate::db::ToolCall;
-use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
+use crate::provider_error::{read_error_body_until, retry_after_seconds, UpstreamError};
 use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Conversation routing header sent on chat turns (issue #146).
 pub(crate) const SESSION_HEADER: &str = "x-opencode-session";
@@ -195,11 +195,12 @@ fn http_json(url: &str, config: &ProviderConfig, headers: &[(&str, &str)], body:
         .build();
     let mut request = agent.post(url).set("content-type", "application/json");
     for (name, value) in headers { request = request.set(name, value); }
+    let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
     let response = match request.send_string(&body.to_string()) {
         Ok(response) => response,
         Err(ureq::Error::Status(status, response)) => {
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let body = read_error_body(response.into_reader(), Duration::from_millis(config.timeout_ms.max(100)));
+            let body = read_error_body_until(response.into_reader(), deadline, || false);
             let upstream = UpstreamError::from_body(status, &body, retry_after);
             return Err(format!("provider request failed ({})", upstream.detail()));
         }

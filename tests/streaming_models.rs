@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------- SSE stub provider ----------
 
@@ -23,7 +23,7 @@ struct Stub {
 }
 
 fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
-    sse_stub_with(200, frames, delay_after_first, &[])
+    sse_stub_with(200, frames, delay_after_first, &[], None)
 }
 
 fn sse_stub_with(
@@ -31,6 +31,7 @@ fn sse_stub_with(
     frames: Vec<String>,
     delay_after_first: Option<Duration>,
     extra_headers: &[(&str, &str)],
+    stall_body: Option<Duration>,
 ) -> Stub {
     let extra: Vec<(String, String)> = extra_headers
         .iter()
@@ -101,6 +102,20 @@ fn sse_stub_with(
             }
             response.push_str("\r\n");
             response.push_str(&body);
+            if let Some(stall) = stall_body {
+                // Send complete headers plus one body byte, then stall: the
+                // error-body reader must stop on its deadline or cancellation.
+                let split = response
+                    .find("\r\n\r\n")
+                    .map(|at| at + 4)
+                    .unwrap_or(response.len());
+                let partial = (split + 1).min(response.len());
+                let _ = stream.write_all(&response.as_bytes()[..partial]);
+                let _ = stream.flush();
+                std::thread::sleep(stall);
+                let _ = stream.write_all(&response.as_bytes()[partial..]);
+                continue;
+            }
             if index == 0 {
                 if let Some(delay) = delay_after_first {
                     // Split after the first SSE frame so a test can cancel
@@ -349,7 +364,7 @@ fn anthropic_stream_text_thinking_and_tool_args() {
 fn stream_upstream_error_keeps_classified_code_and_retry_after() {
     let marker = "UPSTREAM-STREAM-BODY";
     let body = json!({"error": {"code": "insufficient_quota", "message": marker}}).to_string();
-    let stub = sse_stub_with(429, vec![body], None, &[("retry-after", "3")]);
+    let stub = sse_stub_with(429, vec![body], None, &[("retry-after", "3")], None);
     let provider = create_provider(&provider_config("openai", &stub.url));
     let (_deltas, result) = collect(
         provider.as_ref(),
@@ -362,6 +377,33 @@ fn stream_upstream_error_keeps_classified_code_and_retry_after() {
     assert!(error.contains("retry-after 3s"), "{error}");
     assert!(!error.contains(marker), "{error}");
     assert!(!error.contains("unit-test-key"), "{error}");
+    assert_hans_user_agent(&stub);
+}
+
+#[test]
+fn interrupted_stream_error_body_honors_cancel() {
+    let body = json!({"error": {"code": "server_error"}}).to_string();
+    let stub = sse_stub_with(500, vec![body], None, &[], Some(Duration::from_secs(5)));
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let started = Instant::now();
+    let result = provider.chat_stream(
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        &cancel,
+        &mut |_| {},
+    );
+    assert_eq!(result.unwrap_err(), "aborted");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
     assert_hans_user_agent(&stub);
 }
 

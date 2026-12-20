@@ -193,8 +193,10 @@ schreibt ausschließlich der Server, nachdem der vom Benutzer gesetzte
 Verifikationsbefehl mit Exit 0 endet; ein Fehlschlag setzt `paused`. Nach jedem
 erfolgreich beendeten Turn wird ein aktives Goal mit Verifikationsbefehl
 automatisch geprüft — entweder grün oder pausiert. Der arbeitende Agent hat
-kein Goal-Tool, keine HTTP-Credentials und standardmäßig kein Netz; er kann den
-Status nicht selbst setzen. Die Prüfung läuft als Session-Owner in derselben
+kein Goal-Tool und keine HTTP-Credentials; Netz nur über
+`sandbox.allowNetwork` (Code-Default `true` seit dem Owner-Entscheid
+2026-12-17, explizites `false` bleibt wirksam); er kann den Status nicht
+selbst setzen. Die Prüfung läuft als Session-Owner in derselben
 Sandbox wie `shell` (gleiche UID und Timeout, Ausgabe auf 4 KiB begrenzt). Gespeichert wird der
 Zustand verschlüsselt und owner-gebunden in `session_plugin_state`; Pause/Resume/Clear
 sind owner-only und werden als `plugin.goal.*` auditiert. Seit #144 ist die

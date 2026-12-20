@@ -3,7 +3,7 @@
 
 use hans::config::{validate_config, ProviderConfig};
 use hans::provider::{create_provider, DeltaKind, Provider, ProviderDelta};
-use hans::provider_opencode::{probe_opencode, probe_status};
+use hans::provider_opencode::{probe_opencode, probe_status, probe_status_capped};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -22,16 +22,20 @@ struct Seen {
     body: Value,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Behavior {
     mode: Mode,
     prompt_status_first: Option<u16>,
     prompt_delay: Option<Duration>,
     sse_delay_after_first: Option<Duration>,
+    probe_status: Option<u16>,
+    abort_status: Option<u16>,
+    stall_error_body: Option<Duration>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 enum Mode {
+    #[default]
     Json,
     Sse,
     SseDelayed,
@@ -66,6 +70,28 @@ fn json_reply(status: u16, body: &Value) -> String {
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
         text.len()
     )
+}
+
+/// Error response whose body stalls after one byte when `stall` is set.
+fn write_error(stream: &mut impl Write, status: u16, body: &Value, stall: Option<Duration>) {
+    let text = body.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        text.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    match stall {
+        Some(delay) => {
+            let partial = text.len().min(1);
+            let _ = stream.write_all(&text.as_bytes()[..partial]);
+            let _ = stream.flush();
+            std::thread::sleep(delay);
+            let _ = stream.write_all(&text.as_bytes()[partial..]);
+        }
+        None => {
+            let _ = stream.write_all(text.as_bytes());
+        }
+    }
 }
 
 fn start(behavior: Behavior) -> Fake {
@@ -132,8 +158,19 @@ fn start(behavior: Behavior) -> Fake {
                     body,
                 });
                 if method == "GET" && path == "/version" {
-                    let _ = stream
-                        .write_all(json_reply(200, &json!({"version": "1.2.3-fake"})).as_bytes());
+                    match behavior.probe_status {
+                        Some(status) => write_error(
+                            &mut stream,
+                            status,
+                            &json!({"error": {"code": "server_error"}}),
+                            behavior.stall_error_body,
+                        ),
+                        None => {
+                            let _ = stream.write_all(
+                                json_reply(200, &json!({"version": "1.2.3-fake"})).as_bytes(),
+                            );
+                        }
+                    }
                     return;
                 }
                 if method == "POST" && path == "/session" {
@@ -144,7 +181,18 @@ fn start(behavior: Behavior) -> Fake {
                 }
                 if method == "POST" && path.ends_with("/abort") {
                     aborts.fetch_add(1, Ordering::Relaxed);
-                    let _ = stream.write_all(json_reply(200, &json!({"ok": true})).as_bytes());
+                    match behavior.abort_status {
+                        Some(status) => write_error(
+                            &mut stream,
+                            status,
+                            &json!({"error": {"code": "server_error"}}),
+                            behavior.stall_error_body,
+                        ),
+                        None => {
+                            let _ =
+                                stream.write_all(json_reply(200, &json!({"ok": true})).as_bytes());
+                        }
+                    }
                     return;
                 }
                 if method == "POST" && path.ends_with("/message") {
@@ -283,6 +331,7 @@ fn json_prompt_maps_text_reasoning_tool_and_usage() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 5_000));
     let (deltas, result) = collect(
@@ -341,6 +390,7 @@ fn quota_error_is_classified_without_body_leak() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let error = create_provider(&config(&fake.url, 5_000))
         .chat(
@@ -366,6 +416,7 @@ fn sse_streaming_deltas_concatenate_to_final_content() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 5_000));
     let (deltas, result) = collect(
@@ -399,6 +450,7 @@ fn session_is_reused_per_hans_session_and_recreated_on_404() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 5_000));
     for _ in 0..2 {
@@ -432,6 +484,7 @@ fn session_is_reused_per_hans_session_and_recreated_on_404() {
         prompt_status_first: Some(404),
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 5_000));
     let response = provider
@@ -465,6 +518,7 @@ fn cancel_aborts_opencode_session_and_returns_aborted() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: Some(Duration::from_millis(1500)),
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 10_000));
     let cancel2 = Arc::new(AtomicBool::new(false));
@@ -491,12 +545,45 @@ fn cancel_aborts_opencode_session_and_returns_aborted() {
 }
 
 #[test]
+fn abort_error_body_respects_the_timeout_cap() {
+    let fake = start(Behavior {
+        mode: Mode::SseDelayed,
+        sse_delay_after_first: Some(Duration::from_millis(1500)),
+        abort_status: Some(500),
+        stall_error_body: Some(Duration::from_secs(5)),
+        ..Behavior::default()
+    });
+    let provider = create_provider(&config(&fake.url, 10_000));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let started = std::time::Instant::now();
+    let result = provider.chat_stream(
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        &cancel,
+        &mut move |delta| {
+            if delta.kind == DeltaKind::Reasoning {
+                flag.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert_eq!(result.unwrap_err(), "aborted");
+    assert!(fake.aborts.load(Ordering::Relaxed) >= 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn server_and_network_errors_are_sanitized() {
     let fake = start(Behavior {
         mode: Mode::Error,
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 5_000));
     let error = provider
@@ -540,6 +627,7 @@ fn timeout_is_bounded() {
         prompt_status_first: None,
         prompt_delay: Some(Duration::from_secs(3)),
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let provider = create_provider(&config(&fake.url, 1_000));
     let started = std::time::Instant::now();
@@ -564,6 +652,7 @@ fn probe_reports_reachable_and_version_without_secrets() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let status = probe_status(&config(&fake.url, 5_000));
     assert_eq!(status["configured"], true);
@@ -579,6 +668,23 @@ fn probe_reports_reachable_and_version_without_secrets() {
     let dead = probe_status(&config("http://127.0.0.1:1", 2_000));
     assert_eq!(dead["reachable"], false);
     assert_eq!(dead["configured"], true);
+}
+
+#[test]
+fn capped_probe_error_body_respects_the_timeout_cap() {
+    let fake = start(Behavior {
+        probe_status: Some(500),
+        stall_error_body: Some(Duration::from_secs(5)),
+        ..Behavior::default()
+    });
+    let started = std::time::Instant::now();
+    let status = probe_status_capped(&config(&fake.url, 5_000), 300);
+    assert_eq!(status["reachable"], false);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -608,6 +714,7 @@ fn config_validation_and_registry_path() {
         prompt_status_first: None,
         prompt_delay: None,
         sse_delay_after_first: None,
+        ..Behavior::default()
     });
     let good = json!({
         "secret": "0123456789abcdef0123456789abcdef",

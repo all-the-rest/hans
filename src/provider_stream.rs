@@ -18,7 +18,7 @@ use crate::provider::{
     anthropic_messages, anthropic_tools, emit_full_response, normalize_tool_calls, ChatResponse,
     DeltaKind, ProviderDelta, RemoteProvider, SESSION_HEADER,
 };
-use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
+use crate::provider_error::{read_error_body_until, retry_after_seconds, UpstreamError};
 use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -67,6 +67,7 @@ fn post_stream(
     config: &ProviderConfig,
     headers: &[(&str, &str)],
     body: &Value,
+    cancel: &AtomicBool,
 ) -> Result<Box<dyn Read + Send>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_millis(200))
@@ -77,14 +78,17 @@ fn post_stream(
     for (name, value) in headers {
         request = request.set(name, value);
     }
+    let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
     match request.send_string(&body.to_string()) {
         Ok(response) => Ok(response.into_reader()),
         Err(ureq::Error::Status(status, response)) => {
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let body = read_error_body(
-                response.into_reader(),
-                Duration::from_millis(config.timeout_ms.max(100)),
-            );
+            let body = read_error_body_until(response.into_reader(), deadline, || {
+                cancel.load(Ordering::Relaxed)
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return Err("aborted".to_string());
+            }
             let upstream = UpstreamError::from_body(status, &body, retry_after);
             Err(format!("provider request failed ({})", upstream.detail()))
         }
@@ -212,7 +216,7 @@ fn stream_openai(
 ) -> Result<ChatResponse, String> {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
-    let reader = post_stream(url, config, headers, &body)?;
+    let reader = post_stream(url, config, headers, &body, cancel)?;
     let (mut content, mut usage) = (String::new(), Value::Null);
     let (mut text_ord, mut reason_ord) = (0u64, 0u64);
     let mut calls: Vec<ToolAcc> = Vec::new();
@@ -324,7 +328,7 @@ fn stream_anthropic(
     on_delta: &mut dyn FnMut(&ProviderDelta),
 ) -> Result<ChatResponse, String> {
     body["stream"] = json!(true);
-    let reader = post_stream(url, config, headers, &body)?;
+    let reader = post_stream(url, config, headers, &body, cancel)?;
     let (mut content, mut usage) = (String::new(), Map::new());
     let (mut text_ord, mut reason_ord) = (0u64, 0u64);
     let mut calls: HashMap<u64, ToolAcc> = HashMap::new();
