@@ -223,6 +223,7 @@ impl App {
         // an in-flight RPC on the connection mutex (up to `mcp.timeoutMs`) and
         // must not stall the reload or every other user's writes.
         let retired = std::sync::Mutex::new(Vec::new());
+        let mut operator_may_have_changed = false;
         let outcome = self.config_store.reload_with(|config, changed_keys| {
             // #103: read the persisted user rows BEFORE any runtime mutation.
             // If a row is undecryptable, `reload_with` aborts without swapping
@@ -230,24 +231,23 @@ impl App {
             // or models state was mutated either, so the published config
             // and the runtime cannot desync on a failed reload.
             let rows = crate::user_mcp_store::configs(&self.store)?;
-            // #131: a users reload re-adds identities from the file. Refuse a
-            // *new* name that still has owner rows/workspace: the name-derived
-            // DEK would decrypt the leftovers for the new account. Existing
-            // names stay governed by the file (role/disabled/password).
+            // #131: every reload publishes the file's user directory, not only
+            // one whose raw `users` key changed - an unrelated admin write can
+            // have recorded a document as the new diff baseline in between.
+            // Refuse a *new* name that is reserved by a running delete or still
+            // has owner rows/workspace: the name-derived DEK would decrypt the
+            // leftovers for the new account. Existing names stay governed by
+            // the file (role/disabled/password).
             let live_users = self.config.user_list();
-            if changed_keys.iter().any(|key| key == "users") {
-                // Same central guard as every user-document commit: the file
-                // must not re-add a name whose delete is still cleaning up
-                // (or one that still owns data).
-                crate::users_admin::check_new_users(self, &config.user_list()).map_err(
-                    |error| match error {
-                        crate::users_admin::UserAdminError::Conflict(message) => {
-                            message.to_string()
-                        }
-                        _ => "cannot check user residual state".to_string(),
-                    },
-                )?;
-            }
+            let next_users = config.user_list();
+            // Same central guard as every user-document commit, independent of
+            // `changed_keys`.
+            crate::users_admin::check_new_users(self, &next_users).map_err(
+                |error| match error {
+                    crate::users_admin::UserAdminError::Conflict(message) => message.to_string(),
+                    _ => "cannot check user residual state".to_string(),
+                },
+            )?;
             // Rebuilding providers is only needed for catalogue changes; an
             // mcp/toolGates reload keeps existing provider/session state.
             if changed_keys.iter().any(|key| key == "models") {
@@ -263,41 +263,43 @@ impl App {
                 .unwrap_or_else(|error| error.into_inner())
                 .push(user_retired);
             gates.set_config(config.tool_gates.clone());
-            // Users are a hot key: publish the file's directory into the
-            // shared handle so auth/permissions see it together with the
-            // snapshot swap (admin-API writes update the same handle).
+            // The directory is published on every applied reload, so derive
+            // the owner-state purge and the operator-owner refresh from the
+            // actual before/after directory, never from `changed_keys`.
             // Names that appear or disappear lose their in-memory owner state
             // at this last, infallible point: a re-added name must not replay
             // old events or inherit old jobs, attachments, proposals or rate
             // limits, and a newly added name must not inherit leftovers of an
             // earlier identity that is no longer live.
-            if changed_keys.iter().any(|key| key == "users") {
-                let next = config.user_list();
-                for old in live_users
-                    .iter()
-                    .filter(|old| !next.iter().any(|user| user.username == old.username))
-                {
-                    crate::users_admin::purge_runtime_state(self, &old.username);
-                }
-                for added in next
-                    .iter()
-                    .filter(|new| !live_users.iter().any(|old| old.username == new.username))
-                {
-                    crate::users_admin::purge_runtime_state(self, &added.username);
-                }
+            for old in live_users
+                .iter()
+                .filter(|old| !next_users.iter().any(|user| user.username == old.username))
+            {
+                crate::users_admin::purge_runtime_state(self, &old.username);
             }
-            self.config.runtime_users.replace(&config.user_list());
+            for added in next_users
+                .iter()
+                .filter(|new| !live_users.iter().any(|old| old.username == new.username))
+            {
+                crate::users_admin::purge_runtime_state(self, &added.username);
+            }
+            operator_may_have_changed = live_users.len() != next_users.len()
+                || live_users.iter().zip(&next_users).any(|(old, new)| {
+                    old.username != new.username
+                        || old.role != new.role
+                        || old.disabled != new.disabled
+                });
+            self.config.runtime_users.replace(&next_users);
             Ok(())
         });
         // The lock is released here; dropping the guards stops the connections.
         drop(retired);
-        // A users reload can change the first enabled admin; the operator-owned
-        // tool policy attach must follow the live directory, not the startup
-        // owner. Done after the lock release: the attach syncs MCP state.
-        if let ReloadOutcome::Applied { changed_keys, .. } = &outcome {
-            if changed_keys.iter().any(|key| key == "users") {
-                crate::users_admin::refresh_operator_owner(self);
-            }
+        // A directory change can change the first enabled admin; the
+        // operator-owned tool policy attach must follow the live directory,
+        // not the startup owner. Done after the lock release: the attach syncs
+        // MCP state.
+        if operator_may_have_changed {
+            crate::users_admin::refresh_operator_owner(self);
         }
         outcome
     }

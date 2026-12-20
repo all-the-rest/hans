@@ -272,6 +272,33 @@ fn a_name_being_deleted_cannot_be_recreated_renamed_sso_provisioned_or_reloaded(
             "the reserved name must not be resurrected"
         );
         assert!(fixture.app.config.user_by_external_id("bob-2").is_none());
+        // An intervening non-user admin write records the whole on-disk
+        // document (including the reserved name) as the reload baseline.
+        let mut root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fixture.path).unwrap()).unwrap();
+        root["mcp"]["timeoutMs"] = json!(2000);
+        {
+            let _guard = crate::admin_providers::config_write_guard();
+            crate::mcp_admin::write_root_value(
+                &fixture.app.config,
+                &fixture.app.config_store,
+                &root,
+            )
+            .unwrap();
+        }
+        // A hot-key-only reload now has no raw `users` diff, but it still
+        // publishes the directory: the reservation guard must run anyway.
+        root["mcp"]["timeoutMs"] = json!(3000);
+        write_private(&fixture.path, &root);
+        let outcome = fixture.app.reload_config();
+        assert!(
+            matches!(outcome, crate::config_store::ReloadOutcome::Invalid { .. }),
+            "hot-key-only reload must not publish a reserved user: {outcome:?}"
+        );
+        assert!(
+            fixture.app.config.user("alice").is_none(),
+            "the reserved name must stay unpublished"
+        );
         std::fs::write(&fixture.path, after_delete).unwrap();
 
         drop(release);
