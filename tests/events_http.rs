@@ -20,21 +20,37 @@ const RING_EVENTS: usize = RING_CAP + 1;
 const REFILL: std::time::Duration =
     std::time::Duration::from_millis(EVENTS_WINDOW_MS / EVENTS_PER_MINUTE as u64);
 
-/// Reads live frames until the create event for `session_id` arrives and
-/// returns its seq. A create may publish more than one bus event, so callers
-/// never assume exactly one frame per request.
-fn created_seq(sse: &mut Sse, session_id: &str) -> u64 {
+/// Reads live frames until the create event for `session_id` arrives. A
+/// create may publish more than one bus event, so callers never assume
+/// exactly one frame per request. Every skipped frame is checked against
+/// `foreign`: an event for another owner's session must never reach this
+/// stream, so it is a failure, not something to silently consume.
+fn created_event(sse: &mut Sse, session_id: &str, foreign: &[&str]) -> serde_json::Value {
     loop {
         let event = sse.next_event();
+        for id in foreign {
+            assert!(
+                !event.to_string().contains(id),
+                "foreign event on this stream: {event}"
+            );
+        }
         if event["data"]["sessionId"] == session_id {
-            return event["seq"].as_u64().expect("seq");
+            return event;
         }
     }
 }
 
+/// [`created_event`], reduced to the event's seq.
+fn created_seq(sse: &mut Sse, session_id: &str) -> u64 {
+    created_event(sse, session_id, &[])["seq"]
+        .as_u64()
+        .expect("seq")
+}
+
 /// Reads replayed frames until the create event for `session_id` arrives,
-/// asserting every frame in between names no `foreign` session id. Like
-/// [`created_seq`] it never assumes a request published exactly one frame.
+/// asserting every frame names no `foreign` session id - before the target
+/// and in a trailing quiet window after it. Like [`created_event`] it never
+/// assumes a request published exactly one frame.
 fn replay_until(sse: &mut Sse, session_id: &str, foreign: &[&str]) -> serde_json::Value {
     loop {
         let event = sse.next_event();
@@ -42,6 +58,7 @@ fn replay_until(sse: &mut Sse, session_id: &str, foreign: &[&str]) -> serde_json
             assert!(!event.to_string().contains(id), "{event}");
         }
         if event["data"]["sessionId"] == session_id {
+            sse.assert_no_foreign_event(foreign, "after the replayed target");
             return event;
         }
     }
@@ -58,7 +75,7 @@ fn two_connections_of_one_owner_receive_every_event_independently() {
     // Both open connections of the same user see the same event, and its
     // payload is exactly the ids/status contract - never the session title.
     for sse in [&mut first, &mut second] {
-        let event = sse.next_event();
+        let event = created_event(sse, &first_id, &[]);
         assert_eq!(event["type"], "session.created", "{event}");
         assert_eq!(
             event["data"],
@@ -69,7 +86,7 @@ fn two_connections_of_one_owner_receive_every_event_independently() {
     // Closing one connection never affects the other.
     drop(first);
     let second_id = create_session(server.port, &auth, "two");
-    let event = second.next_event();
+    let event = created_event(&mut second, &second_id, &[]);
     assert_eq!(event["type"], "session.created", "{event}");
     assert_eq!(
         event["data"],
@@ -90,14 +107,14 @@ fn event_streams_are_owner_scoped_and_need_authentication() {
     let mut alice_stream = Sse::open(server.port, &alice_auth, None);
     let mut bob_stream = Sse::open(server.port, &bob_auth, None);
     let alice_id = create_session(server.port, &alice_auth, "alice-only");
-    let event = alice_stream.next_event();
+    let event = created_event(&mut alice_stream, &alice_id, &[]);
     assert_eq!(
         event["data"],
         json!({"sessionId": alice_id, "agent": "general"}),
         "{event}"
     );
     let bob_id = create_session(server.port, &bob_auth, "bob-only");
-    let event = bob_stream.next_event();
+    let event = created_event(&mut bob_stream, &bob_id, &[alice_id.as_str()]);
     assert_eq!(
         event["data"],
         json!({"sessionId": bob_id, "agent": "general"}),
@@ -107,7 +124,7 @@ fn event_streams_are_owner_scoped_and_need_authentication() {
     alice_stream.assert_no_event("bob's event must not reach alice");
     // ... and alice's stream is still healthy afterwards.
     let third_id = create_session(server.port, &alice_auth, "alice-again");
-    let event = alice_stream.next_event();
+    let event = created_event(&mut alice_stream, &third_id, &[bob_id.as_str()]);
     assert_eq!(
         event["data"],
         json!({"sessionId": third_id, "agent": "general"}),
@@ -244,8 +261,10 @@ fn replay_uses_the_requesting_owners_ring_only() {
     let mut bob_restarted = Sse::open(server.port, &bob_auth, Some(alice_high));
     let event = bob_restarted.next_event();
     assert_eq!(event["type"], "resync_required", "{event}");
-    // The resync is the only frame: none of alice's higher epoch follows it
-    // into bob's stream (owner routing already makes that impossible).
+    // Publish one more alice event after the resync, so the no-event check
+    // below is not trivially satisfied: it must not reach bob's stream
+    // (owner routing already makes that impossible).
+    create_session(server.port, &alice_auth, "alice-after-resync");
     bob_restarted.assert_no_event("a foreign frame followed the resync");
     drop(bob_stream);
     drop(alice_stream);
@@ -263,9 +282,10 @@ fn ring_gap_over_http_requests_a_resync() {
     let bob_auth = [("Cookie", bob_cookie.as_str())];
     let bob_id = create_session(server.port, &bob_auth, "bob-kept");
     let alice_auth = [("Cookie", alice_cookie.as_str())];
-    // HTTP session creates are capped at 30/min per user (#113), so fill
-    // alice's ring on the shared bus directly: exactly RING_EVENTS envelopes
-    // - one more than the RING_CAP-entry ring, so seq 1 is evicted.
+    // HTTP session creates are capped at
+    // `hans::session_http::CREATE_PER_MINUTE` per user (#113), so fill alice's
+    // ring on the shared bus directly: exactly RING_EVENTS envelopes - one
+    // more than the RING_CAP-entry ring, so seq 1 is evicted.
     for _ in 0..RING_EVENTS {
         server.events.publish("alice", "session.updated", json!({}));
     }
@@ -276,7 +296,7 @@ fn ring_gap_over_http_requests_a_resync() {
     assert_eq!(event["data"], json!({}), "{event}");
     // Bob's ring was never touched by alice's flood: his cursor 0 still replays.
     let mut bob_stream = Sse::open(server.port, &bob_auth, Some(0));
-    let event = bob_stream.next_event();
+    let event = created_event(&mut bob_stream, &bob_id, &[]);
     assert_eq!(
         event["data"],
         json!({"sessionId": bob_id, "agent": "general"}),
@@ -285,7 +305,7 @@ fn ring_gap_over_http_requests_a_resync() {
     // Alice's bus is still healthy for live delivery after the resync.
     let mut live = Sse::open(server.port, &alice_auth, None);
     let fresh_id = create_session(server.port, &alice_auth, "after-gap");
-    let event = live.next_event();
+    let event = created_event(&mut live, &fresh_id, &[bob_id.as_str()]);
     assert_eq!(
         event["data"],
         json!({"sessionId": fresh_id, "agent": "general"}),
@@ -332,7 +352,14 @@ fn event_connections_are_rate_limited_per_minute() {
     }
     // A loaded runner may refill a token mid-loop (one per REFILL), shifting
     // which probe the limiter rejects: never pin the exact 31st, keep probing
-    // until the limiter itself rejects instead of the cap.
+    // until the limiter itself rejects instead of the cap. The cap rejections
+    // before that still pin the bucket capacity: the bucket starts full
+    // (EVENTS_PER_MINUTE), the held subscriptions consumed MAX_SUBS_PER_OWNER
+    // tokens and every admitted probe one more, so at least
+    // EVENTS_PER_MINUTE - MAX_SUBS_PER_OWNER probes get the cap's minute hint
+    // (a refill can only add more).
+    let max_limiter_hint = REFILL.as_millis().div_ceil(1000) as u64;
+    let mut cap_rejections = 0usize;
     let mut rejected_by_limiter = false;
     for probe_index in 0..(2 * EVENTS_PER_MINUTE) {
         let head = probe(server.port, &auth);
@@ -342,16 +369,22 @@ fn event_connections_are_rate_limited_per_minute() {
         );
         let retry = retry_after(&head);
         if retry < 60 {
-            // The limiter's hint is at most one refill, never a minute.
+            // The limiter's hint is at most one refill (rounded up to whole
+            // seconds like `send_rate_limited`), never a minute.
             assert!(
-                retry <= REFILL.as_secs().max(1),
+                retry <= max_limiter_hint.max(1),
                 "probe {probe_index}: {head}"
             );
             rejected_by_limiter = true;
             break;
         }
         assert_eq!(retry, 60, "probe {probe_index}: {head}");
+        cap_rejections += 1;
     }
+    assert!(
+        cap_rejections >= EVENTS_PER_MINUTE as usize - MAX_SUBS_PER_OWNER,
+        "only {cap_rejections} cap rejections before the limiter fired"
+    );
     assert!(
         rejected_by_limiter,
         "the {EVENTS_PER_MINUTE}/min limiter never rejected a probe"
