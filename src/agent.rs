@@ -363,3 +363,7 @@ impl Agent {
 #[cfg(test)]
 #[path = "agent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agent_pin_tests.rs"]
+mod pin_tests;
