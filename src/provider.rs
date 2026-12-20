@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Conversation routing header sent on chat turns (issue #146).
+pub(crate) const SESSION_HEADER: &str = "x-opencode-session";
+
 #[derive(Clone, Debug)]
 pub struct ChatResponse {
     pub content: String,
@@ -124,15 +127,7 @@ pub trait Provider: Send + Sync {
         on_delta: &mut dyn FnMut(&ProviderDelta),
     ) -> Result<ChatResponse, String> {
         let response = self.chat(messages, tools, cancel)?;
-        if !response.content.is_empty() {
-            on_delta(&ProviderDelta {
-                kind: DeltaKind::Text,
-                text: response.content.clone(),
-                tool_call_id: None,
-                tool_name: None,
-                ordinal: 0,
-            });
-        }
+        emit_full_response(&response, on_delta);
         Ok(response)
     }
     fn chat_for_session(
@@ -158,6 +153,23 @@ fn random_call_id() -> String {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     )
+}
+
+/// Emit a non-streaming response as one text delta: the shared fallback for
+/// providers (or wire formats) without a true stream.
+pub(crate) fn emit_full_response(
+    response: &ChatResponse,
+    on_delta: &mut dyn FnMut(&ProviderDelta),
+) {
+    if !response.content.is_empty() {
+        on_delta(&ProviderDelta {
+            kind: DeltaKind::Text,
+            text: response.content.clone(),
+            tool_call_id: None,
+            tool_name: None,
+            ordinal: 0,
+        });
+    }
 }
 
 fn text(value: Option<&Value>) -> String {
@@ -187,7 +199,8 @@ fn http_json(url: &str, config: &ProviderConfig, headers: &[(&str, &str)], body:
         Ok(response) => response,
         Err(ureq::Error::Status(status, response)) => {
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let upstream = UpstreamError::from_body(status, &read_error_body(response.into_reader()), retry_after);
+            let body = read_error_body(response.into_reader(), Duration::from_millis(config.timeout_ms.max(100)));
+            let upstream = UpstreamError::from_body(status, &body, retry_after);
             return Err(format!("provider request failed ({})", upstream.detail()));
         }
         Err(_error) => return Err("provider request failed".to_string()),
@@ -371,7 +384,7 @@ impl RemoteProvider {
                 (format!("{}/chat/completions",base.trim_end_matches('/')), body, vec![("authorization",auth.as_str())])
             }
         };
-        if let Some(session_key) = session_key { headers.push(("x-opencode-session", session_key)); }
+        if let Some(session_key) = session_key { headers.push((SESSION_HEADER, session_key)); }
         let payload = http_json(&url, &self.config, &headers, &body)?;
         if cancel.load(Ordering::Relaxed) { return Err("aborted".to_string()); }
         match self.config.kind.as_str() {

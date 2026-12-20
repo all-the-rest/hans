@@ -1,8 +1,9 @@
 //! Hans: a multi-user coding agent with kernel-enforced per-user isolation and
 //! a confined JavaScript Code Mode.
 
-/// Outbound HTTP identity: every Hans request names the agent and version
-/// instead of the underlying HTTP library.
+/// Outbound HTTP identity for provider and connector requests: they name the
+/// agent and version instead of the underlying HTTP library. MCP egress agents
+/// are outside this scope and keep ureq's default user agent.
 pub const USER_AGENT: &str = concat!("hans/", env!("CARGO_PKG_VERSION"));
 
 pub mod admin_providers;

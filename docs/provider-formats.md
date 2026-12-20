@@ -73,9 +73,15 @@ The provider falls back to `https://api.anthropic.com` and
 still demands an explicit http(s) URL so a deployment cannot silently talk to
 an unexpected host.
 
+Every provider request identifies itself with
+`user-agent: hans/<CARGO_PKG_VERSION>`. Chat turns (`chat_for_session`)
+additionally carry `x-opencode-session: <session key>`; decision and
+embedding-style calls use the plain `chat` path and never send it.
+
 ## OpenAI Chat Completions (baseline)
 
-Request headers: `content-type: application/json`, `authorization: Bearer <key>`.
+Request headers: `content-type: application/json`, `authorization: Bearer <key>`,
+`user-agent: hans/<version>`.
 
 ```json
 {
@@ -95,7 +101,8 @@ Nothing about this contract changed (case `case_openai_roundtrip_baseline`).
 ## Anthropic Messages
 
 Request headers: `content-type: application/json`, `x-api-key: <key>`,
-`anthropic-version: 2023-06-01`. No bearer header is sent.
+`anthropic-version: 2023-06-01`, `user-agent: hans/<version>`. No bearer
+header is sent.
 
 ```json
 {
@@ -144,7 +151,8 @@ become `ToolCall {id, name, arguments: input}`; `usage` is copied through.
 
 ## Jev / TypeSafe System One (decision model)
 
-Request headers: `content-type: application/json`, `authorization: Bearer <key>`.
+Request headers: `content-type: application/json`, `authorization: Bearer <key>`,
+`user-agent: hans/<version>`.
 
 ```json
 {

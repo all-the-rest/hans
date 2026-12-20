@@ -5,7 +5,8 @@
 //! timeout while checking the turn cancellation flag and an overall
 //! deadline, so `interrupt` / client disconnect lands between frames (the
 //! same `aborted` error the non-streaming path returns). Other kinds
-//! (`system-one`/`jev`) keep the default trait implementation.
+//! (`system-one`/`jev`) fall back to the non-streaming request and emit its
+//! content as one text delta, exactly like the trait default.
 //!
 //! Ordinals are monotonic per delta kind, starting at 0: text and reasoning
 //! have one counter each per call; tool-argument deltas have one counter per
@@ -14,8 +15,8 @@
 
 use crate::config::ProviderConfig;
 use crate::provider::{
-    anthropic_messages, anthropic_tools, normalize_tool_calls, ChatResponse, DeltaKind,
-    ProviderDelta, RemoteProvider,
+    anthropic_messages, anthropic_tools, emit_full_response, normalize_tool_calls, ChatResponse,
+    DeltaKind, ProviderDelta, RemoteProvider, SESSION_HEADER,
 };
 use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
 use crate::USER_AGENT;
@@ -80,11 +81,11 @@ fn post_stream(
         Ok(response) => Ok(response.into_reader()),
         Err(ureq::Error::Status(status, response)) => {
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let upstream = UpstreamError::from_body(
-                status,
-                &read_error_body(response.into_reader()),
-                retry_after,
+            let body = read_error_body(
+                response.into_reader(),
+                Duration::from_millis(config.timeout_ms.max(100)),
             );
+            let upstream = UpstreamError::from_body(status, &body, retry_after);
             Err(format!("provider request failed ({})", upstream.detail()))
         }
         Err(_error) => Err("provider request failed".to_string()),
@@ -450,7 +451,7 @@ impl RemoteProvider {
         let base = config.base_url.as_deref().unwrap_or("");
         let key = config.api_key.clone().unwrap_or_default();
         let auth = format!("Bearer {key}");
-        let session_header = session_key.map(|key| ("x-opencode-session", key));
+        let session_header = session_key.map(|key| (SESSION_HEADER, key));
         match config.kind.as_str() {
             "anthropic" => {
                 let root = if base.is_empty() {
@@ -491,15 +492,7 @@ impl RemoteProvider {
             }
             _ => {
                 let response = self.chat_with(session_key, messages, tools, cancel)?;
-                if !response.content.is_empty() {
-                    on_delta(&ProviderDelta {
-                        kind: DeltaKind::Text,
-                        text: response.content.clone(),
-                        tool_call_id: None,
-                        tool_name: None,
-                        ordinal: 0,
-                    });
-                }
+                emit_full_response(&response, on_delta);
                 Ok(response)
             }
         }

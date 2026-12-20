@@ -246,6 +246,8 @@ fn config(url: &str, timeout_ms: u64) -> ProviderConfig {
 
 fn assert_hans_user_agent(headers: &BTreeMap<String, String>) {
     let agent = headers.get("user-agent").map(String::as_str).unwrap_or("");
+    assert_eq!(agent, format!("hans/{}", env!("CARGO_PKG_VERSION")));
+    assert!(agent.starts_with("hans/"), "not a Hans UA: {agent}");
     assert_eq!(agent, hans::USER_AGENT);
     assert!(!agent.contains("ureq/"), "HTTP library UA leaked: {agent}");
 }
@@ -325,6 +327,10 @@ fn json_prompt_maps_text_reasoning_tool_and_usage() {
     );
     for request in &seen {
         assert_hans_user_agent(&request.headers);
+        assert!(
+            !request.headers.contains_key("x-opencode-session"),
+            "plain chat turns must not send a session header"
+        );
     }
 }
 
@@ -348,7 +354,7 @@ fn quota_error_is_classified_without_body_leak() {
         "{error}"
     );
     assert!(error.contains("HTTP 429"), "{error}");
-    assert!(error.contains("code insufficient_quota"), "{error}");
+    assert!(error.contains("code quota_exhausted"), "{error}");
     assert!(error.contains("retry-after 5s"), "{error}");
     assert!(!error.contains(MARKER), "{error}");
 }
@@ -409,6 +415,16 @@ fn session_is_reused_per_hans_session_and_recreated_on_404() {
     }
     assert_eq!(fake.sessions.load(Ordering::Relaxed), 1);
     assert_eq!(fake.count("/message"), 2);
+    let message_sessions: Vec<Option<String>> = fake
+        .seen()
+        .iter()
+        .filter(|request| request.path.ends_with("/message"))
+        .map(|request| request.headers.get("x-opencode-session").cloned())
+        .collect();
+    assert_eq!(
+        message_sessions,
+        vec![Some("hans-s1".to_string()), Some("hans-s1".to_string())]
+    );
 
     // Recreate: a 404 on the cached session triggers one new session + retry.
     let fake = start(Behavior {
