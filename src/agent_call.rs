@@ -16,8 +16,10 @@ use std::time::Instant;
 
 impl Agent {
     /// Handle one model tool call. `Err` is a transport or abort error (client
-    /// disconnected, run cancelled) or a store error from `add_message`/
-    /// `emit_ui`; a failing tool becomes a `tool_result` with `ok: false`.
+    /// disconnected, run cancelled), a store error from `add_message`/
+    /// `emit_ui`, or an argument error from the `ui` tool's
+    /// `ui_blocks::parse_blocks` ("invalid blocks"); a failing tool becomes a
+    /// `tool_result` with `ok: false`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_tool_call(
         &self,

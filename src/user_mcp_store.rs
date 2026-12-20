@@ -82,7 +82,28 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
          );",
     )
     .map_err(|error| format!("cannot initialise user MCP schema: {error}"))?;
-    migrate_global_sequence(conn)
+    migrate_global_sequence(conn)?;
+    seed_version_floor(conn)
+}
+
+/// Backfill the owner-less version floor once on databases that were already
+/// migrated before it existed (v0.14.0 created the per-owner sequence but not
+/// the meta row). Independent of the legacy global table: the floor is the
+/// highest version any owner counter or surviving server row already carries,
+/// so a wipe cannot make a later row reuse one of them. Monotonic upsert, so a
+/// concurrent process can only raise it.
+fn seed_version_floor(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO user_mcp_meta (key, value)
+         SELECT 'version_floor', MAX(
+             COALESCE((SELECT MAX(next) FROM user_mcp_owner_sequence), 0),
+             COALESCE((SELECT MAX(updated_at) FROM user_mcp_servers), 0))
+         WHERE NOT EXISTS (SELECT 1 FROM user_mcp_meta WHERE key = 'version_floor')
+         ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+        [],
+    )
+    .map_err(|error| format!("cannot seed user MCP version floor: {error}"))?;
+    Ok(())
 }
 
 /// Pre-per-owner sequence databases keep one global counter. Fold it into
@@ -145,8 +166,9 @@ fn migrate_global_sequence(conn: &Connection) -> Result<(), String> {
 /// account wipe (`user_wipe::wipe_store`) removes the per-owner counter row
 /// because it is owner state, but the floor survives it. After such a wipe a
 /// re-created name starts from `max(clock, floor + 1)`; versions issued after
-/// the migration can be reused only then, and no in-memory proposal survives
-/// the owner purge, so a stale `pre_state` can never observe a reused version.
+/// the migration can be reused only then. In-memory proposals are dropped
+/// with the owner (an apply already in flight holds its own clone), so the
+/// registry never hands a stale `pre_state` to a later write.
 fn bump_version(conn: &Connection, owner: &str, now: i64) -> Result<i64, String> {
     conn.query_row(
         "INSERT INTO user_mcp_owner_sequence (username, next)

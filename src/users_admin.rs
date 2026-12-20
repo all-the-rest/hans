@@ -68,7 +68,7 @@ impl UserAdminError {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct NewUser {
     pub username: String,
     pub external_id: Option<String>,
@@ -77,13 +77,39 @@ pub struct NewUser {
     pub disabled: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+impl std::fmt::Debug for NewUser {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NewUser")
+            .field("username", &self.username)
+            .field("external_id", &self.external_id)
+            .field("role", &self.role)
+            .field("password", &self.password.as_deref().map(|_| "<redacted>"))
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct UserPatch {
     pub username: Option<String>,
     pub external_id: Option<Option<String>>,
     pub role: Option<String>,
     pub password: Option<String>,
     pub disabled: Option<bool>,
+}
+
+impl std::fmt::Debug for UserPatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UserPatch")
+            .field("username", &self.username)
+            .field("external_id", &self.external_id)
+            .field("role", &self.role)
+            .field("password", &self.password.as_deref().map(|_| "<redacted>"))
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 impl UserPatch {

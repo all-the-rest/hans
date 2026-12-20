@@ -360,6 +360,43 @@ fn row_version_never_collides_with_an_existing_row() {
 }
 
 #[test]
+fn version_floor_is_backfilled_on_an_already_migrated_database() {
+    let store = store();
+    let created = insert(
+        &store,
+        "alice",
+        &NewUserServer {
+            name: "srv",
+            url: "https://example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let conn = store.lock();
+    // v0.14.0 already had the per-owner sequence but no owner-less floor row.
+    conn.execute("DELETE FROM user_mcp_meta WHERE key = 'version_floor'", [])
+        .unwrap();
+    ensure_schema(&conn).unwrap();
+    let floor: i64 = conn
+        .query_row(
+            "SELECT value FROM user_mcp_meta WHERE key = 'version_floor'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(floor >= created.updated_at);
+    // The floor, not the (wipeable) owner rows, keeps the version monotonic.
+    conn.execute_batch(
+        "DELETE FROM user_mcp_servers;
+         DELETE FROM user_mcp_owner_sequence;",
+    )
+    .unwrap();
+    assert!(bump_version(&conn, "alice", 1).unwrap() > created.updated_at);
+}
+
+#[test]
 fn rekey_and_wipe_cover_all_sealed_fields() {
     let dir = std::env::temp_dir().join(format!(
         "hans-user-mcp-rekey-{}-{}",

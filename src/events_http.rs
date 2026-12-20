@@ -12,6 +12,9 @@ pub const EVENTS_PER_MINUTE: u32 = 30;
 /// Refill window of the `GET /api/events` token bucket: one token every
 /// `EVENTS_WINDOW_MS / EVENTS_PER_MINUTE` milliseconds.
 pub const EVENTS_WINDOW_MS: u64 = 60_000;
+/// Quiet interval after which the stream writes a `: ping` comment frame, so
+/// a client's read timeout stays bounded between events.
+pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle(
@@ -48,7 +51,7 @@ pub(crate) fn handle(
         return Ok(());
     }
     loop {
-        match subscription.rx.recv_timeout(Duration::from_secs(15)) {
+        match subscription.rx.recv_timeout(PING_INTERVAL) {
             Ok(event) => {
                 let seq = event
                     .get("seq")

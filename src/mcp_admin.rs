@@ -247,10 +247,13 @@ where
     // inert operator-owned policy row behind (an existing row is kept: it
     // may belong to an earlier partial attempt that is about to converge).
     let owner = crate::mcp_policy_store::operator_owner(&app.config);
-    let seeded = !crate::mcp_policy_store::server_row_exists(&app.store, &server.name);
-    if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner).is_err() {
-        return Err(AdminWriteError::Invalid);
-    }
+    // One atomic check-and-insert: the row count decides whether *this* call
+    // seeded it, so a failed persist deletes only its own seed.
+    let seeded = match crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner)
+    {
+        Ok(inserted) => inserted,
+        Err(_) => return Err(AdminWriteError::Invalid),
+    };
     if let Err(error) = persist() {
         if seeded {
             let _ = crate::mcp_policy_store::delete_server(&app.store, &server.name);

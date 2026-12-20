@@ -435,7 +435,7 @@ fn try_chown_nofollow(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
 
 fn chown_nofollow(path: &Path, uid: u32, gid: u32) {
     try_chown_nofollow(path, uid, gid)
-        .unwrap_or_else(|error| panic!("fchown {}: {error}", path.display()));
+        .unwrap_or_else(|error| panic!("chown_nofollow {}: {error}", path.display()));
 }
 
 #[test]

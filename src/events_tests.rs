@@ -163,6 +163,11 @@ fn concurrent_publishers_share_one_consistent_ring_and_fan_out() {
     let bob = bus.subscribe("bob", None);
     let threads = 8;
     let per_thread = 20;
+    assert_eq!(
+        threads % owners.len(),
+        0,
+        "every owner needs the same thread count for the ring assertion"
+    );
     let per_owner = threads / owners.len() * per_thread;
     assert!(
         per_owner < CHANNEL_CAP,
@@ -174,7 +179,11 @@ fn concurrent_publishers_share_one_consistent_ring_and_fan_out() {
             let owner = owners[thread % owners.len()];
             std::thread::spawn(move || {
                 for index in 0..per_thread {
-                    bus.publish(owner, "session.updated", json!({"index": index}));
+                    bus.publish(
+                        owner,
+                        "session.updated",
+                        json!({"index": index, "owner": owner}),
+                    );
                 }
             })
         })
@@ -206,6 +215,9 @@ fn concurrent_publishers_share_one_consistent_ring_and_fan_out() {
         for expected in 1..=per_owner as u64 {
             let event = sub.rx.recv_timeout(WAIT).unwrap();
             assert_eq!(event["seq"].as_u64(), Some(expected), "{owner}");
+            // The payload names its publisher: a swapped owner would be
+            // caught even though every subscriber sees the same seq range.
+            assert_eq!(event["data"]["owner"], owner, "{owner} owner swap");
         }
         // The other owner's events never leaked into this subscriber.
         assert!(

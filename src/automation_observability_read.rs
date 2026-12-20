@@ -5,6 +5,32 @@
 
 use super::*;
 
+/// Raw event row: id, automation id, run, kind, name, level, message, fields,
+/// created at.
+type EventRow = (
+    i64,
+    String,
+    Option<i64>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+/// Result of one `GET .../stats` read: the owner check and every aggregate
+/// come from the same locked connection, a *process-local* snapshot (the
+/// store mutex), not a SQLite read transaction. A concurrent delete in this
+/// process therefore answers `None` (404) instead of a 200 with empty data;
+/// another process writing the same database file is not isolated.
+pub struct AutomationStats {
+    pub counters: Vec<CounterTotal>,
+    pub summary: EventSummary,
+    /// Only filled when `bucket_day` was requested.
+    pub counter_days: Vec<CounterDay>,
+}
+
 impl Store {
     /// Cumulative counter totals for one owner automation, name-sorted.
     /// Day rows are summed with saturation: each row is capped at
@@ -62,9 +88,10 @@ impl Store {
     }
 
     /// One consistent page for `GET .../events`: the owner check and the read
-    /// share one locked connection, so a concurrent delete answers `None`
-    /// (404) instead of a 200 with an empty page. One extra row is read to
-    /// report whether an older page exists.
+    /// share one locked connection (a process-local snapshot via the store
+    /// mutex, not a SQLite read transaction), so a concurrent delete in this
+    /// process answers `None` (404) instead of a 200 with an empty page. One
+    /// extra row is read to report whether an older page exists.
     pub fn automation_events_page(
         &self,
         username: &str,
@@ -98,9 +125,10 @@ impl Store {
         Ok(Some((self.open_events(username, rows)?, has_more)))
     }
 
-    /// One consistent read snapshot for `GET .../stats`: the owner check and
-    /// every aggregate come from the same locked connection, so a concurrent
-    /// delete answers `None` (404) instead of a 200 with empty data.
+    /// One process-local read snapshot for `GET .../stats` (the store mutex,
+    /// not a SQLite read transaction): the owner check and every aggregate
+    /// come from the same locked connection, so a concurrent delete in this
+    /// process answers `None` (404) instead of a 200 with empty data.
     pub fn automation_stats(
         &self,
         username: &str,

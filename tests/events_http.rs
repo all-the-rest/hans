@@ -35,6 +35,7 @@ fn created_event(sse: &mut Sse, session_id: &str, foreign: &[&str]) -> serde_jso
             );
         }
         if event["data"]["sessionId"] == session_id {
+            sse.assert_no_foreign_event(foreign, "after the target event");
             return event;
         }
     }
@@ -120,8 +121,9 @@ fn event_streams_are_owner_scoped_and_need_authentication() {
         json!({"sessionId": bob_id, "agent": "general"}),
         "{event}"
     );
-    // The other direction: bob's event never reaches alice's stream.
-    alice_stream.assert_no_event("bob's event must not reach alice");
+    // The other direction: bob's event never reaches alice's stream (alice's
+    // own frames stay tolerated).
+    alice_stream.assert_no_foreign_event(&[&bob_id], "bob's event must not reach alice");
     // ... and alice's stream is still healthy afterwards.
     let third_id = create_session(server.port, &alice_auth, "alice-again");
     let event = created_event(&mut alice_stream, &third_id, &[bob_id.as_str()]);
@@ -165,7 +167,7 @@ fn since_and_last_event_id_replay_missed_events_from_the_owner_ring() {
     let auth = [("Cookie", cookie.as_str())];
     let mut live = Sse::open(server.port, &auth, None);
     let first_id = create_session(server.port, &auth, "first");
-    let first = live.next_event();
+    let first = created_event(&mut live, &first_id, &[]);
     assert_eq!(
         first["data"],
         json!({"sessionId": first_id, "agent": "general"}),

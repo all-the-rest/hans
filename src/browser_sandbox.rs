@@ -385,13 +385,13 @@ fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn unavailable(reason: impl Into<String>) -> String {
+pub(crate) fn unavailable(reason: impl Into<String>) -> String {
     format!("{BROWSER_UNAVAILABLE_PREFIX}{}", reason.into())
 }
 
 fn validate_owner(username: &str) -> Result<(), String> {
     if !crate::config::valid_username(username) {
-        return Err("invalid browser sandbox username".to_string());
+        return Err(unavailable("invalid browser sandbox username"));
     }
     Ok(())
 }

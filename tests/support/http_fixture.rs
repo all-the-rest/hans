@@ -7,6 +7,7 @@
 
 use base64::Engine;
 use hans::config::{load_config, Config};
+use hans::events_http::PING_INTERVAL;
 use hans::http::{bind, serve_listener, App};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -16,13 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Longer than the 15 s SSE ping interval, so a quiet live stream never trips
-/// the read timeout before its heartbeat.
-pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longer than the SSE ping interval, so a quiet live stream never trips the
+/// read timeout before its heartbeat.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(PING_INTERVAL.as_secs() + 5);
 
-/// Upper bound for one event frame: shorter than the 15 s ping interval, so a
+/// Upper bound for one event frame: shorter than the ping interval, so a
 /// stream that only delivers heartbeats fails instead of hanging forever.
-pub const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(PING_INTERVAL.as_secs() - 5);
 
 pub struct TestServer {
     pub port: u16,
@@ -283,15 +284,16 @@ impl Sse {
             stream,
             pending: Vec::new(),
         };
-        let head = sse.read_frame("\r\n\r\n");
+        let head = sse.read_frame("\r\n\r\n", Instant::now() + READ_TIMEOUT);
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         sse
     }
 
-    /// Reads raw bytes until `marker` is complete. The buffer stays bytes:
-    /// decoding per TCP chunk would corrupt a multibyte sequence split across
-    /// reads.
-    fn read_frame(&mut self, marker: &str) -> String {
+    /// Reads raw bytes until `marker` is complete, failing when `deadline`
+    /// passes. The deadline bounds the whole frame, not one read: a trickling
+    /// stream cannot extend it. The buffer stays bytes: decoding per TCP chunk
+    /// would corrupt a multibyte sequence split across reads.
+    fn read_frame(&mut self, marker: &str, deadline: Instant) -> String {
         let marker = marker.as_bytes();
         loop {
             if let Some(at) = self
@@ -304,6 +306,14 @@ impl Sse {
                 self.pending.drain(..end);
                 return frame;
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no frame within the deadline while waiting for {:?}; pending: {:?}",
+                String::from_utf8_lossy(marker),
+                String::from_utf8_lossy(&self.pending)
+            );
+            self.stream.set_read_timeout(Some(remaining)).unwrap();
             let mut buf = [0u8; 4096];
             match self.stream.read(&mut buf) {
                 Ok(0) => panic!(
@@ -312,6 +322,16 @@ impl Sse {
                     String::from_utf8_lossy(&self.pending)
                 ),
                 Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    panic!(
+                        "no frame within the deadline while waiting for {:?}; pending: {:?}",
+                        String::from_utf8_lossy(marker),
+                        String::from_utf8_lossy(&self.pending)
+                    )
+                }
                 Err(error) => panic!(
                     "read failed while waiting for {:?}: {error}; pending: {:?}",
                     String::from_utf8_lossy(marker),
@@ -326,10 +346,7 @@ impl Sse {
     pub fn next_event(&mut self) -> Value {
         let deadline = Instant::now() + FRAME_TIMEOUT;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "no event within {FRAME_TIMEOUT:?}");
-            self.stream.set_read_timeout(Some(remaining)).unwrap();
-            let frame = self.read_frame("\n\n");
+            let frame = self.read_frame("\n\n", deadline);
             for line in frame.lines() {
                 if let Some(data) = line.strip_prefix("data: ") {
                     self.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
@@ -340,8 +357,11 @@ impl Sse {
     }
 
     /// Reads until the socket stays quiet for `window`, appending whatever
-    /// arrives to the buffer, then restores [`READ_TIMEOUT`].
-    fn read_for(&mut self, window: Duration) {
+    /// arrives to the buffer, then restores [`READ_TIMEOUT`]. Returns the
+    /// buffer index where the window started: callers assert only on bytes
+    /// that arrived during it, never on older, already-consumed frames.
+    fn read_for(&mut self, window: Duration) -> usize {
+        let start = self.pending.len();
         let deadline = Instant::now() + window;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -351,7 +371,7 @@ impl Sse {
             self.stream.set_read_timeout(Some(remaining)).unwrap();
             let mut buf = [0u8; 4096];
             match self.stream.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => panic!("stream closed while draining for {window:?}"),
                 Ok(n) => self.pending.extend_from_slice(&buf[..n]),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -363,6 +383,7 @@ impl Sse {
             }
         }
         self.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        start
     }
 
     /// Asserts that no `data:` frame arrives within a short window; heartbeat
@@ -372,23 +393,30 @@ impl Sse {
     /// Timing assumption: this proves absence only for what the server would
     /// have sent within the 400 ms window. Every publish it guards against is
     /// synchronous (the HTTP request returns after the bus insert) and runs on
-    /// loopback, so a delivered frame arrives far sooner; the 15 s heartbeat
-    /// falls outside the window and is tolerated anyway.
+    /// loopback, so a delivered frame arrives far sooner. A ping comment can
+    /// arrive inside the window and is harmless - only `data:` frames count.
     pub fn assert_no_event(&mut self, context: &str) {
-        self.read_for(Duration::from_millis(400));
+        let start = self.read_for(Duration::from_millis(400));
+        let pending = &self.pending[start..];
         assert!(
-            !self.pending.windows(5).any(|window| window == b"data:"),
+            !pending.windows(5).any(|window| window == b"data:"),
             "{context}: unexpected frame: {:?}",
-            String::from_utf8_lossy(&self.pending)
+            String::from_utf8_lossy(pending)
         );
     }
 
     /// Drains for the same short window and fails only on frames naming a
     /// `foreign` id; same-owner frames stay tolerated because one request may
     /// publish several events.
+    ///
+    /// Timing assumption: this proves absence only for what the server would
+    /// have sent within the 400 ms window. Every publish it guards against is
+    /// synchronous (the HTTP request returns after the bus insert) and runs on
+    /// loopback, so a delivered frame arrives far sooner. A ping comment can
+    /// arrive inside the window and carries no id, so it is harmless.
     pub fn assert_no_foreign_event(&mut self, foreign: &[&str], context: &str) {
-        self.read_for(Duration::from_millis(400));
-        let pending = String::from_utf8_lossy(&self.pending);
+        let start = self.read_for(Duration::from_millis(400));
+        let pending = String::from_utf8_lossy(&self.pending[start..]);
         for id in foreign {
             assert!(
                 !pending.contains(id),

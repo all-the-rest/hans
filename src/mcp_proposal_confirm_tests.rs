@@ -861,11 +861,23 @@ fn failed_operator_create_leaves_no_policy_row() {
     )
     .unwrap();
     // The config write fails (unreadable root): the seeded policy row must
-    // not stay behind for a server that was never created.
+    // not stay behind for a server that was never created. The admin core is
+    // entered directly, like the #62 route does - the proposal apply would
+    // read the root first and fail before the seed, never exercising the
+    // cleanup.
     let before = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, "{ not json").unwrap();
-    let reply = approve_route(&app, &id, &hash_of(&view));
-    assert_eq!(reply.status, 500, "{:?}", reply.body);
+    let server = crate::mcp_admin::NewServer {
+        name: "search".to_string(),
+        description: None,
+        url: "https://mcp.example.com/mcp".to_string(),
+        auth: crate::config::McpAuthConfig {
+            kind: "none".to_string(),
+            name: None,
+            value: None,
+        },
+    };
+    assert!(crate::mcp_admin::create_server_locked(&app, &server).is_err());
     assert!(!crate::mcp_policy_store::server_row_exists(
         &app.store, "search"
     ));

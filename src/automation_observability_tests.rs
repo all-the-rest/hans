@@ -5,7 +5,7 @@
 use crate::automation_observability::{
     observability_call, ObservabilityConfig, ObservabilityContext,
 };
-use crate::automation_observability_store::{CounterDay, DAY_MS};
+use crate::automation_observability_store::{CounterDay, WriteOutcome, DAY_MS};
 use crate::automation_store::NewAutomation;
 use crate::db::{now_ms, Store};
 use crate::events::EventBus;
@@ -413,9 +413,12 @@ fn owner_scope_and_filters_isolate_events() {
         .unwrap()
         .is_empty());
     // The same name in another automation is a separate counter.
-    store
-        .increment_automation_counter("alice", "aut_other", "one", 5, 200, 0)
-        .unwrap();
+    assert!(matches!(
+        store
+            .increment_automation_counter("alice", "aut_other", "one", 5, 200, 0)
+            .unwrap(),
+        WriteOutcome::Written(_)
+    ));
     let other = store
         .automation_counter_totals("alice", "aut_other")
         .unwrap();

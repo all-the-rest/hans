@@ -130,6 +130,7 @@ pub struct NewAutomationEvent<'a> {
 /// its transaction. `AutomationGone` is the expected emit-after-delete race,
 /// not an error: the caller answers `false` quietly (no stderr line, no bus
 /// event), while a real storage failure stays an `Err`.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteOutcome<T> {
     Written(T),
@@ -156,20 +157,6 @@ pub struct CounterTotal {
     pub total: i64,
     pub updated_at: i64,
 }
-
-/// Raw event row: id, automation id, run, kind, name, level, message, fields,
-/// created at.
-type EventRow = (
-    i64,
-    String,
-    Option<i64>,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    i64,
-);
 
 #[derive(Clone, Debug)]
 pub struct CounterDay {
@@ -259,10 +246,12 @@ impl Store {
         Ok(WriteOutcome::Written(()))
     }
 
-    /// Add `delta` to the (name, UTC day) aggregate and return the name's new
-    /// cumulative total. A brand-new name beyond `max_names` is an error
-    /// (never silent truncation); old day rows are pruned when
-    /// `retention_days > 0`.
+    /// Add `delta` to the (name, UTC day) aggregate. Returns
+    /// [`WriteOutcome::Written`] with the name's new cumulative total, or
+    /// [`WriteOutcome::AutomationGone`] when the owner automation row no longer
+    /// exists (the expected emit-after-delete race, not an error). A brand-new
+    /// name beyond `max_names` is an error (never silent truncation); old day
+    /// rows are pruned when `retention_days > 0`.
     pub fn increment_automation_counter(
         &self,
         username: &str,
@@ -357,15 +346,7 @@ impl Store {
     }
 }
 
-/// One consistent read snapshot for `GET .../stats`: the owner check and
-/// every aggregate come from the same locked connection, so a concurrent
-/// delete answers `None` (404) instead of a 200 with empty data.
-pub struct AutomationStats {
-    pub counters: Vec<CounterTotal>,
-    pub summary: EventSummary,
-    /// Only filled when `bucket_day` was requested.
-    pub counter_days: Vec<CounterDay>,
-}
-
 #[path = "automation_observability_read.rs"]
 mod read;
+
+pub use read::AutomationStats;
