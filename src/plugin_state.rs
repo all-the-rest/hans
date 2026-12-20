@@ -276,15 +276,35 @@ pub fn save_if_current(
     value: &Value,
     expected_updated_at: i64,
 ) -> Result<Option<i64>, String> {
-    let plain = encode(value)?;
     let conn = store.connection();
-    require_row_owner(&conn, plugin, session_id, owner)?;
-    let sealed = store
-        .crypto()
-        .encrypt_ns(owner, &namespace(session_id, plugin), &plain)?;
+    save_if_current_conn(
+        &conn,
+        store.crypto(),
+        plugin,
+        session_id,
+        owner,
+        value,
+        expected_updated_at,
+    )
+}
+
+/// [`save_if_current`] on the caller's connection/transaction, so the CAS and
+/// another write (`hans.enqueueIfCurrent`) commit or roll back together.
+pub(crate) fn save_if_current_conn(
+    conn: &Connection,
+    crypto: &Crypto,
+    plugin: &str,
+    session_id: &str,
+    owner: &str,
+    value: &Value,
+    expected_updated_at: i64,
+) -> Result<Option<i64>, String> {
+    let plain = encode(value)?;
+    require_row_owner(conn, plugin, session_id, owner)?;
+    let sealed = crypto.encrypt_ns(owner, &namespace(session_id, plugin), &plain)?;
     // The tombstone is the floor: a stamp a clear already used is never
     // handed out again, even when the caller expected an older one.
-    let floor = previous_stamp(&conn, plugin, session_id)?;
+    let floor = previous_stamp(conn, plugin, session_id)?;
     let stamp = next_stamp(expected_updated_at.max(floor));
     let changed = conn
         .execute(
@@ -301,7 +321,7 @@ pub fn save_if_current(
         )
         .map_err(|e| e.to_string())?;
     if changed == 1 {
-        record_stamp(&conn, plugin, session_id, stamp)?;
+        record_stamp(conn, plugin, session_id, stamp)?;
         Ok(Some(stamp))
     } else {
         Ok(None)

@@ -158,6 +158,12 @@ impl Bindings {
             }
             if self.queue_max_depth.is_some() {
                 hans.push(("enqueue".to_string(), self.enqueue_function()));
+                if self.capabilities.contains(&Capability::SessionState) {
+                    hans.push((
+                        "enqueueIfCurrent".to_string(),
+                        self.enqueue_if_current_function(),
+                    ));
+                }
             }
         }
         vec![("hans".to_string(), HostValue::object(hans))]
@@ -252,6 +258,20 @@ impl Bindings {
         let enqueues = Arc::clone(&self.enqueues);
         HostValue::from(HostFunction::new(move |args, _| {
             enqueue(&store, &owner, &session, max_depth, &enqueues, args)
+        }))
+    }
+
+    fn enqueue_if_current_function(&self) -> HostValue {
+        let store = Arc::clone(&self.store);
+        let plugin = self.plugin.clone();
+        let owner = self.session.username.clone();
+        let session = self.session.id.clone();
+        let max_depth = self.queue_max_depth.unwrap_or(1);
+        let enqueues = Arc::clone(&self.enqueues);
+        HostValue::from(HostFunction::new(move |args, _| {
+            enqueue_if_current(
+                &store, &plugin, &owner, &session, max_depth, &enqueues, args,
+            )
         }))
     }
 }
@@ -519,4 +539,90 @@ fn enqueue(
     let id = crate::plugin_session::enqueue_prompt(store, owner, session, &text, max_depth)
         .map_err(plugin_error)?;
     Ok(HostValue::String(id.into()))
+}
+
+/// `enqueueIfCurrent(prompt, expectedStamp, state)`: one transaction inserts
+/// the queue entry and saves `state` only if the row still has the expected
+/// stamp. Returns `{id, stamp}`, or `null` (and no queue entry) on a stale
+/// stamp; a full queue throws and changes nothing.
+fn enqueue_if_current(
+    store: &Arc<Store>,
+    plugin: &str,
+    owner: &str,
+    session: &str,
+    max_depth: u32,
+    enqueues: &AtomicUsize,
+    args: Vec<HostValue>,
+) -> HostResult {
+    if args.len() != 3 {
+        return Err(type_error(
+            "hans.enqueueIfCurrent expects a prompt, an expected stamp and a state value",
+        ));
+    }
+    let mut args = args.into_iter();
+    let text = match args.next() {
+        Some(HostValue::String(text)) => text.to_string_lossy().into_owned(),
+        _ => return Err(type_error("hans.enqueueIfCurrent expects a string prompt")),
+    };
+    if text.trim().is_empty() {
+        return Err(type_error(
+            "hans.enqueueIfCurrent expects a non-empty prompt",
+        ));
+    }
+    let expected = match args.next() {
+        Some(HostValue::Number(number)) if number.is_finite() => number as i64,
+        _ => return Err(type_error("hans.enqueueIfCurrent expects a numeric stamp")),
+    };
+    let state = args
+        .next()
+        .and_then(|value| value.to_json())
+        .ok_or_else(|| type_error("hans.enqueueIfCurrent expects a JSON state value"))?;
+    if enqueues.fetch_add(1, Ordering::Relaxed) >= MAX_ENQUEUES_PER_INVOCATION {
+        return Err(plugin_error(format!(
+            "hans.enqueue is limited to {MAX_ENQUEUES_PER_INVOCATION} call per invocation"
+        )));
+    }
+    let mut conn = store.connection();
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| plugin_error(error.to_string()))?;
+    let (entry, _) = crate::queue_store::enqueue_in(
+        &transaction,
+        store.crypto(),
+        owner,
+        session,
+        &text,
+        None,
+        max_depth,
+    )
+    .map_err(|error| plugin_error(error.to_string()))?;
+    let stamp = match crate::plugin_state::save_if_current_conn(
+        &transaction,
+        store.crypto(),
+        plugin,
+        session,
+        owner,
+        &state,
+        expected,
+    ) {
+        Ok(Some(stamp)) => stamp,
+        Ok(None) => {
+            transaction
+                .rollback()
+                .map_err(|error| plugin_error(error.to_string()))?;
+            return Ok(HostValue::Null);
+        }
+        Err(error) => {
+            transaction
+                .rollback()
+                .map_err(|rollback| plugin_error(rollback.to_string()))?;
+            return Err(plugin_error(error));
+        }
+    };
+    transaction
+        .commit()
+        .map_err(|error| plugin_error(error.to_string()))?;
+    Ok(HostValue::from_json(
+        &json!({"id": entry.id, "stamp": stamp}),
+    ))
 }

@@ -187,6 +187,24 @@ fn command_lifecycle_keeps_the_client_contract_and_durable_state() {
 }
 
 #[test]
+fn an_objective_may_start_with_the_word_continue() {
+    let (store, session) = store_with_session("goal-continue-text");
+    let sandbox = sandbox();
+    let plugin = goal_plugin();
+    let events = run_command(
+        &plugin,
+        &store,
+        &sandbox,
+        &session,
+        "continue implementing the parser",
+    );
+    let goal = goal_event(&events);
+    assert_eq!(goal["text"], "continue implementing the parser");
+    assert_eq!(goal["status"], "active");
+    assert_eq!(state(&store, &session).unwrap()["rounds"], 0);
+}
+
+#[test]
 fn verification_is_written_by_the_server_and_caps_its_output() {
     let (store, session) = store_with_session("goal-verify");
     let sandbox = sandbox();
@@ -439,7 +457,7 @@ fn continue_rounds_are_bounded_and_a_full_queue_does_not_consume_one() {
 }
 
 #[test]
-fn automatic_verification_obeys_the_same_round_cap() {
+fn automatic_verification_runs_even_at_the_continuation_cap() {
     let (store, session) = store_with_session("goal-auto-cap");
     let sandbox = sandbox();
     let plugin = goal_plugin();
@@ -469,13 +487,14 @@ fn automatic_verification_obeys_the_same_round_cap() {
         plugin.after_turn(&mut turn).unwrap();
     }
     let goal = state(&store, &session).unwrap();
-    assert_eq!(goal["status"], "paused");
+    // ADR §35: a successful turn always checks an active goal with a verify
+    // command, whatever the synthetic continuation budget says.
+    assert_eq!(goal["status"], "verified");
+    assert_eq!(goal["lastCheck"]["ok"], true);
     assert_eq!(
-        goal["lastCheck"],
-        Value::Null,
-        "the cap pauses before running another check"
+        goal["rounds"], 1,
+        "mandatory verification does not consume continuation rounds"
     );
-    assert_eq!(goal["rounds"], 1);
 }
 
 #[test]

@@ -184,6 +184,21 @@ fn named_grant_is_read_only_and_revoke_restores_privacy() {
     let owner_detail = json_body(&body);
     assert_eq!(owner_detail["example"]["state"]["last"], "hello", "{owner_detail}");
     assert_eq!(owner_detail["goal"]["text"], "shared objective");
+
+    // A corrupt goal is a 500 for shared readers too, never a masked null.
+    let raw = rusqlite::Connection::open(server.dir.join("hans.db")).unwrap();
+    raw.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    raw.execute(
+        "UPDATE session_plugin_state SET state = '{\"status\":\"verified\"}'
+          WHERE session_id = ?1 AND plugin = 'goal'",
+        rusqlite::params![id],
+    ).unwrap();
+    assert_eq!(req!(server, "GET", format!("/api/sessions/{id}"), bob).0, 500);
+    raw.execute(
+        "DELETE FROM session_plugin_state WHERE session_id = ?1 AND plugin = 'goal'",
+        rusqlite::params![id],
+    ).unwrap();
+
     let (status, body) = req!(server, "GET", format!("/api/sessions/{id}/children"), bob);
     assert_eq!(status, 200);
     assert_eq!(json_body(&body)["data"][0]["id"], child.id);

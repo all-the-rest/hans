@@ -185,6 +185,7 @@ Only functions of declared capabilities exist; signatures and returns:
 | `hans.audit(action)` | `audit` | `undefined`; action is namespaced `plugin.<name>.` and bounded. |
 | `hans.exec(command, {maxBytes})` | `sandboxExec` | `{code, stdout, stderr, truncated}` from the owner's sandbox. |
 | `hans.enqueue(prompt)` | `turnHook` | The queued prompt id. At most one per invocation; a second throws. Available in a turn hook and in a command of a plugin that declares `turnHook`. |
+| `hans.enqueueIfCurrent(prompt, expectedStamp, state)` | `turnHook` + `sessionState` | One transaction: insert the queue entry and save `state` only if the row still has `expectedStamp`. Returns `{id, stamp}`, or `null` on a stale stamp (nothing is queued); a full queue throws. |
 
 `hans.exec` runs under the same timeout, output cap and sandbox policy as an
 owner command. The optional second argument is `{maxBytes: <positive
@@ -350,7 +351,8 @@ of the last stamp handed out.
   skipped. A field is present and explicitly `null` when its `get` RPC returns
   `null`: null is a value, not an omission (the generic rule; it was the
   pre-plugin `goal: null` contract). A failing goal view is a `500` for the
-  owner instead of a masked `null`, so `null` keeps meaning "no goal". The
+  owner and for shared readers instead of a masked `null`, so `null` keeps
+  meaning "no goal". The
   owner payload always carries `goal` (explicit `null` when absent, as before
   the port). For shared readers only the `goal` compatibility field is
   projected; every other plugin field stays owner-only, and an absent goal is

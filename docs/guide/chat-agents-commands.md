@@ -134,12 +134,13 @@ pins the session against retention.
 | `/goal verify` | run the verification command now (see below) |
 | `/goal continue` | enqueue one more round, bounded by `maxRounds` |
 
-Rounds: `rounds` counts automatic work for one goal (one automatic
-verification or one `/goal continue`). At `maxRounds` (default 50) the goal
-pauses; `/goal resume` starts a fresh budget. A goal without a verification
-command never continues itself: a queued round is delivered by the next run
-that drains the queue, so send a message (or let an active run finish) to
-start it.
+Rounds: `rounds` counts synthetic continuation requests (`/goal continue`).
+At `maxRounds` (default 50) continuation pauses; `/goal resume` starts a
+fresh budget. Automatic verification is **not** capped: a successful turn
+always checks an active goal with a verification command. A goal without a
+verification command never continues itself: a queued round is delivered by
+the next run that drains the queue, so send a message (or let an active run
+finish) to start it.
 
 Verification semantics:
 
@@ -147,8 +148,8 @@ Verification semantics:
    and timeout; combined output capped at 4 KiB).
 2. Exit `0` → status `verified`; any other exit → status `paused`.
 3. After **every** successfully completed turn, an active goal with a
-   verification command is checked automatically (until the round cap) — so
-   a goal is either verified green or paused, never silently stale.
+   verification command is checked automatically — so a goal is either
+   verified green or paused, never silently stale.
 4. `verified` is written **only** by the server after exit 0. The model's
    words never change the status: the working agent has no goal tool and
    no API credentials, and sandbox network access is off by default. State

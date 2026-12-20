@@ -273,32 +273,32 @@ impl Plugins {
         session: &Session,
         name: &str,
     ) -> Option<(String, Value)> {
-        let plugin = self.active(name)?;
-        if !plugin.manifest().supports(Capability::SessionView) {
-            return None;
-        }
-        self.session_view_entry(plugin, store, session)
-    }
-
-    fn session_view_entry(
-        &self,
-        plugin: &dyn SessionPlugin,
-        store: &Arc<Store>,
-        session: &Session,
-    ) -> Option<(String, Value)> {
-        let plugin_session = PluginSession::new(store, session, plugin);
-        match plugin.session_view(&plugin_session) {
-            Ok(Some(field)) => Some(field),
-            Ok(None) => None,
+        match self.session_view_for_checked(store, session, name) {
+            Ok(field) => field,
             Err(error) => {
-                eprintln!(
-                    "hans: plugin '{}' session view failed: {}",
-                    plugin.manifest().name,
-                    sanitize_note(&error)
-                );
+                eprintln!("hans: plugin '{name}' session view failed: {error}");
                 None
             }
         }
+    }
+
+    /// [`Self::session_view_for`] with the plugin error propagated. The goal
+    /// compatibility field uses this for shared readers too: a corrupt goal
+    /// must stay distinguishable from "no goal".
+    pub fn session_view_for_checked(
+        &self,
+        store: &Arc<Store>,
+        session: &Session,
+        name: &str,
+    ) -> Result<Option<(String, Value)>, String> {
+        let Some(plugin) = self.active(name) else {
+            return Ok(None);
+        };
+        if !plugin.manifest().supports(Capability::SessionView) {
+            return Ok(None);
+        }
+        let plugin_session = PluginSession::new(store, session, plugin);
+        plugin.session_view(&plugin_session)
     }
 
     /// Fail closed: unknown plugin state pins the session rather than being
