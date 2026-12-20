@@ -10,7 +10,11 @@
 //!
 //! Sandbox UIDs are retired, never recycled: the allocation row is copied into
 //! `sandbox_uid_tombstones` before it is deleted, so a process that survived
-//! the old tenant can never share a kernel UID with a later account.
+//! the old tenant can never share a kernel UID with a later account. Only the
+//! highest tombstone is kept: allocation reads the maximum UID across live
+//! rows and tombstones, so it is a high-water mark and the table stays bounded.
+//! The guarantee starts at the upgrade that introduced tombstones: UIDs of
+//! users deleted by an older build have no row and may be reallocated once.
 //!
 //! `wipe_store` runs in one immediate transaction: either all of the user's
 //! rows are gone or none are. It cannot roll back `App::wipe_user_data`, which
@@ -102,6 +106,16 @@ pub fn wipe_store(store: &Store, username: &str) -> Result<(), String> {
             )
             .map_err(|error| error.to_string())?;
     }
+    // Allocation consults only the maximum UID across live rows and
+    // tombstones, so the maximum tombstone is a high-water mark: older rows
+    // add no protection and would otherwise grow without bound.
+    transaction
+        .execute(
+            "DELETE FROM sandbox_uid_tombstones
+              WHERE uid < (SELECT MAX(uid) FROM sandbox_uid_tombstones)",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
     let pairs = owner_columns(&transaction)?;
     for (table, column) in &pairs {
         if table == "sessions" {
@@ -120,6 +134,11 @@ pub fn wipe_store(store: &Store, username: &str) -> Result<(), String> {
             )
             .map_err(|error| error.to_string())?;
     }
+    // `mcp_event_subscriptions` is keyed by automation id only (no owner
+    // column and no FK), so the generic owner wipe cannot reach it. The
+    // automations are gone by now; the same orphan sweep that runs at startup
+    // removes the subscription rows immediately instead of on the next boot.
+    crate::mcp_event_store::sweep_orphans(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())
 }
 
@@ -165,6 +184,23 @@ mod tests {
                 [],
             )
             .unwrap();
+            // An automation and its MCP event subscription: the subscription
+            // table has no owner column and no FK, so only the orphan sweep
+            // can remove it.
+            for (automation, owner) in [("auto-a", "alice"), ("auto-b", "bob")] {
+                conn.execute(
+                    "INSERT INTO automations (id, username, session_id, next_due_at, created_at, updated_at)
+                     VALUES (?1, ?2, 'ses_x', 0, 0, 0)",
+                    params![automation, owner],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO mcp_event_subscriptions (automation_id, server, event_name, updated_at)
+                     VALUES (?1, 'srv', 'evt', 0)",
+                    params![automation],
+                )
+                .unwrap();
+            }
         }
         assert!(residual_state(&store, "alice", &dir).unwrap());
         wipe_store(&store, "alice").unwrap();
@@ -194,6 +230,15 @@ mod tests {
             count("SELECT COUNT(*) FROM messages WHERE session_id='s2'"),
             1
         );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM mcp_event_subscriptions WHERE automation_id='auto-a'"),
+            0,
+            "a wiped owner's event subscription must not wait for the next startup sweep"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM mcp_event_subscriptions WHERE automation_id='auto-b'"),
+            1
+        );
         drop(conn);
         assert!(!residual_state(&store, "alice", &dir).unwrap());
         assert!(residual_state(&store, "bob", &dir).unwrap());
@@ -211,6 +256,14 @@ mod tests {
         wipe_store(&store, "bob").unwrap();
         let third = store.allocate_uid("carol", 20000).unwrap();
         assert!(third > second, "allocation only moves forward: {third}");
+        // Tombstones are a high-water mark, not an ever-growing log.
+        let tombstones: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM sandbox_uid_tombstones", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(tombstones, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -3,6 +3,10 @@
 //! UIDs are monotonic and never reused: `user_wipe` copies a deleted user's
 //! allocation into `sandbox_uid_tombstones` before removing it, so a process
 //! that survived the old tenant can never share a kernel UID with a new one.
+//! Only the maximum tombstone is retained (a high-water mark: allocation takes
+//! `max(live UIDs, tombstones) + 1`). The guarantee begins with this scheme:
+//! a user deleted by a build without tombstones has no history row, so their
+//! UID can be handed out again.
 
 use crate::db::{now_ms, Store};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
