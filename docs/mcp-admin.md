@@ -311,8 +311,12 @@ applied tombstone is a `200` no-op and on an expired one `410`; the kill switch
 is checked before it, but only for user-target entries, so `deny` of a
 user-target tombstone answers `403` while the switch is off. Operator-target
 confirmations are never gated by the kill switch: a demoted operator owner's
-`deny` still answers `200`/`410` (only `approve`'s repeat body and `get` are
-restricted by the admin role).
+`deny` still answers `200`/`410`. The admin role still governs the operator
+reads and a pending approve: `list` hides operator entries from non-admins,
+`get` answers `403 admin role required`, and approving a pending operator
+proposal answers the same `403` (it stays pending for an admin). An applied
+repeat stays `200`, but only an admin gets the full view back; anyone else
+gets `{id, status}`.
 
 A confirmation that panics while applying never records an outcome: the entry
 stays `applying` and the same owner's next approve/deny recovers it to pending
@@ -341,10 +345,14 @@ pre-state fails closed with the same `409` (create proposals carry
 row is read under the shared config write lock so its version cannot change
 between reads. A user update therefore never overwrites a newer row,
 and an operator delete never removes a recreated same-named server. An
-operator delete whose root entry is already gone is the same clean `409`,
-never a `500` left pending. Transient store/config errors (database error,
-quota race) answer `500` and leave the proposal pending for a retry; only
-genuine gone/changed outcomes answer `409`.
+operator delete whose root entry is already gone converges on the deleted
+state (a crash retry after the config write) instead of a `500` left pending,
+and the per-resource audit row is still written exactly once. Transient
+store/config errors (database error, quota race) answer `500` and leave the
+proposal pending for a retry; only genuine gone/changed outcomes answer
+`409`. A failed per-resource audit write is treated the same way: the
+proposal is not recorded as applied without its row, so a retry converges on
+the already-changed state and writes it.
 
 Operator proposals apply under the shared config write lock through
 `mcp_admin`'s create/delete core (full validation, 0600 atomic write, policy

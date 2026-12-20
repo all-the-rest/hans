@@ -8,6 +8,11 @@
 //! to a name/time window that a later admin create-then-delete could poison.
 //! The insert is one `INSERT ... WHERE NOT EXISTS` statement, atomic under
 //! SQLite's write lock, so two applies cannot both insert.
+//!
+//! The anchor is clock-safe: the inserted timestamp is clamped to it, so a
+//! clock that jumped backwards cannot make a retry's own row older than the
+//! anchor (and therefore invisible to its dedupe), and a create only counts
+//! as post-delete when it is strictly newer than the delete row.
 
 use crate::http::App;
 use crate::mcp_proposals::{McpProposal, ProposalAction, ProposalTarget};
@@ -43,7 +48,19 @@ fn delete_action(proposal: &McpProposal) -> &'static str {
 /// dedupe across whichever admin retries it. A create additionally ignores
 /// rows older than the last delete of the same resource: after an admin
 /// create-then-delete, a genuine re-create is a new change and gets its row.
-pub(super) fn audit_once(app: &App, proposal: &McpProposal, username: &str, ip: Option<&str>) {
+/// The anchor is `max(proposal creation, last delete + 1)` and the inserted
+/// timestamp is clamped to it: a create row in the delete's millisecond is
+/// not mistaken for a post-delete one, and a backwards clock cannot hide a
+/// retry's own row from its dedupe.
+///
+/// A failed insert is reported to the caller: the proposal must not be
+/// recorded as applied while its per-resource row is missing.
+pub(super) fn audit_once(
+    app: &App,
+    proposal: &McpProposal,
+    username: &str,
+    ip: Option<&str>,
+) -> Result<(), ()> {
     let action = action(proposal);
     let owner = match proposal.target {
         ProposalTarget::User => Some(proposal.owner.as_str()),
@@ -58,7 +75,12 @@ pub(super) fn audit_once(app: &App, proposal: &McpProposal, username: &str, ip: 
     let inserted = if proposal.action == ProposalAction::Create {
         conn.execute(
             "INSERT INTO audit_log (username, action, detail, ip, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5
+             SELECT ?1, ?2, ?3, ?4,
+                    MAX(?5, ?6, COALESCE((
+                      SELECT MAX(created_at) FROM audit_log
+                       WHERE action = ?8 AND detail = ?3
+                         AND (?7 IS NULL OR username = ?7)
+                    ), 0) + 1)
               WHERE NOT EXISTS (
                 SELECT 1 FROM audit_log
                  WHERE action = ?2 AND detail = ?3
@@ -67,7 +89,7 @@ pub(super) fn audit_once(app: &App, proposal: &McpProposal, username: &str, ip: 
                          SELECT MAX(created_at) FROM audit_log
                           WHERE action = ?8 AND detail = ?3
                             AND (?7 IS NULL OR username = ?7)
-                       ), 0))
+                       ), 0) + 1)
               )",
             params![
                 user,
@@ -83,7 +105,7 @@ pub(super) fn audit_once(app: &App, proposal: &McpProposal, username: &str, ip: 
     } else {
         conn.execute(
             "INSERT INTO audit_log (username, action, detail, ip, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5
+             SELECT ?1, ?2, ?3, ?4, MAX(?5, ?6)
               WHERE NOT EXISTS (
                 SELECT 1 FROM audit_log
                  WHERE action = ?2 AND detail = ?3 AND created_at >= ?6
@@ -92,7 +114,11 @@ pub(super) fn audit_once(app: &App, proposal: &McpProposal, username: &str, ip: 
             params![user, action, detail, ip, now, proposal.created_at, owner],
         )
     };
-    if let Err(error) = inserted {
-        eprintln!("hans: cannot write audit record: {error}");
+    match inserted {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            eprintln!("hans: cannot write audit record: {error}");
+            Err(())
+        }
     }
 }

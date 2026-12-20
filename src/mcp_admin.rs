@@ -13,21 +13,24 @@
 //! be a remote code-execution surface, so `transport: "stdio"` is a fixed
 //! `400`. Operator-file servers are read-only here: delete answers `409`.
 
-use crate::admin_providers::{config_write_guard, is_admin, write_config_atomic};
+use crate::admin_providers::write_config_atomic;
 use crate::config::{
     valid_header_name, valid_mcp_server_name, validate_config, McpAuthConfig, McpServerConfig,
 };
-use crate::db::now_ms;
-use crate::http::{json_response, send_rate_limited, App, HttpError, Request};
+use crate::http::App;
 use crate::mcp_config_write::{apply_create_to_root, apply_delete_to_root, DeleteOutcome};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 
-const CREATE_RATE_MAX: u32 = 10;
-const CREATE_RATE_WINDOW_MS: u64 = 60_000;
-const PROBE_RATE_MAX: u32 = 10;
-const PROBE_RATE_WINDOW_MS: u64 = 60_000;
+// Split to keep this file inside the ratchet paydown target; the parent
+// re-exports the same paths callers already use.
+#[path = "mcp_admin_url.rs"]
+mod url_rules;
+pub(crate) use url_rules::valid_create_url;
+
+#[path = "mcp_admin_routes.rs"]
+mod routes;
+pub(crate) use routes::try_handle;
 
 /// Audit actions of the operator MCP write paths. Shared with the proposal
 /// apply path (#93) so a confirmed proposal writes exactly the same row as
@@ -105,51 +108,6 @@ pub(crate) fn write_root_value(
     // diff baseline so a later reload does not re-apply/restart our change.
     config_store.record_written(root.clone());
     Ok(())
-}
-
-fn fixed(
-    stream: &mut TcpStream,
-    status: u16,
-    tag: &str,
-    message: &str,
-    cookie: Option<&str>,
-) -> Result<(), HttpError> {
-    json_response(
-        stream,
-        status,
-        &json!({"_tag": tag, "message": message}),
-        cookie,
-    )
-}
-
-fn forbidden(stream: &mut TcpStream, cookie: Option<&str>) -> Result<(), HttpError> {
-    fixed(stream, 403, "ForbiddenError", "admin role required", cookie)
-}
-
-fn not_found(stream: &mut TcpStream, cookie: Option<&str>) -> Result<(), HttpError> {
-    fixed(stream, 404, "NotFoundError", "Not found", cookie)
-}
-
-/// Rate-limit probe endpoints (test/reconnect/refresh), which each pay
-/// a full handshake plus `tools/list`. Answers `429` when limited.
-fn probe_rate_limited(
-    app: &App,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-) -> Result<bool, HttpError> {
-    match app.limiter.check(
-        &format!("mcp_probe:{username}"),
-        PROBE_RATE_MAX,
-        PROBE_RATE_WINDOW_MS,
-        now_ms().max(0) as u64,
-    ) {
-        Ok(()) => Ok(false),
-        Err(retry_after_ms) => {
-            send_rate_limited(stream, retry_after_ms, cookie)?;
-            Ok(true)
-        }
-    }
 }
 
 /// A validated create request. `auth` is `none` unless a credential was
@@ -260,98 +218,6 @@ fn validate_auth(raw: Option<&Value>) -> Result<McpAuthConfig, &'static str> {
     })
 }
 
-/// URL rule for API creation (stricter than the operator file, which
-/// accepts any http(s) URL): https anywhere, http only to loopback / LAN
-/// targets; never URL credentials, whitespace, or a fragment. Shared with the
-/// proposal echo filter (#93), which must drop an invalid URL before it is
-/// streamed.
-pub(crate) fn valid_create_url(url: &str) -> bool {
-    if url.is_empty() || url.len() > 2048 || url.contains('#') {
-        return false;
-    }
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if scheme != "http" && scheme != "https" {
-        return false;
-    }
-    let authority = rest.split(['/', '?']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let Some(host) = authority_host(authority) else {
-        return false;
-    };
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    if !host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
-    {
-        return false;
-    }
-    scheme == "https" || is_loopback_or_lan(&host)
-}
-
-fn authority_host(authority: &str) -> Option<String> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return None;
-        }
-        if let Some(port) = tail.strip_prefix(':') {
-            if port.is_empty() || port.parse::<u16>().is_err() {
-                return None;
-            }
-        }
-        return Some(host.to_string());
-    }
-    match authority.split_once(':') {
-        None => Some(authority.to_string()),
-        Some((host, port)) => {
-            if port.is_empty() || port.parse::<u16>().is_err() {
-                None
-            } else {
-                Some(host.to_string())
-            }
-        }
-    }
-}
-
-fn is_loopback_or_lan(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        // Link-local (169.254.0.0/16, fe80::/10) is deliberately excluded:
-        // it reaches cloud metadata endpoints (169.254.169.254) from
-        // hosts that run an API admin here, so `http` creation must
-        // never target it.
-        return match ip {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || is_cgnat(v4),
-            IpAddr::V6(v6) => v6.is_loopback() || is_unique_local(v6),
-        };
-    }
-    // A single-label hostname can only resolve inside the operator's own
-    // network (intranet DNS / hosts file), never to the public internet.
-    !lower.contains('.')
-}
-
-fn is_cgnat(v4: Ipv4Addr) -> bool {
-    let [first, second, ..] = v4.octets();
-    first == 100 && (64..=127).contains(&second)
-}
-
-fn is_unique_local(v6: Ipv6Addr) -> bool {
-    // fc00::/7
-    v6.segments()[0] & 0xfe00 == 0xfc00
-}
-
 /// Complete the cross-store invariants shared by every path that creates an
 /// API-managed operator server: the bidirectional user-name reservation, the
 /// policy seed and the runtime registration. `persist` runs after the seed and
@@ -376,13 +242,21 @@ where
     }
     // Seed policy state before persisting/registering so the first sync
     // is pending-review, not bootstrap; on failure abort with neither
-    // the config file nor the runtime touched. (A seeded row for a
-    // server whose config write then fails is inert and fail-closed.)
+    // the config file nor the runtime touched. A row this call created is
+    // removed again when the persist fails, so a failed create leaves no
+    // inert operator-owned policy row behind (an existing row is kept: it
+    // may belong to an earlier partial attempt that is about to converge).
     let owner = crate::mcp_policy_store::operator_owner(&app.config);
+    let seeded = !crate::mcp_policy_store::server_row_exists(&app.store, &server.name);
     if crate::mcp_policy_store::ensure_server_row(&app.store, &server.name, &owner).is_err() {
         return Err(AdminWriteError::Invalid);
     }
-    persist()?;
+    if let Err(error) = persist() {
+        if seeded {
+            let _ = crate::mcp_policy_store::delete_server(&app.store, &server.name);
+        }
+        return Err(error);
+    }
     if app.mcp.server_config(&server.name).is_none() {
         app.mcp
             .add_server(manager_config(server), &["general"])
@@ -484,414 +358,5 @@ pub(crate) fn manager_config(server: &NewServer) -> McpServerConfig {
         sandbox_env: Vec::new(),
         sandbox_allow_network: false,
         hardened_egress: false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create(
-    app: &App,
-    request: &Request,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-    ip: Option<&str>,
-) -> Result<(), HttpError> {
-    if !is_admin(&app.config, username) {
-        return forbidden(stream, cookie);
-    }
-    // Rate-limit creation attempts per user (login-limiter pattern), before
-    // any validation or IO.
-    if let Err(retry_after_ms) = app.limiter.check(
-        &format!("mcp_create:{username}"),
-        CREATE_RATE_MAX,
-        CREATE_RATE_WINDOW_MS,
-        now_ms().max(0) as u64,
-    ) {
-        return send_rate_limited(stream, retry_after_ms, cookie);
-    }
-    let body = request.json()?;
-    let server = match validate_create_body(&body) {
-        Ok(server) => server,
-        Err(message) => return fixed(stream, 400, "BadRequest", message, cookie),
-    };
-    // #103: take the shared config lock BEFORE the collision checks so a
-    // concurrent user create (which holds the same lock) can never both pass
-    // the bidirectional name-reservation check.
-    let _config_guard = config_write_guard();
-    if let Err(error) = create_server_locked(app, &server) {
-        let (status, tag, message) = error.reply();
-        return fixed(stream, status, tag, message, cookie);
-    }
-    app.store
-        .audit_best_effort(username, AUDIT_CREATE, &server.name, ip);
-    json_response(
-        stream,
-        201,
-        &json!({
-            "name": server.name,
-            "description": server.description,
-            "transport": "url",
-            "status": "disabled",
-            "managedBy": "api",
-        }),
-        cookie,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn test_server(
-    app: &App,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-    ip: Option<&str>,
-    name: &str,
-) -> Result<(), HttpError> {
-    if !is_admin(&app.config, username) {
-        return forbidden(stream, cookie);
-    }
-    if probe_rate_limited(app, stream, username, cookie)? {
-        return Ok(());
-    }
-    let Some(config) = app.mcp.server_config(name) else {
-        return not_found(stream, cookie);
-    };
-    let secrets = crate::mcp_policy_gate::server_secrets(&config);
-    let principal = crate::mcp::McpPrincipal {
-        username: username.to_string(),
-        session_id: None,
-    };
-    let (status, error, protocol, tools) =
-        match app.mcp.probe_server_with_principal(name, Some(&principal)) {
-            Ok(probe) => (
-                "ready",
-                Value::Null,
-                crate::mcp_http_shared::sanitized_protocol(&probe.protocol_version),
-                crate::mcp_http_shared::sanitize_tool_names(probe.tools, &secrets),
-            ),
-            Err(probe_error) => {
-                let code = crate::mcp::classify_probe_error(&probe_error);
-                (
-                    crate::mcp_http_shared::probe_status(code),
-                    json!(code),
-                    Value::Null,
-                    Vec::new(),
-                )
-            }
-        };
-    app.store
-        .audit_best_effort(username, "mcp.server.test", &format!("{name}:{status}"), ip);
-    let count = tools.len();
-    json_response(
-        stream,
-        200,
-        &json!({
-            "name": name,
-            "status": status,
-            "error": error,
-            "protocolVersion": protocol,
-            "tools": tools,
-            "toolCount": count,
-        }),
-        cookie,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reconnect(
-    app: &App,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-    ip: Option<&str>,
-    name: &str,
-) -> Result<(), HttpError> {
-    if !is_admin(&app.config, username) {
-        return forbidden(stream, cookie);
-    }
-    if probe_rate_limited(app, stream, username, cookie)? {
-        return Ok(());
-    }
-    let Some(config) = app.mcp.server_config(name) else {
-        return not_found(stream, cookie);
-    };
-    let secrets = crate::mcp_policy_gate::server_secrets(&config);
-    let principal = crate::mcp::McpPrincipal {
-        username: username.to_string(),
-        session_id: None,
-    };
-    let body = match app
-        .mcp
-        .reconnect_server_with_principal(name, Some(&principal))
-    {
-        Ok(info) => {
-            let tools = crate::mcp_http_shared::sanitize_tool_names(
-                app.mcp
-                    .server_tool_infos(name)
-                    .into_iter()
-                    .map(|(tool, _)| tool)
-                    .collect(),
-                &secrets,
-            );
-            let count = tools.len();
-            json!({
-                "name": name,
-                "status": info.status,
-                "error": Value::Null,
-                "protocolVersion": crate::mcp_http_shared::sanitized_protocol(info.protocol_version.as_deref().unwrap_or("")),
-                "disabled": info.disabled,
-                "tools": tools,
-                "toolCount": count,
-            })
-        }
-        Err(code) => {
-            let status = crate::mcp_http_shared::probe_status(&code);
-            let disabled = app
-                .mcp
-                .server_info(name)
-                .map(|i| i.disabled)
-                .unwrap_or(false);
-            json!({
-                "name": name,
-                "status": status,
-                "error": code,
-                "protocolVersion": Value::Null,
-                "disabled": disabled,
-                "tools": [],
-                "toolCount": 0,
-            })
-        }
-    };
-    let audit_status = body.get("status").and_then(Value::as_str).unwrap_or("");
-    app.store.audit_best_effort(
-        username,
-        "mcp.server.reconnect",
-        &format!("{name}:{audit_status}"),
-        ip,
-    );
-    json_response(stream, 200, &body, cookie)
-}
-
-/// Parse optional `username`/`session` identification for a sandboxed pool
-/// entry from the query string or JSON body (`session`/`sessionId`).
-fn stop_entry_identity(
-    request: &Request,
-    body: &Value,
-) -> Result<(String, Option<String>), &'static str> {
-    let query_value = |name: &str| -> Result<Option<String>, &'static str> {
-        match request.query_param(name) {
-            None => Ok(None),
-            Some(raw) => crate::http_path::decode_segment(raw)
-                .map(Some)
-                .ok_or("invalid stop identity"),
-        }
-    };
-    let body_object = body.as_object().ok_or("invalid stop identity")?;
-    if body_object
-        .keys()
-        .any(|key| !matches!(key.as_str(), "username" | "session" | "sessionId"))
-    {
-        return Err("invalid stop identity");
-    }
-    let mut username = query_value("username")?;
-    if username.is_none() {
-        username = match body_object.get("username") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) => Some(value.clone()),
-            Some(_) => return Err("invalid stop identity"),
-        };
-    }
-    let mut session = query_value("session")?;
-    if session.is_none() {
-        session = query_value("sessionId")?;
-    }
-    if session.is_none() {
-        let pick = |key: &str| -> Result<Option<String>, &'static str> {
-            match body_object.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(value)) => Ok(Some(value.clone())),
-                Some(_) => Err("invalid stop identity"),
-            }
-        };
-        let from_session = pick("session")?;
-        let from_session_id = pick("sessionId")?;
-        if from_session.is_some() && from_session_id.is_some() && from_session != from_session_id {
-            return Err("invalid stop identity");
-        }
-        session = from_session.or(from_session_id);
-    }
-    let Some(username) = username else {
-        return Err("username is required");
-    };
-    if !crate::config::valid_username(&username) {
-        return Err("invalid stop identity");
-    }
-    if session.as_deref().is_some_and(|value| {
-        value.is_empty() || value.len() > 128 || value.chars().any(char::is_control)
-    }) {
-        return Err("invalid stop identity");
-    }
-    Ok((username, session))
-}
-
-/// Manual idle-stop (#79 / #77): drops a live connection/process now; the
-/// next call restarts transparently. Trusted servers stop their singleton
-/// exactly as before. Sandboxed stdio servers stop one pool entry selected
-/// by `username` and optional `session` (None = deterministic
-/// `user:<username>` fallback entry) via query string or JSON body.
-#[allow(clippy::too_many_arguments)]
-fn stop_server(
-    app: &App,
-    request: &Request,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-    ip: Option<&str>,
-    name: &str,
-) -> Result<(), HttpError> {
-    if !is_admin(&app.config, username) {
-        return forbidden(stream, cookie);
-    }
-    if probe_rate_limited(app, stream, username, cookie)? {
-        return Ok(());
-    }
-    let Some(config) = app.mcp.server_config(name) else {
-        return not_found(stream, cookie);
-    };
-    let (stopped_info, identity) = if config.sandbox {
-        let body = request.json()?;
-        let (entry_user, session) = match stop_entry_identity(request, &body) {
-            Ok(identity) => identity,
-            Err(message) => return fixed(stream, 400, "BadRequest", message, cookie),
-        };
-        match app
-            .mcp
-            .stop_server_entry(name, Some(&entry_user), session.as_deref())
-        {
-            Ok(Some(info)) => (info, Some((entry_user, session))),
-            Ok(None) => return not_found(stream, cookie),
-            Err(message) => return fixed(stream, 400, "BadRequest", &message, cookie),
-        }
-    } else {
-        if !app.mcp.stop_server(name) {
-            return not_found(stream, cookie);
-        }
-        let Some(info) = app.mcp.server_info(name) else {
-            return not_found(stream, cookie);
-        };
-        (info, None)
-    };
-    app.store
-        .audit_best_effort(username, "mcp.server.stop", name, ip);
-    let mut body = json!({
-        "name": name,
-        "status": stopped_info.status,
-        "stoppedAt": stopped_info.stopped_at,
-        "lastUsedAt": stopped_info.last_used_at,
-        "idleTtlSeconds": stopped_info.idle_ttl_seconds,
-    });
-    if let Some((entry_user, session)) = identity {
-        body["username"] = json!(entry_user);
-        body["session"] = json!(session);
-    }
-    json_response(stream, 200, &body, cookie)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn delete(
-    app: &App,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-    ip: Option<&str>,
-    name: &str,
-) -> Result<(), HttpError> {
-    if !is_admin(&app.config, username) {
-        return forbidden(stream, cookie);
-    }
-    if app.mcp.server_config(name).is_none() {
-        return not_found(stream, cookie);
-    }
-    let _config_guard = config_write_guard();
-    if let Err(error) = delete_server_locked(app, name) {
-        let (status, tag, message) = error.reply();
-        return fixed(stream, status, tag, message, cookie);
-    }
-    app.store
-        .audit_best_effort(username, AUDIT_DELETE, name, ip);
-    json_response(stream, 200, &json!({"name": name, "deleted": true}), cookie)
-}
-
-/// Dispatch entry for the #62 routes. Returns `None` for everything else
-/// (inventory, connect/disconnect, events) so `mcp_http` keeps owning it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_handle(
-    app: &App,
-    request: &Request,
-    stream: &mut TcpStream,
-    username: &str,
-    cookie: Option<&str>,
-    ip: Option<&str>,
-) -> Option<Result<(), HttpError>> {
-    let path = request.path.trim_end_matches('/');
-    if path == "/api/mcp/servers" {
-        return (request.method == "POST")
-            .then(|| create(app, request, stream, username, cookie, ip));
-    }
-    let rest = path.strip_prefix("/api/mcp/servers/")?;
-    let (raw_name, tail) = match rest.split_once('/') {
-        Some((raw, tail)) => (raw, Some(tail)),
-        None => (rest, None),
-    };
-    let action = match (tail, request.method.as_str()) {
-        (Some("test"), "POST") => Some("test"),
-        (Some("test"), _) => Some("method"),
-        (Some("reconnect"), "POST") => Some("reconnect"),
-        (Some("reconnect"), _) => Some("method"),
-        (Some("stop"), "POST") => Some("stop"),
-        (Some("stop"), _) => Some("method"),
-        (None, "DELETE") => Some("delete"),
-        _ => None,
-    }?;
-    let result = (|| {
-        if !is_admin(&app.config, username) {
-            return forbidden(stream, cookie);
-        }
-        if action == "method" {
-            return fixed(
-                stream,
-                405,
-                "MethodNotAllowed",
-                "method not allowed",
-                cookie,
-            );
-        }
-        let Some(name) = crate::http_path::decode_segment(raw_name) else {
-            return not_found(stream, cookie);
-        };
-        match action {
-            "test" => test_server(app, stream, username, cookie, ip, &name),
-            "reconnect" => reconnect(app, stream, username, cookie, ip, &name),
-            "stop" => stop_server(app, request, stream, username, cookie, ip, &name),
-            _ => delete(app, stream, username, cookie, ip, &name),
-        }
-    })();
-    Some(result)
-}
-
-#[cfg(test)]
-mod create_url_tests {
-    use super::valid_create_url;
-
-    #[test]
-    fn http_create_rejects_link_local_targets() {
-        // #70 F5: link-local reaches cloud metadata (169.254.169.254)
-        // and other hop-local services; http creation must refuse it.
-        assert!(!valid_create_url("http://169.254.169.254/latest/meta-data"));
-        assert!(!valid_create_url("http://169.254.1.1/mcp"));
-        assert!(!valid_create_url("http://[fe80::1]/mcp"));
-        assert!(valid_create_url("http://127.0.0.1:8080/mcp"));
-        assert!(valid_create_url("http://10.0.0.5/mcp"));
-        assert!(valid_create_url("https://mcp.example.com/mcp"));
     }
 }

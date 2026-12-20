@@ -367,6 +367,10 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS audit_log_id_idx ON audit_log(id DESC);
              CREATE INDEX IF NOT EXISTS audit_log_user_idx ON audit_log(username, id DESC);
+             -- Supports the per-resource proposal dedupe
+             -- (action + detail + created_at, see mcp_proposal_audit).
+             CREATE INDEX IF NOT EXISTS audit_log_action_detail_idx
+               ON audit_log(action, detail, created_at);
              CREATE TRIGGER IF NOT EXISTS audit_log_no_update
                BEFORE UPDATE ON audit_log
                BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
