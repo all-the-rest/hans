@@ -391,11 +391,14 @@ fn pin_lifecycle_spans_step_boundaries_and_terminal_drains() {
         .unwrap();
     let spec = crate::agents::find("general").unwrap();
     let seen = provider.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen.len(), 2, "expected two model steps");
     // Pin A was adopted at run start; pin B at the step boundary cannot
     // replace it (first pin wins), so both steps use the `default` prompt.
-    for prompt in seen.iter() {
-        assert!(!prompt.contains(spec.prompt), "first pin wins: {prompt}");
+    for (step, prompt) in seen.iter().enumerate() {
+        assert!(
+            !prompt.contains(spec.prompt),
+            "first pin wins: step {step} carried the agent prompt layer"
+        );
     }
     // Pin C was delivered by the terminal drain and is then lost: the row is
     // claimed (no longer pending), so the next step starts without a pin.
@@ -484,7 +487,7 @@ fn pin_delivered_mid_run_is_adopted_at_the_step_boundary_without_a_start_pin() {
         .unwrap();
     let spec = crate::agents::find("general").unwrap();
     let seen = provider.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen.len(), 2, "expected two model steps");
     // Step 1 was unpinned (agent prompt); the pin arrived during it and was
     // adopted at the step boundary, so step 2 uses the pinned "default" mode.
     assert!(
