@@ -50,7 +50,11 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            total INTEGER NOT NULL,
            updated_at INTEGER NOT NULL,
            PRIMARY KEY (username, automation_id, name, day_start)
-         );",
+         );
+         -- Older databases still carry the redundant owner index (the primary
+         -- key already starts with the same columns); CREATE TABLE IF NOT
+         -- EXISTS cannot remove it, so drop it explicitly on every open.
+         DROP INDEX IF EXISTS automation_counters_owner_idx;",
     )
     .map_err(|error| format!("cannot initialise automation observability schema: {error}"))
 }
@@ -122,6 +126,16 @@ pub struct NewAutomationEvent<'a> {
     pub fields: &'a Value,
 }
 
+/// Outcome of an observability write that re-checks the owner row inside
+/// its transaction. `AutomationGone` is the expected emit-after-delete race,
+/// not an error: the caller answers `false` quietly (no stderr line, no bus
+/// event), while a real storage failure stays an `Err`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOutcome<T> {
+    Written(T),
+    AutomationGone,
+}
+
 /// One decrypted event/log row, owner-scoped.
 #[derive(Clone, Debug)]
 pub struct AutomationEvent {
@@ -183,7 +197,7 @@ impl Store {
         event: &NewAutomationEvent<'_>,
         keep: i64,
         retention_days: u32,
-    ) -> Result<(), String> {
+    ) -> Result<WriteOutcome<()>, String> {
         let crypto = self.crypto();
         let seal = |text: Option<&str>| -> Result<Option<String>, String> {
             match text {
@@ -203,7 +217,7 @@ impl Store {
         // transaction; a vanished automation drops the emission (the caller
         // answers `false`, never a bus event or an unreadable row).
         if !automation_exists_conn(&tx, event.automation_id, event.username)? {
-            return Err("automation no longer exists".to_string());
+            return Ok(WriteOutcome::AutomationGone);
         }
         tx.execute(
             "INSERT INTO automation_events
@@ -241,7 +255,8 @@ impl Store {
             )
             .map_err(|error| error.to_string())?;
         }
-        tx.commit().map_err(|error| error.to_string())
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(WriteOutcome::Written(()))
     }
 
     /// Add `delta` to the (name, UTC day) aggregate and return the name's new
@@ -256,7 +271,7 @@ impl Store {
         delta: i64,
         max_names: u32,
         retention_days: u32,
-    ) -> Result<i64, String> {
+    ) -> Result<WriteOutcome<i64>, String> {
         let now = now_ms();
         let day_start = now.div_euclid(DAY_MS) * DAY_MS;
         let mut conn = self.lock();
@@ -266,7 +281,7 @@ impl Store {
         // Same emit-after-delete guard as `record_automation_event`: never
         // write counter rows for an automation whose owner row is gone.
         if !automation_exists_conn(&tx, automation_id, username)? {
-            return Err("automation no longer exists".to_string());
+            return Ok(WriteOutcome::AutomationGone);
         }
         let names: i64 = tx
             .query_row(
@@ -338,210 +353,19 @@ impl Store {
             total
         };
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(total)
-    }
-
-    /// Cumulative counter totals for one owner automation, name-sorted.
-    /// Day rows are summed with saturation: each row is capped at
-    /// `MAX_COUNTER_TOTAL`, so a plain SQL `SUM` could overflow `i64`.
-    pub fn automation_counter_totals(
-        &self,
-        username: &str,
-        automation_id: &str,
-    ) -> Result<Vec<CounterTotal>, String> {
-        let conn = self.lock();
-        let mut statement = conn
-            .prepare(
-                "SELECT name, total, updated_at FROM automation_counters \
-                  WHERE username=?1 AND automation_id=?2 ORDER BY name",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(params![username, automation_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|error| error.to_string())?;
-        let mut totals: Vec<CounterTotal> = Vec::new();
-        for row in rows {
-            let (name, total, updated_at) = row.map_err(|error| error.to_string())?;
-            match totals.last_mut() {
-                Some(last) if last.name == name => {
-                    last.total = last.total.saturating_add(total);
-                    last.updated_at = last.updated_at.max(updated_at);
-                }
-                _ => totals.push(CounterTotal {
-                    name,
-                    total,
-                    updated_at,
-                }),
-            }
-        }
-        Ok(totals)
-    }
-
-    /// Per-day counter aggregates (oldest day first, then name).
-    pub fn automation_counter_days(
-        &self,
-        username: &str,
-        automation_id: &str,
-    ) -> Result<Vec<CounterDay>, String> {
-        let conn = self.lock();
-        let mut statement = conn
-            .prepare(
-                "SELECT name, day_start, SUM(total) FROM automation_counters \
-                  WHERE username=?1 AND automation_id=?2 \
-                  GROUP BY name, day_start ORDER BY day_start, name",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(params![username, automation_id], |row| {
-                Ok(CounterDay {
-                    name: row.get(0)?,
-                    day_start: row.get(1)?,
-                    total: row.get(2)?,
-                })
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        Ok(rows)
-    }
-
-    /// Event/log totals for one owner automation, with optional per-name and
-    /// per-day breakdowns.
-    pub fn automation_event_summary(
-        &self,
-        username: &str,
-        automation_id: &str,
-        bucket_day: bool,
-    ) -> Result<EventSummary, String> {
-        let conn = self.lock();
-        let mut summary = EventSummary {
-            total: conn
-                .query_row(
-                    "SELECT COUNT(*) FROM automation_events WHERE username=?1 AND automation_id=?2",
-                    params![username, automation_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| error.to_string())?,
-            ..EventSummary::default()
-        };
-        {
-            let mut statement = conn
-                .prepare(
-                    "SELECT kind, name, COUNT(*) FROM automation_events \
-                      WHERE username=?1 AND automation_id=?2 \
-                      GROUP BY kind, name ORDER BY COUNT(*) DESC, name",
-                )
-                .map_err(|error| error.to_string())?;
-            summary.by_name = statement
-                .query_map(params![username, automation_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-        }
-        if bucket_day {
-            let mut statement = conn
-                .prepare(
-                    "SELECT (created_at / ?3) * ?3, COUNT(*) FROM automation_events \
-                      WHERE username=?1 AND automation_id=?2 \
-                      GROUP BY 1 ORDER BY 1",
-                )
-                .map_err(|error| error.to_string())?;
-            summary.by_day = statement
-                .query_map(params![username, automation_id, DAY_MS], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(summary)
-    }
-
-    /// Newest-first events/logs for one owner automation, optionally
-    /// filtered by kind, name and an id cursor (`before`). Sealed text is
-    /// opened with the owner key.
-    pub fn list_automation_events(
-        &self,
-        username: &str,
-        automation_id: &str,
-        limit: i64,
-        kind: Option<&str>,
-        name: Option<&str>,
-        before: Option<i64>,
-    ) -> Result<Vec<AutomationEvent>, String> {
-        let rows: Vec<EventRow> = {
-            let conn = self.lock();
-            let mut statement = conn
-                .prepare(
-                    "SELECT id, automation_id, run_index, kind, name, level, message, fields, created_at
-                       FROM automation_events
-                      WHERE username=?1 AND automation_id=?2
-                        AND (?3 IS NULL OR kind=?3)
-                        AND (?4 IS NULL OR name=?4)
-                        AND (?5 IS NULL OR id < ?5)
-                      ORDER BY id DESC LIMIT ?6",
-                )
-                .map_err(|error| error.to_string())?;
-            let rows = statement
-                .query_map(
-                    params![username, automation_id, kind, name, before, limit.max(0)],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                            row.get(7)?,
-                            row.get(8)?,
-                        ))
-                    },
-                )
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            rows
-        };
-        let crypto = self.crypto();
-        let open = |text: Option<String>| -> Result<Option<String>, String> {
-            match text {
-                Some(text) if text.starts_with(crate::crypto::PREFIX) => {
-                    Ok(Some(crypto.decrypt(username, &text)?))
-                }
-                other => Ok(other),
-            }
-        };
-        rows.into_iter()
-            .map(
-                |(id, automation_id, run_index, kind, name, level, message, fields, created_at)| {
-                    let fields = match open(fields)? {
-                        Some(text) if !text.is_empty() => serde_json::from_str(&text)
-                            .map_err(|_| "stored event fields are not valid JSON".to_string())?,
-                        _ => Value::Object(serde_json::Map::new()),
-                    };
-                    Ok(AutomationEvent {
-                        id,
-                        automation_id,
-                        run_index,
-                        kind,
-                        name,
-                        level,
-                        message: open(message)?,
-                        fields,
-                        created_at,
-                    })
-                },
-            )
-            .collect()
+        Ok(WriteOutcome::Written(total))
     }
 }
+
+/// One consistent read snapshot for `GET .../stats`: the owner check and
+/// every aggregate come from the same locked connection, so a concurrent
+/// delete answers `None` (404) instead of a 200 with empty data.
+pub struct AutomationStats {
+    pub counters: Vec<CounterTotal>,
+    pub summary: EventSummary,
+    /// Only filled when `bucket_day` was requested.
+    pub counter_days: Vec<CounterDay>,
+}
+
+#[path = "automation_observability_read.rs"]
+mod read;

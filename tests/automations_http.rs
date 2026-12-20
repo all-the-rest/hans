@@ -130,8 +130,12 @@ fn sse_events(text: &str) -> Vec<Value> {
 }
 
 fn create_body(session_id: &str) -> String {
+    create_body_named(session_id, "reminder")
+}
+
+fn create_body_named(session_id: &str, name: &str) -> String {
     json!({
-        "name": "reminder",
+        "name": name,
         "trigger": {"type": "at", "at": "2099-01-01T00:00:00Z"},
         "action": {"type": "prompt", "prompt": "secret reminder"},
         "sessionId": session_id,
@@ -315,7 +319,7 @@ fn slash_command_manages_automations_without_client_changes() {
 
     let create = json!({
         "command": "automation",
-        "arguments": format!("create {}", create_body(&session_id)),
+        "arguments": format!("create {}", create_body_named(&session_id, "reminder\u{202e}evil")),
     })
     .to_string();
     let (status, body) = request(server.port, "POST", &path, &admin, Some(&create));
@@ -343,9 +347,17 @@ fn slash_command_manages_automations_without_client_changes() {
         let command = json!({"command": "automation", "arguments": action}).to_string();
         let (status, body) = request(server.port, "POST", &path, &admin, Some(&command));
         assert_eq!(status, 200);
-        assert!(sse_events(&body)
-            .iter()
-            .any(|event| event["type"] == "note"));
+        let notes = sse_events(&body);
+        assert!(notes.iter().any(|event| event["type"] == "note"));
+        // The automation name is untrusted text: every chat-note surface
+        // escapes bidi overrides instead of interpolating them raw.
+        for note in notes {
+            let text = note["message"]["content"].as_str().unwrap_or("");
+            assert!(
+                !text.contains('\u{202e}'),
+                "raw bidi override in a note: {text:?}"
+            );
+        }
     }
     let invalid = json!({"command": "automation", "arguments": "nope"}).to_string();
     let (_, body) = request(server.port, "POST", &path, &admin, Some(&invalid));

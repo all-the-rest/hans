@@ -34,6 +34,13 @@ fn capped<T>(items: &[T], render: impl Fn(&T) -> String) -> Vec<String> {
     lines
 }
 
+/// Busiest counters first - the same order as the event groups - with the
+/// name as a stable tie-break, so the cap keeps the top entries instead of
+/// whichever names sort first alphabetically.
+fn busiest_first(counters: &mut [crate::automation_observability_store::CounterTotal]) {
+    counters.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+}
+
 fn stamp(ms: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
         .map(|value| value.format("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -66,7 +73,8 @@ fn stats_note(
     {
         lines.push(format!("code:\n{}", short(&control_safe(source), 600)));
     }
-    let counters = runtime.store.automation_counter_totals(username, id)?;
+    let mut counters = runtime.store.automation_counter_totals(username, id)?;
+    busiest_first(&mut counters);
     lines.push("counters:".to_string());
     if counters.is_empty() {
         lines.push("  (none)".to_string());
@@ -99,23 +107,35 @@ fn stats_note(
     Ok(lines.join("\n"))
 }
 
-/// Escape non-printable characters so untrusted text (automation names, code
-/// previews, log messages derived from mail, files or tool output) cannot
-/// carry ANSI sequences or bidi/format overrides (Cf, e.g. U+202E) to the
-/// terminal. `is_control()` alone covers only Cc; `escape_debug` also escapes
-/// Cf and other non-printable categories. Quotes and backslash stay literal -
-/// they are printable and escaping them would only mangle the preview.
+/// Escape characters that can break a chat note line or spoof the text
+/// around them: Cc controls (newline, tab, ESC, ...), the Zl/Zp line and
+/// paragraph separators, and the Unicode bidi controls (marks, embeddings,
+/// overrides and isolates - Trojan Source). Everything else stays literal,
+/// including combining marks, variation selectors and ZWJ emoji sequences:
+/// `escape_debug` would escape those too, but they are printable text that
+/// users expect to see unchanged. Surrogates (Cs) cannot occur in a Rust
+/// `str`. Quotes and backslash stay literal as well.
 fn control_safe(text: &str) -> String {
     text.chars()
         .map(|c| {
-            let escaped = c.escape_debug().to_string();
-            if escaped != c.to_string() && !matches!(c, '"' | '\'' | '\\') {
-                escaped
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_bidi_control(c) {
+                c.escape_debug().to_string()
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+/// Bidi marks, embeddings/overrides and isolates (Cf): the characters that
+/// can reorder or hide the visible text around them.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c,
+        '\u{061c}'                 // Arabic letter mark
+        | '\u{200e}' | '\u{200f}'   // left-to-right / right-to-left mark
+        | '\u{202a}'..='\u{202e}'   // embedding, override, pop
+        | '\u{2066}'..='\u{206f}'   // isolates and deprecated directional controls
+    )
 }
 
 fn event_line(row: &crate::automation_observability_store::AutomationEvent) -> String {
@@ -138,7 +158,12 @@ fn event_line(row: &crate::automation_observability_store::AutomationEvent) -> S
         .as_object()
         .is_some_and(|fields| !fields.is_empty())
     {
-        line.push_str(&format!(" fields={}", short(&row.fields.to_string(), 200)));
+        // The serialized JSON is escaped for Cc but passes Cf (bidi) through,
+        // so field values go through the same display escaping as messages.
+        line.push_str(&format!(
+            " fields={}",
+            short(&control_safe(&row.fields.to_string()), 200)
+        ));
     }
     line
 }
@@ -188,7 +213,7 @@ pub fn command(ctx: &mut CommandContext<'_>, args: &str) -> Result<(), String> {
                         "{} [{}] {} due={}",
                         item.id,
                         item.status,
-                        item.name,
+                        control_safe(&item.name),
                         due_label(item)
                     )
                 })
@@ -235,7 +260,7 @@ pub fn command(ctx: &mut CommandContext<'_>, args: &str) -> Result<(), String> {
                     "{} [{}] {} due={} runs={} outcome={}",
                     item.id,
                     item.status,
-                    item.name,
+                    control_safe(&item.name),
                     due_label(&item),
                     item.run_count,
                     item.last_outcome.as_deref().unwrap_or("-")
@@ -337,6 +362,33 @@ mod tests {
     }
 
     #[test]
+    fn control_safe_keeps_printable_unicode_and_escapes_bidi() {
+        // Combining marks, variation selectors, joiners and the soft hyphen
+        // are printable text (or harmless invisibles), not spoofing controls.
+        for printable in [
+            "e\u{301}",               // decomposed é
+            "❤\u{fe0f}",              // emoji + variation selector
+            "👨\u{200d}👩\u{200d}👧", // ZWJ family
+            "a\u{200c}b",             // zero-width non-joiner
+            "a\u{ad}b",               // soft hyphen
+        ] {
+            assert_eq!(control_safe(printable), printable, "{printable:?}");
+        }
+        // Bidi marks, embeddings/overrides/isolates and line separators are
+        // escaped so they cannot reorder the note.
+        for hostile in [
+            "\u{061c}", "\u{200e}", "\u{200f}", "\u{202a}", "\u{202e}", "\u{2066}", "\u{2069}",
+            "\u{2028}", "\u{2029}", "\u{1b}",
+        ] {
+            let escaped = control_safe(hostile);
+            assert!(
+                escaped.starts_with("\\u{"),
+                "{hostile:?} must be escaped, got {escaped:?}"
+            );
+        }
+    }
+
+    #[test]
     fn stats_groups_are_capped_with_a_remainder_line() {
         let items: Vec<u32> = (0..MAX_STATS_ITEMS as u32 + 3).collect();
         let lines = capped(&items, |value| format!("  {value}"));
@@ -356,5 +408,35 @@ mod tests {
         let no_fields = event_line(&row(None, json!({})));
         assert!(!no_fields.contains("fields="), "{no_fields}");
         assert!(!no_fields.contains("message="), "{no_fields}");
+        // Field values are free text: a bidi override must not reach the note
+        // (serde_json escapes Cc but passes Cf through).
+        let spoofed = event_line(&row(None, json!({"note": "ok\u{202e}evil"})));
+        assert!(
+            !spoofed.contains('\u{202e}'),
+            "bidi override in a field value survives: {spoofed:?}"
+        );
+        assert!(spoofed.contains("\\u{202e}"), "{spoofed}");
+    }
+
+    #[test]
+    fn counters_are_capped_busiest_first() {
+        let counter =
+            |name: &str, total: i64| crate::automation_observability_store::CounterTotal {
+                name: name.to_string(),
+                total,
+                updated_at: 0,
+            };
+        let mut counters = vec![
+            counter("alpha", 1),
+            counter("bravo", 9),
+            counter("charlie", 5),
+            counter("delta", 9),
+        ];
+        busiest_first(&mut counters);
+        let names: Vec<&str> = counters
+            .iter()
+            .map(|counter| counter.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["bravo", "delta", "charlie", "alpha"]);
     }
 }

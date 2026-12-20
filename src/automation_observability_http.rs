@@ -96,35 +96,34 @@ pub fn stats(app: &App, id: &str, username: &str, query: &str) -> Result<Respons
         return Err(not_found());
     }
     let bucket = bucket_day(query).map_err(|error| (400, error))?;
-    let counters = app
+    // One locked snapshot: if the automation is deleted between the probe
+    // above and here, this answers None and stays a 404 instead of a 200
+    // with empty data.
+    let Some(snapshot) = app
         .store
-        .automation_counter_totals(username, id)
-        .map_err(|error| (500, error))?;
-    let summary = app
-        .store
-        .automation_event_summary(username, id, bucket)
-        .map_err(|error| (500, error))?;
+        .automation_stats(username, id, bucket)
+        .map_err(|error| (500, error))?
+    else {
+        return Err(not_found());
+    };
     let mut events = json!({
-        "total": summary.total,
-        "byName": summary.by_name.iter().map(|(kind, name, count)| json!({
+        "total": snapshot.summary.total,
+        "byName": snapshot.summary.by_name.iter().map(|(kind, name, count)| json!({
             "kind": kind, "name": name, "count": count,
         })).collect::<Vec<_>>(),
     });
     let mut body = json!({
         "automationId": id,
         "generatedAt": crate::db::now_ms(),
-        "counters": counters.iter().map(|counter| json!({
+        "counters": snapshot.counters.iter().map(|counter| json!({
             "name": counter.name,
             "total": counter.total,
             "updatedAt": counter.updated_at,
         })).collect::<Vec<_>>(),
     });
     if bucket {
-        let counter_days = app
-            .store
-            .automation_counter_days(username, id)
-            .map_err(|error| (500, error))?;
-        body["counterDays"] = counter_days
+        body["counterDays"] = snapshot
+            .counter_days
             .iter()
             .map(|row| {
                 json!({
@@ -135,7 +134,8 @@ pub fn stats(app: &App, id: &str, username: &str, query: &str) -> Result<Respons
                 })
             })
             .collect();
-        events["byDay"] = summary
+        events["byDay"] = snapshot
+            .summary
             .by_day
             .iter()
             .map(|(day_start, count)| {
@@ -161,14 +161,18 @@ pub fn events(app: &App, id: &str, username: &str, query: &str) -> Result<Respon
     let before = before(query).map_err(|error| (400, error))?;
     let kind = kind(query).map_err(|error| (400, error))?;
     let name = name(query).map_err(|error| (400, error))?;
-    // One extra row tells whether an older page exists: an exactly-full last
-    // page answers `nextBefore: null` (the documented contract).
-    let rows = app
+    // One locked snapshot (owner check + read): a concurrent delete after
+    // the probe above answers 404, never a 200 with an empty page. The store
+    // reads one extra row to tell whether an older page exists: an
+    // exactly-full last page answers `nextBefore: null` (the documented
+    // contract).
+    let Some((rows, has_more)) = app
         .store
-        .list_automation_events(username, id, limit + 1, kind, name, before)
-        .map_err(|error| (500, error))?;
-    let has_more = rows.len() as i64 > limit;
-    let rows: Vec<AutomationEvent> = rows.into_iter().take(limit as usize).collect();
+        .automation_events_page(username, id, limit, kind, name, before)
+        .map_err(|error| (500, error))?
+    else {
+        return Err(not_found());
+    };
     let next_before = has_more
         .then(|| rows.last().map(|event| event.id))
         .flatten();
