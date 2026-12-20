@@ -624,9 +624,11 @@ fn browser_spawner() -> Result<&'static BrowserSpawner, String> {
         })
         .map_err(|error| format!("cannot start browser spawner thread: {error}"))?;
     let _ = SPAWNER.set(BrowserSpawner { tx: Mutex::new(tx) });
+    // Unreachable after the set above; classified sticky like every other
+    // dead-spawner error instead of the old retryable "unavailable" text.
     SPAWNER
         .get()
-        .ok_or_else(|| "browser spawner thread is unavailable".to_string())
+        .ok_or_else(|| format!("{BROWSER_SPAWNER_DEAD}; restart the server"))
 }
 
 fn spawn_browser_command(process: Command) -> Result<Child, String> {
