@@ -147,15 +147,28 @@ fn create(
         Ok(input) => input,
         Err(message) => return bad_request(stream, &message, cookie),
     };
+    // Remember the requested shape: an idempotent retry returns the existing
+    // account, and the caller deserves to see which requested fields differ
+    // instead of silently believing everything matched.
+    let requested = (input.username.clone(), input.role.clone(), input.disabled);
     match create_user(app, actor, input, ip) {
         Ok((user, created)) => {
             let status = if created { 201 } else { 200 };
-            json_response(
-                stream,
-                status,
-                &json!({"user": public_user(&user), "created": created}),
-                cookie,
-            )
+            let mut payload = json!({"user": public_user(&user), "created": created});
+            if !created {
+                let mut mismatch = Vec::new();
+                if requested.0 != user.username {
+                    mismatch.push("username");
+                }
+                if requested.1.as_deref().is_some_and(|role| role != user.role) {
+                    mismatch.push("role");
+                }
+                if requested.2 != user.disabled {
+                    mismatch.push("disabled");
+                }
+                payload["mismatch"] = json!(mismatch);
+            }
+            json_response(stream, status, &payload, cookie)
         }
         Err(error) => failure(stream, error, cookie),
     }

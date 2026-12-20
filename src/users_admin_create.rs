@@ -15,6 +15,14 @@ pub fn create_user(
             return Err(UserAdminError::Invalid("invalid externalId"));
         }
     }
+    // scrypt is deliberately slow; never run it while holding the shared
+    // config write lock that serializes every admin/config mutation.
+    let password_hash = match &input.password {
+        Some(password) => {
+            hash_password(password).map_err(|_| UserAdminError::Invalid("invalid password"))?
+        }
+        None => random_password_hash()?,
+    };
     let _guard = config_write_guard();
     // Idempotency wins over every other field: a retried sync returns the
     // existing account instead of a duplicate or a spurious validation error.
@@ -40,12 +48,6 @@ pub fn create_user(
     if !role_exists(app, &role) {
         return Err(UserAdminError::Invalid("unknown role"));
     }
-    let password_hash = match &input.password {
-        Some(password) => {
-            hash_password(password).map_err(|_| UserAdminError::Invalid("invalid password"))?
-        }
-        None => random_password_hash()?,
-    };
     let user = User {
         username: input.username.clone(),
         password_hash,
@@ -83,6 +85,19 @@ pub fn provision_sso_user(
             Ok(user)
         };
     }
+    // The common path is an existing SSO user: return before hashing. Only a
+    // genuinely new account pays scrypt, and never while holding the lock.
+    drop(_guard);
+    let password_hash = random_password_hash()?;
+    let _guard = config_write_guard();
+    // Re-check after reacquiring: a concurrent provision may have won.
+    if let Some(user) = app.config.user(username) {
+        return if user.disabled {
+            Err(UserAdminError::Conflict("user is disabled"))
+        } else {
+            Ok(user)
+        };
+    }
     if has_residual(app, username)? {
         return Err(UserAdminError::Conflict(
             "username still has data from a previous account",
@@ -90,7 +105,7 @@ pub fn provision_sso_user(
     }
     let user = User {
         username: username.to_string(),
-        password_hash: random_password_hash()?,
+        password_hash,
         role: "user".to_string(),
         external_id: None,
         disabled: false,

@@ -19,6 +19,14 @@ pub fn update_user(
     if patch.is_empty() {
         return Err(UserAdminError::Invalid("no fields to update"));
     }
+    // scrypt is deliberately slow; never run it while holding the shared
+    // config write lock that serializes every admin/config mutation.
+    let password_hash = match &patch.password {
+        Some(password) => {
+            Some(hash_password(password).map_err(|_| UserAdminError::Invalid("invalid password"))?)
+        }
+        None => None,
+    };
     let _guard = config_write_guard();
     let current = app.config.user(target).ok_or(UserAdminError::NotFound)?;
     let users = app.config.user_list();
@@ -73,9 +81,8 @@ pub fn update_user(
     if let Some(disabled) = patch.disabled {
         updated.disabled = disabled;
     }
-    if let Some(password) = &patch.password {
-        updated.password_hash =
-            hash_password(password).map_err(|_| UserAdminError::Invalid("invalid password"))?;
+    if let Some(password_hash) = password_hash {
+        updated.password_hash = password_hash;
     }
     if current.role == "admin" && !current.disabled {
         let still_admin = updated.role == "admin" && !updated.disabled;
@@ -131,16 +138,21 @@ pub fn update_user(
 
     // Live effects after the durable write. Cookies are already invalidated by
     // the fingerprint/`active_user` checks; nothing here deletes user data.
-    let mut effects = if updated.disabled && !current.disabled {
-        pause_automations(app, target).map(|_| {
-            app.mcp.remove_user_servers(target);
-        })
+    let disabling = updated.disabled && !current.disabled;
+    let mut effects = if disabling {
+        pause_automations(app, target)
     } else {
         Ok(())
     };
     refresh_operator_owner(app);
     let reenabled = current.disabled && !updated.disabled;
     drop(_guard);
+    if disabling && effects.is_ok() {
+        // Stopping user MCP servers can wait for an in-flight RPC
+        // (`mcp.timeoutMs`), so it runs after the config lock is released,
+        // like the reload path's retired connections.
+        app.mcp.remove_user_servers(target);
+    }
     if reenabled {
         // Disable removed the runtime entries; re-register the persisted rows.
         effects = effects.and(

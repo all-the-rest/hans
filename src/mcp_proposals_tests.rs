@@ -548,3 +548,16 @@ fn per_owner_cap_bounds_memory() {
         .propose(proposal("prop_after", "alice", later), later)
         .unwrap();
 }
+
+#[test]
+fn remove_owner_drops_only_that_owners_proposals() {
+    let registry = McpProposalRegistry::new();
+    registry
+        .propose(proposal("prop_alice", "alice", 0), 0)
+        .unwrap();
+    registry.propose(proposal("prop_bob", "bob", 0), 0).unwrap();
+    registry.remove_owner("alice");
+    assert_eq!(registry.entry_count(), 1);
+    assert!(registry.get("alice", "prop_alice", 0).is_none());
+    assert!(registry.get("bob", "prop_bob", 0).is_some());
+}

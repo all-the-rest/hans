@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 const FORBIDDEN_SHARED_ROOTS: &[&str] = &["/", "/proc", "/sys", "/dev", "/etc", "/root", "/home"];
 use ui_blocks::apps::AppBundle;
 
+#[path = "config_debug.rs"]
+mod debug;
+
 pub const DEFAULT_DB: &str = "/var/lib/hans/hans.db";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +38,7 @@ impl SandboxRuntime {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct User {
     pub username: String,
     pub password_hash: String,
@@ -244,7 +247,7 @@ pub struct WebConfig {
     pub app_bundles: Vec<AppBundle>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub secret: String,
     pub host: String,

@@ -134,11 +134,24 @@ fn rename_purges_runtime_state_of_both_names() {
         json!({}),
     );
     let port = server.port;
-    // Old identity: a replay ring entry and a live SSE subscriber.
+    // Old identity: a replay ring entry, a job, an attachment and an
+    // exhausted rate-limit bucket.
     server
         .app
         .events
         .publish("carol", "session.created", json!({"sessionId": "ses_old"}));
+    server.app.jobs.begin("carol", "turn", None, "old job");
+    server
+        .app
+        .attachments
+        .attach("carol", "ses_old", "test", 1, json!({}))
+        .unwrap();
+    assert!(server
+        .app
+        .limiter
+        .check("messages:carol", 1, 60_000, 0)
+        .is_ok());
+    // Subscribed last: no queued frame masks the disconnect.
     let live = server.app.events.subscribe("carol", None);
     // A stale in-memory identity under the rename target.
     server.app.events.publish(
@@ -169,6 +182,18 @@ fn rename_purges_runtime_state_of_both_names() {
             "{name} must not replay old events after the rename"
         );
     }
+    // The other owner-keyed registries are purged for both names too.
+    assert!(server.app.jobs.list("carol", 10).is_empty());
+    assert!(server.app.jobs.list("carol2", 10).is_empty());
+    assert!(server.app.attachments.list("carol", "ses_old").is_empty());
+    assert!(
+        server
+            .app
+            .limiter
+            .check("messages:carol", 1, 60_000, 0)
+            .is_ok(),
+        "the old rate-limit bucket must not survive the rename"
+    );
     let _ = std::fs::remove_dir_all(&server.dir);
 }
 
@@ -211,9 +236,17 @@ fn rename_refuses_residual_state_and_recreate_gets_a_fresh_identity() {
         Some(&json!({"username": "carol2"}).to_string()),
     );
     assert_eq!(status, 409, "rename must not strand owned data");
-    // Delete releases the name (and wipes more than sessions).
+    // Delete releases the name (and wipes more than sessions). A user that no
+    // allowlist names must not rebuild the model registry (provider runtime
+    // state would be dropped).
+    let provider_before = server.app.models.resolve(None).unwrap().1;
     let (status, _) = admin(port, "DELETE", "/api/admin/users/carol", None);
     assert_eq!(status, 200);
+    let provider_after = server.app.models.resolve(None).unwrap().1;
+    assert!(
+        std::sync::Arc::ptr_eq(&provider_before, &provider_after),
+        "an unrelated delete must keep provider runtime state"
+    );
     let uids: i64 = db(&server.dir)
         .query_row(
             "SELECT COUNT(*) FROM sandbox_uids WHERE username = 'carol'",

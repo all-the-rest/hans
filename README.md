@@ -648,10 +648,13 @@ turn; reloads of only `mcp`/`toolGates` keep existing provider and session
 state. Agent turns re-resolve prompt and tool definitions from the
 current snapshot at every model step, while the #63 tool gate and session
 owner checks keep enforcing live. There is no file watcher, SIGHUP or
-auto-reload of restart-only fields; roles are deliberately never live-
-reloaded (lockout risk), while users are applied by the explicit reload
-described above. See `docs/architecture.md` §6.3 and
-`docs/decisions.md` #97.
+auto-reload of restart-only fields. Role *definitions* (`roles` ->
+permissions) are deliberately never live-reloaded (lockout risk); user
+records, including each user's `role` assignment, are applied by the
+explicit reload described above. The reload validates the whole document,
+so at least one enabled admin must remain: the same rule that guards
+startup also prevents a reload from locking the API out. See
+`docs/architecture.md` §6.3 and `docs/decisions.md` #97.
 
 ## Code Mode (psychoscript)
 
@@ -903,11 +906,13 @@ Providers: `openai` (any OpenAI-compatible `/chat/completions` endpoint), `anthr
 
 Provider status and runtime keys: `GET /api/me` reports sanitized per-model status (`kind`, `hasApiKey`, `configured`, `default`, never key material or base URLs, plus cached OpenCode reachability). Admins can rotate/revoke a model's API key without editing files or restarting: `PUT /api/admin/providers/{modelId}/key` with `{"apiKey": "..."}` (strict body, rate-limited, persisted `0600` to the config file and applied live) and `DELETE .../key` (model becomes unconfigured), and probe all providers incl. live OpenCode reachability/version via `GET /api/admin/providers/status`. Hans onboarding is API-key-only (no OAuth). Details and threat notes: `docs/providers.md`.
 
-User provisioning (admin only): `POST /api/admin/users` accepts `{"username", "externalId"?, "role"?, "password"?, "disabled"?}`. `externalId` is a stable upstream account id and the idempotency key: a retry with an existing id returns that user (`200`, `created: false`) instead of a duplicate; a fresh create is `201`. Omitting `password` creates an SSO-only account with an unguessable random hash (never returned). `PATCH /api/admin/users/{name}` renames (`username`), changes `role`/`externalId`/`password`, or toggles `disabled`; `POST .../{name}/disable|enable` are the explicit toggles.
+User provisioning (admin only): `POST /api/admin/users` accepts `{"username", "externalId"?, "role"?, "password"?, "disabled"?}`. `externalId` is a stable upstream account id and the idempotency key: a retry with an existing id returns that user (`200`, `created: false`) instead of a duplicate; a fresh create is `201`. The retry response also carries `mismatch`, the list of requested fields (`username`, `role`, `disabled`) that differ from the returned account — the id stays authoritative, but a caller can notice a stale sync. Omitting `password` creates an SSO-only account with an unguessable random hash (never returned). `PATCH /api/admin/users/{name}` renames (`username`), changes `role`/`externalId`/`password`, or toggles `disabled`; `POST .../{name}/disable|enable` are the explicit toggles.
 
 Name reuse is never silent. Create refuses a name that still has owner state behind it (DB rows, workspace directory, sandbox UID/binding) with `409`; the same applies to the rename target, and a `users` config reload that would add such a name is rejected too. Rename is only allowed for an identity without data (owner-keyed rows, conversations, workspace) and while the name is not referenced by any `allowedUsers` allowlist; nothing is migrated. To change the name of an account that owns data, delete it (cascading wipe) and create the new one, or keep the old name. Session cookies are bound to a fingerprint of the account's password hash, so re-creating a removed name or changing its password invalidates every cookie issued before. Re-created names still share the name-derived data key, which is why leftover data must be refused rather than inherited.
 
 Disable fails every authentication path immediately (Basic, SSO header and already-issued cookies) but deletes no conversations; it pauses the owner's automations and stops their user MCP servers, while keeping all data. `DELETE` always cascades (no "owns data" conflict): it first builds and validates the post-delete document with every name-bound `allowedUsers` allowlist rewritten, hands operator-global MCP policy over to the successor operator owner when an admin is deleted, removes the account, then wipes runtime/DB data, purges owner-keyed in-memory state (events, jobs, attachments, MCP proposals, rate limits) and retires the sandbox UID permanently (never reused). Deleting the last allowed user of a provider or model is refused with `409`: an empty allowlist means unrestricted, so the operator must widen or remove that entry first. In-flight turns or shell jobs are not interrupted; the post-wipe residual re-check is best effort (`500` if owner rows exist at that moment), but a writer committing later re-opens the window, because the data key is derived from the name. The name stays blocked while residual rows exist; an operator must clean them up. Unknown users are `404` for admins and non-admins always get `403`; the last enabled admin can be neither disabled, demoted nor deleted. Every mutation is audited with actor, action and target only, and the config file is written atomically `0600`.
+
+Documented boundaries (accepted, not silent): the owner-state purge is best effort against an in-flight request that inserts state after it and against a later re-add of the name (there is no owner-generation counter); a queued prompt of a just-disabled owner may still start its turn (tools are stripped at the next step, but disable is not a hard stop for already-queued work); enabling an account revives cookies issued before the disable because the cookie fingerprint is the unchanged password hash — treat disable after a compromise as requiring a password change; and the never-reuse guarantee for sandbox UIDs starts with the tombstone scheme, so a UID retired by an older build has no history row.
 
 ## Web UI and API
 

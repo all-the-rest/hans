@@ -2,88 +2,21 @@
 //! idempotent create, rename, disable (live credential revocation), cascade
 //! delete, admin scoping and the default-off implicit SSO creation.
 
-use base64::Engine;
-use hans::auth::hash_password;
-use hans::config::{validate_config, Config};
-use hans::http::{bind, serve_listener, App};
+mod support;
+
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use support::*;
 
-struct TestServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    dir: PathBuf,
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-    }
-}
-
-fn basic(user: &str, password: &str) -> String {
-    format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+/// Two-user server (alice admin, bob user) with the given `sso` block.
+fn start(name: &str, sso: Value) -> TestServer {
+    support::start(
+        name,
+        json!([
+            user("alice", "alice-password", "admin"),
+            user("bob", "bob-password", "user")
+        ]),
+        json!({"sso": sso}),
     )
-}
-
-fn request_with(
-    port: u16,
-    method: &str,
-    path: &str,
-    headers: &[(String, String)],
-    body: Option<&str>,
-) -> (u16, String, Vec<(String, String)>) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-        .unwrap();
-    let body = body.unwrap_or("");
-    let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (name, value) in headers {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    request.push_str(body);
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
-    let text = String::from_utf8_lossy(&response).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or(("", &text));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .unwrap_or(0);
-    let headers = head
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
-        .collect();
-    (status, body.to_string(), headers)
-}
-
-fn request(
-    port: u16,
-    method: &str,
-    path: &str,
-    auth: Option<&str>,
-    body: Option<&str>,
-) -> (u16, String, Vec<(String, String)>) {
-    let headers: Vec<(String, String)> = auth
-        .map(|auth| vec![("Authorization".to_string(), auth.to_string())])
-        .unwrap_or_default();
-    request_with(port, method, path, &headers, body)
 }
 
 fn admin_request(
@@ -99,68 +32,6 @@ fn admin_request(
         Some(&basic("alice", "alice-password")),
         body,
     )
-}
-
-fn json_body(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or(Value::Null)
-}
-
-fn cookie_from(headers: &[(String, String)]) -> String {
-    headers
-        .iter()
-        .find(|(name, _)| name == "set-cookie")
-        .and_then(|(_, value)| value.split(';').next())
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn config_value(dir: &Path, sso: Value) -> Value {
-    json!({
-        "secret": "0123456789abcdef0123456789abcdef",
-        "host": "127.0.0.1",
-        "port": 8787,
-        "db": dir.join("hans.db"),
-        "users": [
-            {"username": "alice", "passwordHash": hash_password("alice-password").unwrap(), "role": "admin"},
-            {"username": "bob", "passwordHash": hash_password("bob-password").unwrap(), "role": "user"}
-        ],
-        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 20000,
-                    "commandTimeoutMs": 10000, "maxOutputBytes": 65536,
-                    "codeTimeoutMs": 5000, "codeMaxOutputBytes": 65536, "codeMaxHeapBytes": 33554432},
-        "provider": {"type": "fake"},
-        "agent": {"maxSteps": 4, "historyMessages": 20},
-        "limits": {"loginPerMinute": 100},
-        "sso": sso
-    })
-}
-
-fn start(name: &str, sso: Value) -> TestServer {
-    let dir = std::env::temp_dir().join(format!(
-        "hans-user-admin-{name}-{}-{}",
-        std::process::id(),
-        hans::db::now_ms()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("hans.json");
-    let value = config_value(&dir, sso);
-    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let mut config: Config = validate_config(&value, "test").unwrap();
-    config.config_path = Some(path);
-    let app = App::create(config, &mut |_| {}).unwrap();
-    let (listener, port) = bind("127.0.0.1", 0).unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let flag = shutdown.clone();
-    std::thread::spawn(move || serve_listener(app, listener, flag));
-    TestServer {
-        port,
-        shutdown,
-        dir,
-    }
 }
 
 #[test]
@@ -181,7 +52,8 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
     assert_eq!(json_body(&body)["created"], true);
     assert!(json_body(&body)["user"].get("passwordHash").is_none());
 
-    // Retry with the same external id (even a different username) is a no-op.
+    // Retry with the same external id (even a different username) is a no-op,
+    // but the response names the requested fields that did not match.
     let (status, body, _) = admin_request(
         server.port,
         "POST",
@@ -191,6 +63,7 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["user"]["username"], "carol");
     assert_eq!(json_body(&body)["created"], false);
+    assert_eq!(json_body(&body)["mismatch"], json!(["username"]));
     let (status, body, _) = admin_request(server.port, "GET", "/api/admin/users", None);
     assert_eq!(status, 200, "{body}");
     let carols = json_body(&body)["data"]
@@ -228,7 +101,7 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["user"]["username"], "carol2");
-    let (status, _, _) = request_with(
+    let (status, _, _) = header_request(
         server.port,
         "GET",
         "/api/me",
@@ -266,7 +139,7 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
         None,
     );
     assert_eq!(status, 401, "disabled users must not authenticate");
-    let (status, _, _) = request_with(
+    let (status, _, _) = header_request(
         server.port,
         "GET",
         "/api/me",
@@ -295,7 +168,7 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
     assert_eq!(status, 200, "{body}");
     let (status, _, _) = admin_request(server.port, "GET", "/api/admin/users/carol2", None);
     assert_eq!(status, 404);
-    let raw = rusqlite::Connection::open(server.dir.join("hans.db")).unwrap();
+    let raw = db(&server.dir);
     let sessions: i64 = raw
         .query_row(
             "SELECT COUNT(*) FROM sessions WHERE username = 'carol2'",
@@ -304,6 +177,24 @@ fn provisioning_sync_lifecycle_is_idempotent_and_revokes_live_credentials() {
         )
         .unwrap();
     assert_eq!(sessions, 0, "delete must wipe the user's sessions");
+    // The mutation audit row is written immediately; a successful cleanup
+    // adds no second row.
+    let delete_rows: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'user.delete' AND detail = 'carol2'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let cleanup_rows: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'user.delete.cleanup'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(delete_rows, 1);
+    assert_eq!(cleanup_rows, 0, "successful delete must not audit cleanup");
 
     // Unknown targets are hidden, non-admins never reach the surface, and the
     // last enabled admin cannot delete themselves.
@@ -336,7 +227,7 @@ fn implicit_sso_creation_is_off_unless_configured() {
         json!({"mode": "header", "trustedProxies": ["127.0.0.1/32"], "allowBasicAuth": true}),
     );
     let mallory = vec![("X-Forwarded-User".to_string(), "mallory".to_string())];
-    let (status, _, _) = request_with(off.port, "GET", "/api/me", &mallory, None);
+    let (status, _, _) = header_request(off.port, "GET", "/api/me", &mallory, None);
     assert_eq!(status, 401, "unknown principals are rejected by default");
     let (status, body, _) = request(
         off.port,
@@ -354,7 +245,7 @@ fn implicit_sso_creation_is_off_unless_configured() {
         json!({"mode": "header", "trustedProxies": ["127.0.0.1/32"],
                "allowBasicAuth": true, "autoCreateUsers": true}),
     );
-    let (status, body, _) = request_with(on.port, "GET", "/api/me", &mallory, None);
+    let (status, body, _) = header_request(on.port, "GET", "/api/me", &mallory, None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["username"], "mallory");
     assert_eq!(json_body(&body)["auth"], "sso");
@@ -369,7 +260,7 @@ fn implicit_sso_creation_is_off_unless_configured() {
     let users = json_body(&body)["data"].as_array().unwrap().clone();
     assert!(users.iter().any(|user| user["username"] == "mallory"));
     // The second request reuses the provisioned account instead of failing.
-    let (status, _, _) = request_with(on.port, "GET", "/api/me", &mallory, None);
+    let (status, _, _) = header_request(on.port, "GET", "/api/me", &mallory, None);
     assert_eq!(status, 200);
     let _ = std::fs::remove_dir_all(&on.dir);
 }
