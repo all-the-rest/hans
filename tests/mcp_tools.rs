@@ -683,28 +683,31 @@ fn session_patch_narrows_mcp_selection_with_owner_scope_and_metadata_event() {
     let (status, body) = patch(json!({"mcpServers": []}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["mcpServers"], json!([]));
-    // Never widening, never malformed, never unknown.
-    for bad in [
-        json!({"mcpServers": ["fake"]}),
-        json!({"mcpServers": "fake"}),
-        json!({"mcpServers": [42]}),
-        json!({"mcpServers": ["nope"]}),
-        json!({"mcpServers": null}),
+    // Never widening, never malformed, never unknown. The first case also
+    // surfaces the store's one narrowing message (the same text the
+    // in-transaction guard uses); pinned deliberately - clients key on status
+    // + tag, not on this wording.
+    for (bad, message) in [
+        (
+            json!({"mcpServers": ["fake"]}),
+            Some("is not in the stored selection"),
+        ),
+        (json!({"mcpServers": "fake"}), None),
+        (json!({"mcpServers": [42]}), None),
+        (json!({"mcpServers": ["nope"]}), None),
+        (json!({"mcpServers": null}), None),
     ] {
         let (status, body) = patch(bad.clone());
         assert_eq!(status, 400, "{bad} -> {body}");
+        if let Some(expected) = message {
+            assert!(
+                json_body(&body)["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(expected)),
+                "{bad} -> {body}"
+            );
+        }
     }
-    // The HTTP pre-check surfaces the store's one narrowing message (the same
-    // text the in-transaction guard uses); pinned deliberately - clients key
-    // on status + tag, not on this wording.
-    let (status, body) = patch(json!({"mcpServers": ["fake"]}));
-    assert_eq!(status, 400, "{body}");
-    assert!(
-        json_body(&body)["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("is not in the stored selection")),
-        "{body}"
-    );
     // A session without a stored subset can be narrowed after the fact.
     let (_, body) = request(
         server.port,

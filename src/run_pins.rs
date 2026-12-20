@@ -60,8 +60,9 @@ impl SystemPromptMode {
 pub struct RunPins {
     pub mcp_servers: Option<Vec<String>>,
     pub system_prompt: Option<SystemPromptMode>,
-    /// Tool definitions captured on the first pinned step and reused for the
-    /// rest of this run. Never serialized.
+    /// Tool definitions captured on the first successful pinned step (a failed
+    /// or vanished session read defers the capture) and reused for the rest of
+    /// this run. Never serialized.
     pub tools: Option<Vec<Value>>,
 }
 

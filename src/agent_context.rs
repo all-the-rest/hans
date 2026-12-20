@@ -7,10 +7,11 @@
 //! checking live at dispatch time (#63).
 //!
 //! #106: a turn that consumed an automation pin fixes its MCP subset (and its
-//! prompt choice) for the whole run. The first pinned step also captures the
-//! tool definitions; later config reloads or session PATCHes cannot change
-//! them. Unpinned turns keep the per-step refresh, and re-read the session row
-//! so a PATCH is visible at the next step.
+//! prompt choice) for the whole run. The first successful pinned step also
+//! captures the tool definitions; a failed or vanished session read defers the
+//! capture. Once captured, later config reloads or session PATCHes cannot
+//! change them. Unpinned turns keep the per-step refresh, and re-read the
+//! session row so a PATCH is visible at the next step.
 //!
 //! One effective MCP subset is resolved per step (session cap ∩ pin) and
 //! carried in [`StepContext`]. The offer is frozen on the first successful
@@ -19,7 +20,8 @@
 //! dispatch re-resolves the live registry, so a server that was unreachable
 //! during catalogue discovery can recover and be dispatched even though its
 //! tools are absent from the frozen offer (and an offered server can be down
-//! at dispatch). Only the session subset stays a hard cap either way.
+//! at dispatch). Only the effective subset (session ∩ pin) stays a hard cap
+//! either way.
 //! A failed session read fails closed and does not freeze the offer: a later
 //! successful read captures the subset instead. A vanished row fails closed
 //! like a failed read and does not freeze either.
@@ -163,9 +165,10 @@ impl Agent {
                     &permissions,
                     mcp_servers.as_deref(),
                 ));
-                // A failed read resolved the offer to "no MCP servers"; freezing
-                // it would let a later recovered read dispatch the pin's servers
-                // while the offer stays empty. Defer the capture one step.
+                // A failed or vanished read resolved the offer to "no MCP
+                // servers"; freezing it would pin that empty offer even if a
+                // later read recovers. Only an existing row is authoritative.
+                // Defer the capture.
                 if pins.is_pinned() && may_freeze {
                     pins.tools = Some(tools.clone());
                 }

@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 impl Agent {
-    /// Handle one model tool call. `Err` is only a transport or abort error
-    /// (client disconnected, run cancelled); a failing tool becomes a
-    /// `tool_result` with `ok: false`.
+    /// Handle one model tool call. `Err` is a transport or abort error (client
+    /// disconnected, run cancelled) or a store error from `add_message`/
+    /// `emit_ui`; a failing tool becomes a `tool_result` with `ok: false`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_tool_call(
+    pub(super) fn handle_tool_call(
         &self,
         session: &Session,
         username: &str,

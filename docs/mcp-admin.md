@@ -181,7 +181,9 @@ and does not freeze the offer. The frozen offer is not an availability
 allowlist: dispatch re-resolves the live registry, so a server that was
 unreachable during catalogue discovery can recover and be dispatched even
 though its tools are absent from the frozen offer (and an offered server can
-be down at dispatch) - only the session subset stays a hard cap either way.
+be down at dispatch) - only the effective subset (session ∩ pin) stays a
+hard cap either way.
+
 Child/subagent sessions store `parent ∩ pin` - never `pin` alone and never the
 union. The `systemPrompt` pin applies only to the delivered turn: a child
 inherits the MCP subset but never the prompt mode, so `"default"` never strips
@@ -201,7 +203,8 @@ are persisted on the action like `notify`. At run start the subset is resolved
 once against the live registry (revoked/deleted names drop out, never widen)
 and pinned on the delivered inbox message together with the prompt choice. The
 consuming turn keeps that pin: its MCP tool definitions are captured on the
-first pinned step and reused, so a config reload cannot swap them. The pin narrows
+first successful pinned step (a failed or vanished session read defers the
+capture) and reused, so a config reload cannot swap them. The pin narrows
 the session subset (never widens it), so a session PATCH that narrows can still
 tighten dispatch mid-run. A pin delivered while the turn is already running
 applies from the next step; the first pin wins, later deliveries never replace
