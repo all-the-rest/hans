@@ -83,11 +83,15 @@ impl McpProposalRegistry {
 
     /// Remove entries whose grace window is over. Called on each access, so
     /// expiry needs no background task; expired entries inside the grace
-    /// window stay as tombstones so `410` remains observable.
+    /// window stay as tombstones so `410` remains observable. An in-flight
+    /// apply is never reaped here (even past TTL + grace): its confirmation is
+    /// still running, and a stuck one is recovered owner-scoped on the next
+    /// claim/deny and dropped by the reap after that. A late finish past
+    /// recovery is fenced off anyway.
     fn reap(inner: &mut Inner, now: i64) {
-        inner
-            .entries
-            .retain(|_, entry| entry.expires_at + PROPOSAL_GRACE_MS > now);
+        inner.entries.retain(|_, entry| {
+            entry.state == ProposalState::Applying || entry.expires_at + PROPOSAL_GRACE_MS > now
+        });
         Self::bound_tombstones(inner, now);
     }
 
@@ -97,15 +101,19 @@ impl McpProposalRegistry {
     /// [`MAX_TOMBSTONES_PER_OWNER`] per owner; an evicted one answers `404`
     /// early, exactly like a reaped one. In-flight applies are never evicted.
     fn bound_tombstones(inner: &mut Inner, now: i64) {
-        let mut tombstones: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+        // (expiry, creation, id): the id only breaks exact ties, so "oldest
+        // first" stays true when timestamps collide instead of depending on
+        // the random id order.
+        let mut tombstones: BTreeMap<String, Vec<(i64, i64, String)>> = BTreeMap::new();
         for (id, entry) in &inner.entries {
             let is_tombstone = entry.state == ProposalState::Applied
                 || (entry.state != ProposalState::Applying && !Self::active(entry, now));
             if is_tombstone {
-                tombstones
-                    .entry(entry.owner.clone())
-                    .or_default()
-                    .push((entry.expires_at, id.clone()));
+                tombstones.entry(entry.owner.clone()).or_default().push((
+                    entry.expires_at,
+                    entry.created_at,
+                    id.clone(),
+                ));
             }
         }
         for (_, mut entries) in tombstones {
@@ -114,7 +122,7 @@ impl McpProposalRegistry {
                 continue;
             }
             entries.sort_unstable();
-            for (_, id) in entries.into_iter().take(excess) {
+            for (_, _, id) in entries.into_iter().take(excess) {
                 inner.entries.remove(&id);
             }
         }

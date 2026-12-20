@@ -360,6 +360,59 @@ fn tombstone_slate_is_bounded_per_owner() {
 }
 
 #[test]
+fn tombstone_eviction_is_oldest_first_when_expiry_ties() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    // Every tombstone expires at the same instant: without the creation
+    // tie-break the random id order would decide which one is evicted.
+    for index in 0..MAX_TOMBSTONES_PER_OWNER {
+        let id = format!("z{index:03}");
+        registry
+            .propose(proposal(&id, "alice", now + index as i64), now)
+            .unwrap();
+        registry.force_expire_at(&id, now - 1);
+    }
+    // Newest entry, lexicographically smallest id.
+    registry
+        .propose(proposal("a000", "alice", now + 10_000), now)
+        .unwrap();
+    registry.force_expire_at("a000", now - 1);
+    let _ = registry.list("alice", now);
+    assert!(
+        registry.target("alice", "z000").is_none(),
+        "the oldest tombstone is evicted first"
+    );
+    assert!(registry.target("alice", "a000").is_some());
+}
+
+#[test]
+fn in_flight_apply_is_not_reaped_past_ttl_and_grace() {
+    let registry = McpProposalRegistry::new();
+    let now = 1_000;
+    let entry = proposal("prop_a", "alice", now);
+    let hash = entry.hash.clone();
+    registry.propose(entry, now).unwrap();
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now),
+        Claim::Pending(_)
+    ));
+    registry.force_expire_at("prop_a", now - PROPOSAL_TTL_MS - PROPOSAL_GRACE_MS - 1);
+    // A running apply is retained past TTL + grace ...
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now),
+        Claim::Busy
+    ));
+    assert_eq!(registry.entry_count(), 1);
+    // ... until the owner's next access recovers the stuck claim, after
+    // which the expired entry is dropped in the same call.
+    assert!(matches!(
+        registry.claim("alice", "prop_a", &hash, now + APPLY_STUCK_MS),
+        Claim::NotFound
+    ));
+    assert_eq!(registry.entry_count(), 0);
+}
+
+#[test]
 fn deny_is_a_no_op_and_expiry_is_reported() {
     let registry = McpProposalRegistry::new();
     let now = 1_000;

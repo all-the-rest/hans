@@ -181,7 +181,7 @@ fn operator_delete_of_a_recreated_server_is_409() {
 }
 
 #[test]
-fn operator_delete_with_a_missing_root_entry_is_a_clean_409() {
+fn operator_delete_with_a_missing_root_entry_converges() {
     let (app, path) = fixture("operator-root-missing");
     {
         let _guard = crate::admin_providers::config_write_guard();
@@ -194,13 +194,237 @@ fn operator_delete_with_a_missing_root_entry_is_a_clean_409() {
     )
     .unwrap();
     // Remove the entry from the file only: the runtime still knows the name,
-    // the root does not. Must be a 409, never a 500 left pending.
+    // the root does not. This is the crash window after the config write
+    // (runtime removal and audit row missing): converge on the deleted state
+    // instead of discarding the proposal and losing its per-resource row.
     let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     root["mcp"]["servers"] = json!([]);
     std::fs::write(&path, serde_json::to_string(&root).unwrap()).unwrap();
     let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert!(app.mcp.server_config("shared").is_none());
+    assert_eq!(audit_count(&app, "mcp.server.delete"), 1);
+}
+
+#[test]
+fn operator_delete_crash_retry_keeps_one_audit_row() {
+    let (app, _path) = fixture("operator-delete-retry");
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        admin_create_locked(&app, "shared", "https://mcp.example.com/mcp", None);
+    }
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "delete", "name": "shared"}),
+    )
+    .unwrap();
+    // The delete (and its audit row) happened, the outcome was never
+    // recorded. A retry must not duplicate the row.
+    {
+        let _guard = crate::admin_providers::config_write_guard();
+        crate::mcp_admin::delete_server_locked(&app, "shared").unwrap();
+    }
+    app.store.audit_best_effort(
+        "alice",
+        crate::mcp_admin::AUDIT_DELETE,
+        "shared",
+        Some("127.0.0.1"),
+    );
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(audit_count(&app, "mcp.server.delete"), 1);
+}
+
+#[test]
+fn user_delete_retry_with_a_present_row_is_409() {
+    let (app, _dir) = fixture("user-delete-drift-retry");
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "delete", "name": "mine"}),
+    )
+    .unwrap();
+    // The row still exists under a different version: genuine drift, never
+    // converged over by the crash-retry branch.
+    crate::user_mcp_store::update(
+        &app.store,
+        "alice",
+        "mine",
+        &UserServerPatch {
+            description: Some(Some("changed meanwhile")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
     assert_eq!(reply.status, 409, "{:?}", reply.body);
-    assert_eq!(reply.body["message"], "proposal no longer applies");
+    assert!(crate::user_mcp_store::exists(&app.store, "alice", "mine").unwrap());
+}
+
+#[test]
+fn user_create_crash_retry_with_an_existing_audit_row_keeps_one() {
+    let (app, _dir) = fixture("user-create-retry-audited");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "create", "name": "mine",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    // Both the row and its per-resource audit row were written before the
+    // crash. The retry converges and must not duplicate the audit row.
+    crate::user_mcp_store::insert(
+        &app.store,
+        "alice",
+        &NewUserServer {
+            name: "mine",
+            url: "https://mcp.example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    app.store
+        .audit_best_effort("alice", crate::user_mcp_http::AUDIT_CREATE, "mine", None);
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(audit_count(&app, "mcp.user_server.create"), 1);
+}
+
+#[test]
+fn failed_audit_write_keeps_the_proposal_pending() {
+    let (app, _dir) = fixture("audit-retry");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "user", "action": "create", "name": "mine",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    // A store error while writing the per-resource row must not be recorded
+    // as applied: the proposal stays pending for a retry.
+    app.store
+        .lock()
+        .execute("ALTER TABLE audit_log RENAME TO audit_log_unavailable", [])
+        .unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 500, "{:?}", reply.body);
+    assert!(app
+        .agent
+        .mcp_proposals()
+        .get("alice", &id, crate::db::now_ms())
+        .is_some());
+    app.store
+        .lock()
+        .execute("ALTER TABLE audit_log_unavailable RENAME TO audit_log", [])
+        .unwrap();
+    // The row was already created: the retry converges and writes the row.
+    let retry = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(retry.status, 200, "{:?}", retry.body);
+    assert_eq!(audit_count(&app, "mcp.user_server.create"), 1);
+}
+
+#[test]
+fn create_in_the_deletes_millisecond_is_not_suppressed() {
+    let (app, _dir) = fixture("same-ms-anchor");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    // The direct route created and deleted in the same millisecond: the
+    // create row is not provably after the delete, so the genuine re-create
+    // must not be suppressed.
+    {
+        let conn = app.store.lock();
+        let at = crate::db::now_ms() + 10;
+        for action in [
+            crate::mcp_admin::AUDIT_CREATE,
+            crate::mcp_admin::AUDIT_DELETE,
+        ] {
+            conn.execute(
+                "INSERT INTO audit_log (username, action, detail, ip, created_at)
+                 VALUES ('alice', ?1, 'search', '127.0.0.1', ?2)",
+                (action, at),
+            )
+            .unwrap();
+        }
+    }
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(audit_count(&app, "mcp.server.create"), 2);
+}
+
+#[test]
+fn backwards_clock_clamps_the_audit_row_to_the_anchor() {
+    let (app, _dir) = fixture("backwards-clock");
+    let now = crate::db::now_ms();
+    // The proposal was stamped by a clock that was ahead; the confirmation
+    // runs after it jumped back. The inserted row must still sit at or after
+    // the anchor, or a retry could not recognize it as its own.
+    let anchor = now + 5_000;
+    let hash = content_hash(
+        "alice",
+        "ses_x",
+        ProposalTarget::User,
+        ProposalAction::Create,
+        "mine",
+        Some("https://mcp.example.com/mcp"),
+        None,
+        None,
+    );
+    app.agent
+        .mcp_proposals()
+        .propose(
+            McpProposal::new(
+                "prop_clock".to_string(),
+                "alice".to_string(),
+                "ses_x".to_string(),
+                ProposalTarget::User,
+                ProposalAction::Create,
+                "mine".to_string(),
+                Some("https://mcp.example.com/mcp".to_string()),
+                None,
+                None,
+                vec![],
+                None,
+                hash.clone(),
+                anchor,
+            ),
+            now,
+        )
+        .unwrap();
+    let reply = approve_route(&app, "prop_clock", &hash);
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let created: i64 = app
+        .store
+        .lock()
+        .query_row(
+            "SELECT MAX(created_at) FROM audit_log WHERE action = 'mcp.user_server.create'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        created >= anchor,
+        "row at {created} must be clamped to the anchor {anchor}"
+    );
 }
 
 #[test]
@@ -621,6 +845,34 @@ fn operator_create_convergence_seeds_policy() {
     let reply = approve_route(&app, &id, &hash_of(&view));
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     // Without the seed the first sync would bootstrap-approve its tools.
+    assert!(crate::mcp_policy_store::server_row_exists(
+        &app.store, "search"
+    ));
+}
+
+#[test]
+fn failed_operator_create_leaves_no_policy_row() {
+    let (app, path) = fixture("failed-create-policy");
+    let (id, view) = propose(
+        &app,
+        "alice",
+        json!({"target": "operator", "action": "create", "name": "search",
+               "url": "https://mcp.example.com/mcp"}),
+    )
+    .unwrap();
+    // The config write fails (unreadable root): the seeded policy row must
+    // not stay behind for a server that was never created.
+    let before = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "{ not json").unwrap();
+    let reply = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(reply.status, 500, "{:?}", reply.body);
+    assert!(!crate::mcp_policy_store::server_row_exists(
+        &app.store, "search"
+    ));
+    // The proposal stays pending and converges once the config is readable.
+    std::fs::write(&path, &before).unwrap();
+    let retry = approve_route(&app, &id, &hash_of(&view));
+    assert_eq!(retry.status, 200, "{:?}", retry.body);
     assert!(crate::mcp_policy_store::server_row_exists(
         &app.store, "search"
     ));

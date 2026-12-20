@@ -95,7 +95,7 @@ fn apply_operator(
                         .map_err(map_admin_error)?;
                 }
             }
-            audit_once(app, proposal, username, ip);
+            audit_once(app, proposal, username, ip).map_err(|_| ApplyError::Internal)?;
             Ok(())
         }
         ProposalAction::Delete => {
@@ -109,18 +109,19 @@ fn apply_operator(
                     if expected != operator_fingerprint(&entry) {
                         return Err(ApplyError::Gone);
                     }
+                    crate::mcp_admin::delete_server_locked(app, &proposal.name)
+                        .map_err(map_admin_error)?;
                 }
-                // Root entry gone (deleted meanwhile, or a recreated server
-                // was removed again): a clean 409, never a 500 left pending.
-                None => return Err(ApplyError::Gone),
+                // Root entry gone: a crash retry after the config write (the
+                // runtime removal or audit row may be missing), or a delete
+                // that happened meanwhile. Converge on the already-deleted
+                // state - the audit dedupe below makes sure the per-resource
+                // row exists exactly once instead of discarding the proposal.
+                None => {
+                    app.mcp.remove_server(&proposal.name);
+                }
             }
-            crate::mcp_admin::delete_server_locked(app, &proposal.name).map_err(map_admin_error)?;
-            app.store.audit_best_effort(
-                username,
-                crate::mcp_admin::AUDIT_DELETE,
-                &proposal.name,
-                ip,
-            );
+            audit_once(app, proposal, username, ip).map_err(|_| ApplyError::Internal)?;
             Ok(())
         }
         ProposalAction::Update => Err(ApplyError::Gone),
@@ -306,11 +307,11 @@ fn apply_user(
     // row exactly once no matter how often the apply is repeated.
     match proposal.action {
         ProposalAction::Create => {
-            audit_once(app, proposal, username, ip);
+            audit_once(app, proposal, username, ip).map_err(|_| ApplyError::Internal)?;
             crate::user_mcp_http::publish(app, username, "created", &proposal.name, "registered");
         }
         ProposalAction::Update => {
-            audit_once(app, proposal, username, ip);
+            audit_once(app, proposal, username, ip).map_err(|_| ApplyError::Internal)?;
             let status = updated
                 .as_ref()
                 .map(|info| crate::user_mcp_http::info_json(app, username, info))
@@ -319,7 +320,7 @@ fn apply_user(
             crate::user_mcp_http::publish(app, username, "updated", &proposal.name, &status);
         }
         ProposalAction::Delete => {
-            audit_once(app, proposal, username, ip);
+            audit_once(app, proposal, username, ip).map_err(|_| ApplyError::Internal)?;
             crate::user_mcp_http::publish(app, username, "deleted", &proposal.name, "removed");
         }
     }

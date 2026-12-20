@@ -295,6 +295,47 @@ fn legacy_global_sequence_migrates_per_owner() {
 }
 
 #[test]
+fn legacy_sequence_floor_survives_an_owner_without_rows() {
+    let store = store();
+    let created = insert(
+        &store,
+        "alice",
+        &NewUserServer {
+            name: "srv",
+            url: "https://example.com/mcp",
+            description: None,
+            enabled: true,
+            auth: None,
+        },
+    )
+    .unwrap();
+    let conn = store.lock();
+    // The owner has no surviving row or counter any more (all servers
+    // deleted, or a full account wipe): only the legacy global counter is
+    // left to carry the floor.
+    conn.execute_batch(
+        "DELETE FROM user_mcp_servers;
+         DELETE FROM user_mcp_owner_sequence;
+         CREATE TABLE user_mcp_sequence (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           next INTEGER NOT NULL
+         );",
+    )
+    .unwrap();
+    let floor = created.updated_at + 1_000_000;
+    conn.execute(
+        "INSERT INTO user_mcp_sequence (id, next) VALUES (1, ?1)",
+        params![floor],
+    )
+    .unwrap();
+    ensure_schema(&conn).unwrap();
+    assert!(
+        bump_version(&conn, "alice", 1).unwrap() > floor,
+        "the folded floor must survive an owner with no rows"
+    );
+}
+
+#[test]
 fn row_version_never_collides_with_an_existing_row() {
     let store = store();
     let created = insert(
