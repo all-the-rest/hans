@@ -197,17 +197,29 @@ fn a_name_being_deleted_cannot_be_recreated_renamed_sso_provisioned_or_reloaded(
     let fixture = fixture("reservation");
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let wait = std::time::Duration::from_secs(30);
     let mut hook = move || {
-        entered_tx.send(()).unwrap();
-        resume_rx.recv().unwrap();
+        let _ = entered_tx.send(());
+        let _ = resume_rx.recv_timeout(wait);
     };
+    // Panic-safe release: an assertion failure still resumes the worker, so
+    // the scoped join can never hang on the post-commit seam.
+    struct Release(std::sync::mpsc::Sender<()>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
     std::thread::scope(|scope| {
         let handle =
             scope.spawn(|| delete_user_with(&fixture.app, "bob", "alice", None, &mut hook));
+        let release = Release(resume_tx);
         // The account is durably removed and the config lock released, but
         // the destructive cleanup is paused: every provisioning path must
         // still refuse the name.
-        entered_rx.recv().unwrap();
+        entered_rx
+            .recv_timeout(wait)
+            .expect("delete did not reach the post-commit seam");
         assert!(fixture.app.config.user("alice").is_none());
         assert!(fixture.app.deleting.contains("alice"));
 
@@ -244,9 +256,25 @@ fn a_name_being_deleted_cannot_be_recreated_renamed_sso_provisioned_or_reloaded(
             matches!(outcome, crate::config_store::ReloadOutcome::Invalid { .. }),
             "{outcome:?}"
         );
+        // The rejected file stays on disk. An unrelated update must not load
+        // it, commit it wholesale and publish the reserved name through the
+        // directory sync.
+        let unrelated = UserPatch {
+            external_id: Some(Some("bob-2".to_string())),
+            ..UserPatch::default()
+        };
+        assert_eq!(
+            update_user(&fixture.app, "bob", "bob", unrelated, None).unwrap_err(),
+            UserAdminError::Conflict("user is being deleted")
+        );
+        assert!(
+            fixture.app.config.user("alice").is_none(),
+            "the reserved name must not be resurrected"
+        );
+        assert!(fixture.app.config.user_by_external_id("bob-2").is_none());
         std::fs::write(&fixture.path, after_delete).unwrap();
 
-        resume_tx.send(()).unwrap();
+        drop(release);
         handle.join().unwrap().unwrap();
     });
     assert!(!fixture.app.deleting.contains("alice"));

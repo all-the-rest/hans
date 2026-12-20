@@ -32,15 +32,105 @@ impl crate::browser::engine::ProfileSource for TestProfileSource {
     }
 }
 
+/// Minimal HTTP MCP server exposing one `add` tool. The thread lives for the
+/// rest of the test process, like the other in-process fake servers.
+fn spawn_mock_mcp() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buffer = [0u8; 4096];
+            let mut data: Vec<u8> = Vec::new();
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break data.len();
+                }
+                data.extend_from_slice(&buffer[..read]);
+                if let Some(at) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let header = String::from_utf8_lossy(&data[..header_end]).to_string();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + length {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..read]);
+            }
+            let body_end = (header_end + length).min(data.len());
+            let request: serde_json::Value = serde_json::from_slice(&data[header_end..body_end])
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let method = request
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result = match method {
+                "initialize" => serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mock", "version": "1"}
+                }),
+                "tools/list" => serde_json::json!({
+                    "tools": [{
+                        "name": "add",
+                        "description": "Add two numbers (mock MCP server)",
+                        "inputSchema": {"type": "object",
+                            "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                            "required": ["a", "b"]}
+                    }]
+                }),
+                "tools/call" => serde_json::json!({
+                    "content": [{"type": "text", "text": "42"}]
+                }),
+                _ => serde_json::json!({}),
+            };
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "result": result
+            })
+            .to_string();
+            let session = if method == "initialize" {
+                "mcp-session-id: mock-session\r\n"
+            } else {
+                ""
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{session}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    url
+}
+
 /// Local-sandbox agent with one catalogue model `m1` (upstream
-/// `gpt-6.3-astra`), the configured plugin registry and an available browser
-/// backend (so capability merging is exercised, not just the base catalogue).
+/// `gpt-6.3-astra`), the configured plugin registry, an available browser
+/// backend and a working mock MCP tool (so capability merging is exercised,
+/// not just the base catalogue).
 fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::Store>, Agent) {
     let dir = std::env::temp_dir().join(format!(
         "hans-agent-context-{tag}-{}-{}",
         std::process::id(),
         crate::db::now_ms()
     ));
+    let mock_url = spawn_mock_mcp();
     let input = serde_json::json!({
         "secret": "0123456789abcdef0123456789abcdef", "db": dir.join("hans.db"),
         "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
@@ -52,9 +142,12 @@ fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::S
         // The external MCP browser backend needs no local browser binary;
         // the server is configured but never connected in this test.
         "browser": {"enabled": true, "engine": "mcp", "server": "browser-mcp"},
-        "mcp": {"servers": [{"name": "browser-mcp", "url": "http://127.0.0.1:1/mcp",
-                "permission": "browser", "principalSecret": "secret"}],
-                "agents": {}, "timeoutMs": 1000},
+        "mcp": {"servers": [
+                    {"name": "browser-mcp", "url": "http://127.0.0.1:1/mcp",
+                     "permission": "browser", "principalSecret": "secret"},
+                    {"name": "mock", "url": mock_url}],
+                // Allowlisted for plan too: the plan filter must still drop it.
+                "agents": {"general": ["mock"], "plan": ["mock"]}, "timeoutMs": 1000},
     });
     let config = crate::config::validate_config(&input, "agent-context-test").unwrap();
     let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
@@ -155,12 +248,17 @@ fn a_plan_step_offers_only_read_tools() {
             })
             .collect()
     };
-    // The fixture makes the browser capability available to `general`; a
-    // merge-restriction regression for `plan` would therefore be visible.
+    // The fixture makes the browser capability and a mock MCP tool available
+    // to `general`; a merge-restriction regression for `plan` would therefore
+    // be visible.
     let general = tool_names("general");
     assert!(
         general.iter().any(|name| name.starts_with("browser_")),
         "general must get the browser surface: {general:?}"
+    );
+    assert!(
+        general.iter().any(|name| name == "mcp__mock__add"),
+        "general must get the mock MCP tool: {general:?}"
     );
     let names = tool_names("plan");
     assert!(!names.is_empty());
@@ -175,6 +273,10 @@ fn a_plan_step_offers_only_read_tools() {
         .iter()
         .any(|name| crate::agents::WRITE_TOOLS.contains(&name.as_str())));
     assert!(!names.iter().any(|name| name.starts_with("browser_")));
+    assert!(
+        !names.iter().any(|name| name == "mcp__mock__add"),
+        "plan must not get the mock MCP tool"
+    );
     drop(agent);
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
