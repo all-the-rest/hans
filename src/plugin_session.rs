@@ -8,10 +8,10 @@
 //! own state row, and the store/sandbox handles behind the hooks are handed
 //! out only through accessors whose caller checked the declared capability.
 
-use crate::db::{Session, Store};
+use crate::db::{NewMessage, Session, Store};
 use crate::plugins::{Capability, SessionPlugin};
 use crate::sandbox::Sandbox;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Owner-bound view of a session handed to one plugin. The plugin name is
@@ -140,6 +140,30 @@ pub(crate) fn namespaced_audit(plugin: &str, action: &str) -> String {
     }
 }
 
+/// Write a note row into the transcript and stream it to the client. Shared by
+/// core commands, plugin notes and turn-hook error notes.
+pub fn emit_note(
+    store: &Store,
+    session: &Session,
+    username: &str,
+    text: &str,
+    emit: &mut dyn FnMut(&Value) -> bool,
+) -> Result<(), String> {
+    let message = store.add_message(
+        &session.id,
+        username,
+        NewMessage {
+            role: "note",
+            content: text,
+            ..Default::default()
+        },
+    )?;
+    if !emit(&json!({"type": "note", "message": message})) {
+        return Err("client disconnected".to_string());
+    }
+    Ok(())
+}
+
 /// Keep plugin-provided text (a note, a log line, an error detail) to one
 /// bounded, printable line: control characters become spaces and the length
 /// is capped. Server logs and transcript notes use the same rule so a plugin
@@ -237,8 +261,10 @@ impl<'a> PluginCommand<'a> {
     }
 
     /// One client event in the plugin's own type namespace. Returns `false`
-    /// when the client is gone; an invalid frame is an error.
+    /// when the client is gone; an invalid frame or a missing `Emit`
+    /// capability is an error.
     pub fn emit(&mut self, event: &Value) -> Result<bool, String> {
+        self.require(Capability::Emit)?;
         let wrapped = plugin_frame(self.session.name(), event)?;
         Ok(self.raw_emit(&wrapped))
     }
@@ -306,8 +332,10 @@ impl<'a> PluginTurn<'a> {
 
     /// Emit one client event on the command/turn SSE stream, inside the
     /// plugin's own type namespace. Returns `false` when the client is gone;
-    /// a plugin should then stop early.
+    /// a plugin should then stop early. A missing `Emit` capability is an
+    /// error, matching the psychoscript bindings.
     pub fn emit(&mut self, event: &Value) -> Result<bool, String> {
+        self.session.require(Capability::Emit)?;
         let wrapped = plugin_frame(self.session.name(), event)?;
         Ok(self.raw_emit(&wrapped))
     }

@@ -194,8 +194,12 @@ automatisch geprüft — entweder grün oder pausiert. Der arbeitende Agent hat
 kein Goal-Tool, keine HTTP-Credentials und standardmäßig kein Netz; er kann den
 Status nicht selbst setzen. Die Prüfung läuft als Session-Owner in derselben
 Sandbox wie `shell` (gleiche UID und Timeout, Ausgabe auf 4 KiB begrenzt). Gespeichert wird der
-Zustand verschlüsselt und owner-gebunden in `session_goals`; Pause/Resume/Clear
-sind owner-only und werden auditiert.
+Zustand verschlüsselt und owner-gebunden in `session_plugin_state`; Pause/Resume/Clear
+sind owner-only und werden als `plugin.goal.*` auditiert. Seit #144 ist die
+Goal-Mechanik das eingebettete, standardmäßig aktive Plugin `plugins/goal.ps`
+(Altzeilen aus `session_goals` werden einmalig migriert); die Garantien dieses
+Entscheids gelten unverändert: kein Goal-Tool, `verified` nur nach Exit 0 des
+Owner-Befehls, Owner-Sandbox, Audit und keine Prompt-Inhalte in Events/Logs.
 
 ### 43. Warum Automations als SQLite-/VM-Schleife statt Agent pro Tick
 
@@ -597,7 +601,7 @@ Jede Fähigkeit gated ihren Hook: ohne `Commands` gibt es keinen Befehl, ohne `S
 
 Der State liegt in `session_plugin_state` mit `(session_id, plugin)` als Schlüssel, verschlüsselt mit dem Besitzer-Schlüssel und an Besitzer, Session und Plugin-Namen als AAD-Namensraum gebunden; ein korrupter Row ist ein harter Fehler, nie „leer“. 64 KiB Grenze vor dem Verschlüsseln, monotone `updated_at`-Stempel (auch über `clear` hinweg per Tombstone) und ein CAS-Save verhindern, dass ein spätes Prüfergebnis einen neueren Owner-Schreibvorgang überschreibt. Die Zeile hängt per `ON DELETE CASCADE` an der Session, wird beim User-Wipe über die `owner`-Spalte gelöscht und von `hans keys rotate` neu versiegelt.
 
-`plugins` ist ein strikter Config-Block (`{name: {enabled?}}`): unbekannter Name, unbekannter Key oder falscher Typ ist ein Startfehler, sonst gilt `enabled_by_default` des Manifests. Die Registry wird beim Start gebaut; eine Änderung ist restart-only (Reload validiert und meldet `restart-required`). RPC mappt auf `GET /api/sessions/:id/plugins/{name}` mit `get` als Methode; fremde/unbekannte Session, unbekanntes/deaktiviertes Plugin und fehlende `Rpc`-Capability sind einheitlich `404`, ein Plugin-Fehler ist ein fixer `500`. In dieser Stufe bleibt das Goal Kernverhalten; die Portierung ist eine spätere Stufe.
+`plugins` ist ein strikter Config-Block (`{name: {enabled?}}`): unbekannter Name, unbekannter Key oder falscher Typ ist ein Startfehler, sonst gilt `enabled_by_default` des Manifests. Die Registry wird beim Start gebaut; eine Änderung ist restart-only (Reload validiert und meldet `restart-required`). RPC mappt auf `GET /api/sessions/:id/plugins/{name}` mit `get` als Methode; fremde/unbekannte Session, unbekanntes/deaktiviertes Plugin und fehlende `Rpc`-Capability sind einheitlich `404`, ein Plugin-Fehler ist ein fixer `500`. Das Goal wurde in #144 auf diese API portiert (`plugins/goal.ps`, standardmäßig aktiv): Command, Prompt-Abschnitt, After-Turn-Hook, RPC und Session-View laufen jetzt über die Plugin-Fläche; `/goal`, das `goal`-SSE-Frame und das `goal`-Feld in `GET /api/sessions/:id` bleiben als Vertrag erhalten.
 
 ## Verworfene Alternativen
 

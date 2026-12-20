@@ -180,11 +180,14 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
         ));
     }
     // A reserved core frame type would let the plugin impersonate a core
-    // event. `goal` is the owner-approved exception: the goal mechanism is the
-    // plugin that owns that frame namespace (#144).
-    if is_reserved_frame_type(name) && name != "goal" {
+    // event, including through a dotted name (`session.created` starts with
+    // the reserved `session` namespace). `goal` is the owner-approved
+    // exception: the goal mechanism is the plugin that owns that frame
+    // namespace (#144).
+    let first_segment = name.split('.').next().unwrap_or(name);
+    if is_reserved_frame_type(first_segment) && name != "goal" {
         return Err(format!(
-            "plugin name '{name}' is a reserved core frame type"
+            "plugin name '{name}' starts with a reserved core frame type"
         ));
     }
     if manifest.version.is_empty() || manifest.version.len() > 64 {

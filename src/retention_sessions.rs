@@ -6,9 +6,10 @@
 //! `fork_of` is provenance and not a tree edge (a fork has its own lifecycle,
 //! matching `delete_session`). Every node must be archived longer than
 //! `archivedDays` (`archived_at`, backfilled from `updated_at`), unpinned,
-//! unshared, not paused, without shares/`shared_public`, without an
-//! active/paused goal (goal JSON decrypted per owner; undecryptable rows
-//! fail closed as skip), without pending queue/inbox/gates/handoffs, without
+//! unshared, not paused, without shares/`shared_public`, without plugin state
+//! that pins the session (an active goal or any unknown mechanism; state is
+//! decrypted per owner and undecryptable rows fail closed as skip), without
+//! pending queue/inbox/gates/handoffs, without
 //! active or retry-paused automations, and owned by a still-configured user.
 //!
 //! Activity is `MAX(messages.created_at)` over the tree, not
@@ -20,7 +21,6 @@
 use crate::config::Config;
 use crate::crypto::Crypto;
 use crate::db::Store;
-use crate::goals::{Goal, GoalStatus};
 use crate::retention::table_has_column;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
@@ -43,7 +43,6 @@ pub struct SessionPruneReport {
     pub deleted_today: u64,
     pub remaining_today: u64,
     pub blockers: BTreeMap<String, u64>,
-    pub skipped_undecryptable_goals: u64,
     pub skipped_undecryptable_plugin_state: u64,
     pub applied: bool,
 }
@@ -181,38 +180,6 @@ fn evaluate_tree(
     );
     if scalar_exists(conn, &share_sql, root, owner)? {
         return Ok(TreeVerdict::Blocked("shared"));
-    }
-
-    let goal_sql = format!(
-        "{TREE_CTE}
-         SELECT g.session_id, g.owner, g.goal FROM session_goals g
-          WHERE g.session_id IN (SELECT id FROM tree)"
-    );
-    let goal_rows: Vec<(String, String, String)> = {
-        let mut statement = conn.prepare(&goal_sql).map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(params![root, owner], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?
-    };
-    for (_session_id, goal_owner, sealed) in goal_rows {
-        if goal_owner != owner {
-            return Ok(TreeVerdict::Skipped("goalOwnerMismatch"));
-        }
-        let plain = match crypto.decrypt(&goal_owner, &sealed) {
-            Ok(plain) => plain,
-            Err(_) => return Ok(TreeVerdict::Skipped("undecryptableGoal")),
-        };
-        let goal: Goal = match serde_json::from_str(&plain) {
-            Ok(goal) => goal,
-            Err(_) => return Ok(TreeVerdict::Skipped("undecryptableGoal")),
-        };
-        if matches!(goal.status, GoalStatus::Active | GoalStatus::Paused) {
-            return Ok(TreeVerdict::Blocked("activeGoal"));
-        }
     }
 
     // Plugin state: a plugin that declares a session as pinned (an active
@@ -427,9 +394,6 @@ pub fn prune_archived_sessions(
                 }
                 TreeVerdict::Skipped(reason) => {
                     *report.blockers.entry(reason.to_string()).or_default() += 1;
-                    if reason == "undecryptableGoal" {
-                        report.skipped_undecryptable_goals += 1;
-                    }
                     if reason == "undecryptablePluginState" {
                         report.skipped_undecryptable_plugin_state += 1;
                     }
@@ -749,16 +713,23 @@ mod tests {
                 params![shared, old],
             )
             .unwrap();
+        // The goal is ordinary plugin state now: an active goal pins through
+        // the goal plugin's `pinsSession`, a corrupt row fails closed.
         let active_goal = archived_session(&store, "active-goal", None, old, false);
-        let mut goal = Goal::new("keep working".to_string());
-        goal.status = GoalStatus::Active;
-        crate::goals::save(&store, &active_goal, "alice", &goal).unwrap();
+        crate::plugin_state::save(
+            &store,
+            "goal",
+            &active_goal,
+            "alice",
+            &json!({"text": "keep working", "status": "active", "verify": null, "lastCheck": null, "rounds": 0, "maxRounds": 50}),
+        )
+        .unwrap();
         let corrupt_goal = archived_session(&store, "corrupt-goal", None, old, false);
         store
             .lock()
             .execute(
-                "INSERT INTO session_goals (session_id, owner, goal, updated_at)
-                 VALUES (?1, 'alice', 'not-a-sealed-goal', ?2)",
+                "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+                 VALUES (?1, 'goal', 'alice', 'not-a-sealed-goal', ?2)",
                 params![corrupt_goal, old],
             )
             .unwrap();
@@ -805,9 +776,9 @@ mod tests {
         assert_eq!(dry.blockers.get("sharedPublic"), Some(&1));
         assert_eq!(dry.blockers.get("paused"), Some(&1));
         assert_eq!(dry.blockers.get("shared"), Some(&1));
-        assert_eq!(dry.blockers.get("activeGoal"), Some(&1));
-        assert_eq!(dry.blockers.get("undecryptableGoal"), Some(&1));
-        assert_eq!(dry.skipped_undecryptable_goals, 1);
+        assert_eq!(dry.blockers.get("activePlugin"), Some(&1));
+        assert_eq!(dry.blockers.get("undecryptablePluginState"), Some(&1));
+        assert_eq!(dry.skipped_undecryptable_plugin_state, 1);
         assert_eq!(dry.blockers.get("pendingQueue"), Some(&1));
         assert_eq!(dry.blockers.get("activeAutomation"), Some(&1));
         assert_eq!(dry.blockers.get("ownerRemoved"), Some(&1));

@@ -113,6 +113,9 @@ fn create(port: u16, auth: &str, title: &str) -> String {
 fn say(port: u16, auth: &str, id: &str, content: &str) -> u16 {
     request(port, "POST", &format!("/api/sessions/{id}/messages"), Some(auth), Some(&json!({"content": content}).to_string())).0
 }
+fn command(port: u16, auth: &str, id: &str, command: &str, arguments: &str) -> u16 {
+    request(port, "POST", &format!("/api/sessions/{id}/command"), Some(auth), Some(&json!({"command": command, "arguments": arguments}).to_string())).0
+}
 
 fn grant(port: u16, auth: &str, id: &str, target: &str) -> (u16, Value) {
     let (status, body) = request(port, "POST", &format!("/api/sessions/{id}/shares"), Some(auth), Some(&json!({"username": target}).to_string()));
@@ -129,6 +132,7 @@ fn named_grant_is_read_only_and_revoke_restores_privacy() {
     let (alice, bob, carol) = (basic("alice"), basic("bob"), basic("carol"));
     let id = create(server.port, &alice, "shared title");
     assert_eq!(say(server.port, &alice, &id, "shared text"), 200);
+    assert_eq!(command(server.port, &alice, &id, "goal", "shared objective"), 200);
     let child = server.store.create_agent_session("alice", "child", "build", Some(&id)).unwrap();
 
     assert_eq!(req!(server, "GET", format!("/api/sessions/{id}"), bob).0, 404, "no leak before grant");
@@ -153,6 +157,11 @@ fn named_grant_is_read_only_and_revoke_restores_privacy() {
     assert_eq!(detail["username"], "alice", "decrypt with owner, not viewer");
     assert_eq!(detail["title"], "shared title");
     assert!(detail["messages"][0]["content"].as_str().unwrap().contains("shared text"));
+    // `goal` stays ordinary session payload for shared readers (as before
+    // the plugin port); every other plugin view field stays owner-only.
+    assert_eq!(detail["goal"]["text"], "shared objective");
+    assert!(detail["goal"]["updatedAt"].as_i64().unwrap() > 0);
+    assert!(detail.get("example").is_none(), "{detail}");
     let (status, body) = req!(server, "GET", format!("/api/sessions/{id}/children"), bob);
     assert_eq!(status, 200);
     assert_eq!(json_body(&body)["data"][0]["id"], child.id);

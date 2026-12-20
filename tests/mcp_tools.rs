@@ -835,7 +835,7 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     let first = server
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, None);
+        .context_for_step(&session, "alice", 0, None);
     assert!(has_mcp_tool(&first.tools, "mcp__fake__readtool"));
 
     // PATCH is visible on the next step even though the turn started with an
@@ -844,7 +844,7 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     let narrowed = server
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, None);
+        .context_for_step(&session, "alice", 0, None);
     assert!(!has_mcp_tool(&narrowed.tools, "mcp__fake__readtool"));
 
     // A separate session that allows the server, for the pinned-run checks
@@ -862,14 +862,11 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     )
     .unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
-    let pinned = server.app.agent.context_for_step_with_pins(
-        &pinned_session,
-        "alice",
-        0,
-        None,
-        None,
-        &mut pins,
-    );
+    let pinned =
+        server
+            .app
+            .agent
+            .context_for_step_with_pins(&pinned_session, "alice", 0, None, &mut pins);
     assert!(has_mcp_tool(&pinned.tools, "mcp__fake__readtool"));
     assert!(
         pins.tools.is_some(),
@@ -893,19 +890,16 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
     .unwrap();
     let outcome = server.app.reload_config();
     assert!(outcome.is_applied(), "{outcome:?}");
-    let after = server.app.agent.context_for_step_with_pins(
-        &pinned_session,
-        "alice",
-        0,
-        None,
-        None,
-        &mut pins,
-    );
+    let after =
+        server
+            .app
+            .agent
+            .context_for_step_with_pins(&pinned_session, "alice", 0, None, &mut pins);
     assert_eq!(pinned.tools, after.tools, "pinned tools survive the reload");
     let fresh = server
         .app
         .agent
-        .context_for_step(&pinned_session, "alice", 0, None, None);
+        .context_for_step(&pinned_session, "alice", 0, None);
     assert!(!has_mcp_tool(&fresh.tools, "mcp__fake__readtool"));
 
     // plan stays read-only and sees no MCP tool even when pinned to one.
@@ -919,7 +913,7 @@ fn session_patch_is_visible_at_the_next_step_and_pinned_runs_survive_a_reload() 
         server
             .app
             .agent
-            .context_for_step_with_pins(&plan, "alice", 0, None, None, &mut plan_pins);
+            .context_for_step_with_pins(&plan, "alice", 0, None, &mut plan_pins);
     assert!(
         tool_names(&plan_context.tools)
             .iter()
@@ -1256,7 +1250,7 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
     let context = server
         .app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert_eq!(context.mcp_servers, Some(Vec::new()));
     assert!(!has_mcp_tool(&context.tools, "mcp__fake__readtool"));
     assert!(call_fake(&server, context.mcp_servers.as_deref())
@@ -1268,7 +1262,7 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
     let context = server
         .app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert_eq!(context.mcp_servers, Some(Vec::new()));
     assert!(!has_mcp_tool(&context.tools, "mcp__fake__readtool"));
     assert!(call_fake(&server, context.mcp_servers.as_deref())
@@ -1287,7 +1281,7 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
     let context = server
         .app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert_eq!(context.mcp_servers, Some(Vec::new()));
     assert!(!has_mcp_tool(&context.tools, "mcp__fake__readtool"));
     assert!(call_fake(&server, context.mcp_servers.as_deref())
@@ -1306,7 +1300,7 @@ fn effective_subset_caps_pin_by_session_and_gates_dispatch() {
     let context = server
         .app
         .agent
-        .context_for_step_with_pins(&both, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&both, "alice", 0, None, &mut pins);
     assert_eq!(context.mcp_servers, Some(vec!["fake".to_string()]));
     assert!(has_mcp_tool(&context.tools, "mcp__fake__readtool"));
 }

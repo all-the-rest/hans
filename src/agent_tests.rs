@@ -405,7 +405,7 @@ fn pin_lifecycle_spans_step_boundaries_and_terminal_drains() {
         .unwrap()
         .iter()
         .any(|message| message.content == "delivered 2"));
-    let next = agent.context_for_step(&session, "alice", 0, None, None);
+    let next = agent.context_for_step(&session, "alice", 0, None);
     assert!(next.system_message["content"]
         .as_str()
         .unwrap()
@@ -609,7 +609,7 @@ fn model_layer_update_reaches_the_next_step_of_the_same_turn() {
     let session = store.create_session("alice", "model layer").unwrap();
 
     // Step 1 sees the built-in family layer.
-    let first = agent.context_for_step(&session, "alice", 0, None, Some("m1"));
+    let first = agent.context_for_step(&session, "alice", 0, Some("m1"));
     let first_text = first.system_message["content"]
         .as_str()
         .unwrap()
@@ -623,7 +623,7 @@ fn model_layer_update_reaches_the_next_step_of_the_same_turn() {
     updated["models"][0]["promptGuidance"] = json!("Operator layer v2.");
     let config2 = crate::config::validate_config(&updated, "agent-model-layer-2").unwrap();
     registry.apply_config(&config2).unwrap();
-    let second = agent.context_for_step(&session, "alice", 0, None, Some("m1"));
+    let second = agent.context_for_step(&session, "alice", 0, Some("m1"));
     let second_text = second.system_message["content"].as_str().unwrap();
     assert!(second_text.contains("Operator layer v2."));
     assert!(!second_text.contains("Model guidance (GPT family):"));
@@ -637,8 +637,7 @@ fn model_layer_update_reaches_the_next_step_of_the_same_turn() {
         crate::run_pins::SystemPromptMode::Agent,
     ] {
         let mut pins = crate::run_pins::RunPins::new(Vec::new(), mode);
-        let context =
-            agent.context_for_step_with_pins(&session, "alice", 0, None, Some("m1"), &mut pins);
+        let context = agent.context_for_step_with_pins(&session, "alice", 0, Some("m1"), &mut pins);
         let text = context.system_message["content"].as_str().unwrap();
         assert!(text.contains("Operator layer v2."), "{mode:?}");
         assert_eq!(text.contains(spec.prompt), mode.includes_agent_prompt());
