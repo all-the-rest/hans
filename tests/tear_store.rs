@@ -616,6 +616,7 @@ fn goal_command_sequence_follows_the_documented_transitions() {
                 username: "alice",
                 automation: None,
                 plugins: Some(&plugins),
+                queue_max_depth: 10,
                 emit: &mut emit,
             };
             hans::commands::run(&mut ctx, "goal", &args).unwrap();

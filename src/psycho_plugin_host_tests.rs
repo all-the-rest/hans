@@ -10,6 +10,7 @@ fn command(plugin: &PsychoPlugin, store: &Arc<Store>, session: &crate::db::Sessi
     let mut view = PluginCommand::new(
         PluginSession::new(store, session, plugin),
         &sandbox,
+        10,
         &mut emit,
     );
     plugin
@@ -46,6 +47,7 @@ fn undeclared_capabilities_are_absent_globals() {
         let mut view = PluginCommand::new(
             PluginSession::new(&store, &session, plugin.as_ref()),
             &sandbox,
+            10,
             &mut emit,
         );
         plugin.run_command(&mut view, "narrow", "").unwrap();
@@ -224,6 +226,7 @@ fn command_note(
         let mut view = PluginCommand::new(
             PluginSession::new(store, session, plugin),
             &sandbox,
+            10,
             &mut emit,
         );
         plugin
@@ -274,6 +277,7 @@ fn exec_max_bytes_is_downward_only_and_validated() {
         let mut view = PluginCommand::new(
             PluginSession::new(&store, &session, plugin.as_ref()),
             &sandbox,
+            10,
             &mut emit,
         );
         let error = plugin.run_command(&mut view, "cap", bad).unwrap_err();

@@ -85,6 +85,7 @@ fn plugin_commands_dispatch_through_the_registry() {
         username: "alice",
         automation: None,
         plugins: Some(&registry),
+        queue_max_depth: 10,
         emit: &mut emit,
     };
     registry.run_command(&mut ctx, "example", "hello").unwrap();

@@ -218,12 +218,25 @@ pub fn load_all(
     directory: Option<&Path>,
     limits: PluginLimits,
 ) -> Result<Vec<Arc<dyn SessionPlugin>>, String> {
+    load_all_with(directory, limits, &|_| true)
+}
+
+/// [`load_all`] but only enabled plugins are compiled and probed. A disabled
+/// plugin keeps its parsed manifest and entries (the caller may still list its
+/// command) without ever running its top-level code. The retention scan uses
+/// this: disabled state pins conservatively and its program must stay inert.
+pub fn load_all_with(
+    directory: Option<&Path>,
+    limits: PluginLimits,
+    enabled: &dyn Fn(&PluginManifest) -> bool,
+) -> Result<Vec<Arc<dyn SessionPlugin>>, String> {
     let mut plugins = Vec::new();
     for embedded in EMBEDDED {
-        let plugin = super::load_one(
+        let plugin = super::load_one_with(
             embedded.source,
             &format!("embedded:{}", embedded.name),
             limits,
+            enabled,
         )?;
         if plugin.manifest.name != embedded.name {
             return Err(format!(
@@ -245,7 +258,8 @@ pub fn load_all(
             {
                 continue;
             }
-            let plugin = super::load_one(&source, &path.display().to_string(), limits)?;
+            let plugin =
+                super::load_one_with(&source, &path.display().to_string(), limits, enabled)?;
             if plugin.manifest.name != stem {
                 return Err(format!(
                     "plugin file {} must declare name '{stem}'",

@@ -155,6 +155,46 @@ fn disabled_plugin_is_inert() {
 }
 
 #[test]
+fn a_disabled_plugin_never_runs_its_top_level_code() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-psycho-disabled-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"// hans-plugin: {"name":"boom","version":"1.0.0","apiVersion":"1","capabilities":["commands"],"entries":["command"]}
+throw new Error("top-level ran");
+function command() { return null; }
+"#;
+    std::fs::write(dir.join("boom.ps"), source).unwrap();
+    let mut config = PluginsConfig {
+        directory: Some(dir.clone()),
+        ..PluginsConfig::default()
+    };
+    config.entries.insert(
+        "boom".to_string(),
+        PluginEntryConfig {
+            enabled: Some(false),
+        },
+    );
+    // Parsed and validated, but never compiled or probed.
+    let registry = crate::plugins::Plugins::from_config(&config).unwrap();
+    assert!(!registry.enabled("boom"));
+    assert!(registry.active("boom").is_none());
+
+    // Enabled, the same source fails at probe: proof the check is real.
+    config.entries.insert(
+        "boom".to_string(),
+        PluginEntryConfig {
+            enabled: Some(true),
+        },
+    );
+    let error = crate::plugins::Plugins::from_config(&config).err().unwrap();
+    assert!(error.contains("top-level ran"), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn operator_directory_adds_plugins_and_enforces_the_file_stem() {
     let dir = std::env::temp_dir().join(format!(
         "hans-psycho-plugins-dir-{}-{}",
@@ -199,8 +239,27 @@ fn the_goal_name_belongs_to_the_embedded_goal_plugin_only() {
     let Err(error) = load_all(Some(&dir), PluginLimits::default()) else {
         panic!("an operator copy of the embedded goal plugin must be rejected");
     };
-    assert!(error.contains("loaded twice"), "{error}");
+    assert!(
+        error.contains("reserved for the embedded goal plugin"),
+        "{error}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_nonembedded_goal_plugin_is_rejected_before_compilation() {
+    // Not valid psychoscript: the reserved-name check must fire before any
+    // compile or probe, without relying on an embedded goal entry.
+    let source = r#"// hans-plugin: {"name":"goal","version":"1.0.0","apiVersion":"1","capabilities":["commands"],"entries":["command"]}
+this is not valid psychoscript !!!
+"#;
+    let error = load_one(source, "operator:goal.ps", PluginLimits::default())
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("reserved for the embedded goal plugin"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -318,6 +377,7 @@ fn malformed_entry_results_are_rejected() {
         let mut view = PluginCommand::new(
             PluginSession::new(&store, &session, plugin.as_ref()),
             &sandbox,
+            10,
             &mut emit,
         );
         assert!(plugin.run_command(&mut view, "bad", "").is_err());

@@ -6,11 +6,13 @@
 // through the CAS (`saveIfCurrent`) so a slow check cannot undo a pause/clear.
 //
 // State: { text, status: active|paused|verified, verify, lastCheck,
-//          rounds, maxRounds, verdict }
+//          rounds, maxRounds }
 // `updatedAt` is not stored: the row's own version stamp is the client-visible
 // timestamp, so a migrated goal keeps its old `updated_at` value.
-// The advisory `verdict` (done|continue|blocked|paused|wait) can only decide
-// whether a round continues; it never sets a status.
+// `rounds` counts the automatic rounds this goal has consumed: one per
+// automatic verification and one per `/goal continue` enqueue. `maxRounds`
+// bounds both; at the cap the goal pauses and `/goal resume` starts a fresh
+// budget.
 
 const MAX_BYTES = 8 * 1024;
 const OUTPUT_BYTES = 4096;
@@ -44,7 +46,6 @@ function normalize(state) {
       typeof state.maxRounds === "number" && state.maxRounds > 0
         ? state.maxRounds
         : DEFAULT_MAX_ROUNDS,
-    verdict: typeof state.verdict === "string" ? state.verdict : null,
   };
 }
 
@@ -97,8 +98,10 @@ function truncateBytes(text, max) {
 
 function excerpt(text) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
-  if (clean.length > EXCERPT_CHARS) {
-    return clean.slice(0, EXCERPT_CHARS) + "…";
+  // Code points, not UTF-16 units: never cut a surrogate pair.
+  const chars = Array.from(clean);
+  if (chars.length > EXCERPT_CHARS) {
+    return chars.slice(0, EXCERPT_CHARS).join("") + "…";
   }
   return clean;
 }
@@ -130,7 +133,9 @@ function errorText(error) {
 function runCheck(command) {
   let result;
   try {
-    result = hans.exec(command);
+    // The sandbox caps before the output is imported into the VM; the
+    // truncate below still keeps the stored excerpt valid UTF-8.
+    result = hans.exec(command, { maxBytes: OUTPUT_BYTES });
   } catch (error) {
     hans.note("Verification could not run: " + errorText(error));
     return null;
@@ -170,6 +175,9 @@ function command(args, ctx) {
   }
   if (parts.head === "resume") {
     return resume();
+  }
+  if (parts.head === "continue") {
+    return continueGoalCommand();
   }
   if (parts.head === "clear") {
     return clearGoal();
@@ -219,6 +227,10 @@ function resume() {
     return;
   }
   goal.status = "active";
+  if (goal.rounds >= goal.maxRounds) {
+    // An explicit resume after the cap starts a fresh round budget.
+    goal.rounds = 0;
+  }
   const stamp = hans.state.save(goal);
   hans.audit("resume");
   emitGoal(goal, stamp);
@@ -249,7 +261,6 @@ function verify(args) {
   goal.status = "active";
   goal.lastCheck = null;
   goal.rounds = 0;
-  goal.verdict = null;
   let message;
   if (args === "none") {
     goal.verify = null;
@@ -281,7 +292,6 @@ function verifyNow() {
   }
   goal.status = check.ok ? "verified" : "paused";
   goal.lastCheck = check;
-  goal.verdict = check.ok ? "done" : "blocked";
   const stamp = hans.state.saveIfCurrent(goal, loaded.stamp);
   if (stamp === null) {
     hans.note("Goal changed while verification was running; check result not applied.");
@@ -307,7 +317,6 @@ function setGoal(text) {
     lastCheck: null,
     rounds: 0,
     maxRounds: previous ? previous.maxRounds : DEFAULT_MAX_ROUNDS,
-    verdict: null,
   };
   const stamp = hans.state.save(goal);
   hans.audit("set");
@@ -342,13 +351,31 @@ function afterTurn(ctx) {
   }
   if (loaded.goal.verify) {
     autoVerify(loaded.goal, loaded.stamp);
-    return;
   }
-  continueGoal(loaded.goal, loaded.stamp);
 }
 
-// Green-or-pause after a successful turn, exactly as before the port.
+// Pause at the round cap. Shared by automatic verification and
+// /goal continue so both consume the same budget.
+function pauseAtCap(goal, stamp) {
+  goal.status = "paused";
+  const next = hans.state.saveIfCurrent(goal, stamp);
+  if (next === null) {
+    return;
+  }
+  hans.audit("pause");
+  emitGoal(goal, next);
+  hans.note(
+    "Goal paused after " + goal.maxRounds + " rounds. Use /goal resume to continue.",
+  );
+}
+
+// Green-or-pause after a successful turn, exactly as before the port, but one
+// automatic verification consumes one round and obeys the cap.
 function autoVerify(goal, stamp) {
+  if (goal.rounds >= goal.maxRounds) {
+    pauseAtCap(goal, stamp);
+    return;
+  }
   hans.note("Verifying goal: " + goal.verify);
   const check = runCheck(goal.verify);
   if (!check) {
@@ -356,7 +383,6 @@ function autoVerify(goal, stamp) {
   }
   goal.status = check.ok ? "verified" : "paused";
   goal.lastCheck = check;
-  goal.verdict = check.ok ? "done" : "blocked";
   goal.rounds = goal.rounds + 1;
   const next = hans.state.saveIfCurrent(goal, stamp);
   if (next === null) {
@@ -368,42 +394,51 @@ function autoVerify(goal, stamp) {
   hans.note(checkText("Automatic verification", check));
 }
 
-// Rounds: a goal without a verification command may continue itself while the
-// advisory verdict says "continue", bounded by maxRounds. The verdict can only
-// continue a round; it never verifies or pauses the goal by itself.
+function continueGoalCommand() {
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    hans.note(NO_GOAL);
+    return;
+  }
+  continueGoal(loaded.goal, loaded.stamp);
+}
+
+// /goal continue: enqueue one more round. The round is persisted only after
+// the enqueue succeeded, so a full queue never burns the budget. The queued
+// prompt starts with the next run; a client must drain the queue.
 function continueGoal(goal, stamp) {
-  const maxRounds = goal.maxRounds;
-  if (goal.rounds >= maxRounds) {
-    goal.status = "paused";
-    const next = hans.state.saveIfCurrent(goal, stamp);
-    if (next === null) {
-      return;
-    }
-    hans.audit("pause");
-    emitGoal(goal, next);
-    hans.note(
-      "Goal paused after " + maxRounds + " rounds. Use /goal resume to continue.",
+  if (goal.status !== "active") {
+    hans.note("Goal is not active.");
+    return;
+  }
+  if (goal.rounds >= goal.maxRounds) {
+    pauseAtCap(goal, stamp);
+    return;
+  }
+  const round = goal.rounds + 1;
+  try {
+    hans.enqueue(
+      "Continue working on the session goal (round " +
+        round +
+        "/" +
+        goal.maxRounds +
+        "): " +
+        goal.text,
     );
+  } catch (error) {
+    hans.note("Goal round not queued: " + errorText(error));
     return;
   }
-  if (goal.verdict !== "continue") {
-    return;
-  }
-  goal.rounds = goal.rounds + 1;
+  goal.rounds = round;
   const next = hans.state.saveIfCurrent(goal, stamp);
   if (next === null) {
+    hans.note("Goal changed while queueing; the round was queued but not recorded.");
     return;
   }
+  hans.audit("continue");
+  emitGoal(goal, next);
   hans.note(
-    "Goal round " + goal.rounds + "/" + maxRounds + ": continuing.",
-  );
-  hans.enqueue(
-    "Continue working on the session goal (round " +
-      goal.rounds +
-      "/" +
-      maxRounds +
-      "): " +
-      goal.text,
+    "Goal round " + round + "/" + goal.maxRounds + " queued; it starts with the next run.",
   );
 }
 
@@ -415,8 +450,15 @@ function rpc(method, params) {
   return loaded && loaded.goal ? publicGoal(loaded.goal, loaded.stamp) : null;
 }
 
-// Retention pin: an active or paused goal keeps the session.
+// Retention pin: an active or paused goal keeps the session. A non-null,
+// non-object state is not a goal shape: fail closed and keep the session.
 function pinsSession(state) {
+  if (state === null || state === undefined) {
+    return false;
+  }
   const goal = normalize(state);
-  return !!goal && (goal.status === "active" || goal.status === "paused");
+  if (!goal) {
+    return true;
+  }
+  return goal.status === "active" || goal.status === "paused";
 }

@@ -49,6 +49,24 @@ pub(crate) fn namespace(session_id: &str, plugin: &str) -> String {
     format!("plugin:{session_id}:{plugin}")
 }
 
+/// Decrypt one stored plugin-state row. With encryption enabled the row must
+/// carry the `hans1:` envelope: a plaintext row is a hard error, never state.
+/// Otherwise a database writer (or a restored plaintext-mode database) could
+/// forge plugin state, including a verification command the server later runs
+/// in the owner's sandbox. Only the one-time legacy `session_goals` migration
+/// reads plaintext rows, and it does not go through this helper.
+pub fn decrypt_state_row(
+    crypto: &Crypto,
+    owner: &str,
+    namespace: &str,
+    sealed: &str,
+) -> Result<String, String> {
+    if crypto.enabled() && !sealed.starts_with(crate::crypto::PREFIX) {
+        return Err("stored plugin state is not encrypted".to_string());
+    }
+    crypto.decrypt_ns(owner, namespace, sealed)
+}
+
 /// Re-encrypt every plugin row with a new key, inside the caller's transaction.
 pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), String> {
     let rows: Vec<(String, String, String, String)> = {
@@ -66,7 +84,7 @@ pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), S
     };
     for (session_id, plugin, owner, sealed) in &rows {
         let ns = namespace(session_id, plugin);
-        let plaintext = old.decrypt_ns(owner, &ns, sealed)?;
+        let plaintext = decrypt_state_row(old, owner, &ns, sealed)?;
         let resealed = new.encrypt_ns(owner, &ns, &plaintext)?;
         conn.execute(
             "UPDATE session_plugin_state SET state = ?1
@@ -79,7 +97,8 @@ pub fn rekey(conn: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), S
 }
 
 /// Serialize and enforce the size bound before anything is encrypted.
-fn encode(value: &Value) -> Result<String, String> {
+/// The legacy `session_goals` migration applies the same bound.
+pub(crate) fn encode(value: &Value) -> Result<String, String> {
     let plain = serde_json::to_string(value).map_err(|e| e.to_string())?;
     if plain.len() > MAX_PLUGIN_STATE_BYTES {
         return Err(format!(
@@ -168,9 +187,12 @@ pub fn load_stamped(
             "plugin state for '{plugin}' in session {session_id} belongs to another owner"
         ));
     }
-    let plain = store
-        .crypto()
-        .decrypt_ns(&owner, &namespace(session_id, plugin), &sealed)?;
+    let plain = decrypt_state_row(
+        store.crypto(),
+        &owner,
+        &namespace(session_id, plugin),
+        &sealed,
+    )?;
     let value = serde_json::from_str(&plain)
         .map_err(|e| format!("corrupt plugin state for '{plugin}' in session {session_id}: {e}"))?;
     Ok(Some((value, updated_at)))

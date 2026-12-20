@@ -5,15 +5,21 @@ use super::*;
 use serde_json::Value;
 
 fn goal_plugin() -> Arc<PsychoPlugin> {
-    load(include_str!("../plugins/goal.ps"))
+    load_one(
+        include_str!("../plugins/goal.ps"),
+        "embedded:goal",
+        PluginLimits::default(),
+    )
+    .unwrap()
 }
 
-fn run_command(
+fn run_command_with_depth(
     plugin: &PsychoPlugin,
     store: &Arc<Store>,
     sandbox: &Arc<Sandbox>,
     session: &crate::db::Session,
     args: &str,
+    queue_max_depth: u32,
 ) -> Vec<Value> {
     let events = Mutex::new(Vec::new());
     let mut emit = |event: &Value| {
@@ -24,12 +30,31 @@ fn run_command(
         let mut view = PluginCommand::new(
             PluginSession::new(store, session, plugin),
             sandbox,
+            queue_max_depth,
             &mut emit,
         );
         plugin.run_command(&mut view, "goal", args).unwrap();
     }
     let events = events.lock().unwrap().clone();
     events
+}
+
+fn run_command(
+    plugin: &PsychoPlugin,
+    store: &Arc<Store>,
+    sandbox: &Arc<Sandbox>,
+    session: &crate::db::Session,
+    args: &str,
+) -> Vec<Value> {
+    run_command_with_depth(plugin, store, sandbox, session, args, 10)
+}
+
+fn note_text(events: &[Value]) -> String {
+    events
+        .iter()
+        .filter_map(|event| event["message"]["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn goal_event(events: &[Value]) -> Value {
@@ -118,12 +143,37 @@ fn command_lifecycle_keeps_the_client_contract_and_durable_state() {
 
     let events = run_command(&plugin, &store, &sandbox, &session, "pause");
     assert_eq!(goal_event(&events)["status"], "paused");
+    let events = run_command(&plugin, &store, &sandbox, &session, "pause");
+    assert!(note_text(&events).contains("already paused"), "{events:?}");
     let events = run_command(&plugin, &store, &sandbox, &session, "resume");
     assert_eq!(goal_event(&events)["status"], "active");
+    let events = run_command(&plugin, &store, &sandbox, &session, "resume");
+    assert!(note_text(&events).contains("already active"), "{events:?}");
 
     let events = run_command(&plugin, &store, &sandbox, &session, "clear");
     assert_eq!(goal_event(&events), Value::Null);
     assert_eq!(state(&store, &session), None);
+
+    // Every state change is audited under the plugin namespace.
+    let actions: Vec<String> = {
+        let conn = store.connection();
+        let mut statement = conn
+            .prepare("SELECT action FROM audit_log WHERE action LIKE 'plugin.goal.%' ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for expected in ["set", "pause", "resume", "clear"] {
+        assert!(
+            actions
+                .iter()
+                .any(|action| action == &format!("plugin.goal.{expected}")),
+            "missing {expected} audit row: {actions:?}"
+        );
+    }
     assert_eq!(
         plugin
             .rpc(
@@ -184,6 +234,32 @@ fn verification_is_written_by_the_server_and_caps_its_output() {
         "verification output is capped"
     );
 
+    // stderr is part of the captured check output.
+    run_command(
+        &plugin,
+        &store,
+        &sandbox,
+        &session,
+        "verify echo out; echo err >&2",
+    );
+    let events = run_command(&plugin, &store, &sandbox, &session, "verify");
+    let output = goal_event(&events)["lastCheck"]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(output.contains("err"), "{output}");
+
+    // Manual verification is audited too.
+    let verify_audits: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'plugin.goal.verify'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(verify_audits >= 2, "{verify_audits}");
+
     // Removing the command clears the check surface.
     run_command(&plugin, &store, &sandbox, &session, "verify none");
     assert_eq!(state(&store, &session).unwrap()["verify"], Value::Null);
@@ -219,6 +295,10 @@ fn retention_pin_follows_the_status() {
     let plugin = goal_plugin();
 
     assert!(!plugin.pins_session(&Value::Null));
+    // Non-null, non-object state is not a goal shape: fail closed.
+    for state in [json!("garbage"), json!(7), json!(true), json!({})] {
+        assert!(plugin.pins_session(&state), "{state} must pin");
+    }
     run_command(&plugin, &store, &sandbox, &session, "ship it");
     assert!(plugin.pins_session(&state(&store, &session).unwrap()));
     run_command(&plugin, &store, &sandbox, &session, "pause");
@@ -271,7 +351,46 @@ fn a_slow_verification_never_undoes_a_pause() {
 }
 
 #[test]
-fn rounds_are_durable_and_the_cap_pauses_continuation() {
+fn a_slow_verification_never_resurrects_a_cleared_goal() {
+    let (store, session) = store_with_session("goal-clear-race");
+    let sandbox = sandbox();
+    let plugin = goal_plugin();
+    run_command(&plugin, &store, &sandbox, &session, "race objective");
+    run_command(&plugin, &store, &sandbox, &session, "verify sleep 2; true");
+    let (thread_plugin, thread_store, thread_sandbox, thread_session) = (
+        plugin.clone(),
+        store.clone(),
+        sandbox.clone(),
+        session.clone(),
+    );
+    let check = std::thread::spawn(move || {
+        run_command(
+            &thread_plugin,
+            &thread_store,
+            &thread_sandbox,
+            &thread_session,
+            "verify",
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    run_command(&plugin, &store, &sandbox, &session, "clear");
+    let check_events = check.join().unwrap();
+    assert_eq!(state(&store, &session), None);
+    assert!(
+        check_events.iter().all(|event| event["type"] != "goal"),
+        "the stale check must not publish a goal: {check_events:?}"
+    );
+    assert!(
+        check_events.iter().any(|event| event["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not applied")),
+        "{check_events:?}"
+    );
+}
+
+#[test]
+fn continue_rounds_are_bounded_and_a_full_queue_does_not_consume_one() {
     let (store, session) = store_with_session("goal-rounds");
     let sandbox = sandbox();
     let plugin = goal_plugin();
@@ -282,69 +401,81 @@ fn rounds_are_durable_and_the_cap_pauses_continuation() {
         "alice",
         &json!({
             "text": "keep going", "status": "active", "verify": null,
-            "lastCheck": null, "rounds": 0, "maxRounds": 2, "verdict": "continue"
+            "lastCheck": null, "rounds": 0, "maxRounds": 2
         }),
     )
     .unwrap();
-
-    let run_turn = |max_depth: u32| -> Vec<Value> {
-        let events = Mutex::new(Vec::new());
-        let mut emit = |event: &Value| {
-            events.lock().unwrap().push(event.clone());
-            true
-        };
-        {
-            let mut turn = PluginTurn::new(
-                PluginSession::new(&store, &session, plugin.as_ref()),
-                &sandbox,
-                &mut emit,
-                max_depth,
-            );
-            plugin.after_turn(&mut turn).unwrap();
-        }
-        let events = events.lock().unwrap().clone();
-        events
+    let queue_len = || {
+        store
+            .list_pending_queue("alice", &session.id)
+            .unwrap()
+            .len()
     };
 
-    run_turn(4);
-    assert_eq!(state(&store, &session).unwrap()["rounds"], 1);
-    assert_eq!(
-        store
-            .list_pending_queue("alice", &session.id)
-            .unwrap()
-            .len(),
-        1
-    );
+    // A full queue rejects the enqueue: the round is not persisted.
+    let events = run_command_with_depth(&plugin, &store, &sandbox, &session, "continue", 0);
+    assert_eq!(state(&store, &session).unwrap()["rounds"], 0);
+    assert!(note_text(&events).contains("not queued"), "{events:?}");
+    assert_eq!(queue_len(), 0);
 
-    run_turn(4);
+    run_command(&plugin, &store, &sandbox, &session, "continue");
+    assert_eq!(state(&store, &session).unwrap()["rounds"], 1);
+    assert_eq!(queue_len(), 1);
+    run_command(&plugin, &store, &sandbox, &session, "continue");
     assert_eq!(state(&store, &session).unwrap()["rounds"], 2);
 
-    let events = run_turn(4);
+    let events = run_command(&plugin, &store, &sandbox, &session, "continue");
     assert_eq!(state(&store, &session).unwrap()["status"], "paused");
     assert_eq!(goal_event(&events)["status"], "paused");
-    assert_eq!(
-        store
-            .list_pending_queue("alice", &session.id)
-            .unwrap()
-            .len(),
-        2,
-        "the cap pauses instead of enqueueing another round"
-    );
+    assert_eq!(queue_len(), 2, "the cap pauses instead of enqueueing");
 
-    // A verdict that does not continue leaves the goal untouched.
+    // Resume after the cap starts a fresh budget instead of pausing again.
+    let events = run_command(&plugin, &store, &sandbox, &session, "resume");
+    assert_eq!(goal_event(&events)["status"], "active");
+    assert_eq!(state(&store, &session).unwrap()["rounds"], 0);
+    run_command(&plugin, &store, &sandbox, &session, "continue");
+    assert_eq!(state(&store, &session).unwrap()["rounds"], 1);
+    assert_eq!(queue_len(), 3);
+}
+
+#[test]
+fn automatic_verification_obeys_the_same_round_cap() {
+    let (store, session) = store_with_session("goal-auto-cap");
+    let sandbox = sandbox();
+    let plugin = goal_plugin();
     crate::plugin_state::save(
         &store,
         "goal",
         &session.id,
         "alice",
         &json!({
-            "text": "keep going", "status": "active", "verify": null,
-            "lastCheck": null, "rounds": 0, "maxRounds": 2, "verdict": "wait"
+            "text": "check me", "status": "active", "verify": "true",
+            "lastCheck": null, "rounds": 1, "maxRounds": 1
         }),
     )
     .unwrap();
-    run_turn(4);
-    assert_eq!(state(&store, &session).unwrap()["rounds"], 0);
+    let events = Mutex::new(Vec::new());
+    let mut emit = |event: &Value| {
+        events.lock().unwrap().push(event.clone());
+        true
+    };
+    {
+        let mut turn = PluginTurn::new(
+            PluginSession::new(&store, &session, plugin.as_ref()),
+            &sandbox,
+            &mut emit,
+            10,
+        );
+        plugin.after_turn(&mut turn).unwrap();
+    }
+    let goal = state(&store, &session).unwrap();
+    assert_eq!(goal["status"], "paused");
+    assert_eq!(
+        goal["lastCheck"],
+        Value::Null,
+        "the cap pauses before running another check"
+    );
+    assert_eq!(goal["rounds"], 1);
 }
 
 #[test]

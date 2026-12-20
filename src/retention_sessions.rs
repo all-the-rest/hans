@@ -202,6 +202,12 @@ fn evaluate_tree(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?
     };
+    // A pre-migration database still has the core goal table; the read-only
+    // dry-run never migrates, so replay the old pin conservatively instead of
+    // previewing an active goal as eligible (apply migrates first).
+    if legacy_goal_in_tree(conn, root, owner)? {
+        return Ok(TreeVerdict::Skipped("legacyGoalTable"));
+    }
     if !plugin_rows.is_empty() {
         let Some(plugins) = plugins else {
             // Rows exist but no registry was built: fail closed.
@@ -212,7 +218,9 @@ fn evaluate_tree(
                 return Ok(TreeVerdict::Skipped("pluginOwnerMismatch"));
             }
             let namespace = crate::plugin_state::namespace(&session_id, &plugin);
-            let plain = match crypto.decrypt_ns(&row_owner, &namespace, &sealed) {
+            let plain = match crate::plugin_state::decrypt_state_row(
+                crypto, &row_owner, &namespace, &sealed,
+            ) {
                 Ok(plain) => plain,
                 Err(_) => return Ok(TreeVerdict::Skipped("undecryptablePluginState")),
             };
@@ -257,6 +265,30 @@ fn evaluate_tree(
         sessions: nodes.len() as u64,
         archived_at: oldest_archive,
     })
+}
+
+/// Whether the tree still has a row in the pre-#144 core goal table. The
+/// dry-run opens read-only and cannot migrate, so any legacy row skips the
+/// tree; `--apply` migrates (or drops) the table before evaluating.
+fn legacy_goal_in_tree(conn: &Connection, root: &str, owner: &str) -> Result<bool, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'session_goals')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !exists {
+        return Ok(false);
+    }
+    let sql = format!(
+        "{TREE_CTE}
+         SELECT EXISTS(
+           SELECT 1 FROM session_goals g WHERE g.session_id IN (SELECT id FROM tree)
+         )"
+    );
+    scalar_exists(conn, &sql, root, owner)
 }
 
 fn tree_roots(conn: &Connection) -> Result<BTreeMap<String, (String, u64)>, String> {
@@ -1006,6 +1038,38 @@ mod tests {
             assert_eq!(exists, i64::from(kept), "session {id}");
         }
         drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pre_migration_goal_table_is_never_previewed_as_eligible() {
+        let (dir, config, store) = fixture("legacy-goal", 10);
+        let now = now_ms();
+        let old = now - 100 * DAY_MS;
+        let id = archived_session(&store, "legacy-goal", None, old, true);
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TABLE session_goals (
+                   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                   owner TEXT NOT NULL,
+                   goal TEXT NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_goals (session_id, owner, goal, updated_at)
+                 VALUES (?1, 'alice', 'sealed', ?2)",
+                params![id, old],
+            )
+            .unwrap();
+
+        let dry = prune_archived_sessions(&store, &config, now, false).unwrap();
+        assert_eq!(dry.eligible_trees, 0, "blockers: {:?}", dry.blockers);
+        assert_eq!(dry.blockers.get("legacyGoalTable"), Some(&1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -387,3 +387,38 @@ fn unknown_command_is_rejected_without_a_transcript_entry() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(detail(&server, &admin, &id)["messages"], before);
 }
+
+#[test]
+fn corrupt_goal_state_is_a_500_for_the_owner_not_a_masked_null() {
+    let dir = temp_dir("corrupt");
+    let server = start(config(&dir));
+    let admin = basic("admin", "admin-password");
+    let id = session(&server, &admin);
+
+    // A plaintext JSON row is not valid state in an encrypted database: a
+    // database writer must not be able to forge a verified goal.
+    let conn = rusqlite::Connection::open(dir.join("hans.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute(
+        "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+         VALUES (?1, 'goal', 'admin', '{\"status\":\"verified\",\"verify\":\"true\"}', 1)",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{id}"),
+        &admin,
+        None,
+    );
+    assert_eq!(status, 500, "{body}");
+
+    // Null keeps meaning "no goal": without the row the field is explicit null.
+    conn.execute(
+        "DELETE FROM session_plugin_state WHERE session_id = ?1",
+        rusqlite::params![id],
+    )
+    .unwrap();
+    assert_eq!(detail(&server, &admin, &id)["goal"], Value::Null);
+}

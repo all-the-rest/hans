@@ -502,6 +502,7 @@ fn compact_agent_history_goals_automation_subagent_and_rekey() {
             username: "alice",
             automation: None,
             plugins: Some(fixture.plugins.as_ref()),
+            queue_max_depth: 10,
             emit: &mut sink,
         };
         hans::commands::run(&mut ctx, "goal", "ship the widget").unwrap();

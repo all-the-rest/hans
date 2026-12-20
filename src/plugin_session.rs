@@ -216,6 +216,7 @@ pub(crate) fn plugin_frame(plugin: &str, frame: &Value) -> Result<Value, String>
 pub struct PluginCommand<'a> {
     session: PluginSession<'a>,
     sandbox: &'a Arc<Sandbox>,
+    queue_max_depth: u32,
     emit: &'a mut dyn FnMut(&Value) -> bool,
 }
 
@@ -223,13 +224,19 @@ impl<'a> PluginCommand<'a> {
     pub(crate) fn new(
         session: PluginSession<'a>,
         sandbox: &'a Arc<Sandbox>,
+        queue_max_depth: u32,
         emit: &'a mut dyn FnMut(&Value) -> bool,
     ) -> Self {
         Self {
             session,
             sandbox,
+            queue_max_depth,
             emit,
         }
+    }
+
+    pub(crate) fn queue_max_depth(&self) -> u32 {
+        self.queue_max_depth
     }
 
     pub fn session(&self) -> &PluginSession<'a> {

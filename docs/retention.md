@@ -172,10 +172,17 @@ session tree in one `BEGIN IMMEDIATE` transaction (blocker recheck
 + delete + payload-free prune audit row) only when every node is
 archived longer than `archivedDays` (needs new `archived_at`,
 backfilled from `updated_at`), unpinned, without shares/
-`shared_public`, not paused, no active/paused goal (encrypted
-goal JSON decrypted per candidate; undecryptable = skip,
-fail-closed), no pending queue/inbox/gates/handoffs, no active
-automations (incl. claim/retry-pause), owner still configured.
+`shared_public`, not paused, no plugin state that pins the session
+(`session_plugin_state` is decrypted per owner and interpreted by the
+plugin's `pinsSession`; an active or paused goal blocks as
+`activePlugin`, unknown or disabled plugin state pins conservatively
+without running its code, undecryptable or plaintext rows are skipped
+fail-closed as `undecryptablePluginState`), no pending
+queue/inbox/gates/handoffs, no active automations (incl.
+claim/retry-pause), owner still configured. A database that still has
+the pre-#144 `session_goals` table is skipped as `legacyGoalTable` in a
+dry-run (read-only, no migration); the old `skippedUndecryptableGoals`
+counter is gone, goals are plugin state now.
 Activity = `MAX(messages.created_at)` over the tree, not
 `sessions.updated_at` (rename/pin also bump it). Daily cap
 `maxPerDay`; below-cap leftovers wait for the next run.
