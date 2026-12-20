@@ -617,8 +617,9 @@ fn model_layer_update_reaches_the_next_step_of_the_same_turn() {
     assert!(first_text.contains("Model guidance (GPT family):"));
 
     // An operator override hot-applied to the registry between steps reaches
-    // the next step of the same turn; the step-1 prompt is an owned snapshot
-    // and is never rewritten in flight.
+    // the next step of the same turn. The step-1 prompt is an owned String
+    // snapshot handed to the provider: the in-flight request is never
+    // rewritten, so only the next step sees the new layer.
     let mut updated = input.clone();
     updated["models"][0]["promptGuidance"] = json!("Operator layer v2.");
     let config2 = crate::config::validate_config(&updated, "agent-model-layer-2").unwrap();
@@ -627,7 +628,6 @@ fn model_layer_update_reaches_the_next_step_of_the_same_turn() {
     let second_text = second.system_message["content"].as_str().unwrap();
     assert!(second_text.contains("Operator layer v2."));
     assert!(!second_text.contains("Model guidance (GPT family):"));
-    assert!(first_text.contains("Model guidance (GPT family):"));
 
     // Both automation prompt modes still carry the model layer; the #106
     // mode only controls the agent addendum.

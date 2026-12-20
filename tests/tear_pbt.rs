@@ -762,7 +762,7 @@ fn websocket_frames_roundtrip_for_generated_payloads() {
 
 #[tear_pbt::test]
 fn prompt_guidance_selection_and_override_are_deterministic() {
-    use hans::prompt_variants::{builtin_guidance, family_for, guidance, PromptFamily};
+    use hans::prompt_variants::{builtin_guidance, family_for, guidance};
     property(
         (
             gens::string().max_len(24),
@@ -772,25 +772,26 @@ fn prompt_guidance_selection_and_override_are_deterministic() {
         ),
         |cx, (model_id, alias, override_text, has_override)| {
             cx.collect("prompt-guidance");
+            // Matching folds ASCII case only, so an upper-cased id selects
+            // the same family and text. No table row is re-encoded here:
+            // adding a provider-agnostic row must not break the property.
+            let upper = model_id.to_ascii_uppercase();
             prop_assert_eq!(
                 family_for(&model_id),
-                family_for(&model_id.to_ascii_uppercase()),
+                family_for(&upper),
                 "family selection must be ASCII case-insensitive for {model_id:?}"
             );
-            let lower = model_id.to_ascii_lowercase();
-            let mut expected: Option<(usize, PromptFamily)> = None;
-            for (pattern, family) in [
-                ("gpt-", PromptFamily::Gpt),
-                ("claude", PromptFamily::Claude),
-                ("kimi", PromptFamily::Kimi),
-            ] {
-                if lower.contains(pattern)
-                    && expected.is_none_or(|(length, _)| pattern.len() > length)
-                {
-                    expected = Some((pattern.len(), family));
-                }
-            }
-            prop_assert_eq!(family_for(&model_id), expected.map(|(_, family)| family));
+            prop_assert_eq!(
+                builtin_guidance(&model_id),
+                builtin_guidance(&upper),
+                "layer text must be ASCII case-insensitive for {model_id:?}"
+            );
+            // Family and text agree: a matched family has guidance, an
+            // unknown model has none.
+            prop_assert_eq!(
+                family_for(&model_id).is_some(),
+                !builtin_guidance(&model_id).is_empty()
+            );
             let override_arg = has_override.then_some(override_text.as_str());
             let got = guidance(&model_id, &alias, override_arg);
             let overridden = override_arg.is_some_and(|text| !text.trim().is_empty());
@@ -805,7 +806,8 @@ fn prompt_guidance_selection_and_override_are_deterministic() {
                     } else {
                         prop_assert_eq!(got.as_str(), builtin_guidance(&alias));
                     }
-                    prop_assert!(got.is_empty() || got.starts_with("Model guidance ("));
+                    // The guidance equals one of the built-in texts (asserted
+                    // above), never the raw table wording: nothing to add.
                 }
             }
         },

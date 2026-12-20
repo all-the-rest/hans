@@ -1,41 +1,57 @@
 //! Integration tests for the per-step context (#117 follow-up): a failed
-//! session read must not freeze a pinned run's offer.
+//! session read must not freeze a pinned run's offer, the real per-step tool
+//! offer stays read-only for `plan`, and the prompt sections keep their
+//! documented order.
 
 use super::*;
 use crate::run_pins::{RunPins, SystemPromptMode};
+use std::sync::Arc;
 
-#[test]
-fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
+/// Local-sandbox agent with one catalogue model `m1` (upstream
+/// `gpt-6.3-astra`) and the configured plugin registry.
+fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::Store>, Agent) {
     let dir = std::env::temp_dir().join(format!(
-        "hans-agent-context-{}-{}",
+        "hans-agent-context-{tag}-{}-{}",
         std::process::id(),
         crate::db::now_ms()
     ));
     let input = serde_json::json!({
         "secret": "0123456789abcdef0123456789abcdef", "db": dir.join("hans.db"),
         "users": [{"username": "alice", "passwordHash": "scrypt$test", "role": "admin"}],
-        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": 33000, "commandTimeoutMs": 5000, "codeTimeoutMs": 5000, "codeMaxOutputBytes": 65536, "codeMaxHeapBytes": 33554432},
-        "provider": {"type": "fake", "script": []},
+        "sandbox": {"runtime": "local", "dataDir": dir.join("sandboxes"), "uidBase": uid_base, "commandTimeoutMs": 5000, "codeTimeoutMs": 5000, "codeMaxOutputBytes": 65536, "codeMaxHeapBytes": 33554432},
+        "providers": {"main": {"type": "fake", "script": []}},
+        "models": [{"id": "m1", "provider": "main", "model": "gpt-6.3-astra"}],
         "agent": {"maxSteps": 2, "historyMessages": 10},
         "limits": {"messagesPerMinute": 1000, "toolCallsPerMinute": 1000},
     });
     let config = crate::config::validate_config(&input, "agent-context-test").unwrap();
     let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
-    let store =
-        std::sync::Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
-    let sandbox = std::sync::Arc::new(
+    let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
+    let sandbox = Arc::new(
         crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),
     );
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         store.clone(),
         sandbox,
-        std::sync::Arc::new(crate::provider::FakeProvider::new(&config.provider)),
+        Arc::new(crate::provider::FakeProvider::new(&config.provider)),
         config.agent.clone(),
-        std::sync::Arc::new(config.clone()),
+        Arc::new(config.clone()),
         config.limits.clone(),
-        std::sync::Arc::new(crate::ratelimit::RateLimiter::new()),
-        std::sync::Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+        Arc::new(crate::ratelimit::RateLimiter::new()),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
     );
+    agent.set_models(Some(Arc::new(
+        crate::models::ModelRegistry::from_config(&config).unwrap(),
+    )));
+    agent.set_plugins(Arc::new(
+        crate::plugins::Plugins::from_config(&config.plugins).unwrap(),
+    ));
+    (dir, store, agent)
+}
+
+#[test]
+fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
+    let (dir, store, agent) = test_agent("pinned", 33000);
     let session = store.create_session("alice", "pinned").unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
     // Hide the table to force a read error (not a missing row).
@@ -75,6 +91,93 @@ fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
         "a vanished row must not freeze the offer"
     );
     assert_eq!(context.mcp_servers, Some(Vec::new()));
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plan_step_offers_only_read_tools() {
+    let (dir, store, agent) = test_agent("plan-tools", 33001);
+    let session = store
+        .create_agent_session("alice", "plan step", "plan", None)
+        .unwrap();
+    let context = agent.context_for_step(&session, "alice", 0, None);
+    let names: Vec<&str> = context
+        .tools
+        .iter()
+        .map(|definition| {
+            definition["function"]["name"]
+                .as_str()
+                .expect("tool definition without a name")
+        })
+        .collect();
+    assert!(!names.is_empty());
+    for name in &names {
+        assert!(
+            crate::agents::READ_TOOLS.contains(name),
+            "plan must not get {name}"
+        );
+    }
+    // The real per-step offer path must never carry a write tool (this
+    // fixture has no browser or MCP servers, so it exercises the base
+    // catalogue through the same merge).
+    assert!(!names
+        .iter()
+        .any(|name| crate::agents::WRITE_TOOLS.contains(name)));
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn model_layer_precedes_owner_session_and_goal_sections() {
+    let (dir, store, agent) = test_agent("order", 33002);
+    crate::policy_store::put_instructions(&store, "alice", "general", "Owner custom marker.")
+        .unwrap();
+    let session = store.create_session("alice", "order").unwrap();
+    store
+        .set_session_system_prompt(&session.id, "alice", Some("Session prompt marker."))
+        .unwrap();
+    crate::plugin_state::save(
+        &store,
+        "goal",
+        &session.id,
+        "alice",
+        &serde_json::json!({
+            "text": "Goal marker.", "status": "active", "verify": null,
+            "lastCheck": null, "rounds": 0, "maxRounds": 50
+        }),
+    )
+    .unwrap();
+    let context = agent.context_for_step(&session, "alice", 0, Some("m1"));
+    let text = context.system_message["content"].as_str().unwrap();
+    let positions = [
+        (
+            "agent addendum",
+            text.find(crate::agents::find("general").unwrap().prompt)
+                .unwrap(),
+        ),
+        (
+            "model layer",
+            text.find("Model guidance (GPT family):").unwrap(),
+        ),
+        ("sandbox facts", text.find("Sandbox user: alice").unwrap()),
+        ("owner custom", text.find("Owner custom marker.").unwrap()),
+        (
+            "session prompt",
+            text.find("Session prompt marker.").unwrap(),
+        ),
+        ("goal", text.find("Goal marker.").unwrap()),
+    ];
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "{} must precede {}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
     drop(agent);
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
