@@ -133,13 +133,12 @@ mod tests {
             alias: "also-unknown",
             override_text: None,
         });
-        assert_eq!(layer, "");
+        assert_eq!(layer, "", "an unknown model selects no layer");
         let prompt = system_prompt_mode(spec, "alice", 0, 2, false, &[], &layer, true);
-        let reference = system_prompt_mode(spec, "alice", 0, 2, false, &[], "", true);
-        assert_eq!(
-            prompt, reference,
-            "unknown model falls back to today's text"
-        );
+        // With no layer appended no model section appears. The exact assembled
+        // text is not re-asserted here: starts_with(base)/contains(spec) hold by
+        // construction, and the empty-layer selection itself is covered by
+        // prompt_variants::tests::selection_prefers_override_then_upstream_then_alias.
         assert!(!prompt.contains("Model guidance ("));
     }
 
@@ -149,23 +148,14 @@ mod tests {
         let layer = crate::prompt_variants::builtin_guidance("gpt-6.3-astra");
         let prompt = system_prompt_mode(plan, "alice", 0, 2, false, &[], layer, true);
         assert!(prompt.contains(layer));
-        // The layer is text only: the registry and the offered schemas are
-        // resolved independently and keep plan read-only.
+        // The layer is text only: the plan spec and its permissions are
+        // resolved independently of the prompt. The real per-step offer path
+        // is asserted end-to-end in
+        // `src/agent_context_tests.rs::a_plan_step_offers_only_read_tools`.
         for tool in crate::agents::WRITE_TOOLS {
             assert!(!plan.tools.contains(tool), "plan must not get {tool}");
         }
         assert!(!plan.can_spawn, "plan must not delegate");
-        let names: Vec<String> = crate::tools::tool_definitions_for_agent(plan, false)
-            .iter()
-            .filter_map(|definition| definition["function"]["name"].as_str().map(str::to_string))
-            .collect();
-        assert!(!names.is_empty());
-        assert!(
-            names
-                .iter()
-                .all(|name| crate::agents::READ_TOOLS.contains(&name.as_str())),
-            "{names:?}"
-        );
     }
 
     #[test]

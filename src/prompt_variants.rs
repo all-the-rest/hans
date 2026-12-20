@@ -15,6 +15,10 @@
 //!    beats a provider-agnostic one, then table order decides.
 //! 5. No match (unknown model) returns an empty layer: the prompt stays
 //!    byte-identical to the pre-#125 text.
+//!
+//! Case folding is ASCII-only (`to_ascii_lowercase`/`eq_ignore_ascii_case`):
+//! model ids and provider kinds are ASCII in practice, so non-ASCII
+//! characters compare exactly.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptFamily {
@@ -37,6 +41,9 @@ pub struct ModelSelector<'a> {
 /// One row of model-specific text. An exact provider/model rule is expressed
 /// as the full model id in `pattern` plus a `provider`; the longest-match rule
 /// then ranks it above family heuristics.
+///
+/// Invariant: `pattern` is non-empty lowercase ASCII. [`best_in`] lowercases
+/// only the candidate, so an uppercase pattern would silently never match.
 struct LayerSpec {
     provider: Option<&'static str>,
     family: PromptFamily,
@@ -50,6 +57,10 @@ const CLAUDE_GUIDANCE: &str = "Model guidance (Claude family): match the surroun
 
 const KIMI_GUIDANCE: &str = "Model guidance (Kimi family): handle known lookups and brief checks yourself unless the user or an AGENTS.md/skill instruction asks for a subagent. Once you start a subagent, wait for its result instead of repeating the work yourself. When unsure whether to delegate, do the work directly.";
 
+// Provider-agnostic family rows only. No provider-specific text is wanted
+// yet: an exact provider/model rule is added here (full model id in
+// `pattern` plus `provider`) when the first one is. The provider-kind branch
+// of `best_in` is covered by the local tables in the unit tests meanwhile.
 const LAYERS: &[LayerSpec] = &[
     LayerSpec {
         provider: None,
@@ -148,6 +159,18 @@ mod tests {
         pattern: "gpt-6.3-astra",
         text: "Exact provider/model layer.",
     };
+
+    #[test]
+    fn table_patterns_are_lowercase_ascii() {
+        // `best_in` lowercases only the candidate, so a pattern with uppercase
+        // characters would never match. This locks the `LayerSpec` invariant
+        // for the real table (local test tables are visible right here).
+        for layer in LAYERS {
+            assert!(!layer.pattern.is_empty());
+            assert!(layer.pattern.is_ascii(), "{:?}", layer.pattern);
+            assert_eq!(layer.pattern, layer.pattern.to_ascii_lowercase());
+        }
+    }
 
     #[test]
     fn selector_is_case_insensitive_and_longest_match_wins() {
