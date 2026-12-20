@@ -159,10 +159,19 @@ fn transient_cdp_errors_stay_retryable_but_capability_gaps_are_sticky() {
     );
     // A spawner thread that could not be created is not cached (the
     // OnceLock stays empty), so the next call retries: keep it retryable.
-    assert_eq!(
-        state_after("cannot start browser spawner thread: Resource temporarily unavailable"),
-        EngineState::Failed
+    // Use the real `io::Error` Display form, which appends the errno.
+    let spawn_error = format!(
+        "cannot start browser spawner thread: {}",
+        std::io::Error::from_raw_os_error(libc::EAGAIN)
     );
+    assert_eq!(state_after(&spawn_error), EngineState::Failed);
+    // A transient helper-spawn failure also contains "sandbox" but is not a
+    // capability gap: it must stay retryable.
+    let helper_spawn_error = format!(
+        "cannot start browser sandbox helper: {}",
+        std::io::Error::from_raw_os_error(libc::EAGAIN)
+    );
+    assert_eq!(state_after(&helper_spawn_error), EngineState::Failed);
     // Once the process-lifetime spawner thread is dead, a retry can never
     // recover: sticky, not retryable.
     assert_eq!(

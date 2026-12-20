@@ -412,7 +412,7 @@ fn make_shared(name: &str) -> PathBuf {
 
 /// `fchown` through an `O_NOFOLLOW` descriptor: a symlink planted at `path`
 /// is refused (`ELOOP`) instead of being followed to a foreign target.
-fn chown_nofollow(path: &Path, uid: u32, gid: u32) {
+fn try_chown_nofollow(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
     let text = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     let fd = unsafe {
         libc::open(
@@ -420,16 +420,35 @@ fn chown_nofollow(path: &Path, uid: u32, gid: u32) {
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
-    assert!(
-        fd >= 0,
-        "open {} without following links: {}",
-        path.display(),
-        std::io::Error::last_os_error()
-    );
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     let rc = unsafe { libc::fchown(fd, uid, gid) };
     let error = std::io::Error::last_os_error();
     unsafe { libc::close(fd) };
-    assert_eq!(rc, 0, "fchown {}: {error}", path.display());
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+fn chown_nofollow(path: &Path, uid: u32, gid: u32) {
+    try_chown_nofollow(path, uid, gid)
+        .unwrap_or_else(|error| panic!("fchown {}: {error}", path.display()));
+}
+
+#[test]
+fn chown_nofollow_refuses_a_planted_symlink() {
+    let dir = temp_dir("chown-nofollow");
+    let target = dir.join("target");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // Runs unprivileged too: `open(O_NOFOLLOW)` fails before any chown.
+    let error = try_chown_nofollow(&link, 0, 0).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// When the suite runs as root the sandbox drops to UID 20000; a fixture owned

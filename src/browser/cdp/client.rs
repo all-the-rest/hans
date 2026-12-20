@@ -1,5 +1,6 @@
 //! CDP client: WebSocket handshake over the profile's `AF_UNIX` socket.
 
+use super::connect::connect_with_timeout;
 use super::framing::{websocket_accept, WsFrame};
 use super::peer::{check_peer_uid, check_socket_path};
 use super::reader::{reader_loop, write_frame, EventCallback, PendingCalls, ReaderState};
@@ -7,7 +8,6 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,148 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
-
-/// Connect to the CDP `AF_UNIX` socket with a bounded wait. A blocking
-/// `connect` has no timeout of its own: a socket whose listen backlog is full
-/// stalls the caller - which holds the per-owner drive lock - before
-/// `SO_PEERCRED` can run. A non-blocking connect plus `poll(POLLOUT)` closes
-/// that gap. The socket is switched back to blocking afterwards because the
-/// handshake and request paths rely on the read/write timeouts set by the
-/// caller.
-fn connect_with_timeout(path: &Path, timeout: Duration) -> Result<UnixStream, String> {
-    use std::os::fd::{FromRawFd, RawFd};
-    let bytes = path.as_os_str().as_bytes();
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    if bytes.is_empty() || bytes.len() >= address.sun_path.len() {
-        return Err("browser CDP socket path is invalid".to_string());
-    }
-    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
-        *slot = *byte as libc::c_char;
-    }
-    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
-    // SAFETY: plain socket creation; the fd is owned here and closed on every
-    // error path before `UnixStream::from_raw_fd` takes it over.
-    let fd: RawFd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "browser CDP socket unavailable: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let close = |fd: RawFd| {
-        unsafe { libc::close(fd) };
-    };
-    // SAFETY: `address`/`length` describe a valid `sockaddr_un` for a live fd.
-    let rc = unsafe {
-        libc::connect(
-            fd,
-            std::ptr::addr_of!(address).cast(),
-            length as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        // `AF_UNIX` reports `EAGAIN` when the listen backlog is full; other
-        // families use `EINPROGRESS`, and an interrupted attempt continues
-        // asynchronously. All mean "wait for writability".
-        let pending = matches!(
-            error.raw_os_error(),
-            Some(libc::EINPROGRESS) | Some(libc::EAGAIN) | Some(libc::EINTR)
-        );
-        if !pending {
-            close(fd);
-            return Err(format!("browser CDP socket unavailable: {error}"));
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                close(fd);
-                return Err("browser CDP socket connect timed out".to_string());
-            }
-            let mut poll_fd = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd for the duration of the call.
-            let rc = unsafe {
-                libc::poll(
-                    &mut poll_fd,
-                    1,
-                    remaining.as_millis().min(i32::MAX as u128) as libc::c_int,
-                )
-            };
-            if rc == 0 {
-                close(fd);
-                return Err("browser CDP socket connect timed out".to_string());
-            }
-            if rc < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                close(fd);
-                return Err(format!("browser CDP socket unavailable: {error}"));
-            }
-            let mut so_error: libc::c_int = 0;
-            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: `so_error`/`len` are valid writable storage.
-            let rc = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    std::ptr::addr_of_mut!(so_error).cast(),
-                    &mut len,
-                )
-            };
-            if rc != 0 || so_error != 0 {
-                let error = if rc != 0 {
-                    std::io::Error::last_os_error()
-                } else {
-                    std::io::Error::from_raw_os_error(so_error)
-                };
-                close(fd);
-                return Err(format!("browser CDP socket unavailable: {error}"));
-            }
-            // A full backlog can report `POLLOUT` for a socket that has no
-            // peer yet, so the peer address decides whether connect finished.
-            let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-            let mut peer_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-            // SAFETY: valid writable sockaddr storage for the kernel.
-            let rc = unsafe {
-                libc::getpeername(fd, std::ptr::addr_of_mut!(peer).cast(), &mut peer_len)
-            };
-            if rc == 0 {
-                break;
-            }
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ENOTCONN) {
-                close(fd);
-                return Err(format!("browser CDP socket unavailable: {error}"));
-            }
-            // Still pending: avoid a busy loop while the backlog stays full.
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
-        let error = std::io::Error::last_os_error();
-        close(fd);
-        return Err(format!("browser CDP socket unavailable: {error}"));
-    }
-    // SAFETY: `fd` is a connected stream socket owned by this function and
-    // moved into the `UnixStream` exactly once.
-    Ok(unsafe { UnixStream::from_raw_fd(fd) })
-}
 
 pub struct CdpClient {
     writer: Arc<Mutex<UnixStream>>,

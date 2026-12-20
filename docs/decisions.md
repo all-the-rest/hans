@@ -548,7 +548,14 @@ der Credential-Prüfung aufhalten. Da ein voller Backlog `POLLOUT` auch ohne
 Peer melden kann, bestätigt `getpeername` den abgeschlossenen
 Verbindungsaufbau, bevor `SO_PEERCRED` läuft; danach wird der Socket wieder
 auf blockierend gestellt, damit die Read/Write-Timeouts des Handshakes
-wirksam bleiben.
+wirksam bleiben. Der Timeout gilt dabei pro Phase (Connect, Handshake,
+einzelne Anfrage), nicht als eine gemeinsame Deadline. Ein transient voller
+Backlog endet in einem wiederholbaren Timeout (`Failed`, Retry nach dem TTL)
+statt in einem permanenten `Unsupported`: Bei `ENOTCONN`/`EINTR` wird
+`connect` erneut ausgelöst, sodass ein geleerter Backlog den Aufbau noch
+innerhalb des Timeouts abschließen kann; bleibt er voll, läuft die Zeit ab.
+Ein Pfad mit eingebettetem NUL-Byte wird zusätzlich direkt in
+`connect_with_timeout` abgelehnt (Defense-in-Depth vor der `lstat`-Prüfung).
 
 Die Kernel-Grenze über echte UIDs hinweg ist weiterhin nicht auf
 unprivilegierten Hosts verifiziert: `tests/isolation.rs::browser_profile_isolation`

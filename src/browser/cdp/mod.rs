@@ -2,11 +2,12 @@
 //! socket. No TCP loopback, no external WebSocket crate, no auto-discovery:
 //! the caller always supplies the derived socket path of the per-user profile.
 //!
-//! Split by concern: `framing` (RFC 6455), `peer` (`lstat` +
-//! `SO_PEERCRED`), `reader` (reader thread/writer) and `client`
-//! (handshake + request API).
+//! Split by concern: `connect` (bounded non-blocking connect), `framing`
+//! (RFC 6455), `peer` (`lstat` + `SO_PEERCRED`), `reader` (reader
+//! thread/writer) and `client` (handshake + request API).
 
 mod client;
+mod connect;
 mod framing;
 mod peer;
 mod reader;

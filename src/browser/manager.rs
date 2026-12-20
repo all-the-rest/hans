@@ -15,7 +15,7 @@ use super::tools::{
     finalize_browser_error, finalize_browser_output, is_browser_surface_name, is_browser_tool,
     parse_browser_call, validate_result_url,
 };
-use crate::browser_sandbox::{BrowserProfiles, BROWSER_UNAVAILABLE_PREFIX};
+use crate::browser_sandbox::BrowserProfiles;
 use crate::config::BrowserEngine;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -299,12 +299,10 @@ impl BrowserManager {
         // Generic "unavailable" text is not: a CDP socket or peer-credential
         // error is transient and must stay retryable (Failed). A dead browser
         // spawner thread is sticky: it lives in a `OnceLock` for the whole
-        // process, so a retry can never recover.
-        let state = if error.starts_with(BROWSER_UNAVAILABLE_PREFIX)
-            || error.contains("allowNetwork")
-            || error.contains("sandbox")
-            || error.contains(crate::sandbox::BROWSER_SPAWNER_DEAD)
-        {
+        // process, so a retry can never recover. The rule itself lives in
+        // `is_browser_unavailable_error` so every browser error is classified
+        // in one place instead of by a broad substring.
+        let state = if crate::browser_sandbox::is_browser_unavailable_error(error) {
             EngineState::Unsupported
         } else {
             EngineState::Failed

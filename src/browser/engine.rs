@@ -28,6 +28,9 @@ pub struct ResolvedProfile {
     /// WebSocket handshake is written, and the owner the pre-connect
     /// `lstat` check expects. Mandatory: [`SandboxProfileSource`] always
     /// maps the profile's sandbox UID, so no production path can skip it.
+    /// An in-process test fixture may report a simulated UID: that value is
+    /// documentation, not a real credential boundary (only the root-gated
+    /// CDP tests cross a real UID boundary).
     pub expected_peer_uid: u32,
     pub state: EngineState,
 }

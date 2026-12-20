@@ -1294,15 +1294,8 @@ fn production_profile_source_maps_the_profile_uid_to_the_expected_peer_uid() {
         profiles: profiles.clone(),
     };
     let first = source.ensure_ready("alice", "ses_1", &[]).unwrap();
-    // In this in-process fixture the profile UID is the simulated shape from
-    // `test_launch_ids`: `expected_peer_uid` is never the real process UID, so
-    // a future CDP-through-profile test must not treat it as a real
-    // credential boundary (the root-gated CDP tests cover that).
-    assert_eq!(
-        first.expected_peer_uid,
-        test_launch_ids().0,
-        "the simulated fixture always reports the documented UID"
-    );
+    // The simulated-fixture caveat is documented on
+    // `ResolvedProfile::expected_peer_uid`; here only the mapping counts.
     assert_eq!(
         first.expected_peer_uid,
         profiles.profile("alice").unwrap().uid,

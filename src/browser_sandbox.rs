@@ -39,6 +39,17 @@ use std::time::{Duration, Instant};
 
 pub const BROWSER_UNAVAILABLE_PREFIX: &str = "browser sandbox unavailable: ";
 
+/// Whether a browser start error is a capability gap that a retry cannot fix.
+/// The manager maps this to the sticky `Unsupported` state; everything else
+/// stays retryable (`Failed`). Only the fixed policy/confinement texts qualify:
+/// a transient helper-spawn failure also contains "sandbox" but must be
+/// retried, so the rule is spelled out here instead of matching that word.
+pub(crate) fn is_browser_unavailable_error(error: &str) -> bool {
+    error.starts_with(BROWSER_UNAVAILABLE_PREFIX)
+        || error.contains("allowNetwork")
+        || error.contains(crate::sandbox::BROWSER_SPAWNER_DEAD)
+}
+
 /// Per-user cap for persistent browser profile data. Chrome profiles (cache,
 /// storage, service workers) grow quickly; 512 MiB matches the helper's
 /// per-file `RLIMIT_FSIZE` and bounds total disk use per user. It is enforced
