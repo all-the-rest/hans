@@ -1,6 +1,10 @@
 //! Hans: a multi-user coding agent with kernel-enforced per-user isolation and
 //! a confined JavaScript Code Mode.
 
+/// Outbound HTTP identity: every Hans request names the agent and version
+/// instead of the underlying HTTP library.
+pub const USER_AGENT: &str = concat!("hans/", env!("CARGO_PKG_VERSION"));
+
 pub mod admin_providers;
 pub mod agent;
 pub mod agent_events;
@@ -105,6 +109,7 @@ pub mod policy_store;
 pub mod prompt_variants;
 pub mod provider;
 pub mod provider_config;
+mod provider_error;
 pub mod provider_opencode;
 pub mod provider_status;
 pub mod provider_stream;

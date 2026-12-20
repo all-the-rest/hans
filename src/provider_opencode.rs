@@ -23,6 +23,8 @@
 
 use crate::config::ProviderConfig;
 use crate::provider::{ChatResponse, DeltaKind, Provider, ProviderDelta, Usage};
+use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
+use crate::USER_AGENT;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
@@ -69,20 +71,26 @@ fn bounded_version(value: &Value) -> Option<String> {
 }
 
 struct CallError {
-    status: Option<u16>,
+    upstream: Option<UpstreamError>,
     message: String,
 }
 
 impl CallError {
     fn sanitized(&self) -> String {
-        match self.status {
-            Some(status) => format!("{FIXED_FAIL} (HTTP {status})"),
-            None => FIXED_FAIL.to_string(),
+        match &self.upstream {
+            Some(upstream) => format!("{FIXED_FAIL} ({})", upstream.detail()),
+            None => self.message.clone(),
         }
     }
-    fn from_status(status: u16) -> Self {
+    fn from_response(response: &CallResponse) -> Self {
         Self {
-            status: Some(status),
+            upstream: response.upstream.clone(),
+            message: FIXED_FAIL.to_string(),
+        }
+    }
+    fn fixed() -> Self {
+        Self {
+            upstream: None,
             message: FIXED_FAIL.to_string(),
         }
     }
@@ -92,6 +100,8 @@ struct CallResponse {
     status: u16,
     content_type: String,
     reader: Box<dyn Read + Send>,
+    /// Sanitized upstream failure for non-2xx responses.
+    upstream: Option<UpstreamError>,
 }
 
 fn agent_for(config: &ProviderConfig, timeout_cap_ms: Option<u64>) -> ureq::Agent {
@@ -103,6 +113,7 @@ fn agent_for(config: &ProviderConfig, timeout_cap_ms: Option<u64>) -> ureq::Agen
         .timeout_read(Duration::from_millis(200))
         .timeout_connect(Duration::from_millis(timeout.clamp(1, 30_000)))
         .timeout(Duration::from_millis(timeout.max(200)))
+        .user_agent(USER_AGENT)
         .build()
 }
 
@@ -158,6 +169,7 @@ fn call(
                 status,
                 content_type,
                 reader: response.into_reader(),
+                upstream: None,
             })
         }
         Err(ureq::Error::Status(status, response)) => {
@@ -165,16 +177,20 @@ fn call(
                 .header("content-type")
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let retry_after = response.header("retry-after").and_then(retry_after_seconds);
+            let upstream = UpstreamError::from_body(
+                status,
+                &read_error_body(response.into_reader()),
+                retry_after,
+            );
             Ok(CallResponse {
                 status,
                 content_type,
-                reader: response.into_reader(),
+                reader: Box::new(std::io::empty()),
+                upstream: Some(upstream),
             })
         }
-        Err(_) => Err(CallError {
-            status: None,
-            message: FIXED_FAIL.to_string(),
-        }),
+        Err(_) => Err(CallError::fixed()),
     }
 }
 
@@ -196,7 +212,7 @@ fn read_all(
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CallError {
-                status: None,
+                upstream: None,
                 message: "aborted".to_string(),
             });
         }
@@ -204,28 +220,17 @@ fn read_all(
             Ok(0) => return Ok(out),
             Ok(count) => {
                 if out.len() + count > MAX_BODY_BYTES {
-                    return Err(CallError {
-                        status: None,
-                        message: FIXED_FAIL.to_string(),
-                    });
+                    return Err(CallError::fixed());
                 }
                 out.extend_from_slice(&chunk[..count]);
             }
             Err(error) if is_timeout(&error) => {
                 if Instant::now() > deadline {
-                    return Err(CallError {
-                        status: None,
-                        message: FIXED_FAIL.to_string(),
-                    });
+                    return Err(CallError::fixed());
                 }
                 continue;
             }
-            Err(_) => {
-                return Err(CallError {
-                    status: None,
-                    message: FIXED_FAIL.to_string(),
-                })
-            }
+            Err(_) => return Err(CallError::fixed()),
         }
     }
 }
@@ -604,7 +609,7 @@ impl OpenCodeProvider {
         )
         .map_err(|error| error.sanitized())?;
         if response.status >= 400 {
-            return Err(CallError::from_status(response.status).sanitized());
+            return Err(CallError::from_response(&response).sanitized());
         }
         let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms.max(1));
         let bytes = read_all(response.reader, cancel, deadline).map_err(|error| {
@@ -683,7 +688,7 @@ impl OpenCodeProvider {
                 continue;
             }
             if response.status >= 400 {
-                return Err(CallError::from_status(response.status).sanitized());
+                return Err(CallError::from_response(&response).sanitized());
             }
             return self.finish(response, &session_id, cancel, on_delta);
         }

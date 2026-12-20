@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const USER_AGENT: &str = concat!("hans/", env!("CARGO_PKG_VERSION"));
+pub use crate::USER_AGENT;
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

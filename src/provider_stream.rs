@@ -14,9 +14,11 @@
 
 use crate::config::ProviderConfig;
 use crate::provider::{
-    anthropic_messages, anthropic_tools, normalize_tool_calls, ChatResponse, DeltaKind, Provider,
+    anthropic_messages, anthropic_tools, normalize_tool_calls, ChatResponse, DeltaKind,
     ProviderDelta, RemoteProvider,
 };
+use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
+use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::Read;
@@ -68,6 +70,7 @@ fn post_stream(
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_millis(200))
         .timeout_connect(Duration::from_millis(config.timeout_ms.min(30_000)))
+        .user_agent(USER_AGENT)
         .build();
     let mut request = agent.post(url).set("content-type", "application/json");
     for (name, value) in headers {
@@ -75,8 +78,14 @@ fn post_stream(
     }
     match request.send_string(&body.to_string()) {
         Ok(response) => Ok(response.into_reader()),
-        Err(ureq::Error::Status(status, _response)) => {
-            Err(format!("provider request failed (HTTP {status})"))
+        Err(ureq::Error::Status(status, response)) => {
+            let retry_after = response.header("retry-after").and_then(retry_after_seconds);
+            let upstream = UpstreamError::from_body(
+                status,
+                &read_error_body(response.into_reader()),
+                retry_after,
+            );
+            Err(format!("provider request failed ({})", upstream.detail()))
         }
         Err(_error) => Err("provider request failed".to_string()),
     }
@@ -424,9 +433,11 @@ fn merge_usage(into: &mut Map<String, Value>, from: Option<&Value>) {
 
 impl RemoteProvider {
     /// Streaming entry point dispatched from the `Provider` impl in
-    /// `provider.rs` via [`RemoteProvider::chat_stream_impl`].
+    /// `provider.rs`. `session_key` is set only for chat turns (issue #146);
+    /// decision and embedding calls pass `None`.
     pub fn chat_stream_impl(
         &self,
+        session_key: Option<&str>,
         messages: &[Value],
         tools: &[Value],
         cancel: &AtomicBool,
@@ -439,6 +450,7 @@ impl RemoteProvider {
         let base = config.base_url.as_deref().unwrap_or("");
         let key = config.api_key.clone().unwrap_or_default();
         let auth = format!("Bearer {key}");
+        let session_header = session_key.map(|key| ("x-opencode-session", key));
         match config.kind.as_str() {
             "anthropic" => {
                 let root = if base.is_empty() {
@@ -456,17 +468,12 @@ impl RemoteProvider {
                     body["tools"] = Value::Array(definitions);
                 }
                 let url = format!("{}/v1/messages", root.trim_end_matches('/'));
-                stream_anthropic(
-                    config,
-                    &url,
-                    &[
-                        ("x-api-key", key.as_str()),
-                        ("anthropic-version", "2023-06-01"),
-                    ],
-                    body,
-                    cancel,
-                    on_delta,
-                )
+                let mut headers = vec![
+                    ("x-api-key", key.as_str()),
+                    ("anthropic-version", "2023-06-01"),
+                ];
+                headers.extend(session_header);
+                stream_anthropic(config, &url, &headers, body, cancel, on_delta)
             }
             "openai" => {
                 let mut body = json!({"model": config.model, "messages": messages, "temperature": config.temperature});
@@ -478,16 +485,23 @@ impl RemoteProvider {
                     body["max_tokens"] = json!(max_tokens);
                 }
                 let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-                stream_openai(
-                    config,
-                    &url,
-                    &[("authorization", auth.as_str())],
-                    body,
-                    cancel,
-                    on_delta,
-                )
+                let mut headers = vec![("authorization", auth.as_str())];
+                headers.extend(session_header);
+                stream_openai(config, &url, &headers, body, cancel, on_delta)
             }
-            _ => self.chat(messages, tools, cancel),
+            _ => {
+                let response = self.chat_with(session_key, messages, tools, cancel)?;
+                if !response.content.is_empty() {
+                    on_delta(&ProviderDelta {
+                        kind: DeltaKind::Text,
+                        text: response.content.clone(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        ordinal: 0,
+                    });
+                }
+                Ok(response)
+            }
         }
     }
 }

@@ -36,6 +36,7 @@ enum Mode {
     Sse,
     SseDelayed,
     Error,
+    Quota,
 }
 
 #[allow(dead_code)]
@@ -161,6 +162,16 @@ fn start(behavior: Behavior) -> Fake {
                             let _ = stream
                                 .write_all(json_reply(500, &json!({"error": MARKER})).as_bytes());
                         }
+                        Mode::Quota => {
+                            let body =
+                                json!({"error": {"code": "insufficient_quota", "message": MARKER}})
+                                    .to_string();
+                            let response = format!(
+                                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nretry-after: 5\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                        }
                         Mode::Json => {
                             let _ = stream.write_all(
                                 json_reply(200, &json!({
@@ -231,6 +242,12 @@ fn config(url: &str, timeout_ms: u64) -> ProviderConfig {
         questions: None,
         allowed_users: Vec::new(),
     }
+}
+
+fn assert_hans_user_agent(headers: &BTreeMap<String, String>) {
+    let agent = headers.get("user-agent").map(String::as_str).unwrap_or("");
+    assert_eq!(agent, hans::USER_AGENT);
+    assert!(!agent.contains("ureq/"), "HTTP library UA leaked: {agent}");
 }
 
 fn collect(
@@ -306,6 +323,34 @@ fn json_prompt_maps_text_reasoning_tool_and_usage() {
         seen[1].headers.get("authorization").map(String::as_str),
         Some(format!("Bearer {MARKER}").as_str())
     );
+    for request in &seen {
+        assert_hans_user_agent(&request.headers);
+    }
+}
+
+#[test]
+fn quota_error_is_classified_without_body_leak() {
+    let fake = start(Behavior {
+        mode: Mode::Quota,
+        prompt_status_first: None,
+        prompt_delay: None,
+        sse_delay_after_first: None,
+    });
+    let error = create_provider(&config(&fake.url, 5_000))
+        .chat(
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("opencode connector request failed"),
+        "{error}"
+    );
+    assert!(error.contains("HTTP 429"), "{error}");
+    assert!(error.contains("code insufficient_quota"), "{error}");
+    assert!(error.contains("retry-after 5s"), "{error}");
+    assert!(!error.contains(MARKER), "{error}");
 }
 
 #[test]
@@ -449,7 +494,8 @@ fn server_and_network_errors_are_sanitized() {
         error.contains("opencode connector request failed"),
         "{error}"
     );
-    assert!(error.contains("500"), "{error}");
+    assert!(error.contains("HTTP 500"), "{error}");
+    assert!(error.contains("code server_error"), "{error}");
     assert!(!error.contains(MARKER), "{error}");
     assert!(!error.contains("127.0.0.1"), "{error}");
 
@@ -509,6 +555,9 @@ fn probe_reports_reachable_and_version_without_secrets() {
     assert_eq!(status["version"], "1.2.3-fake");
     assert!(!status.to_string().contains(MARKER));
     assert!(!status.to_string().contains("127.0.0.1"));
+    for request in fake.seen() {
+        assert_hans_user_agent(&request.headers);
+    }
     assert_eq!(probe_opencode(&config(&fake.url, 5_000))["reachable"], true);
 
     let dead = probe_status(&config("http://127.0.0.1:1", 2_000));
