@@ -96,8 +96,10 @@ fn route(
     ) {
         Ok(auth) => auth,
         Err(AuthError::RateLimited { retry_after_ms }) => {
-            // One audit row per address per minute; otherwise an attacker can
-            // grow the audit table with rejected requests.
+            // One audit row per address per minute (the key is the address
+            // alone, so only the first attempted username is audited; see
+            // `audit_rate_limited`); otherwise an attacker can grow the
+            // audit table with rejected requests.
             audit_rate_limited(
                 app,
                 ip_text.as_deref().unwrap_or("unknown"),
