@@ -507,6 +507,24 @@ fn route(
                     public_allowed,
                     grants_allowed,
                 ),
+                (Some(action), "GET") if action.starts_with("plugins/") => {
+                    let Some(name) = decode_segment(&action["plugins/".len()..]).filter(|name| {
+                        !name.is_empty()
+                            && name.chars().all(|ch| {
+                                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+                            })
+                    }) else {
+                        return Err(HttpError::new(404, "Not found"));
+                    };
+                    crate::plugin_http::get_plugin(
+                        app,
+                        stream,
+                        cookie.as_deref(),
+                        &session_id,
+                        &username,
+                        &name,
+                    )
+                }
                 (Some("children"), "GET") => {
                     let Some(_session) = app
                         .store
@@ -1120,12 +1138,19 @@ fn route(
                             );
                         }
                     };
-                    if crate::commands::find(name).is_none() {
-                        let known = crate::commands::COMMANDS
+                    if crate::commands::find(name).is_none() && app.plugins.command(name).is_none()
+                    {
+                        let mut known = crate::commands::COMMANDS
                             .iter()
                             .map(|spec| format!("/{}", spec.name))
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                            .collect::<Vec<_>>();
+                        known.extend(
+                            app.plugins
+                                .commands()
+                                .iter()
+                                .map(|spec| format!("/{}", spec.name)),
+                        );
+                        let known = known.join(", ");
                         return json_response(
                             stream,
                             400,

@@ -1,0 +1,144 @@
+//! Unit tests for generic plugin state storage (`plugin_state.rs`).
+
+use super::*;
+use crate::crypto::Crypto;
+use crate::db::{now_ms, Store};
+use serde_json::json;
+
+static TEMP_DB_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn temp_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "hans-plugin-state-{name}-{}-{}-{}.sqlite",
+        std::process::id(),
+        now_ms(),
+        TEMP_DB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+fn store(name: &str) -> (Store, crate::db::Session) {
+    let store = Store::open_with_crypto(&temp_path(name), Crypto::new([7u8; 32])).unwrap();
+    let session = store.create_session("alice", "plugin test").unwrap();
+    (store, session)
+}
+
+#[test]
+fn round_trips_per_plugin_and_clear_deletes_only_that_row() {
+    let (store, session) = store("roundtrip");
+    assert_eq!(load(&store, "one", &session.id).unwrap(), None);
+    save(&store, "one", &session.id, "alice", &json!({"count": 1})).unwrap();
+    save(&store, "two", &session.id, "alice", &json!({"count": 2})).unwrap();
+    assert_eq!(
+        load(&store, "one", &session.id).unwrap(),
+        Some(json!({"count": 1}))
+    );
+    clear(&store, "one", &session.id).unwrap();
+    assert_eq!(load(&store, "one", &session.id).unwrap(), None);
+    assert_eq!(
+        load(&store, "two", &session.id).unwrap(),
+        Some(json!({"count": 2}))
+    );
+}
+
+#[test]
+fn stamps_are_monotonic_and_oversized_state_is_rejected() {
+    let (store, session) = store("bounded");
+    let first = save(&store, "p", &session.id, "alice", &json!({"n": 1})).unwrap();
+    let second = save(&store, "p", &session.id, "alice", &json!({"n": 2})).unwrap();
+    assert!(second > first, "{second} must be later than {first}");
+    let (value, stamp) = load_stamped(&store, "p", &session.id).unwrap().unwrap();
+    assert_eq!(value, json!({"n": 2}));
+    assert_eq!(stamp, second);
+
+    let oversized = json!({ "blob": "x".repeat(MAX_PLUGIN_STATE_BYTES) });
+    assert!(save(&store, "p", &session.id, "alice", &oversized).is_err());
+    assert!(save_if_current(&store, "p", &session.id, "alice", &oversized, second).is_err());
+    // A rejected write leaves the last valid state untouched.
+    assert_eq!(
+        load(&store, "p", &session.id).unwrap(),
+        Some(json!({"n": 2}))
+    );
+}
+
+#[test]
+fn conditional_save_cannot_resurrect_a_cleared_or_newer_state() {
+    let (store, session) = store("conditional");
+    let expected = save(&store, "p", &session.id, "alice", &json!({"n": 1})).unwrap();
+    clear(&store, "p", &session.id).unwrap();
+    assert!(!save_if_current(
+        &store,
+        "p",
+        &session.id,
+        "alice",
+        &json!({"n": 9}),
+        expected
+    )
+    .unwrap());
+    assert_eq!(load(&store, "p", &session.id).unwrap(), None);
+
+    // A newer owner write also wins over a stale check result.
+    let expected = save(&store, "p", &session.id, "alice", &json!({"n": 1})).unwrap();
+    save(&store, "p", &session.id, "alice", &json!({"n": 2})).unwrap();
+    assert!(!save_if_current(
+        &store,
+        "p",
+        &session.id,
+        "alice",
+        &json!({"n": 9}),
+        expected
+    )
+    .unwrap());
+    assert_eq!(
+        load(&store, "p", &session.id).unwrap(),
+        Some(json!({"n": 2}))
+    );
+}
+
+#[test]
+fn corrupt_or_foreign_owner_rows_are_hard_errors() {
+    let (store, session) = store("corrupt");
+    let sealed = store.crypto().encrypt("alice", "{not json").unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+             VALUES (?1, 'p', 'alice', ?2, 1)",
+            params![session.id, sealed],
+        )
+        .unwrap();
+    assert!(load(&store, "p", &session.id).is_err());
+
+    // A row copied to another owner no longer decrypts: the owner is AAD.
+    let sealed = store.crypto().encrypt("alice", "{\"ok\":true}").unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+             VALUES (?1, 'q', 'bob', ?2, 1)",
+            params![session.id, sealed],
+        )
+        .unwrap();
+    assert!(load(&store, "q", &session.id).is_err());
+}
+
+#[test]
+fn rekey_rotates_every_plugin_row() {
+    let path = temp_path("rekey");
+    let old = Crypto::new([7u8; 32]);
+    let new = Crypto::new([9u8; 32]);
+    let store = Store::open_with_crypto(&path, old.clone()).unwrap();
+    let session = store.create_session("alice", "plugin rekey").unwrap();
+    save(&store, "p", &session.id, "alice", &json!({"kept": true})).unwrap();
+    save(&store, "q", &session.id, "alice", &json!([1, 2, 3])).unwrap();
+    store.rekey(&old, &new).unwrap();
+    let reopened = Store::open_with_crypto(&path, new).unwrap();
+    assert_eq!(
+        load(&reopened, "p", &session.id).unwrap(),
+        Some(json!({"kept": true}))
+    );
+    assert_eq!(
+        load(&reopened, "q", &session.id).unwrap(),
+        Some(json!([1, 2, 3]))
+    );
+    let _ = std::fs::remove_file(path);
+}

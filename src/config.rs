@@ -1,5 +1,6 @@
 use crate::automations::AutomationConfig;
 pub use crate::config_browser::{BrowserConfig, BrowserEngine, BrowserSandboxConfig};
+use crate::config_plugins::PluginsConfig;
 pub use crate::config_retention::{
     AuditLogRetention, DisposableRetention, RetentionConfig, SessionRetention,
 };
@@ -281,6 +282,8 @@ pub struct Config {
     pub sharing: SharingConfig,
     pub automations: AutomationConfig,
     pub functions: FunctionsConfig,
+    /// Built-in session plugins (`plugins` block): enable/disable per plugin.
+    pub plugins: PluginsConfig,
     /// Persistent KV storage (`storage` block); disabled by default.
     pub storage: StorageConfig,
     /// Retention contract (#76): Ebene 1 disposable sweep (default on),
@@ -1201,6 +1204,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
 
     let automations = crate::automations::parse_config(&Value::Object(root.clone()))?;
     let functions = crate::functions::parse_config(&Value::Object(root.clone()))?;
+    let plugins = crate::config_plugins::parse_config(root.get("plugins"))?;
     let storage = crate::kv_store::parse_config(&Value::Object(root.clone()))?;
     let retention = crate::config_retention::parse_config(input)?;
     let attachments = crate::config_attachments::parse_config(root.get("attachments"))?;
@@ -1293,6 +1297,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         },
         automations,
         functions,
+        plugins,
         storage,
         retention,
         tool_gates,

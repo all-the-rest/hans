@@ -579,6 +579,7 @@ mod tests {
             session,
             username: "alice",
             automation: None,
+            plugins: None,
             emit,
         }
     }

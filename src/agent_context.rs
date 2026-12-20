@@ -135,6 +135,15 @@ impl Agent {
         if let Some(goal) = goal {
             prompt.push_str(&prompt_impl::goal_prompt(goal));
         }
+        // Built-in plugin sections come after the goal. A plugin prompt
+        // failure is fail-soft: it can never widen tools or permissions.
+        if let Ok(plugins) = crate::plugins::Plugins::from_config(&config.plugins) {
+            if let Ok(sections) = plugins.prompt_sections(self.store.as_ref(), session, username) {
+                for section in sections {
+                    prompt.push_str(&format!("\n\n[{}]\n{}", section.label, section.text));
+                }
+            }
+        }
         let system_message = json!({
             "role": "system",
             "content": prompt,

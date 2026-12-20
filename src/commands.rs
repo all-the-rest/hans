@@ -3,6 +3,7 @@
 
 use crate::db::{Session, Store};
 use crate::goals::Goal;
+use crate::plugins::Plugins;
 use crate::sandbox::Sandbox;
 use serde_json::Value;
 use std::sync::Arc;
@@ -14,6 +15,9 @@ pub struct CommandContext<'a> {
     pub username: &'a str,
     /// Only the HTTP layer has the full runtime; standalone tests pass `None`.
     pub automation: Option<Arc<crate::automations::AutomationRuntime>>,
+    /// Enabled built-in plugins; `None` in tests that only exercise core
+    /// commands.
+    pub plugins: Option<&'a Plugins>,
     pub emit: &'a mut dyn FnMut(&Value) -> bool,
 }
 
@@ -39,6 +43,11 @@ fn help(ctx: &mut CommandContext<'_>, _args: &str) -> Result<(), String> {
     let mut lines = vec!["Available commands:".to_string()];
     for spec in COMMANDS {
         lines.push(format!("/{} — {}", spec.usage, spec.summary));
+    }
+    if let Some(plugins) = ctx.plugins {
+        for spec in plugins.commands() {
+            lines.push(format!("/{} — {}", spec.usage, spec.summary));
+        }
     }
     ctx.note(&lines.join("\n"))
 }
@@ -75,7 +84,10 @@ pub fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|spec| spec.name == name)
 }
 
+/// Core commands win over plugin commands with the same name.
 pub fn run(ctx: &mut CommandContext<'_>, name: &str, args: &str) -> Result<(), String> {
-    let spec = find(name).ok_or_else(|| format!("unknown command: /{name}"))?;
+    let spec = find(name)
+        .or_else(|| ctx.plugins.and_then(|plugins| plugins.command(name)))
+        .ok_or_else(|| format!("unknown command: /{name}"))?;
     (spec.run)(ctx, args)
 }
