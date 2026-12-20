@@ -88,6 +88,8 @@ fn assert_hans_user_agent(request: &SeenRequest) {
         .get("user-agent")
         .map(String::as_str)
         .unwrap_or("");
+    assert_eq!(agent, format!("hans/{}", env!("CARGO_PKG_VERSION")));
+    assert!(agent.starts_with("hans/"), "not a Hans UA: {agent}");
     assert_eq!(agent, hans::USER_AGENT);
     assert!(!agent.contains("ureq/"), "HTTP library UA leaked: {agent}");
 }
@@ -374,7 +376,7 @@ fn chat_turns_carry_session_header_but_plain_chat_does_not() {
     let stub = stub_many(
         200,
         &json!({"choices": [{"message": {"content": "ok"}}]}).to_string(),
-        4,
+        5,
         &[],
     );
     let provider = create_provider(&provider("openai", &stub.url));
@@ -394,8 +396,11 @@ fn chat_turns_carry_session_header_but_plain_chat_does_not() {
     provider
         .chat(&messages, &[], &AtomicBool::new(false))
         .unwrap();
+    provider
+        .chat_stream(&messages, &[], &AtomicBool::new(false), &mut |_| {})
+        .unwrap();
     let requests = stub.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     let header = |index: usize| requests[index].headers.get("x-opencode-session").cloned();
     assert_eq!(header(0).as_deref(), Some("session-a"));
     assert_eq!(header(1).as_deref(), Some("session-a"));
@@ -405,9 +410,45 @@ fn chat_turns_carry_session_header_but_plain_chat_does_not() {
         None,
         "decision/embedding-style chat stays exempt"
     );
+    assert_eq!(
+        header(4),
+        None,
+        "chat_stream without a session key stays exempt"
+    );
     for request in &requests {
         assert_hans_user_agent(request);
     }
+}
+
+/// Issue #146: the non-streaming decision fallback also carries the header
+/// on session turns (and only there).
+#[test]
+fn jev_session_turn_carries_header_through_the_non_streaming_fallback() {
+    let stub = stub(
+        200,
+        &json!({"answers": {"tool": {"type": "noul"}}}).to_string(),
+    );
+    let provider = create_provider(&provider("system-one", &stub.url));
+    let response = provider
+        .chat_for_session(
+            "jev-session",
+            "alice",
+            &[json!({"role": "user", "content": "decide"})],
+            &[],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(response.content, json!({"type": "noul"}).to_string());
+    let request = only(&stub);
+    assert_eq!(
+        request
+            .headers
+            .get("x-opencode-session")
+            .map(String::as_str),
+        Some("jev-session")
+    );
+    assert_hans_user_agent(&request);
 }
 
 /// Issue #147: sanitized structured upstream failures.
@@ -428,13 +469,13 @@ fn upstream_failures_keep_status_code_and_retry_after_without_body_text() {
         Some("7"),
     );
     assert!(quota.contains("HTTP 429"), "{quota}");
-    assert!(quota.contains("code insufficient_quota"), "{quota}");
+    assert!(quota.contains("code quota_exhausted"), "{quota}");
     assert!(quota.contains("retry-after 7s"), "{quota}");
     assert!(!quota.contains(marker), "{quota}");
     assert!(!quota.contains("unit-test-key"), "{quota}");
 
     let plain = error_for(429, json!({"error": {"message": marker}}), None);
-    assert!(plain.contains("code rate_limit"), "{plain}");
+    assert!(plain.contains("code rate_limited"), "{plain}");
     assert!(!plain.contains("insufficient_quota"), "{plain}");
     assert!(!plain.contains(marker), "{plain}");
 
@@ -445,10 +486,10 @@ fn upstream_failures_keep_status_code_and_retry_after_without_body_text() {
             None,
         );
         assert!(error.contains(&format!("HTTP {status}")), "{error}");
-        assert!(error.contains("code insufficient_quota"), "{error}");
+        assert!(error.contains("code quota_exhausted"), "{error}");
     }
     let payment = error_for(402, json!({"error": {"message": marker}}), None);
-    assert!(payment.contains("code quota_exceeded"), "{payment}");
+    assert!(payment.contains("code billing"), "{payment}");
 }
 
 fn base_config() -> Value {

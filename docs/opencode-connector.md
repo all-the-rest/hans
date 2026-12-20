@@ -47,8 +47,10 @@ behaviour is exactly as before.
   `GET {base}/config` is tried once as a fallback).
 - `POST {base}/session` `{"title":"hans"}` → `{"id": "..."}`.
 - `POST {base}/session/{id}/message`
-  `{"parts":[{"type":"text","text":...}],"model":"<configured model>"}`.
-  The prompt text is the system messages plus the latest user message,
+  `{"parts":[{"type":"text","text":...}],"model":"<configured model>"}`;
+  chat turns also send `x-opencode-session: <Hans session key>` (the
+  OpenCode session itself stays in the URL path). The prompt text is the
+  system messages plus the latest user message,
   bounded to 128 KiB. The reply may be a JSON assistant message
   `{info, parts:[{type:"text"|"reasoning"|"tool", ...}], usage?}` or an SSE
   stream of `text.delta` / `reasoning.delta` / `tool.args` / `tool.call` /
@@ -60,8 +62,9 @@ Text/reasoning/tool-argument progress maps to Hans streaming deltas with
 monotonic ordinals; usage is normalised through the shared usage parser.
 **OpenCode owns its tool loop:** tool parts/events surface as visibility
 deltas only — Hans never dispatches OpenCode tool calls, so nothing executes
-twice. Errors are sanitized to a fixed message plus the HTTP status; the
-base URL and apiKey never appear in errors (or in status payloads).
+twice. Errors are sanitized to a fixed message plus the HTTP status, a
+classified upstream code and a numeric retry hint; the base URL, body text
+and apiKey never appear in errors (or in status payloads).
 
 ## Trust boundaries
 

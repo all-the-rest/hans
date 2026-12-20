@@ -23,6 +23,19 @@ struct Stub {
 }
 
 fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
+    sse_stub_with(200, frames, delay_after_first, &[])
+}
+
+fn sse_stub_with(
+    status: u16,
+    frames: Vec<String>,
+    delay_after_first: Option<Duration>,
+    extra_headers: &[(&str, &str)],
+) -> Stub {
+    let extra: Vec<(String, String)> = extra_headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -78,10 +91,16 @@ fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
                 .unwrap()
                 .push(serde_json::from_slice(&data[header_end..end]).unwrap_or(Value::Null));
             let body = frames.join("");
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(), body
+            let reason = if status == 200 { "OK" } else { "ERROR" };
+            let mut response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n",
+                body.len()
             );
+            for (name, value) in &extra {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            response.push_str("\r\n");
+            response.push_str(&body);
             if index == 0 {
                 if let Some(delay) = delay_after_first {
                     // Split after the first SSE frame so a test can cancel
@@ -110,7 +129,10 @@ fn sse_stub(frames: Vec<String>, delay_after_first: Option<Duration>) -> Stub {
 fn assert_hans_user_agent(stub: &Stub) {
     let agents = stub.agents.lock().unwrap();
     assert!(!agents.is_empty(), "no request reached the stub");
+    let expected = format!("hans/{}", env!("CARGO_PKG_VERSION"));
     for agent in agents.iter() {
+        assert_eq!(agent, &expected);
+        assert!(agent.starts_with("hans/"), "not a Hans UA: {agent}");
         assert_eq!(agent, hans::USER_AGENT);
         assert!(!agent.contains("ureq/"), "HTTP library UA leaked: {agent}");
     }
@@ -320,6 +342,26 @@ fn anthropic_stream_text_thinking_and_tool_args() {
     assert_eq!(usage.output_tokens, Some(9));
     assert_eq!(usage.cache_read_tokens, Some(2));
     assert_eq!(stub.requests.lock().unwrap()[0]["stream"], true);
+    assert_hans_user_agent(&stub);
+}
+
+#[test]
+fn stream_upstream_error_keeps_classified_code_and_retry_after() {
+    let marker = "UPSTREAM-STREAM-BODY";
+    let body = json!({"error": {"code": "insufficient_quota", "message": marker}}).to_string();
+    let stub = sse_stub_with(429, vec![body], None, &[("retry-after", "3")]);
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let (_deltas, result) = collect(
+        provider.as_ref(),
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    let error = result.unwrap_err();
+    assert!(error.contains("HTTP 429"), "{error}");
+    assert!(error.contains("code quota_exhausted"), "{error}");
+    assert!(error.contains("retry-after 3s"), "{error}");
+    assert!(!error.contains(marker), "{error}");
+    assert!(!error.contains("unit-test-key"), "{error}");
     assert_hans_user_agent(&stub);
 }
 

@@ -18,11 +18,12 @@
 //! OpenCode owns its own tool loop outside the Hans sandbox. Tool progress
 //! from OpenCode is surfaced to Hans only as streaming deltas for visibility;
 //! Hans never dispatches OpenCode tool calls (no double execution). Errors
-//! are sanitized to fixed messages plus an HTTP status — the configured
-//! base URL and apiKey never appear in an error string.
+//! are sanitized to fixed messages plus an HTTP status, a classified upstream
+//! code and a retry hint — the configured base URL and apiKey never appear in
+//! an error string.
 
 use crate::config::ProviderConfig;
-use crate::provider::{ChatResponse, DeltaKind, Provider, ProviderDelta, Usage};
+use crate::provider::{ChatResponse, DeltaKind, Provider, ProviderDelta, Usage, SESSION_HEADER};
 use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
 use crate::USER_AGENT;
 use serde_json::{json, Value};
@@ -139,6 +140,7 @@ fn call(
     config: &ProviderConfig,
     body: Option<&Value>,
     timeout_cap_ms: Option<u64>,
+    session_key: Option<&str>,
 ) -> Result<CallResponse, CallError> {
     let agent = agent_for(config, timeout_cap_ms);
     let mut owned: Option<String> = None;
@@ -152,6 +154,9 @@ fn call(
     }
     for (name, value) in &headers {
         request = request.set(name, value);
+    }
+    if let Some(session_key) = session_key {
+        request = request.set(SESSION_HEADER, session_key);
     }
     let outcome = if let Some(body) = body {
         request.send_string(&body.to_string())
@@ -178,11 +183,11 @@ fn call(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let upstream = UpstreamError::from_body(
-                status,
-                &read_error_body(response.into_reader()),
-                retry_after,
+            let body = read_error_body(
+                response.into_reader(),
+                Duration::from_millis(config.timeout_ms.clamp(100, 30_000)),
             );
+            let upstream = UpstreamError::from_body(status, &body, retry_after);
             Ok(CallResponse {
                 status,
                 content_type,
@@ -592,7 +597,14 @@ impl OpenCodeProvider {
 
     fn abort_best_effort(&self, session_id: &str) {
         let url = format!("{}/session/{session_id}/abort", self.base());
-        let _ = call("POST", &url, &self.config, Some(&json!({})), Some(2_000));
+        let _ = call(
+            "POST",
+            &url,
+            &self.config,
+            Some(&json!({})),
+            Some(2_000),
+            None,
+        );
     }
 
     fn create_session(&self, cancel: &AtomicBool) -> Result<String, String> {
@@ -605,6 +617,7 @@ impl OpenCodeProvider {
             &url,
             &self.config,
             Some(&json!({"title": "hans"})),
+            None,
             None,
         )
         .map_err(|error| error.sanitized())?;
@@ -681,7 +694,7 @@ impl OpenCodeProvider {
                 return Err("aborted".to_string());
             }
             let url = format!("{}/session/{session_id}/message", self.base());
-            let response = call("POST", &url, &self.config, Some(&body), None)
+            let response = call("POST", &url, &self.config, Some(&body), None, session_key)
                 .map_err(|error| error.sanitized())?;
             if matches!(response.status, 404 | 410) && attempt == 0 && session_key.is_some() {
                 session_id = self.recreate_session(session_key, cancel)?;
@@ -837,7 +850,7 @@ fn probe_with_cap(config: &ProviderConfig, cap_ms: u64) -> Value {
     }
     let timeout = config.timeout_ms.min(cap_ms).max(1);
     let url = format!("{base}/version");
-    let outcome = call("GET", &url, config, None, Some(timeout));
+    let outcome = call("GET", &url, config, None, Some(timeout), None);
     match outcome {
         Ok(response) if response.status < 400 => {
             let deadline = Instant::now() + Duration::from_millis(timeout.max(200));
@@ -856,7 +869,7 @@ fn probe_with_cap(config: &ProviderConfig, cap_ms: u64) -> Value {
         Ok(_) | Err(_) => {
             // Fall back to /config once (some builds expose only that).
             let url = format!("{base}/config");
-            match call("GET", &url, config, None, Some(timeout)) {
+            match call("GET", &url, config, None, Some(timeout), None) {
                 Ok(response) if response.status < 400 => {
                     let deadline = Instant::now() + Duration::from_millis(timeout.max(200));
                     let cancel = AtomicBool::new(false);

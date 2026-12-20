@@ -1,28 +1,32 @@
 //! Sanitized upstream provider failures (issue #147).
 //!
-//! Only the HTTP status, a machine-readable upstream code and the numeric
+//! Only the HTTP status, a classified machine-readable code and the numeric
 //! `Retry-After` survive. The response body is inspected for `error.code` and
 //! then dropped: no body text, request text or credential is ever returned.
 
 use serde_json::Value;
-use std::io::Read;
+use std::fmt;
+use std::io::{ErrorKind, Read};
+use std::time::{Duration, Instant};
 
 /// Cap for the error body we inspect; everything beyond is discarded.
 pub const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
-const MAX_CODE_CHARS: usize = 64;
+const MAX_RAW_CODE_CHARS: usize = 128;
 
+/// A sanitized upstream failure. Fields are private: the only code that can
+/// leave this type is the fixed vocabulary below, never the raw upstream text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamError {
-    pub status: u16,
-    pub code: Option<String>,
-    pub retry_after: Option<u64>,
+    status: u16,
+    code: Option<String>,
+    retry_after: Option<u64>,
 }
 
 impl UpstreamError {
     pub fn from_code(status: u16, code: Option<&str>, retry_after: Option<u64>) -> Self {
         Self {
             status,
-            code: code.and_then(sanitize_code),
+            code: code.and_then(classify_code).map(str::to_string),
             retry_after,
         }
     }
@@ -37,52 +41,111 @@ impl UpstreamError {
 
     /// Stable, single-line detail: status, effective code and retry hint.
     pub fn detail(&self) -> String {
-        let mut detail = format!("HTTP {}; code {}", self.status, self.effective_code());
-        if let Some(seconds) = self.retry_after {
-            detail.push_str(&format!("; retry-after {seconds}s"));
-        }
-        detail
+        self.to_string()
     }
 }
 
-/// Fallback classification when the upstream body carries no code.
+impl fmt::Display for UpstreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP {}; code {}", self.status, self.effective_code())?;
+        if let Some(seconds) = self.retry_after {
+            write!(f, "; retry-after {seconds}s")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UpstreamError {}
+
+/// Fallback classification when the upstream body carries no recognized code.
 pub fn default_code(status: u16) -> &'static str {
     match status {
-        400 => "bad_request",
-        401 => "unauthorized",
-        402 => "quota_exceeded",
-        403 => "forbidden",
-        404 => "not_found",
-        408 => "timeout",
-        409 => "conflict",
-        413 => "payload_too_large",
-        429 => "rate_limit",
+        401 | 403 => "auth",
+        402 => "billing",
+        429 => "rate_limited",
         500..=599 => "server_error",
-        _ => "http_error",
+        _ => "other",
     }
 }
 
-/// The machine-readable code from an upstream error body, if any.
+/// The raw machine-readable code from an upstream error body, if any.
+///
+/// A present-but-non-string `error.code` (for example `null`) must not defeat
+/// the fallback chain, so each step filters to a usable string before the next
+/// one is tried.
 pub fn code_from_body(body: &[u8]) -> Option<String> {
     let payload: Value = serde_json::from_slice(body).ok()?;
     let raw = payload
         .pointer("/error/code")
-        .or_else(|| payload.pointer("/error/type"))
-        .or_else(|| payload.get("code"))
-        .and_then(Value::as_str)?;
-    sanitize_code(raw)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| payload.pointer("/error/type").and_then(Value::as_str))
+        .or_else(|| payload.get("code").and_then(Value::as_str))?;
+    let raw: String = raw.trim().chars().take(MAX_RAW_CODE_CHARS).collect();
+    (!raw.is_empty()).then_some(raw)
 }
 
-/// Keep codes short and inert: no whitespace, quotes or control characters,
-/// so they can never smuggle body text or credentials into an error string.
-pub fn sanitize_code(raw: &str) -> Option<String> {
-    let code: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .take(MAX_CODE_CHARS)
+/// Fold a free-form upstream code into the fixed vocabulary.
+///
+/// Matching is per token, never per substring, and the raw code is discarded:
+/// a credential embedded in `error.code` can neither select a category by
+/// accident nor survive into an error string.
+pub fn classify_code(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
         .collect();
-    (!code.is_empty()).then_some(code)
+    let has = |needles: &[&str]| tokens.iter().any(|token| needles.contains(token));
+    if has(&["quota", "exhausted", "credit", "credits", "balance"]) {
+        return Some("quota_exhausted");
+    }
+    if has(&[
+        "rate",
+        "ratelimit",
+        "throttle",
+        "throttled",
+        "throttling",
+        "limit",
+    ]) {
+        return Some("rate_limited");
+    }
+    if has(&[
+        "auth",
+        "authentication",
+        "authorization",
+        "unauthorized",
+        "forbidden",
+        "permission",
+        "key",
+        "apikey",
+        "credential",
+        "credentials",
+    ]) {
+        return Some("auth");
+    }
+    if has(&[
+        "billing",
+        "payment",
+        "invoice",
+        "subscription",
+        "plan",
+        "charge",
+    ]) {
+        return Some("billing");
+    }
+    if has(&[
+        "server",
+        "internal",
+        "unavailable",
+        "overloaded",
+        "upstream",
+        "timeout",
+        "gateway",
+    ]) {
+        return Some("server_error");
+    }
+    None
 }
 
 /// Numeric `Retry-After` seconds. HTTP-date forms are ignored rather than
@@ -91,10 +154,32 @@ pub fn retry_after_seconds(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
 }
 
-/// Read at most [`MAX_ERROR_BODY_BYTES`] of an error response.
-pub fn read_error_body(reader: impl Read) -> Vec<u8> {
+/// Read at most [`MAX_ERROR_BODY_BYTES`] of an error response within `timeout`.
+pub fn read_error_body(reader: impl Read, timeout: Duration) -> Vec<u8> {
+    read_error_body_until(reader, Instant::now() + timeout)
+}
+
+/// Deadline-bounded error-body read: timeout/would-block reads are retried
+/// until the wall-clock deadline, then whatever was read so far is returned.
+pub fn read_error_body_until(mut reader: impl Read, deadline: Instant) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let _ = reader.take(MAX_ERROR_BODY_BYTES).read_to_end(&mut bytes);
+    let mut chunk = [0u8; 4096];
+    while (bytes.len() as u64) < MAX_ERROR_BODY_BYTES {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                let remaining = MAX_ERROR_BODY_BYTES as usize - bytes.len();
+                bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
     bytes
 }
 
@@ -103,35 +188,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upstream_code_wins_and_status_classifies_fallbacks() {
-        let quota =
-            UpstreamError::from_body(429, br#"{"error":{"code":"insufficient_quota"}}"#, Some(30));
-        assert_eq!(quota.effective_code(), "insufficient_quota");
-        assert_eq!(
-            quota.detail(),
-            "HTTP 429; code insufficient_quota; retry-after 30s"
-        );
-        let plain = UpstreamError::from_body(429, b"slow down", None);
-        assert_eq!(plain.effective_code(), "rate_limit");
-        assert_ne!(quota.effective_code(), plain.effective_code());
-        assert_eq!(
-            UpstreamError::from_code(402, None, None).effective_code(),
-            "quota_exceeded"
-        );
-        assert_eq!(
-            UpstreamError::from_code(403, Some("insufficient_quota"), None).effective_code(),
-            "insufficient_quota"
-        );
+    fn type_fallback_when_code_is_present_but_not_a_string() {
+        let body = br#"{"error":{"code":null,"type":"insufficient_quota"}}"#;
+        assert_eq!(code_from_body(body).as_deref(), Some("insufficient_quota"));
+        let error = UpstreamError::from_body(429, body, None);
+        assert_eq!(error.effective_code(), "quota_exhausted");
     }
 
     #[test]
-    fn codes_are_sanitized_and_bodies_never_survive() {
+    fn upstream_codes_map_to_the_fixed_vocabulary() {
+        let code = |status: u16, body: &[u8]| {
+            UpstreamError::from_body(status, body, None)
+                .effective_code()
+                .to_string()
+        };
+        assert_eq!(
+            code(429, br#"{"error":{"code":"insufficient_quota"}}"#),
+            "quota_exhausted"
+        );
+        assert_eq!(code(429, b"slow down"), "rate_limited");
+        assert_eq!(
+            code(401, br#"{"error":{"code":"invalid_api_key"}}"#),
+            "auth"
+        );
+        assert_eq!(
+            code(402, br#"{"error":{"code":"payment_required"}}"#),
+            "billing"
+        );
+        assert_eq!(
+            code(503, br#"{"error":{"code":"server_error"}}"#),
+            "server_error"
+        );
+        assert_eq!(code(400, br#"{"error":{"code":"weird_code"}}"#), "other");
+        assert_eq!(
+            code(403, br#"{"error":{"code":"insufficient_quota"}}"#),
+            "quota_exhausted"
+        );
+        assert_eq!(code(402, b"{}"), "billing");
+        let quota =
+            UpstreamError::from_body(429, br#"{"error":{"code":"insufficient_quota"}}"#, Some(30));
+        assert_eq!(
+            quota.detail(),
+            "HTTP 429; code quota_exhausted; retry-after 30s"
+        );
+        assert_eq!(quota.detail(), quota.to_string());
+    }
+
+    #[test]
+    fn codes_are_restricted_to_the_fixed_vocabulary() {
         let marker = "SECRET-MARKER-42";
         let body = format!(r#"{{"error":{{"code":"bad code '{marker}'"}},"detail":"{marker}"}}"#);
         let error = UpstreamError::from_body(400, body.as_bytes(), None);
-        assert_eq!(error.effective_code(), "badcodeSECRET-MARKER-42");
-        assert!(!error.effective_code().contains(' '));
+        assert_eq!(error.effective_code(), "other");
+        assert!(!error.detail().contains(marker));
+        let keyed = format!(r#"{{"error":{{"code":"sk-{marker}"}}}}"#);
+        assert!(!UpstreamError::from_body(401, keyed.as_bytes(), None)
+            .detail()
+            .contains(marker));
         assert_eq!(retry_after_seconds(" 7 "), Some(7));
         assert_eq!(retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+    }
+
+    #[test]
+    fn error_body_read_stops_at_deadline() {
+        struct Stalled;
+        impl Read for Stalled {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(ErrorKind::WouldBlock))
+            }
+        }
+        let started = Instant::now();
+        let bytes = read_error_body_until(Stalled, started + Duration::from_millis(20));
+        assert!(bytes.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
     }
 }
