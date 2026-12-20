@@ -272,53 +272,10 @@ pub(crate) fn json_response(
         .map_err(|e| HttpError::new(500, e.to_string()))
 }
 
-/// The one `429` body. `send_rate_limited` and handlers that return a
-/// rate-limit `Reply` share it, so tests assert exactly what production sends.
-pub(crate) fn rate_limited_body() -> Value {
-    json!({"_tag": "RateLimited", "message": "too many requests"})
-}
+#[path = "http_io_ratelimit.rs"]
+mod ratelimit;
 
-/// At most one audit row per dedupe key and minute for a rate-limited
-/// request, shared by the login path and the message/command/browser/
-/// attachment/session routes: a rejected request must not grow the audit
-/// table (each insert takes the store lock). `key` names the bucket scope
-/// (the address for login, the action plus user elsewhere); `actor` and
-/// `action` are the values a served request would audit.
-pub(crate) fn audit_rate_limited(
-    app: &App,
-    key: &str,
-    actor: &str,
-    action: &str,
-    ip: Option<&str>,
-) {
-    let key = format!("audit-rate-limited:{key}");
-    if app
-        .limiter
-        .check(&key, 1, 60_000, crate::db::now_ms().max(0) as u64)
-        .is_ok()
-    {
-        app.store
-            .audit_best_effort(actor, action, "rate-limited", ip);
-    }
-}
-
-pub(crate) fn send_rate_limited(
-    stream: &mut TcpStream,
-    retry_after_ms: u64,
-    cookie: Option<&str>,
-) -> Result<(), HttpError> {
-    let text = rate_limited_body().to_string();
-    let seconds = retry_after_ms.div_ceil(1000).max(1);
-    let mut headers = response_headers(429, "application/json; charset=utf-8", text.len(), cookie);
-    headers = headers.replace(
-        "cache-control: no-store\r\n",
-        &format!("cache-control: no-store\r\nretry-after: {seconds}\r\n"),
-    );
-    stream
-        .write_all(headers.as_bytes())
-        .and_then(|_| stream.write_all(text.as_bytes()))
-        .map_err(|e| HttpError::new(500, e.to_string()))
-}
+pub(crate) use ratelimit::{audit_rate_limited, rate_limited_body, send_rate_limited};
 
 /// Central `_tag` for an HTTP status (issue #72): the one mapping every
 /// module uses instead of per-module status→tag matches. Catalogued in

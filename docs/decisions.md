@@ -165,7 +165,7 @@ Fail-closed statt stiller Erweiterung: `sandbox.sharedFolders` muss ein Array vo
 
 ### 28. Session-Sharing als lesendes Opt-in
 
-Issue #30 verlangt, dass ein Benutzer ein einzelnes Gespräch freigeben kann, ohne die Owner-Grenze für Schreiben, Löschen, Unterbrechen oder Re-Sharing aufzugeben. `sharing` ist deshalb standardmäßig aus; `enabled` öffnet namentliche Grants, `allowPublic` zusätzlich alle authentifizierten konfigurierten Benutzer (nie anonyme Aufrufer). `allowedUsers` darf nur bestehende Benutzernamen enthalten; `Config::can_share_with` prüft Aktivierung, Ziel, Selbstfreigabe und Allowlist an einer Stelle. DB und HTTP halten daran fest: `session_shares` hat einen FK `ON DELETE CASCADE`, Leseabfragen verwenden die erweiterte sichtbare Menge, alle Mutationen bleiben owner-only und antworten lesenden Fremden mit `403`.
+Issue #30 verlangt, dass ein Benutzer ein einzelnes Gespräch freigeben kann, ohne die Owner-Grenze für Schreiben, Löschen, Unterbrechen oder Re-Sharing aufzugeben. `sharing` ist deshalb standardmäßig aus; `enabled` öffnet namentliche Grants, `allowPublic` zusätzlich alle authentifizierten konfigurierten Benutzer (nie anonyme Aufrufer). `allowedUsers` darf nur bestehende Benutzernamen enthalten; `Config::can_share_with` prüft Aktivierung, Ziel, Selbstfreigabe und Allowlist an einer Stelle. DB und HTTP halten daran fest: `session_shares` hat einen FK `ON DELETE CASCADE`, Leseabfragen verwenden die erweiterte sichtbare Menge, alle Mutationen bleiben owner-only und antworten lesenden Fremden mit `404`; `403` gibt es nur für ein deaktiviertes Feature-Gate oder ein ungültiges Freigabeziel (Details in Entscheidung 113).
 
 Entschlüsselt wird mit `sessions.username`, nicht mit dem Namen des Betrachters: die Ciphertexte sind per AEAD an den Owner gebunden; ein falscher Schlüssel würde sonst jeden Grant unlesbar machen. Freigaben sind bewusst **nicht** mit einem Widerruf per Ablaufdatum oder einer Teildokument-Freigabe kombiniert: ein Empfänger sieht das gesamte Transkript inklusive Subagenten und kann es kopieren. Es gibt keine Redaktion. Konfigurationswechsel brauchen einen Neustart; deaktivierte Rows bleiben erhalten, wirken aber nicht — beim erneuten Aktivieren werden sie wieder wirksam, weshalb vorher geprüft werden muss, welche Grants gespeichert sind. Audit-Einträge enthalten nur Actor, Session-ID und Ziel.
 
@@ -573,8 +573,13 @@ Lesbare Grantee- und Public-Empfänger einer Session sehen ihn deshalb in
 Detail- und Listenantworten; nur `metadata.runPins` (Automation-
 Laufoptionen) wird für Nicht-Owner entfernt. Schreiben, Löschen und
 Re-Sharing bleiben owner-only: die Share-Mutationen prüfen den Owner über
-`get_session`, lesbare Nicht-Owner erhalten deshalb `404`; `403` gibt es nur,
-wenn das Sharing-Feature deaktiviert ist. Die
+`get_session`, lesbare Nicht-Owner erhalten deshalb `404`, nicht `403`.
+`403` gibt es für die Feature-Gates vor dem Lookup und für abgelehnte
+Ziele: ist `sharing.enabled` aus, antwortet auch eine fremde oder
+unbekannte ID mit `403` statt `404`; `PATCH .../shares/public` antwortet
+`403`, wenn `allowPublic` aus ist (auch bei aktiviertem Sharing), und
+`can_share_with` lehnt unbekannte, eigene oder nicht in `allowedUsers`
+gelistete Ziele mit `403` ab. Die
 Alternative - den Prompt wie ein Secret zu behandeln - hätte ihn
 ausgerechnet vor den Empfängern versteckt, die das gesamte Transkript lesen
 dürfen, und eine zweite Feldklassifikation in jede Session-Antwort

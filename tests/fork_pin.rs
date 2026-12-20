@@ -348,3 +348,50 @@ fn pin_archive_patch_list_filter_and_scoping() {
     assert!(joined.contains("Renamed"), "changed title value on the bus: {joined}");
     assert!(!joined.contains("alpha message"), "message contents never on the bus");
 }
+
+#[test]
+fn foreign_fork_404_does_not_consume_fork_quota() {
+    let f = fixture();
+    let alice = basic("alice");
+    let bob = basic("bob");
+    let private = f.store.create_session("alice", "Private").unwrap();
+    let own = f.store.create_session("bob", "Bob's own").unwrap();
+    let fork = |session: &str, auth: &str, body: &str| {
+        rj(
+            &f,
+            "POST",
+            &format!("/api/sessions/{session}/fork"),
+            auth,
+            body,
+        )
+    };
+
+    // Drain bob's fork bucket with requests that pass the cheap validation:
+    // an unknown boundary is a 400, but it reaches the fork transaction and
+    // therefore consumes a token. The bucket refills continuously, so drain
+    // until it answers 429 instead of assuming an exact request count.
+    let mut attempts = 0;
+    loop {
+        let (status, _) = fork(&own.id, &bob, "{\"beforeMessageId\":999999}");
+        attempts += 1;
+        if status == 429 {
+            break;
+        }
+        assert_eq!(status, 400);
+        assert!(attempts < 200, "fork bucket never drained");
+    }
+    assert!(attempts >= hans::session_http::FORK_PER_MINUTE);
+
+    // Scope is checked before the limiter: an invisible id stays a 404 (not
+    // a 429) even with an exhausted bucket, and takes no token itself.
+    assert_eq!(fork(&private.id, &bob, "{\"beforeMessageId\":1}").0, 404);
+    // A malformed body is a cheap 400 before the limiter, so it is never a
+    // 429 either.
+    assert_eq!(fork(&own.id, &bob, "{}").0, 400);
+    // The bucket is per user: bob's drain does not touch alice's quota.
+    assert_eq!(
+        fork(&private.id, &alice, "{\"beforeMessageId\":999999}").0,
+        400,
+        "alice's bucket is independent"
+    );
+}

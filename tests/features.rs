@@ -428,8 +428,11 @@ fn message_rate_limit_returns_429() {
     assert_eq!(status, 429, "{body}");
     assert!(headers.iter().any(|(name, _)| name == "retry-after"));
 
-    // The audit write is bounded like the login path: a second rejection in
-    // the same minute shares the first row instead of growing the table.
+    // The audit write is bounded like the login path: rejections inside one
+    // dedupe window share a row instead of growing the table. The window is a
+    // one-token-per-minute bucket refilled from its first use, so a stalled CI
+    // may straddle it; assert the actual guarantee (never two rows closer than
+    // a window) instead of assuming a single row.
     let (status, _, _) = request(
         server.port,
         "POST",
@@ -441,11 +444,19 @@ fn message_rate_limit_returns_429() {
     let (status, body, _) = request(server.port, "GET", "/api/audit", Some(&auth), None);
     assert_eq!(status, 200, "{body}");
     let entries = json_body(&body)["data"].as_array().unwrap().clone();
-    let rejected = entries
+    let mut rejected: Vec<i64> = entries
         .iter()
         .filter(|entry| entry["action"] == "message" && entry["detail"] == "rate-limited")
-        .count();
-    assert_eq!(rejected, 1, "{entries:?}");
+        .map(|entry| entry["created_at"].as_i64().unwrap())
+        .collect();
+    rejected.sort();
+    assert!(!rejected.is_empty(), "{entries:?}");
+    for pair in rejected.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= 59_000,
+            "rate-limit audit rows must be a window apart: {rejected:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&server.dir);
 }
 
