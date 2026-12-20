@@ -195,8 +195,9 @@ erfolgreich beendeten Turn wird ein aktives Goal mit Verifikationsbefehl
 automatisch geprüft — entweder grün oder pausiert. Der arbeitende Agent hat
 kein Goal-Tool und keine HTTP-Credentials; Netz nur über
 `sandbox.allowNetwork` (Code-Default `true` seit dem Owner-Entscheid
-2026-12-17, explizites `false` bleibt wirksam); er kann den Status nicht
-selbst setzen. Die Prüfung läuft als Session-Owner in derselben
+2026-12-17); ein explizites `false` setzen Landlock/Seccomp durch, soweit der
+Runtime diese bereitstellt (der `local`-Runtime hat keinen Seccomp-Filter);
+er kann den Status nicht selbst setzen. Die Prüfung läuft als Session-Owner in derselben
 Sandbox wie `shell` (gleiche UID und Timeout, Ausgabe auf 4 KiB begrenzt). Gespeichert wird der
 Zustand verschlüsselt und owner-gebunden in `session_plugin_state`; Pause/Resume/Clear
 sind owner-only und werden als `plugin.goal.*` auditiert. Seit #144 ist die

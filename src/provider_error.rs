@@ -103,7 +103,10 @@ pub fn classify_code(raw: &str) -> Option<&'static str> {
     // resource limit, not an exhausted quota.
     let quota = (has(&["quota"]) && has(&["insufficient", "exceeded", "exhausted", "hard"]))
         || (has(&["credit", "credits"]) && has(&["balance", "low", "exhausted", "insufficient"]))
-        || (has(&["billing"]) && has(&["hard", "limit"]));
+        || (has(&["billing"])
+            && has(&["hard"])
+            && has(&["limit"])
+            && has(&["reached", "exceeded"]));
     if quota {
         return Some("quota_exhausted");
     }
@@ -258,6 +261,15 @@ mod tests {
         assert_eq!(
             code(429, br#"{"error":{"code":"credit_balance_too_low"}}"#),
             "quota_exhausted"
+        );
+        // Soft limits and warnings do not establish exhaustion.
+        assert_eq!(
+            code(402, br#"{"error":{"code":"billing_soft_limit_reached"}}"#),
+            "billing"
+        );
+        assert_eq!(
+            code(402, br#"{"error":{"code":"billing_limit_warning"}}"#),
+            "billing"
         );
         let quota =
             UpstreamError::from_body(429, br#"{"error":{"code":"insufficient_quota"}}"#, Some(30));
