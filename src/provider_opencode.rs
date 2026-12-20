@@ -24,7 +24,7 @@
 
 use crate::config::ProviderConfig;
 use crate::provider::{ChatResponse, DeltaKind, Provider, ProviderDelta, Usage, SESSION_HEADER};
-use crate::provider_error::{read_error_body, retry_after_seconds, UpstreamError};
+use crate::provider_error::{read_error_body_until, retry_after_seconds, UpstreamError};
 use crate::USER_AGENT;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -105,11 +105,15 @@ struct CallResponse {
     upstream: Option<UpstreamError>,
 }
 
-fn agent_for(config: &ProviderConfig, timeout_cap_ms: Option<u64>) -> ureq::Agent {
-    let timeout = timeout_cap_ms
+fn effective_timeout_ms(config: &ProviderConfig, timeout_cap_ms: Option<u64>) -> u64 {
+    timeout_cap_ms
         .unwrap_or(config.timeout_ms)
         .min(config.timeout_ms.max(1))
-        .max(1);
+        .max(1)
+}
+
+fn agent_for(config: &ProviderConfig, timeout_cap_ms: Option<u64>) -> ureq::Agent {
+    let timeout = effective_timeout_ms(config, timeout_cap_ms);
     ureq::AgentBuilder::new()
         .timeout_read(Duration::from_millis(200))
         .timeout_connect(Duration::from_millis(timeout.clamp(1, 30_000)))
@@ -142,6 +146,8 @@ fn call(
     timeout_cap_ms: Option<u64>,
     session_key: Option<&str>,
 ) -> Result<CallResponse, CallError> {
+    let deadline =
+        Instant::now() + Duration::from_millis(effective_timeout_ms(config, timeout_cap_ms));
     let agent = agent_for(config, timeout_cap_ms);
     let mut owned: Option<String> = None;
     let headers = auth_headers(config, &mut owned);
@@ -183,10 +189,7 @@ fn call(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let body = read_error_body(
-                response.into_reader(),
-                Duration::from_millis(config.timeout_ms.clamp(100, 30_000)),
-            );
+            let body = read_error_body_until(response.into_reader(), deadline, || false);
             let upstream = UpstreamError::from_body(status, &body, retry_after);
             Ok(CallResponse {
                 status,
