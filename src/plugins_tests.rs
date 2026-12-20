@@ -78,8 +78,10 @@ struct Fake {
     prompt: Option<PromptSection>,
     rpc_result: Option<Value>,
     fail_turn: bool,
+    fail_view: bool,
     turns: Mutex<Vec<String>>,
     pin: bool,
+    pin_calls: AtomicUsize,
 }
 
 impl SessionPlugin for Fake {
@@ -124,6 +126,7 @@ impl SessionPlugin for Fake {
     }
 
     fn pins_session(&self, _state: &Value) -> bool {
+        self.pin_calls.fetch_add(1, Ordering::Relaxed);
         self.pin
     }
 
@@ -131,6 +134,9 @@ impl SessionPlugin for Fake {
         &self,
         _session: &PluginSession<'_>,
     ) -> Result<Option<(String, Value)>, String> {
+        if self.fail_view {
+            return Err("corrupt plugin state".to_string());
+        }
         Ok(self
             .rpc_result
             .clone()
@@ -157,8 +163,10 @@ fn fake_arc(
         prompt: None,
         rpc_result: None,
         fail_turn: false,
+        fail_view: false,
         turns: Mutex::new(Vec::new()),
         pin: false,
+        pin_calls: AtomicUsize::new(0),
     };
     setup(&mut fake);
     Arc::new(fake)
@@ -321,6 +329,37 @@ fn full_capabilities_expose_commands_prompt_turn_rpc_and_view() {
 }
 
 #[test]
+fn session_view_failures_are_reported_per_field_instead_of_masked() {
+    let (store, session) = store_with_session("view-errors");
+    let bad_goal = fake_arc(
+        "goal",
+        &[Capability::SessionView, Capability::Rpc],
+        true,
+        |fake| {
+            fake.fail_view = true;
+        },
+    );
+    let bad_other = fake_arc(
+        "other",
+        &[Capability::SessionView, Capability::Rpc],
+        true,
+        |fake| {
+            fake.fail_view = true;
+        },
+    );
+    let plugins = registry(
+        vec![bad_goal as Arc<dyn SessionPlugin>, bad_other],
+        PluginsConfig::default(),
+    );
+    let (fields, errors) = plugins.session_view_with_errors(&store, &session);
+    assert!(fields.is_empty());
+    let names: Vec<&str> = errors.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["goal", "other"]);
+    // The fail-soft view still drops them.
+    assert!(plugins.session_view(&store, &session).is_empty());
+}
+
+#[test]
 fn named_session_view_projection_stays_owner_scoped_by_capability() {
     let (store, session) = store_with_session("named-view");
     let with = fake_with("with", &[Capability::SessionView], true, |fake| {
@@ -431,6 +470,7 @@ fn plugin_command_dispatch_ignores_the_native_command_spec_run() {
         username: "alice",
         automation: None,
         plugins: Some(&plugins),
+        queue_max_depth: 10,
         emit: &mut emit,
     };
     // The spec carries a native `run`, but plugin dispatch never calls it:
@@ -542,14 +582,26 @@ fn dotted_plugin_names_cannot_overlap() {
 
 #[test]
 fn disabled_plugin_state_pins_without_running_its_code() {
-    let unpinned = fake_with("unpinned", &[Capability::SessionState], true, |_| {});
-    let enabled = registry(vec![unpinned.clone()], PluginsConfig::default());
+    let unpinned = fake_arc("unpinned", &[Capability::SessionState], true, |_| {});
+    let enabled = registry(
+        vec![unpinned.clone() as Arc<dyn SessionPlugin>],
+        PluginsConfig::default(),
+    );
     assert!(!enabled.pins_session("unpinned", &json!({})));
+    assert_eq!(unpinned.pin_calls.load(Ordering::Relaxed), 1);
     assert!(enabled.pins_session("vanished", &json!({})));
 
     // A disabled plugin is never executed, so its state pins conservatively.
-    let disabled = registry(vec![unpinned], configured("unpinned", false));
+    let disabled = registry(
+        vec![unpinned.clone() as Arc<dyn SessionPlugin>],
+        configured("unpinned", false),
+    );
     assert!(disabled.pins_session("unpinned", &json!({})));
+    assert_eq!(
+        unpinned.pin_calls.load(Ordering::Relaxed),
+        1,
+        "a disabled plugin's pinsSession is never run"
+    );
 }
 
 #[test]
@@ -563,6 +615,7 @@ fn emit_helpers_require_the_emit_capability() {
         let mut view = PluginCommand::new(
             PluginSession::new(&store, &session, without.as_ref()),
             &sandbox,
+            10,
             &mut emit,
         );
         assert!(view.emit(&json!({"type": "without"})).is_err());
@@ -582,6 +635,7 @@ fn emit_helpers_require_the_emit_capability() {
         let mut view = PluginCommand::new(
             PluginSession::new(&store, &session, with.as_ref()),
             &sandbox,
+            10,
             &mut emit,
         );
         assert!(view.emit(&json!({"type": "with"})).unwrap());

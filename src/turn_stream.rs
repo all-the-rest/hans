@@ -66,6 +66,7 @@ pub(crate) fn stream_command(
             username,
             automation: Some(app.automation.clone()),
             plugins: Some(&app.plugins),
+            queue_max_depth: app.config.queue_max_depth,
             emit: &mut emit,
         };
         crate::commands::run(&mut ctx, name, arguments)

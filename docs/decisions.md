@@ -184,7 +184,9 @@ Nachrichten-Endpoint bleibt unverändert und behandelt `/goal …` als Text. Ein
 veralteter Client kann damit höchstens mit dem Modell reden, nie den Goal-State
 ändern. `//text` ist der Client-Escape für einen wörtlichen Schrägstrich. Die
 Registry in `src/commands.rs` ist eine Liste von `CommandSpec`; ein weiterer
-Befehl ist ein Eintrag, kein neuer Routing-Pfad.
+Kern-Befehl ist ein Eintrag, kein neuer Routing-Pfad. Plugin-Befehle sind
+ebenfalls `CommandSpec`s (ohne `run`) und werden über die Plugin-Identität
+dispatcht (`Plugins::run_command`).
 
 Das Goal ist ein Session-Objekt mit `active`, `paused`, `verified`. `verified`
 schreibt ausschließlich der Server, nachdem der vom Benutzer gesetzte

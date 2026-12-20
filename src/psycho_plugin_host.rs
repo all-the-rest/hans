@@ -113,7 +113,11 @@ impl Bindings {
             events: manifest
                 .supports(Capability::Emit)
                 .then(|| Arc::new(Mutex::new(Vec::new()))),
-            queue_max_depth: None,
+            // Enqueueing is a turn-hook facility; a plugin command may use
+            // it only when the plugin also declares `turnHook`.
+            queue_max_depth: manifest
+                .supports(Capability::TurnHook)
+                .then(|| view.queue_max_depth()),
             read_only: false,
             cancel: None,
             enqueues: Arc::new(AtomicUsize::new(0)),

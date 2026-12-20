@@ -109,8 +109,10 @@ Commands never reach the model: they write a note row into the transcript
 and stream it back. Native commands live in `src/commands.rs`; `/goal` is
 the shipped `goal` plugin (`plugins/goal.ps`, enabled by default), so it
 goes through the same plugin command path as operator plugins. Disabling it
-with `plugins.goal.enabled=false` removes `/goal` and leaves the `goal`
-field `null`; nothing else changes.
+with `plugins.goal.enabled=false` removes `/goal`, the goal prompt section
+and the after-turn verification; the `goal` field stays `null`. Leftover goal
+state is not deleted and, while the plugin is disabled, still pins the
+session against retention.
 
 ## Session goals (`/goal`)
 
@@ -130,6 +132,14 @@ pins the session against retention.
 | `/goal verify <command>` | store the verification command; sets status `active` and invalidates a previous `verified` |
 | `/goal verify none` | remove the verification command |
 | `/goal verify` | run the verification command now (see below) |
+| `/goal continue` | enqueue one more round, bounded by `maxRounds` |
+
+Rounds: `rounds` counts automatic work for one goal (one automatic
+verification or one `/goal continue`). At `maxRounds` (default 50) the goal
+pauses; `/goal resume` starts a fresh budget. A goal without a verification
+command never continues itself: a queued round is delivered by the next run
+that drains the queue, so send a message (or let an active run finish) to
+start it.
 
 Verification semantics:
 
@@ -137,8 +147,8 @@ Verification semantics:
    and timeout; combined output capped at 4 KiB).
 2. Exit `0` → status `verified`; any other exit → status `paused`.
 3. After **every** successfully completed turn, an active goal with a
-   verification command is checked automatically — so a goal is either
-   verified green or paused, never silently stale.
+   verification command is checked automatically (until the round cap) — so
+   a goal is either verified green or paused, never silently stale.
 4. `verified` is written **only** by the server after exit 0. The model's
    words never change the status: the working agent has no goal tool and
    no API credentials, and sandbox network access is off by default. State

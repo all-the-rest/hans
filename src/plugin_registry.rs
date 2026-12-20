@@ -20,6 +20,9 @@ struct Entry {
     enabled: bool,
 }
 
+/// Session-view fields plus the per-plugin failures.
+pub(crate) type SessionViewResult = (Vec<(String, Value)>, Vec<(String, String)>);
+
 /// The registry built from the compiled-in and operator plugins plus config.
 #[derive(Default)]
 pub struct Plugins {
@@ -29,9 +32,12 @@ pub struct Plugins {
 impl Plugins {
     pub fn from_config(config: &PluginsConfig) -> Result<Self, String> {
         let mut plugins: Vec<Arc<dyn SessionPlugin>> = builtin();
-        plugins.extend(crate::psycho_plugin::load_all(
+        // Disabled plugins are only parsed, never compiled or probed, so no
+        // disabled top-level code runs at startup or during retention.
+        plugins.extend(crate::psycho_plugin::load_all_with(
             config.directory.as_deref(),
             config.limits,
+            &|manifest| config.is_enabled(&manifest.name, manifest.enabled_by_default),
         )?);
         Self::from_plugins(plugins, config)
     }
@@ -147,6 +153,7 @@ impl Plugins {
         let mut view = PluginCommand::new(
             PluginSession::new(ctx.store, ctx.session, plugin),
             ctx.sandbox,
+            ctx.queue_max_depth,
             &mut *ctx.emit,
         );
         plugin.run_command(&mut view, name, args)
@@ -226,16 +233,35 @@ impl Plugins {
     /// Owner-only extra session fields. Callers must already have scoped the
     /// session to the authenticated owner; failing plugins are skipped.
     pub fn session_view(&self, store: &Arc<Store>, session: &Session) -> Vec<(String, Value)> {
+        let (fields, errors) = self.session_view_with_errors(store, session);
+        for (name, error) in errors {
+            eprintln!("hans: plugin '{name}' session view failed: {error}");
+        }
+        fields
+    }
+
+    /// [`Self::session_view`] plus the failures. The goal compatibility field
+    /// must stay distinguishable from "no goal": its caller turns an error
+    /// into a 500, while third-party fields stay fail-soft.
+    pub fn session_view_with_errors(
+        &self,
+        store: &Arc<Store>,
+        session: &Session,
+    ) -> SessionViewResult {
         let mut fields = Vec::new();
+        let mut errors = Vec::new();
         for plugin in self.enabled_plugins() {
             if !plugin.manifest().supports(Capability::SessionView) {
                 continue;
             }
-            if let Some(field) = self.session_view_entry(plugin, store, session) {
-                fields.push(field);
+            let plugin_session = PluginSession::new(store, session, plugin);
+            match plugin.session_view(&plugin_session) {
+                Ok(Some(field)) => fields.push(field),
+                Ok(None) => {}
+                Err(error) => errors.push((plugin.manifest().name.clone(), sanitize_note(&error))),
             }
         }
-        fields
+        (fields, errors)
     }
 
     /// One named plugin's session-view field. The goal compatibility

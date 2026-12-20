@@ -17,6 +17,9 @@ pub struct CommandContext<'a> {
     pub automation: Option<Arc<crate::automations::AutomationRuntime>>,
     /// Enabled plugins; `None` in tests that only exercise core commands.
     pub plugins: Option<&'a Plugins>,
+    /// Queue depth a plugin command may fill (`hans.enqueue`); the HTTP
+    /// runtime passes the configured limit, standalone tests a small default.
+    pub queue_max_depth: u32,
     pub emit: &'a mut dyn FnMut(&Value) -> bool,
 }
 

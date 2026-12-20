@@ -288,7 +288,20 @@ pub(crate) fn get_session(
             .pending_inbox_count(&session.id, username)
             .map_err(|e| HttpError::new(500, e))?);
         if let Some(object) = body.as_object_mut() {
-            for (key, value) in app.plugins.session_view(&app.store, &session) {
+            let (fields, errors) = app.plugins.session_view_with_errors(&app.store, &session);
+            for (name, error) in errors {
+                if name == "goal" {
+                    // Null must keep meaning "no goal": corrupt goal state is
+                    // an error for the owner, never silently absent. Other
+                    // plugin fields stay fail-soft.
+                    return Err(HttpError::new(
+                        500,
+                        format!("goal state is corrupt: {error}"),
+                    ));
+                }
+                eprintln!("hans: plugin '{name}' session view failed: {error}");
+            }
+            for (key, value) in fields {
                 if object.contains_key(&key) {
                     eprintln!(
                         "hans: plugin session field '{}' is already taken",
@@ -306,10 +319,17 @@ pub(crate) fn get_session(
         // Compatibility (#144): `goal` was ordinary session payload for
         // shared readers before the plugin port (like agent/model/system
         // prompt). Keep exactly that one field; every other plugin view stays
-        // owner-only.
-        body[key] = value;
-    } else {
-        body["goal"] = Value::Null;
+        // owner-only. A key that is not `goal` (or that would replace an
+        // existing payload field) is never inserted.
+        if let Some(object) = body.as_object_mut() {
+            if key == "goal" && !object.contains_key(&key) {
+                object.insert(key, value);
+            } else {
+                object.insert("goal".to_string(), Value::Null);
+            }
+        }
+    } else if let Some(object) = body.as_object_mut() {
+        object.insert("goal".to_string(), Value::Null);
     }
     json_response(stream, 200, &body, cookie)
 }

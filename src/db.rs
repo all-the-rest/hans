@@ -378,8 +378,12 @@ impl Store {
         crate::plugin_state::ensure_schema(&conn)?;
         // One-time compatibility shim: a database from before #144 still has
         // the core `session_goals` table; move it into the generic store and
-        // drop it. A corrupt row aborts the open (fail closed).
-        crate::goals::migrate(&conn, &crypto)?;
+        // drop it. A corrupt row aborts the open (fail closed). Only an open
+        // with a key may migrate: `hans doctor` and `hans sandbox rebind` open
+        // with disabled crypto and must leave the old table untouched.
+        if crypto.enabled() {
+            crate::goals::migrate(&conn, &crypto)?;
+        }
         crate::automation_store::ensure_schema(&conn)?;
         crate::automation_observability_store::ensure_schema(&conn)?;
         crate::mcp_event_store::ensure_schema(&conn)?;

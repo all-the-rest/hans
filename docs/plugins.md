@@ -17,7 +17,8 @@ Sources are loaded from two places:
 
 - **Embedded**: `plugins/<name>.ps` in the repository, compiled into the
   binary with `include_str!` (see `EMBEDDED` in `src/psycho_plugin_loader.rs`).
-  `plugins/example.ps` is the embedded example.
+  `plugins/goal.ps` (the shipped goal mechanism) and `plugins/example.ps`
+  are embedded.
 - **Operator directory**: `<db dir>/plugins/<name>.ps`. The directory is next
   to the SQLite database, so one deployment moves with one directory. It is
   optional; a missing directory means embedded sources only. The file stem
@@ -58,7 +59,7 @@ first header line:
 
 | Field | Meaning |
 |---|---|
-| `name` | Stable key: config name, command namespace, state row key and HTTP path segment (`[A-Za-z0-9._-]`, max 64). It must not be a reserved core frame type (`done`, `error`, `user`, `assistant`, `step`, `tool_call`, `tool_result`, `note`, `goal`); `goal` is the single owner-approved exception, because the goal mechanism is ported as the plugin that owns that frame namespace. |
+| `name` | Stable key: config name, command namespace, state row key and HTTP path segment (`[A-Za-z0-9._-]`, max 64). It must not start with a reserved core frame type (`done`, `error`, `user`, `assistant`, `step`, `tool_call`, `tool_result`, `note`, `goal`); the rule applies to the first dotted segment, so `session.created` is reserved through `session`. `goal` is the single owner-approved exception, because the goal mechanism is ported as the plugin that owns that frame namespace. |
 | `version` | The plugin's own version string (informational; no ABI negotiation). |
 | `apiVersion` | The `PUBLIC_API_VERSION` the plugin was written for. A newer version is refused at startup. |
 | `description` | Short human-readable summary (optional). |
@@ -89,7 +90,9 @@ The block is keyed by manifest name:
   **restart-only**. A config reload still validates it and reports
   `restart-required` instead of applying it.
 - A disabled plugin is inert: no command, no prompt section, no turn hook, no
-  RPC (`404`). Its stored state is **not** deleted; re-enabling sees it again.
+  RPC (`404`), and its program is not compiled or executed. Its stored state is
+  **not** deleted; re-enabling sees it again. While disabled, that state still
+  pins session retention conservatively (no plugin code runs to release it).
 
 ## Capability / permission model
 
@@ -180,14 +183,18 @@ Only functions of declared capabilities exist; signatures and returns:
 | `hans.note(text)` | `emit` | `undefined`; writes a transcript note. |
 | `hans.emit(frame)` | `emit` | `undefined`; frame rules below. |
 | `hans.audit(action)` | `audit` | `undefined`; action is namespaced `plugin.<name>.` and bounded. |
-| `hans.exec(command)` | `sandboxExec` | `{code, stdout, stderr, truncated}` from the owner's sandbox. |
-| `hans.enqueue(prompt)` | `turnHook` | The queued prompt id. At most one per turn-hook invocation; a second throws. |
+| `hans.exec(command, {maxBytes})` | `sandboxExec` | `{code, stdout, stderr, truncated}` from the owner's sandbox. |
+| `hans.enqueue(prompt)` | `turnHook` | The queued prompt id. At most one per invocation; a second throws. Available in a turn hook and in a command of a plugin that declares `turnHook`. |
 
 `hans.exec` runs under the same timeout, output cap and sandbox policy as an
-owner command. In a turn hook it also receives the turn's cancellation token,
-so cancelling the turn stops a running command. The synchronous command
-endpoint has no cancellation token, so a plugin command's `hans.exec` runs to
-its timeout; that is the documented limitation.
+owner command. The optional second argument is `{maxBytes: <positive
+integer>}`: it lowers the output cap for this call only (the sandbox's
+`maxOutputBytes` remains the ceiling, a larger value is clamped down), so a
+plugin that only stores an excerpt never imports more than it needs. In a turn
+hook it also receives the turn's cancellation token, so cancelling the turn
+stops a running command. The synchronous command endpoint has no cancellation
+token, so a plugin command's `hans.exec` runs to its timeout; that is the
+documented limitation.
 
 `hans.enqueue` is capped at one prompt per turn-hook invocation so a plugin
 cannot sustain an endless paid turn loop by enqueueing another prompt every
@@ -306,6 +313,9 @@ of the last stamp handed out.
 - **No migration**: the AEAD namespace changed during the unreleased stage-1
   work. No released build ever wrote the old namespace, so there is no
   migration; a development row under it fails to decrypt and must be cleared.
+  The one exception is the core `session_goals` table from before #144: with a
+  key configured, the server moves it into `session_plugin_state` and drops it
+  once (a conflicting or corrupt row aborts the open instead).
 
 ## Surfaces
 
@@ -336,9 +346,13 @@ of the last stamp handed out.
 - **Session view**: for the owner, `GET /api/sessions/:id` gains one field per
   enabled session-view plugin, keyed by plugin name and computed from its `get`
   RPC. Core fields (including `pendingAutomations`) are inserted first, so a
-  plugin can add a field but never replace one; failing plugins are skipped.
-  The owner payload always carries `goal` (explicit `null` when absent, as
-  before the port). For shared readers only the `goal` compatibility field is
+  plugin can add a field but never replace one; a failing third-party plugin is
+  skipped. A field is present and explicitly `null` when its `get` RPC returns
+  `null`: null is a value, not an omission (the generic rule; it was the
+  pre-plugin `goal: null` contract). A failing goal view is a `500` for the
+  owner instead of a masked `null`, so `null` keeps meaning "no goal". The
+  owner payload always carries `goal` (explicit `null` when absent, as before
+  the port). For shared readers only the `goal` compatibility field is
   projected; every other plugin field stays owner-only, and an absent goal is
   again an explicit `null`.
 

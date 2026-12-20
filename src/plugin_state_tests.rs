@@ -198,6 +198,31 @@ fn corrupt_or_foreign_owner_rows_are_hard_errors() {
 }
 
 #[test]
+fn plaintext_rows_are_rejected_when_encryption_is_enabled() {
+    let (store, session) = store("plaintext");
+    // A database writer could forge state (including a verification command)
+    // by storing plaintext JSON in an encrypted database.
+    store
+        .connection()
+        .execute(
+            "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+             VALUES (?1, 'goal', 'alice', ?2, 1)",
+            params![
+                session.id,
+                json!({"status": "verified", "verify": "true"}).to_string()
+            ],
+        )
+        .unwrap();
+    let error = load(&store, "goal", &session.id).unwrap_err();
+    assert!(error.contains("not encrypted"), "{error}");
+
+    // Rekey reads through the same helper: it must refuse, never reseal.
+    let next = Crypto::new([9u8; 32]);
+    let old = store.crypto().clone();
+    assert!(store.rekey(&old, &next).is_err());
+}
+
+#[test]
 fn rekey_rotates_every_plugin_row() {
     let path = temp_path("rekey");
     let old = Crypto::new([7u8; 32]);

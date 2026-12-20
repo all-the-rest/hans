@@ -93,7 +93,8 @@ pub enum Capability {
     Audit,
     /// Writing notes to the transcript and emitting client events.
     Emit,
-    /// Extra fields in the owner's `GET /api/sessions/:id` view.
+    /// Extra fields in `GET /api/sessions/:id`: owner-only, except the
+    /// `goal` compatibility field, which shared readers also get.
     SessionView,
 }
 

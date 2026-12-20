@@ -19,7 +19,7 @@ use psychoscript::{Clock, Code, Compiled, Limits, Outcome, ProgramOptions, Runti
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub use loader::load_all;
+pub use loader::{load_all, load_all_with};
 
 /// Whether a plugin source of this name is embedded in the binary.
 pub fn is_embedded(name: &str) -> bool {
@@ -90,7 +90,9 @@ const DISPATCHER: &str = r#"
 /// One psychoscript-backed session plugin.
 pub struct PsychoPlugin {
     manifest: PluginManifest,
-    compiled: Compiled,
+    /// `None` for a disabled plugin: its manifest and entries are known, but
+    /// its program was never compiled or executed.
+    compiled: Option<Compiled>,
     entries: Vec<loader::Entry>,
     limits: PluginLimits,
     commands: Vec<CommandSpec>,
@@ -108,6 +110,9 @@ impl PsychoPlugin {
         ctx: Value,
         bindings: Option<&Bindings>,
     ) -> Result<Value, String> {
+        let Some(compiled) = &self.compiled else {
+            return Err("plugin is disabled".to_string());
+        };
         let mut runtime = Runtime::make().limits(self.limits.vm());
         if let Some(bindings) = bindings {
             let globals = bindings.globals();
@@ -118,7 +123,7 @@ impl PsychoPlugin {
             ("__hans_args", args),
             ("__hans_ctx", ctx),
         ]);
-        let outcome = runtime.execute_with(Code::Compiled(&self.compiled), &options);
+        let outcome = runtime.execute_with(Code::Compiled(compiled), &options);
         check_outcome(outcome)
     }
 
@@ -143,22 +148,51 @@ impl PsychoPlugin {
     }
 }
 
+#[cfg(test)]
 fn load_one(source: &str, origin: &str, limits: PluginLimits) -> Result<Arc<PsychoPlugin>, String> {
+    load_one_with(source, origin, limits, &|_| true)
+}
+
+fn load_one_with(
+    source: &str,
+    origin: &str,
+    limits: PluginLimits,
+    enabled: &dyn Fn(&PluginManifest) -> bool,
+) -> Result<Arc<PsychoPlugin>, String> {
     let raw = loader::header(source).map_err(|error| format!("plugin {origin}: {error}"))?;
     let manifest =
         loader::manifest_of(&raw).map_err(|error| format!("plugin {origin}: {error}"))?;
+    // `goal` owns a reserved core frame and the goal compatibility projection:
+    // only the embedded source may use that name, whatever the duplicate
+    // detection says and before anything is compiled or probed.
+    if manifest.name == "goal" && !origin.starts_with("embedded:") {
+        return Err(format!(
+            "plugin 'goal' is reserved for the embedded goal plugin ({origin})"
+        ));
+    }
     let entries = loader::entries_of(&raw.entries, &manifest.capabilities)
         .map_err(|error| format!("plugin '{}': {error}", manifest.name))?;
-    let compiled =
-        loader::compile(source).map_err(|error| format!("plugin '{}': {error}", manifest.name))?;
     let commands = if manifest.supports(Capability::Commands) {
         vec![command_spec(&manifest)]
     } else {
         Vec::new()
     };
+    if !enabled(&manifest) {
+        // Manifest and entries are validated, but the program never runs:
+        // a disabled plugin must not execute its top-level code.
+        return Ok(Arc::new(PsychoPlugin {
+            manifest,
+            compiled: None,
+            entries,
+            limits,
+            commands,
+        }));
+    }
+    let compiled =
+        loader::compile(source).map_err(|error| format!("plugin '{}': {error}", manifest.name))?;
     let plugin = PsychoPlugin {
         manifest,
-        compiled,
+        compiled: Some(compiled),
         entries,
         limits,
         commands,
