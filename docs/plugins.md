@@ -1,7 +1,7 @@
 # Session plugins (#142, #143)
 
 Session plugins are the extensible surface for session mechanisms (the goal
-mechanism is the first planned plugin, ported in a later stage). A plugin can
+mechanism is the first shipped plugin, `plugins/goal.ps`). A plugin can
 register slash commands, keep per-session state, contribute a prompt section,
 observe the end of a turn, add fields to the session view and expose an
 owner-scoped RPC value.
@@ -203,7 +203,8 @@ A plugin frame must stay in the plugin's own type namespace:
   plugin-supplied `plugin` field is overwritten.
 - A frame whose type is exactly the plugin name is the plugin's own
   top-level frame and passes through unchanged. This is what keeps the goal
-  plugin's `{"type":"goal","goal":...}` frame byte-identical to the core one.
+  plugin's `{"type":"goal","goal":...}` frame byte-identical to the
+  pre-plugin one.
 - Reserved core types (`done`, `error`, `user`, `assistant`, `step`,
   `tool_call`, `tool_result`, `note`, `goal`) are rejected outside the
   plugin's own name, and manifest names are validated against the same list
@@ -317,12 +318,14 @@ of the last stamp handed out.
   `CommandSpec::run` is ignored for plugin commands (it is `None` for
   psychoscript commands).
 - **Prompt**: on every model step the enabled plugins' sections are appended
-  to the system prompt **after** the goal section. Sections are text only:
-  they never change the tool catalogue, permissions or sandbox policy. A
-  failing section is skipped, not fatal.
-- **Turn**: after a successful turn, core goal auto-verification runs first,
-  then every enabled turn-hook plugin. A plugin error becomes a `note` in the
-  transcript and on the SSE stream; it never fails the turn.
+  to the system prompt after the core and owner sections, in registry order
+  (the shipped goal plugin is one of them). Sections are text only: they never
+  change the tool catalogue, permissions or sandbox policy. A failing section
+  is skipped, not fatal.
+- **Turn**: after a successful turn every enabled turn-hook plugin runs in
+  registry order; the goal plugin's automatic verification is one of them. Its
+  frames are emitted before the single terminal `done`. A plugin error becomes
+  a `note` in the transcript and on the SSE stream; it never fails the turn.
 - **RPC**: `GET /api/sessions/:id/plugins/{name}` (authenticated, owner-only,
   rate-limited per user) maps to `rpc(method, params)` with method `get` and
   empty params, and returns the plugin's JSON unchanged. The `get` binding set
@@ -332,9 +335,12 @@ of the last stamp handed out.
   `500 plugin request failed`; details never reach the response.
 - **Session view**: for the owner, `GET /api/sessions/:id` gains one field per
   enabled session-view plugin, keyed by plugin name and computed from its `get`
-  RPC. Core fields (including `goal` and `pendingAutomations`) are inserted
-  first, so a plugin can add a field but never replace one; failing plugins are
-  skipped.
+  RPC. Core fields (including `pendingAutomations`) are inserted first, so a
+  plugin can add a field but never replace one; failing plugins are skipped.
+  The owner payload always carries `goal` (explicit `null` when absent, as
+  before the port). For shared readers only the `goal` compatibility field is
+  projected; every other plugin field stays owner-only, and an absent goal is
+  again an explicit `null`.
 
 ## How to add a plugin
 

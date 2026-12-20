@@ -375,8 +375,11 @@ impl Store {
                BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;",
         )
         .map_err(|e| format!("cannot initialise database: {e}"))?;
-        crate::goals::ensure_schema(&conn)?;
         crate::plugin_state::ensure_schema(&conn)?;
+        // One-time compatibility shim: a database from before #144 still has
+        // the core `session_goals` table; move it into the generic store and
+        // drop it. A corrupt row aborts the open (fail closed).
+        crate::goals::migrate(&conn, &crypto)?;
         crate::automation_store::ensure_schema(&conn)?;
         crate::automation_observability_store::ensure_schema(&conn)?;
         crate::mcp_event_store::ensure_schema(&conn)?;
@@ -520,7 +523,8 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Shared with `goals.rs` so goal storage stays out of this ratcheted file.
+    /// Crate-wide access to the connection for the store modules, so their
+    /// SQL stays out of this ratcheted file.
     pub(crate) fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.lock()
     }
@@ -1379,7 +1383,6 @@ impl Store {
         crate::queue_store::rekey(&transaction, old, new)?;
         crate::gate_store::rekey(&transaction, old, new)?;
         crate::policy_store::rekey(&transaction, old, new)?;
-        crate::goals::rekey(&transaction, old, new)?;
         crate::plugin_state::rekey(&transaction, old, new)?;
         crate::kv_store::rekey(&transaction, old, new)?;
         crate::mcp_policy_store::rekey(&transaction, old, new)?;

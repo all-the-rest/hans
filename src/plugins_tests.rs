@@ -262,6 +262,7 @@ fn full_capabilities_expose_commands_prompt_turn_rpc_and_view() {
             Capability::TurnHook,
             Capability::Rpc,
             Capability::SessionView,
+            Capability::Emit,
         ],
         true,
         |fake| {
@@ -310,13 +311,48 @@ fn full_capabilities_expose_commands_prompt_turn_rpc_and_view() {
         plugins.session_view(&store, &session),
         vec![("wide".to_string(), json!({"ok": true}))]
     );
+    // The named lookup is the pre-plugin `goal` compatibility projection for
+    // shared readers; unknown or incapable names stay absent.
+    assert_eq!(
+        plugins.session_view_for(&store, &session, "wide"),
+        Some(("wide".to_string(), json!({"ok": true})))
+    );
+    assert_eq!(plugins.session_view_for(&store, &session, "ghost"), None);
+}
+
+#[test]
+fn named_session_view_projection_stays_owner_scoped_by_capability() {
+    let (store, session) = store_with_session("named-view");
+    let with = fake_with("with", &[Capability::SessionView], true, |fake| {
+        fake.rpc_result = Some(json!({"ok": true}));
+    });
+    let without = fake("without", &[]);
+    let plugins = registry(vec![with, without], PluginsConfig::default());
+
+    // The full view is owner-only; the named projection exists solely for
+    // the `goal` compatibility field on shared sessions.
+    assert_eq!(
+        plugins.session_view(&store, &session),
+        vec![("with".to_string(), json!({"ok": true}))]
+    );
+    assert_eq!(
+        plugins.session_view_for(&store, &session, "with"),
+        Some(("with".to_string(), json!({"ok": true})))
+    );
+    assert_eq!(plugins.session_view_for(&store, &session, "without"), None);
+    assert_eq!(plugins.session_view_for(&store, &session, "missing"), None);
 }
 
 #[test]
 fn after_turn_errors_become_sanitized_notes_and_disabled_plugins_stay_quiet() {
-    let failing = fake_with("failing", &[Capability::TurnHook], true, |fake| {
-        fake.fail_turn = true;
-    });
+    let failing = fake_with(
+        "failing",
+        &[Capability::TurnHook, Capability::Emit],
+        true,
+        |fake| {
+            fake.fail_turn = true;
+        },
+    );
     let disabled = fake_with("disabled", &[Capability::TurnHook], false, |_| {});
     let plugins = registry(vec![failing, disabled], PluginsConfig::default());
     let (store, session) = store_with_session("turn-errors");
@@ -472,9 +508,93 @@ fn manifest_names_cannot_take_reserved_core_frame_types() {
             "{name} must be reserved"
         );
     }
+    // A dotted name cannot borrow a reserved namespace either.
+    for name in ["session.created", "goal.sub", "note.extra"] {
+        assert!(
+            validate_manifest(&PluginManifest::new(name, "1")).is_err(),
+            "{name} must be reserved through its first segment"
+        );
+    }
     // `goal` is the one owner-approved reserved name (the goal mechanism).
     validate_manifest(&PluginManifest::new("goal", "1")).unwrap();
     validate_manifest(&PluginManifest::new("example", "1")).unwrap();
+}
+
+#[test]
+fn dotted_plugin_names_cannot_overlap() {
+    for names in [["foo", "foo.bar"], ["foo.bar", "foo"]] {
+        assert!(
+            Plugins::from_plugins(
+                vec![fake(names[0], &[]), fake(names[1], &[])],
+                &PluginsConfig::default()
+            )
+            .is_err(),
+            "{names:?} share one frame namespace"
+        );
+    }
+    // A shared prefix that is not a dotted segment is fine.
+    Plugins::from_plugins(
+        vec![fake("foo", &[]), fake("foobar", &[])],
+        &PluginsConfig::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn disabled_plugin_state_pins_without_running_its_code() {
+    let unpinned = fake_with("unpinned", &[Capability::SessionState], true, |_| {});
+    let enabled = registry(vec![unpinned.clone()], PluginsConfig::default());
+    assert!(!enabled.pins_session("unpinned", &json!({})));
+    assert!(enabled.pins_session("vanished", &json!({})));
+
+    // A disabled plugin is never executed, so its state pins conservatively.
+    let disabled = registry(vec![unpinned], configured("unpinned", false));
+    assert!(disabled.pins_session("unpinned", &json!({})));
+}
+
+#[test]
+fn emit_helpers_require_the_emit_capability() {
+    let (store, session) = store_with_session("emit-capability");
+    let sandbox = sandbox();
+    let mut emit = |_event: &Value| true;
+
+    let without = fake("without", &[]);
+    {
+        let mut view = PluginCommand::new(
+            PluginSession::new(&store, &session, without.as_ref()),
+            &sandbox,
+            &mut emit,
+        );
+        assert!(view.emit(&json!({"type": "without"})).is_err());
+    }
+    {
+        let mut turn = PluginTurn::new(
+            PluginSession::new(&store, &session, without.as_ref()),
+            &sandbox,
+            &mut emit,
+            10,
+        );
+        assert!(turn.emit(&json!({"type": "without"})).is_err());
+    }
+
+    let with = fake("with", &[Capability::Emit]);
+    {
+        let mut view = PluginCommand::new(
+            PluginSession::new(&store, &session, with.as_ref()),
+            &sandbox,
+            &mut emit,
+        );
+        assert!(view.emit(&json!({"type": "with"})).unwrap());
+    }
+    {
+        let mut turn = PluginTurn::new(
+            PluginSession::new(&store, &session, with.as_ref()),
+            &sandbox,
+            &mut emit,
+            10,
+        );
+        assert!(turn.emit(&json!({"type": "with"})).unwrap());
+    }
 }
 
 #[test]

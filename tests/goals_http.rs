@@ -336,6 +336,21 @@ fn a_successful_turn_automatically_verifies_the_goal() {
     let goal = goal_event(&body);
     assert_eq!(goal["status"], "verified");
     assert_eq!(goal["lastCheck"]["ok"], true);
+    // The after-turn verification frame precedes the single terminal frame,
+    // so a client that stops at `done` has already seen the goal update.
+    let events = events(&body);
+    let goal_at = events
+        .iter()
+        .position(|event| event["type"] == "goal")
+        .unwrap();
+    let done_at: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "done")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(done_at.len(), 1, "exactly one done: {events:?}");
+    assert!(goal_at < done_at[0], "goal before done: {events:?}");
 
     let id_fail = session(&server, &admin);
     command(&server, &admin, &id_fail, "goal", "finish the release");
@@ -365,7 +380,7 @@ fn unknown_command_is_rejected_without_a_transcript_entry() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(
         json_body(&body)["message"],
-        "unknown command: /bogus (known: /goal, /automation, /function, /help)"
+        "unknown command: /bogus (known: /automation, /function, /help, /goal)"
     );
 
     let (status, body) = command(&server, &admin, &id, "", "");

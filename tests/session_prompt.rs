@@ -6,7 +6,6 @@
 //! unchanged value.
 
 use hans::db::{NewMessage, Store};
-use hans::goals::Goal;
 use hans::run_pins::{RunPins, SystemPromptMode};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -220,10 +219,18 @@ fn injection_order_modes_plan_subagents_and_next_step() {
             Some("SESSION_PROMPT_MARKER"),
         )
         .unwrap();
-    let goal = Goal::new("GOAL_MARKER".to_string());
-    let context = app
-        .agent
-        .context_for_step(&session, "alice", 0, Some(&goal), None);
+    hans::plugin_state::save(
+        &app.store,
+        "goal",
+        &session.id,
+        "alice",
+        &json!({
+            "text": "GOAL_MARKER", "status": "active", "verify": null,
+            "lastCheck": null, "rounds": 0, "maxRounds": 50
+        }),
+    )
+    .unwrap();
+    let context = app.agent.context_for_step(&session, "alice", 0, None);
     let prompt = prompt_string(&context.system_message);
     let base = prompt.find("You are Hans, a coding agent.").unwrap();
     let sandbox = prompt.find("Sandbox user: alice").unwrap();
@@ -241,7 +248,7 @@ fn injection_order_modes_plan_subagents_and_next_step() {
     let mut pins = RunPins::new(Vec::new(), SystemPromptMode::Default);
     let context = app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     let prompt = prompt_string(&context.system_message);
     assert!(prompt.contains("You are Hans, a coding agent."));
     assert!(prompt.contains("SESSION_PROMPT_MARKER"));
@@ -260,7 +267,7 @@ fn injection_order_modes_plan_subagents_and_next_step() {
             Some("PLAN_PROMPT_MARKER"),
         )
         .unwrap();
-    let context = app.agent.context_for_step(&plan, "alice", 0, None, None);
+    let context = app.agent.context_for_step(&plan, "alice", 0, None);
     assert!(prompt_string(&context.system_message).contains("PLAN_PROMPT_MARKER"));
     let names = tool_names(&context.tools);
     for write_tool in ["shell", "write_file", "edit_file", "code", "task"] {
@@ -275,7 +282,7 @@ fn injection_order_modes_plan_subagents_and_next_step() {
         .store
         .create_agent_session("alice", "child", "general", Some(&session.id))
         .unwrap();
-    let child_context = app.agent.context_for_step(&child, "alice", 1, None, None);
+    let child_context = app.agent.context_for_step(&child, "alice", 1, None);
     assert!(!prompt_string(&child_context.system_message).contains("SESSION_PROMPT_MARKER"));
 
     // A PATCH is visible at the next step even from a stale session snapshot.
@@ -283,7 +290,7 @@ fn injection_order_modes_plan_subagents_and_next_step() {
         .store
         .set_session_system_prompt(&session.id, "alice", Some("NEXT_STEP_MARKER"))
         .unwrap());
-    let next = app.agent.context_for_step(&session, "alice", 0, None, None);
+    let next = app.agent.context_for_step(&session, "alice", 0, None);
     let prompt = prompt_string(&next.system_message);
     assert!(prompt.contains("NEXT_STEP_MARKER"), "{prompt}");
     assert!(!prompt.contains("SESSION_PROMPT_MARKER"), "{prompt}");
@@ -429,7 +436,7 @@ fn pinned_run_keeps_captured_tools_but_re_reads_the_session_prompt() {
     let mut pins = RunPins::new(Vec::new(), SystemPromptMode::Default);
     let first = app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert!(
         pins.tools.is_some(),
         "the first pinned step captures the tools"
@@ -445,7 +452,7 @@ fn pinned_run_keeps_captured_tools_but_re_reads_the_session_prompt() {
         .unwrap());
     let second = app
         .agent
-        .context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+        .context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     let prompt = prompt_string(&second.system_message);
     assert!(prompt.contains("PROMPT_TWO"), "{prompt}");
     assert!(!prompt.contains("PROMPT_ONE"), "{prompt}");

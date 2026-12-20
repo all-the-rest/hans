@@ -26,7 +26,7 @@
 //!
 //! #108: the session row also carries the owner-provided system prompt. It is
 //! re-read every step like the MCP subset (a PATCH applies at the next step),
-//! appended after the owner custom instructions and before the goal, and it is
+//! appended after the owner custom instructions and before plugin sections, and it is
 //! an instruction layer only: it never changes the tool catalogue. It applies
 //! in every prompt mode, including automation `systemPrompt: "default"`,
 //! because it is not the agent-specific part. Subagent sessions do not inherit
@@ -38,7 +38,6 @@
 use super::{prompt_impl, Agent};
 use crate::agents;
 use crate::db::Session;
-use crate::goals::Goal;
 use crate::run_pins::{RunPins, SystemPromptMode};
 use serde_json::{json, Value};
 
@@ -63,17 +62,9 @@ impl Agent {
         session: &Session,
         username: &str,
         depth: u32,
-        goal: Option<&Goal>,
         model_id: Option<&str>,
     ) -> StepContext {
-        self.context_for_step_with_pins(
-            session,
-            username,
-            depth,
-            goal,
-            model_id,
-            &mut RunPins::default(),
-        )
+        self.context_for_step_with_pins(session, username, depth, model_id, &mut RunPins::default())
     }
 
     /// #106 variant: `pins` carries an automation's fixed MCP subset, prompt
@@ -84,7 +75,6 @@ impl Agent {
         session: &Session,
         username: &str,
         depth: u32,
-        goal: Option<&Goal>,
         model_id: Option<&str>,
         pins: &mut RunPins,
     ) -> StepContext {
@@ -132,12 +122,9 @@ impl Agent {
         if let Some(session_prompt) = session_prompt {
             prompt.push_str(&crate::session_prompt::section(session_prompt));
         }
-        if let Some(goal) = goal {
-            prompt.push_str(&prompt_impl::goal_prompt(goal));
-        }
-        // Plugin sections come after the goal, from the one app-wide
-        // registry. A plugin prompt failure is fail-soft: it is skipped and
-        // can never widen tools or permissions.
+        // Plugin sections (including the goal section, #144) come from the
+        // one app-wide registry. A plugin prompt failure is fail-soft: it is
+        // skipped and can never widen tools or permissions.
         for section in self.plugins.prompt_sections(&self.store, session) {
             prompt.push_str(&format!("\n\n[{}]\n{}", section.label, section.text));
         }

@@ -540,13 +540,14 @@ fn automation_claim_sequence_admits_one_holder_and_owner_only_settle() {
     .check();
 }
 
-// ---------- goals: command state machine against the real store ----------
+// ---------- goals: plugin command state machine against the real store ----------
 
 #[tear_pbt::test]
 fn goal_command_sequence_follows_the_documented_transitions() {
     use hans::commands::CommandContext;
     use hans::config::{SandboxConfig, SandboxRuntime};
-    use hans::goals::{command, load, GoalStatus};
+    use hans::config_plugins::PluginsConfig;
+    use hans::plugins::Plugins;
     use hans::sandbox::Sandbox;
     use serde_json::Value as JsonValue;
     use std::sync::Arc;
@@ -588,8 +589,12 @@ fn goal_command_sequence_follows_the_documented_transitions() {
 
         let store = Arc::new(store);
         let sandbox = Arc::new(sandbox);
+        let plugins = Plugins::from_config(&PluginsConfig::default()).unwrap();
+        let load = |store: &Store, id: &str| -> Option<JsonValue> {
+            hans::plugin_state::load(store, "goal", id).unwrap()
+        };
         let run = |&(kind, idx, cmd_idx, flag): &(u8, u8, u8, bool)| {
-            let before = load(&store, &session.id).unwrap();
+            let before = load(&store, &session.id);
             let args = match kind {
                 0 => texts[idx as usize].to_string(),
                 1 => format!("verify {}", verify_cmds[cmd_idx as usize]),
@@ -610,97 +615,108 @@ fn goal_command_sequence_follows_the_documented_transitions() {
                 session: &session,
                 username: "alice",
                 automation: None,
-                plugins: None,
+                plugins: Some(&plugins),
                 emit: &mut emit,
             };
-            command(&mut ctx, &args).unwrap();
+            hans::commands::run(&mut ctx, "goal", &args).unwrap();
             drop(ctx);
-            let after = load(&store, &session.id).unwrap();
+            let after = load(&store, &session.id);
+            let verify = |goal: &Option<JsonValue>| -> JsonValue {
+                goal.as_ref()
+                    .map(|goal| goal["verify"].clone())
+                    .unwrap_or(JsonValue::Null)
+            };
+            let last_check = |goal: &Option<JsonValue>| -> JsonValue {
+                goal.as_ref()
+                    .map(|goal| goal["lastCheck"].clone())
+                    .unwrap_or(JsonValue::Null)
+            };
             match kind {
                 0 => {
                     let goal = after.as_ref().expect("set must create a goal");
-                    prop_assert_eq!(goal.text, texts[idx as usize]);
-                    prop_assert_eq!(goal.status, GoalStatus::Active);
-                    prop_assert_eq!(goal.verify, before.as_ref().and_then(|g| g.verify.clone()));
-                    prop_assert!(goal.last_check.is_none());
+                    prop_assert_eq!(goal["text"].as_str(), Some(texts[idx as usize]));
+                    prop_assert_eq!(goal["status"].as_str(), Some("active"));
+                    prop_assert_eq!(verify(&after), verify(&before));
+                    prop_assert!(last_check(&after).is_null());
                 }
                 1 => {
                     let cmd = verify_cmds[cmd_idx as usize];
                     match &before {
                         None => prop_assert!(after.is_none(), "verify-cmd created a goal"),
                         Some(prev) => {
-                            let goal = after.unwrap();
-                            prop_assert_eq!(goal.status, GoalStatus::Active);
-                            prop_assert_eq!(goal.verify, (cmd != "none").then(|| cmd.to_string()));
-                            prop_assert_eq!(goal.text, prev.text);
-                            prop_assert!(goal.last_check.is_none());
+                            let goal = after.as_ref().unwrap();
+                            prop_assert_eq!(goal["status"].as_str(), Some("active"));
+                            let expected = if cmd == "none" {
+                                JsonValue::Null
+                            } else {
+                                JsonValue::String(cmd.to_string())
+                            };
+                            prop_assert_eq!(verify(&after), expected);
+                            prop_assert_eq!(goal["text"].as_str(), prev["text"].as_str());
+                            prop_assert!(last_check(&after).is_null());
                         }
                     }
                 }
                 2 => match &before {
                     None => prop_assert!(after.is_none()),
-                    Some(prev) => match &prev.verify {
+                    Some(prev) => match prev["verify"].as_str() {
                         None => prop_assert_eq!(after.as_ref(), Some(prev)),
                         Some(cmd) => {
-                            let goal = after.unwrap();
+                            let goal = after.as_ref().unwrap();
                             let expect_ok = cmd == "true";
                             prop_assert_eq!(
-                                goal.status,
-                                if expect_ok {
-                                    GoalStatus::Verified
-                                } else {
-                                    GoalStatus::Paused
-                                },
-                                "verify cmd {cmd}"
+                                goal["status"].as_str(),
+                                Some(if expect_ok { "verified" } else { "paused" }),
+                                "verify cmd {}",
+                                cmd
                             );
-                            let check = goal.last_check.as_ref().expect("check recorded");
-                            prop_assert_eq!(check.ok, expect_ok);
-                            prop_assert_eq!(
-                                check.code,
-                                if cmd == "exit 3" {
-                                    3
-                                } else if expect_ok {
-                                    0
-                                } else {
-                                    1
-                                }
-                            );
-                            prop_assert_eq!(goal.text, prev.text);
-                            prop_assert_eq!(goal.verify.as_deref(), Some(cmd.as_str()));
+                            let check = &goal["lastCheck"];
+                            prop_assert_eq!(check["ok"].as_bool(), Some(expect_ok));
+                            let code = if cmd == "exit 3" {
+                                3
+                            } else if expect_ok {
+                                0
+                            } else {
+                                1
+                            };
+                            prop_assert_eq!(check["code"].as_i64(), Some(code));
+                            prop_assert_eq!(goal["text"].as_str(), prev["text"].as_str());
+                            prop_assert_eq!(goal["verify"].as_str(), Some(cmd));
                         }
                     },
                 },
                 3 => match &before {
                     None => prop_assert!(after.is_none()),
-                    Some(prev) if prev.status == GoalStatus::Paused => {
+                    Some(prev) if prev["status"] == "paused" => {
                         prop_assert_eq!(after.as_ref(), Some(prev))
                     }
                     Some(prev) => {
-                        let goal = after.unwrap();
-                        prop_assert_eq!(goal.status, GoalStatus::Paused);
-                        prop_assert_eq!(goal.text, prev.text);
-                        prop_assert_eq!(goal.verify, prev.verify);
-                        prop_assert_eq!(goal.last_check, prev.last_check);
+                        let goal = after.as_ref().unwrap();
+                        prop_assert_eq!(goal["status"].as_str(), Some("paused"));
+                        prop_assert_eq!(goal["text"].as_str(), prev["text"].as_str());
+                        prop_assert_eq!(goal["verify"].clone(), prev["verify"].clone());
+                        prop_assert_eq!(goal["lastCheck"].clone(), prev["lastCheck"].clone());
                     }
                 },
                 4 => match &before {
                     None => prop_assert!(after.is_none()),
-                    Some(prev) if prev.status == GoalStatus::Active => {
+                    Some(prev) if prev["status"] == "active" => {
                         prop_assert_eq!(after.as_ref(), Some(prev))
                     }
                     Some(prev) => {
-                        let goal = after.unwrap();
-                        prop_assert_eq!(goal.status, GoalStatus::Active);
-                        prop_assert_eq!(goal.text, prev.text);
-                        prop_assert_eq!(goal.verify, prev.verify);
-                        prop_assert_eq!(goal.last_check, prev.last_check);
+                        let goal = after.as_ref().unwrap();
+                        prop_assert_eq!(goal["status"].as_str(), Some("active"));
+                        prop_assert_eq!(goal["text"].as_str(), prev["text"].as_str());
+                        prop_assert_eq!(goal["verify"].clone(), prev["verify"].clone());
+                        prop_assert_eq!(goal["lastCheck"].clone(), prev["lastCheck"].clone());
                     }
                 },
                 _ if flag => {
-                    prop_assert_eq!(after, before, "over-long goal text changed the goal");
+                    prop_assert_eq!(after, before, "over-long goal text changed the goal")
                 }
                 _ => prop_assert!(after.is_none(), "clear left a goal"),
             }
+            let _ = events;
         };
         for op in &ops {
             run(op);

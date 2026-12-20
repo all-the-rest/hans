@@ -135,7 +135,7 @@ fn guidance_is_selected_per_model_and_unknown_keeps_the_prompt() {
     let gpt = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m-gpt"));
+        .context_for_step(&session, "alice", 0, Some("m-gpt"));
     let gpt_prompt = prompt_string(&gpt.system_message);
     assert!(gpt_prompt.contains("Model guidance (GPT family):"));
     for sentence in [
@@ -151,7 +151,7 @@ fn guidance_is_selected_per_model_and_unknown_keeps_the_prompt() {
     let claude = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m-claude"));
+        .context_for_step(&session, "alice", 0, Some("m-claude"));
     let claude_prompt = prompt_string(&claude.system_message);
     assert!(claude_prompt.contains("Model guidance (Claude family):"));
     assert!(!claude_prompt.contains("Model guidance (GPT family):"));
@@ -160,11 +160,8 @@ fn guidance_is_selected_per_model_and_unknown_keeps_the_prompt() {
     let unknown = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m-unknown"));
-    let none = s
-        .app
-        .agent
-        .context_for_step(&session, "alice", 0, None, None);
+        .context_for_step(&session, "alice", 0, Some("m-unknown"));
+    let none = s.app.agent.context_for_step(&session, "alice", 0, None);
     assert_eq!(unknown.system_message, none.system_message);
     assert_eq!(unknown.tools, gpt.tools);
     assert!(!prompt_string(&unknown.system_message).contains("Model guidance ("));
@@ -172,7 +169,7 @@ fn guidance_is_selected_per_model_and_unknown_keeps_the_prompt() {
     let custom = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m-custom"));
+        .context_for_step(&session, "alice", 0, Some("m-custom"));
     let custom_prompt = prompt_string(&custom.system_message);
     assert!(custom_prompt.contains(OVERRIDE));
     assert!(!custom_prompt.contains("Model guidance (Claude family):"));
@@ -189,7 +186,7 @@ fn plan_stays_read_only_with_a_gpt_model() {
     let context = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m-gpt"));
+        .context_for_step(&session, "alice", 0, Some("m-gpt"));
     assert!(prompt_string(&context.system_message).contains("Model guidance (GPT family):"));
     let names = tool_names(&context.tools);
     for write_tool in ["shell", "write_file", "edit_file", "code"] {
@@ -209,7 +206,7 @@ fn session_model_switch_changes_the_prompt_on_the_next_step() {
     let before = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some(&default_id));
+        .context_for_step(&session, "alice", 0, Some(&default_id));
     assert!(prompt_string(&before.system_message).contains("Model guidance (GPT family):"));
 
     assert!(s
@@ -227,7 +224,7 @@ fn session_model_switch_changes_the_prompt_on_the_next_step() {
     let after = s
         .app
         .agent
-        .context_for_step(&updated, "alice", 0, None, updated.model.as_deref());
+        .context_for_step(&updated, "alice", 0, updated.model.as_deref());
     let after_prompt = prompt_string(&after.system_message);
     assert!(after_prompt.contains("Model guidance (Claude family):"));
     assert!(!after_prompt.contains("Model guidance (GPT family):"));
@@ -239,11 +236,21 @@ fn owner_instructions_and_goal_keep_their_position_after_guidance() {
     hans::policy_store::put_instructions(&s.app.store, "alice", "general", "OWNER_RULE_MARKER")
         .unwrap();
     let session = s.app.store.create_session("alice", "ctx").unwrap();
-    let goal = hans::goals::Goal::new("GOAL_MARKER".to_string());
+    hans::plugin_state::save(
+        &s.app.store,
+        "goal",
+        &session.id,
+        "alice",
+        &json!({
+            "text": "GOAL_MARKER", "status": "active", "verify": null,
+            "lastCheck": null, "rounds": 0, "maxRounds": 50
+        }),
+    )
+    .unwrap();
     let context = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, Some(&goal), Some("m-gpt"));
+        .context_for_step(&session, "alice", 0, Some("m-gpt"));
     let prompt = prompt_string(&context.system_message);
     let base = prompt.find("You are Hans, a coding agent.").unwrap();
     let guidance = prompt.find("Model guidance (GPT family):").unwrap();
@@ -304,14 +311,14 @@ fn subagent_session_uses_its_own_resolved_model() {
         .get_session(&child.id, "alice")
         .unwrap()
         .unwrap();
-    let parent_ctx =
-        s.app
-            .agent
-            .context_for_step(&parent, "alice", 0, None, parent.model.as_deref());
+    let parent_ctx = s
+        .app
+        .agent
+        .context_for_step(&parent, "alice", 0, parent.model.as_deref());
     let child_ctx = s
         .app
         .agent
-        .context_for_step(&child, "alice", 1, None, child.model.as_deref());
+        .context_for_step(&child, "alice", 1, child.model.as_deref());
     let parent_prompt = prompt_string(&parent_ctx.system_message);
     let child_prompt = prompt_string(&child_ctx.system_message);
     assert!(parent_prompt.contains("Model guidance (GPT family):"));

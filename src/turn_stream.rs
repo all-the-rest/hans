@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Commands use the exact SSE framing of a message turn, but no session lock:
-/// they never run the model and only touch the goal row and note transcript.
+/// they never run the model and only touch plugin state and the note transcript.
 pub(crate) fn stream_command(
     app: &App,
     stream: &mut TcpStream,
@@ -148,41 +148,59 @@ pub(crate) fn stream_messages(
     out.write_all(headers.as_bytes())
         .map_err(|e| HttpError::new(500, e.to_string()))?;
 
-    let mut emit = |event: &Value| -> bool {
-        let line = format!("data: {event}\n\n");
-        out.write_all(line.as_bytes()).is_ok()
-    };
-
-    match app.agent.run_with_model(
-        session,
-        username,
-        content,
-        &mut emit,
-        &cancel,
-        Some(lock),
-        model_override,
-    ) {
-        Ok(_) => {
-            let _ =
-                crate::goals::auto_verify(&app.store, &app.sandbox, session, username, &mut emit);
-            // Plugin turn hooks run after the core goal check; every error is
-            // a note in the transcript, never a failed stream.
-            for note in app.plugins.after_turn(
-                &app.store,
-                &app.sandbox,
-                session,
-                &mut emit,
-                app.config.queue_max_depth,
-                Some(cancel.clone()),
-            ) {
-                let _ = crate::goals::emit_note(&app.store, session, username, &note, &mut emit);
+    // Terminal-frame ownership stays in this orchestrator: the agent's
+    // `done` frame is held back until the after-turn plugin hooks (including
+    // the goal's automatic verification) have emitted their frames, so a
+    // client that stops at `done` sees everything.
+    let mut terminal: Option<Value> = None;
+    let outcome = {
+        let mut emit = |event: &Value| -> bool {
+            if event["type"] == "done" {
+                terminal = Some(event.clone());
+                return true;
             }
+            let line = format!("data: {event}\n\n");
+            out.write_all(line.as_bytes()).is_ok()
+        };
+        let run = app.agent.run_with_model(
+            session,
+            username,
+            content,
+            &mut emit,
+            &cancel,
+            Some(lock),
+            model_override,
+        );
+        match run {
+            Ok(_) => {
+                // Every plugin error is a note in the transcript, never a
+                // failed stream.
+                for note in app.plugins.after_turn(
+                    &app.store,
+                    &app.sandbox,
+                    session,
+                    &mut emit,
+                    app.config.queue_max_depth,
+                    Some(cancel.clone()),
+                ) {
+                    let _ = crate::plugin_session::emit_note(
+                        &app.store, session, username, &note, &mut emit,
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => {
-            if !cancel.load(Ordering::Relaxed) {
-                let message = error.replace('"', "'");
-                let _ = emit(&json!({"type": "error", "message": message}));
-            }
+    };
+    if let Some(done) = terminal {
+        let line = format!("data: {done}\n\n");
+        let _ = out.write_all(line.as_bytes());
+    }
+    if let Err(error) = outcome {
+        if !cancel.load(Ordering::Relaxed) {
+            let message = error.replace('"', "'");
+            let line = format!("data: {}\n\n", json!({"type": "error", "message": message}));
+            let _ = out.write_all(line.as_bytes());
         }
     }
     done.store(true, Ordering::Relaxed);

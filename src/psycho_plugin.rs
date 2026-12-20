@@ -334,10 +334,10 @@ impl SessionPlugin for PsychoPlugin {
         if !self.manifest.supports(Capability::Rpc) || !self.has(loader::Entry::Rpc) {
             return Err("sessionView requires the rpc capability and entry".to_string());
         }
+        // Null is a value, not an omission: a session-view field stays
+        // present and explicitly null when the plugin has nothing yet (the
+        // pre-plugin `goal: null` contract).
         let value = self.rpc(session, "get", &json!({}))?;
-        if value.is_null() {
-            return Ok(None);
-        }
         Ok(Some((self.manifest.name.clone(), value)))
     }
 }

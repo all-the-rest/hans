@@ -398,7 +398,8 @@ fn note(
         }
         true
     };
-    crate::goals::emit_note(store, session, owner, &text, &mut sink).map_err(plugin_error)?;
+    crate::plugin_session::emit_note(store, session, owner, &text, &mut sink)
+        .map_err(plugin_error)?;
     Ok(HostValue::Undefined)
 }
 
@@ -433,16 +434,55 @@ fn exec(
     cancel: Option<&AtomicBool>,
     args: Vec<HostValue>,
 ) -> HostResult {
-    let command = string_arg(args, "hans.exec")?;
+    if args.is_empty() || args.len() > 2 {
+        return Err(type_error(
+            "hans.exec expects a command and optional {maxBytes} options",
+        ));
+    }
+    let mut args = args.into_iter();
+    let command = match args.next() {
+        Some(HostValue::String(text)) => text.to_string_lossy().into_owned(),
+        _ => return Err(type_error("hans.exec expects a string command")),
+    };
+    let max_bytes = match args.next() {
+        None => None,
+        Some(options) => {
+            let options = options
+                .to_json()
+                .ok_or_else(|| type_error("hans.exec options must be an object"))?;
+            let object = options
+                .as_object()
+                .ok_or_else(|| type_error("hans.exec options must be an object"))?;
+            for key in object.keys() {
+                if key != "maxBytes" {
+                    return Err(type_error(format!(
+                        "hans.exec options has an unknown key: {key}"
+                    )));
+                }
+            }
+            match object.get("maxBytes") {
+                None => None,
+                Some(Value::Number(number)) => match number.as_u64() {
+                    Some(bytes) if bytes > 0 => Some(bytes as usize),
+                    _ => return Err(type_error("hans.exec maxBytes must be a positive integer")),
+                },
+                Some(_) => return Err(type_error("hans.exec maxBytes must be a positive integer")),
+            }
+        }
+    };
     let Some(sandbox) = sandbox else {
         return Err(plugin_error("hans.exec is not available in this entry"));
     };
+    // Downward only: a plugin may ask for less output than the sandbox allows,
+    // never for more.
+    let max_bytes = max_bytes.map(|bytes| bytes.min(sandbox.config().max_output_bytes));
     let result = sandbox
         .exec(
             owner,
             &command,
             ExecOptions {
                 cancel,
+                max_bytes,
                 ..ExecOptions::default()
             },
         )

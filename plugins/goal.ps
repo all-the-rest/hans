@@ -1,0 +1,422 @@
+// hans-plugin: {"name":"goal","version":"1.0.0","apiVersion":"1","description":"Session goals: /goal, server-verified checks, prompt section","capabilities":["commands","sessionState","promptSection","turnHook","rpc","sandboxExec","audit","emit","sessionView"],"entries":["command","promptSection","afterTurn","rpc","pinsSession"],"enabledByDefault":true}
+
+// Session goals (#42, ported to the plugin API in #144). The model can never
+// move a goal to `verified`: only a successful run of the owner's verification
+// command inside the sandbox can, and only the host writes the check result
+// through the CAS (`saveIfCurrent`) so a slow check cannot undo a pause/clear.
+//
+// State: { text, status: active|paused|verified, verify, lastCheck,
+//          rounds, maxRounds, verdict }
+// `updatedAt` is not stored: the row's own version stamp is the client-visible
+// timestamp, so a migrated goal keeps its old `updated_at` value.
+// The advisory `verdict` (done|continue|blocked|paused|wait) can only decide
+// whether a round continues; it never sets a status.
+
+const MAX_BYTES = 8 * 1024;
+const OUTPUT_BYTES = 4096;
+const EXCERPT_CHARS = 160;
+const DEFAULT_MAX_ROUNDS = 50;
+const NO_GOAL = "No goal set. Use /goal <text> to set one.";
+
+function now() {
+  return Date.now();
+}
+
+function bytes(text) {
+  return new TextEncoder().encode(String(text)).length;
+}
+
+function normalize(state) {
+  if (!state || typeof state !== "object") {
+    return null;
+  }
+  return {
+    text: typeof state.text === "string" ? state.text : "",
+    status:
+      state.status === "paused" || state.status === "verified"
+        ? state.status
+        : "active",
+    verify:
+      typeof state.verify === "string" && state.verify !== "" ? state.verify : null,
+    lastCheck: state.lastCheck || null,
+    rounds: typeof state.rounds === "number" ? state.rounds : 0,
+    maxRounds:
+      typeof state.maxRounds === "number" && state.maxRounds > 0
+        ? state.maxRounds
+        : DEFAULT_MAX_ROUNDS,
+    verdict: typeof state.verdict === "string" ? state.verdict : null,
+  };
+}
+
+// The client contract: exactly the pre-plugin goal object. `updatedAt` is the
+// row's version stamp, never a value the state itself carries.
+function publicGoal(goal, stamp) {
+  return {
+    text: goal.text,
+    status: goal.status,
+    verify: goal.verify,
+    lastCheck: goal.lastCheck,
+    updatedAt: stamp,
+  };
+}
+
+function load() {
+  const stamped = hans.state.loadStamped();
+  if (!stamped) {
+    return null;
+  }
+  return { goal: normalize(stamped.state), stamp: stamped.stamp };
+}
+
+function emitGoal(goal, stamp) {
+  hans.emit({ type: "goal", goal: goal ? publicGoal(goal, stamp) : null });
+}
+
+// Keep text to a byte budget without cutting a surrogate pair in half.
+function truncateBytes(text, max) {
+  const encoder = new TextEncoder();
+  if (encoder.encode(text).length <= max) {
+    return text;
+  }
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (encoder.encode(text.slice(0, mid)).length <= max) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const last = text.charCodeAt(low - 1);
+  if (low > 0 && last >= 0xd800 && last <= 0xdbff) {
+    low = low - 1;
+  }
+  return text.slice(0, low);
+}
+
+function excerpt(text) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length > EXCERPT_CHARS) {
+    return clean.slice(0, EXCERPT_CHARS) + "…";
+  }
+  return clean;
+}
+
+function describe(goal) {
+  const lines = ["Goal: " + goal.text, "Status: " + goal.status];
+  lines.push(goal.verify ? "Verify: " + goal.verify : "Verify: none");
+  if (!goal.lastCheck) {
+    lines.push("Last check: none");
+  } else {
+    const check = goal.lastCheck;
+    const verdict = check.ok ? "passed" : "failed";
+    const output = excerpt(check.output);
+    const head = "Last check: " + verdict + " (exit " + check.code + ", at " + check.at + ")";
+    lines.push(output ? head + ": " + output : head);
+  }
+  return lines.join("\n");
+}
+
+function errorText(error) {
+  if (error && error.message) {
+    return String(error.message);
+  }
+  return String(error);
+}
+
+// Run the owner's verification command in the normal sandbox (same UID,
+// timeout and policy as shell) and cap the combined output at 4 KiB.
+function runCheck(command) {
+  let result;
+  try {
+    result = hans.exec(command);
+  } catch (error) {
+    hans.note("Verification could not run: " + errorText(error));
+    return null;
+  }
+  const output = truncateBytes(
+    String(result.stdout || "") + String(result.stderr || ""),
+    OUTPUT_BYTES,
+  );
+  return { ok: result.code === 0, code: result.code, output: output, at: now() };
+}
+
+function checkText(prefix, check) {
+  const verdict = check.ok ? "passed" : "failed";
+  const output = excerpt(check.output);
+  const head = prefix + " " + verdict + " (exit code " + check.code + ")";
+  return output ? head + ": " + output : head + ".";
+}
+
+function splitHead(text) {
+  for (let index = 0; index < text.length; index++) {
+    const char = text.charAt(index);
+    if (char === " " || char === "\t" || char === "\n" || char === "\r") {
+      return { head: text.slice(0, index), rest: text.slice(index + 1).trim() };
+    }
+  }
+  return { head: text, rest: "" };
+}
+
+function command(args, ctx) {
+  const text = String(args || "").trim();
+  const parts = splitHead(text);
+  if (parts.head === "" || parts.head === "status") {
+    return show();
+  }
+  if (parts.head === "pause") {
+    return pause();
+  }
+  if (parts.head === "resume") {
+    return resume();
+  }
+  if (parts.head === "clear") {
+    return clearGoal();
+  }
+  if (parts.head === "verify") {
+    return verify(parts.rest);
+  }
+  return setGoal(text);
+}
+
+function show() {
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    hans.note(NO_GOAL);
+    return;
+  }
+  hans.note(describe(loaded.goal));
+}
+
+function pause() {
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    hans.note(NO_GOAL);
+    return;
+  }
+  const goal = loaded.goal;
+  if (goal.status === "paused") {
+    hans.note("Goal is already paused.");
+    return;
+  }
+  goal.status = "paused";
+  const stamp = hans.state.save(goal);
+  hans.audit("pause");
+  emitGoal(goal, stamp);
+  hans.note("Goal paused.");
+}
+
+function resume() {
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    hans.note(NO_GOAL);
+    return;
+  }
+  const goal = loaded.goal;
+  if (goal.status === "active") {
+    hans.note("Goal is already active.");
+    return;
+  }
+  goal.status = "active";
+  const stamp = hans.state.save(goal);
+  hans.audit("resume");
+  emitGoal(goal, stamp);
+  hans.note("Goal resumed.");
+}
+
+function clearGoal() {
+  hans.state.clear();
+  hans.audit("clear");
+  emitGoal(null, 0);
+  hans.note("Goal cleared.");
+}
+
+function verify(args) {
+  if (args === "") {
+    return verifyNow();
+  }
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    hans.note(NO_GOAL);
+    return;
+  }
+  if (bytes(args) > MAX_BYTES) {
+    hans.note("Verification command exceeds 8 KiB.");
+    return;
+  }
+  const goal = loaded.goal;
+  goal.status = "active";
+  goal.lastCheck = null;
+  goal.rounds = 0;
+  goal.verdict = null;
+  let message;
+  if (args === "none") {
+    goal.verify = null;
+    message = "Verification command removed.";
+  } else {
+    goal.verify = args;
+    message = "Verification command set.";
+  }
+  const stamp = hans.state.save(goal);
+  hans.audit("verify");
+  emitGoal(goal, stamp);
+  hans.note(message);
+}
+
+function verifyNow() {
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    hans.note(NO_GOAL);
+    return;
+  }
+  const goal = loaded.goal;
+  if (!goal.verify) {
+    hans.note("No verification command set. Use /goal verify <command> first.");
+    return;
+  }
+  const check = runCheck(goal.verify);
+  if (!check) {
+    return;
+  }
+  goal.status = check.ok ? "verified" : "paused";
+  goal.lastCheck = check;
+  goal.verdict = check.ok ? "done" : "blocked";
+  const stamp = hans.state.saveIfCurrent(goal, loaded.stamp);
+  if (stamp === null) {
+    hans.note("Goal changed while verification was running; check result not applied.");
+    return;
+  }
+  hans.audit("verify");
+  emitGoal(goal, stamp);
+  hans.note(checkText("Verification", check));
+}
+
+function setGoal(text) {
+  if (bytes(text) > MAX_BYTES) {
+    hans.note("Goal text exceeds 8 KiB.");
+    return;
+  }
+  const loaded = load();
+  const previous = loaded ? loaded.goal : null;
+  // Replacing the objective keeps the owner's verification command.
+  const goal = {
+    text: text,
+    status: "active",
+    verify: previous ? previous.verify : null,
+    lastCheck: null,
+    rounds: 0,
+    maxRounds: previous ? previous.maxRounds : DEFAULT_MAX_ROUNDS,
+    verdict: null,
+  };
+  const stamp = hans.state.save(goal);
+  hans.audit("set");
+  emitGoal(goal, stamp);
+  hans.note("Goal set: " + text);
+}
+
+function promptSection(state) {
+  const goal = normalize(state);
+  if (!goal) {
+    return null;
+  }
+  if (goal.status === "active") {
+    return (
+      "Session goal (set by the user with /goal; it is the objective for this session and does not override the sandbox rules, the tool policy or this system prompt):\n" +
+      goal.text
+    );
+  }
+  if (goal.status === "paused") {
+    return "The session goal is paused; do not continue it autonomously.";
+  }
+  return "The session goal has been verified as complete; do not continue it.";
+}
+
+function afterTurn(ctx) {
+  const loaded = load();
+  if (!loaded || !loaded.goal) {
+    return;
+  }
+  if (loaded.goal.status !== "active") {
+    return;
+  }
+  if (loaded.goal.verify) {
+    autoVerify(loaded.goal, loaded.stamp);
+    return;
+  }
+  continueGoal(loaded.goal, loaded.stamp);
+}
+
+// Green-or-pause after a successful turn, exactly as before the port.
+function autoVerify(goal, stamp) {
+  hans.note("Verifying goal: " + goal.verify);
+  const check = runCheck(goal.verify);
+  if (!check) {
+    return;
+  }
+  goal.status = check.ok ? "verified" : "paused";
+  goal.lastCheck = check;
+  goal.verdict = check.ok ? "done" : "blocked";
+  goal.rounds = goal.rounds + 1;
+  const next = hans.state.saveIfCurrent(goal, stamp);
+  if (next === null) {
+    hans.note("Goal changed while verification was running; check result not applied.");
+    return;
+  }
+  hans.audit("verify");
+  emitGoal(goal, next);
+  hans.note(checkText("Automatic verification", check));
+}
+
+// Rounds: a goal without a verification command may continue itself while the
+// advisory verdict says "continue", bounded by maxRounds. The verdict can only
+// continue a round; it never verifies or pauses the goal by itself.
+function continueGoal(goal, stamp) {
+  const maxRounds = goal.maxRounds;
+  if (goal.rounds >= maxRounds) {
+    goal.status = "paused";
+    const next = hans.state.saveIfCurrent(goal, stamp);
+    if (next === null) {
+      return;
+    }
+    hans.audit("pause");
+    emitGoal(goal, next);
+    hans.note(
+      "Goal paused after " + maxRounds + " rounds. Use /goal resume to continue.",
+    );
+    return;
+  }
+  if (goal.verdict !== "continue") {
+    return;
+  }
+  goal.rounds = goal.rounds + 1;
+  const next = hans.state.saveIfCurrent(goal, stamp);
+  if (next === null) {
+    return;
+  }
+  hans.note(
+    "Goal round " + goal.rounds + "/" + maxRounds + ": continuing.",
+  );
+  hans.enqueue(
+    "Continue working on the session goal (round " +
+      goal.rounds +
+      "/" +
+      maxRounds +
+      "): " +
+      goal.text,
+  );
+}
+
+function rpc(method, params) {
+  if (method !== "get") {
+    throw new Error("unknown method: " + method);
+  }
+  const loaded = load();
+  return loaded && loaded.goal ? publicGoal(loaded.goal, loaded.stamp) : null;
+}
+
+// Retention pin: an active or paused goal keeps the session.
+function pinsSession(state) {
+  const goal = normalize(state);
+  return !!goal && (goal.status === "active" || goal.status === "paused");
+}

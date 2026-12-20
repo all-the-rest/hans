@@ -253,10 +253,7 @@ fn mcp_allowlist_is_hot_and_removed_servers_leave_offering_and_call_gate() {
         offered.iter().any(|name| name == "mcp__echo__add"),
         "{offered:?}"
     );
-    let context = s
-        .app
-        .agent
-        .context_for_step(&session, "alice", 0, None, None);
+    let context = s.app.agent.context_for_step(&session, "alice", 0, None);
     assert!(
         names(&context.tools)
             .iter()
@@ -274,10 +271,7 @@ fn mcp_allowlist_is_hot_and_removed_servers_leave_offering_and_call_gate() {
         names(&s.app.mcp.tool_definitions("general", &[], None)).is_empty(),
         "removed server must leave tool offering"
     );
-    let context = s
-        .app
-        .agent
-        .context_for_step(&session, "alice", 0, None, None);
+    let context = s.app.agent.context_for_step(&session, "alice", 0, None);
     assert!(
         !names(&context.tools)
             .iter()
@@ -397,7 +391,7 @@ fn model_prompt_guidance_is_hot_and_applied_on_the_next_step() {
     let before = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m1"));
+        .context_for_step(&session, "alice", 0, Some("m1"));
     let before_prompt = before.system_message["content"].as_str().unwrap();
     assert!(!before_prompt.contains("RELOAD_PROMPT_GUIDANCE"));
 
@@ -414,7 +408,7 @@ fn model_prompt_guidance_is_hot_and_applied_on_the_next_step() {
     let after = s
         .app
         .agent
-        .context_for_step(&session, "alice", 0, None, Some("m1"));
+        .context_for_step(&session, "alice", 0, Some("m1"));
     let after_prompt = after.system_message["content"].as_str().unwrap();
     assert!(after_prompt.contains("RELOAD_PROMPT_GUIDANCE"));
     assert!(after_prompt.contains("Sandbox user: alice"));

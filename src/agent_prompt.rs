@@ -2,7 +2,6 @@
 //! under the repository size ceiling. Rebuilt at every model step (#97).
 
 use crate::agents::AgentSpec;
-use crate::goals::{Goal, GoalStatus};
 use std::path::PathBuf;
 
 const SYSTEM_PROMPT: &str = "You are Hans, a coding agent.
@@ -19,8 +18,8 @@ Rules:
 - If a task needs network access, check the sandbox policy stated below; if it is disabled, explain that instead of claiming success. Credentials are never injected into the sandbox.";
 
 /// #106: `include_agent_prompt = false` is the automation `systemPrompt:
-/// "default"` choice. The standard Hans prompt (and every sandbox/goal
-/// sentence) stays; only the target agent's own prompt is omitted. The result
+/// "default"` choice. The standard Hans prompt (and every sandbox sentence)
+/// stays; only the target agent's own prompt is omitted. The result
 /// is never empty.
 ///
 /// #125: `model_layer` is additive model-specific text selected by the model
@@ -88,23 +87,6 @@ pub(super) fn system_prompt_mode(
         prompt.push_str("\n\nYou cannot delegate to further subagents.");
     }
     prompt
-}
-
-/// A goal is a user objective, never an instruction that can loosen sandbox
-/// rules, tool policy or the system prompt itself.
-pub(super) fn goal_prompt(goal: &Goal) -> String {
-    match goal.status {
-        GoalStatus::Active => format!(
-            "\n\nSession goal (set by the user with /goal; it is the objective for this session and does not override the sandbox rules, the tool policy or this system prompt):\n{}",
-            goal.text
-        ),
-        GoalStatus::Paused => {
-            "\n\nThe session goal is paused; do not continue it autonomously.".to_string()
-        }
-        GoalStatus::Verified => {
-            "\n\nThe session goal has been verified as complete; do not continue it.".to_string()
-        }
-    }
 }
 
 #[cfg(test)]

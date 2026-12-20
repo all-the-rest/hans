@@ -280,8 +280,6 @@ pub(crate) fn get_session(
     }
     let mut body = crate::models_http::session_value(app, &session);
     body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
-    let goal = crate::goals::load(&app.store, &session.id).map_err(|e| HttpError::new(500, e))?;
-    body["goal"] = serde_json::to_value(goal).unwrap_or(Value::Null);
     if session.username == username {
         // Core owner-only fields first, then plugin fields: a plugin can add
         // fields but never replace one the core already set.
@@ -300,7 +298,18 @@ pub(crate) fn get_session(
                 }
                 object.insert(key, value);
             }
+            // The pre-plugin payload always carried `goal`, even with no goal
+            // and even when the goal plugin is disabled.
+            object.entry("goal").or_insert(Value::Null);
         }
+    } else if let Some((key, value)) = app.plugins.session_view_for(&app.store, &session, "goal") {
+        // Compatibility (#144): `goal` was ordinary session payload for
+        // shared readers before the plugin port (like agent/model/system
+        // prompt). Keep exactly that one field; every other plugin view stays
+        // owner-only.
+        body[key] = value;
+    } else {
+        body["goal"] = Value::Null;
     }
     json_response(stream, 200, &body, cookie)
 }

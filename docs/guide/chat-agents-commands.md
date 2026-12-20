@@ -106,15 +106,20 @@ split OpenCode uses:
 | `/function …` | manage persisted functions, when enabled — [Code Mode](code-mode.md#persisted-functions-issue-44) |
 
 Commands never reach the model: they write a note row into the transcript
-and stream it back. The registry is `src/commands.rs`; adding a command
-is one `CommandSpec` entry.
+and stream it back. Native commands live in `src/commands.rs`; `/goal` is
+the shipped `goal` plugin (`plugins/goal.ps`, enabled by default), so it
+goes through the same plugin command path as operator plugins. Disabling it
+with `plugins.goal.enabled=false` removes `/goal` and leaves the `goal`
+field `null`; nothing else changes.
 
 ## Session goals (`/goal`)
 
-`/goal` stores one objective per session. It is encrypted at rest, bound
-to the owner, shown in clients as a bar with status and
-Pause/Resume/Verify/Clear controls, and injected into the system prompt
-**only while active** (text and verification command are capped at 8 KiB).
+`/goal` stores one objective per session as plugin state
+(`session_plugin_state`). It is encrypted at rest, bound to the owner,
+shown in clients as a bar with status and Pause/Resume/Verify/Clear
+controls, and injected into the system prompt **only while active** (text
+and verification command are capped at 8 KiB). An active or paused goal
+pins the session against retention.
 
 | Input | Effect |
 |---|---|
@@ -136,9 +141,12 @@ Verification semantics:
    verified green or paused, never silently stale.
 4. `verified` is written **only** by the server after exit 0. The model's
    words never change the status: the working agent has no goal tool and
-   no API credentials, and sandbox network access is off by default.
+   no API credentials, and sandbox network access is off by default. State
+   changes are audited as `plugin.goal.*`.
 5. If you pause or clear the goal while a check is running, the stale
    result is discarded instead of resurrecting the old state.
+6. `plugins.goal.enabled: false` disables the mechanism; the `goal` session
+   field then stays `null`.
 
 Typical loop: `/goal ship the fix`, `/goal verify cargo test`, then chat
 normally — each finished turn re-runs the test suite for you.

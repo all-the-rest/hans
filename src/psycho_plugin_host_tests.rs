@@ -207,3 +207,76 @@ fn state_cas_round_trips_and_a_stale_stamp_never_wins() {
     assert_eq!(stamped["state"], json!({"n": 2}));
     assert_eq!(stamped["stamp"], next);
 }
+
+fn command_note(
+    plugin: &PsychoPlugin,
+    store: &Arc<Store>,
+    session: &crate::db::Session,
+    args: &str,
+) -> Value {
+    let sandbox = sandbox();
+    let events = Mutex::new(Vec::new());
+    let mut emit = |event: &Value| {
+        events.lock().unwrap().push(event.clone());
+        true
+    };
+    {
+        let mut view = PluginCommand::new(
+            PluginSession::new(store, session, plugin),
+            &sandbox,
+            &mut emit,
+        );
+        plugin
+            .run_command(&mut view, &plugin.manifest().name, args)
+            .unwrap();
+    }
+    let events = events.lock().unwrap();
+    serde_json::from_str(events[0]["message"]["content"].as_str().unwrap()).unwrap()
+}
+
+const MAX_BYTES: &str = r#"// hans-plugin: {"name":"cap","version":"1.0.0","apiVersion":"1","capabilities":["commands","sandboxExec","emit"],"entries":["command"]}
+function command(args, ctx) {
+  const options = args === "" ? undefined : JSON.parse(args);
+  const result = options === undefined
+    ? hans.exec("printf 'abcdefghijklmnopqrstuvwxyz'")
+    : hans.exec("printf 'abcdefghijklmnopqrstuvwxyz'", options);
+  hans.note(JSON.stringify({ stdout: result.stdout, truncated: result.truncated }));
+}
+"#;
+
+#[test]
+fn exec_max_bytes_is_downward_only_and_validated() {
+    let (store, session) = store_with_session("max-bytes");
+    let plugin = load(MAX_BYTES);
+
+    let full = command_note(&plugin, &store, &session, "");
+    assert_eq!(full["stdout"], "abcdefghijklmnopqrstuvwxyz");
+    assert_eq!(full["truncated"], false);
+
+    let capped = command_note(&plugin, &store, &session, r#"{"maxBytes":4}"#);
+    assert!(capped["stdout"].as_str().unwrap().starts_with("abcd"));
+    assert_eq!(capped["truncated"], true);
+
+    // Asking for more than the sandbox cap is clamped down, never raised.
+    let clamped = command_note(&plugin, &store, &session, r#"{"maxBytes":1000000}"#);
+    assert_eq!(clamped["stdout"], "abcdefghijklmnopqrstuvwxyz");
+    assert_eq!(clamped["truncated"], false);
+
+    for bad in [
+        r#"{"maxBytes":0}"#,
+        r#"{"maxBytes":-1}"#,
+        r#"{"maxBytes":"x"}"#,
+        r#"{"other":1}"#,
+        r#""text""#,
+    ] {
+        let sandbox = sandbox();
+        let mut emit = |_event: &Value| true;
+        let mut view = PluginCommand::new(
+            PluginSession::new(&store, &session, plugin.as_ref()),
+            &sandbox,
+            &mut emit,
+        );
+        let error = plugin.run_command(&mut view, "cap", bad).unwrap_err();
+        assert!(error.contains("hans.exec"), "{bad}: {error}");
+    }
+}

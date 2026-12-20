@@ -43,13 +43,22 @@ impl Plugins {
         let mut entries: Vec<Entry> = Vec::with_capacity(plugins.len());
         for plugin in plugins {
             validate_manifest(plugin.manifest())?;
+            let name = &plugin.manifest().name;
             if entries
                 .iter()
-                .any(|entry| entry.plugin.manifest().name == plugin.manifest().name)
+                .any(|entry| entry.plugin.manifest().name == *name)
             {
+                return Err(format!("plugin '{name}' is loaded twice"));
+            }
+            // A dotted name must not shadow another plugin: `foo` and
+            // `foo.bar` would share one frame namespace and one lookup.
+            if let Some(other) = entries.iter().find(|entry| {
+                let other = &entry.plugin.manifest().name;
+                name.starts_with(&format!("{other}.")) || other.starts_with(&format!("{name}."))
+            }) {
                 return Err(format!(
-                    "plugin '{}' is loaded twice",
-                    plugin.manifest().name
+                    "plugin '{name}' overlaps plugin '{}'",
+                    other.plugin.manifest().name
                 ));
             }
             let enabled = config.is_enabled(
@@ -222,26 +231,67 @@ impl Plugins {
             if !plugin.manifest().supports(Capability::SessionView) {
                 continue;
             }
-            let plugin_session = PluginSession::new(store, session, plugin);
-            match plugin.session_view(&plugin_session) {
-                Ok(Some(field)) => fields.push(field),
-                Ok(None) => {}
-                Err(error) => eprintln!(
-                    "hans: plugin '{}' session view failed: {}",
-                    plugin.manifest().name,
-                    sanitize_note(&error)
-                ),
+            if let Some(field) = self.session_view_entry(plugin, store, session) {
+                fields.push(field);
             }
         }
         fields
     }
 
+    /// One named plugin's session-view field. The goal compatibility
+    /// projection on shared sessions is the only caller: every other plugin
+    /// field stays owner-only.
+    pub fn session_view_for(
+        &self,
+        store: &Arc<Store>,
+        session: &Session,
+        name: &str,
+    ) -> Option<(String, Value)> {
+        let plugin = self.active(name)?;
+        if !plugin.manifest().supports(Capability::SessionView) {
+            return None;
+        }
+        self.session_view_entry(plugin, store, session)
+    }
+
+    fn session_view_entry(
+        &self,
+        plugin: &dyn SessionPlugin,
+        store: &Arc<Store>,
+        session: &Session,
+    ) -> Option<(String, Value)> {
+        let plugin_session = PluginSession::new(store, session, plugin);
+        match plugin.session_view(&plugin_session) {
+            Ok(Some(field)) => Some(field),
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!(
+                    "hans: plugin '{}' session view failed: {}",
+                    plugin.manifest().name,
+                    sanitize_note(&error)
+                );
+                None
+            }
+        }
+    }
+
     /// Fail closed: unknown plugin state pins the session rather than being
-    /// silently discarded by retention. A plugin without `SessionState` never
-    /// pins (it has no state row it may interpret).
+    /// silently discarded by retention. Disabled plugin code is never run for
+    /// that decision either: its state pins conservatively, exactly like the
+    /// state of a plugin that no longer exists. A plugin without
+    /// `SessionState` never pins (it has no state row it may interpret).
     pub fn pins_session(&self, name: &str, state: &Value) -> bool {
-        self.get(name).is_none_or(|plugin| {
-            plugin.manifest().supports(Capability::SessionState) && plugin.pins_session(state)
-        })
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.plugin.manifest().name == name)
+        else {
+            return true;
+        };
+        if !entry.enabled {
+            return true;
+        }
+        entry.plugin.manifest().supports(Capability::SessionState)
+            && entry.plugin.pins_session(state)
     }
 }

@@ -137,15 +137,18 @@ fn an_oversized_result_is_an_error_not_a_silent_cut() {
 fn disabled_plugin_is_inert() {
     let loaded = load_all(None, PluginLimits::default()).unwrap();
     let mut config = PluginsConfig::default();
-    config.entries.insert(
-        "example".to_string(),
-        PluginEntryConfig {
-            enabled: Some(false),
-        },
-    );
+    for name in ["example", "goal"] {
+        config.entries.insert(
+            name.to_string(),
+            PluginEntryConfig {
+                enabled: Some(false),
+            },
+        );
+    }
     let registry = crate::plugins::Plugins::from_plugins(loaded, &config).unwrap();
     assert!(!registry.enabled("example"));
     assert!(registry.active("example").is_none());
+    assert!(!registry.enabled("goal"));
     assert!(registry.commands().is_empty());
     let (store, session) = store_with_session("disabled");
     assert!(registry.prompt_sections(&store, &session).is_empty());
@@ -163,7 +166,11 @@ fn operator_directory_adds_plugins_and_enforces_the_file_stem() {
         .replace("\"name\":\"p\"", "\"name\":\"extra\"");
     std::fs::write(dir.join("extra.ps"), &source).unwrap();
     let loaded = load_all(Some(&dir), PluginLimits::default()).unwrap();
-    assert_eq!(loaded.len(), 2, "embedded example plus the operator plugin");
+    assert_eq!(
+        loaded.len(),
+        3,
+        "embedded goal and example plus the operator plugin"
+    );
     assert!(loaded
         .iter()
         .any(|plugin| plugin.manifest().name == "extra"));
@@ -173,6 +180,26 @@ fn operator_directory_adds_plugins_and_enforces_the_file_stem() {
     std::fs::remove_file(dir.join("extra.ps")).unwrap();
     std::fs::write(dir.join("renamed.ps"), &source).unwrap();
     assert!(load_all(Some(&dir), PluginLimits::default()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_goal_name_belongs_to_the_embedded_goal_plugin_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-psycho-plugins-goal-dir-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Same manifest name, different source: never a second goal plugin.
+    let mut source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/plugins/goal.ps")).unwrap();
+    source.push_str("\n// operator copy\n");
+    std::fs::write(dir.join("goal.ps"), &source).unwrap();
+    let Err(error) = load_all(Some(&dir), PluginLimits::default()) else {
+        panic!("an operator copy of the embedded goal plugin must be rejected");
+    };
+    assert!(error.contains("loaded twice"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -191,8 +218,14 @@ fn a_directory_source_identical_to_an_embedded_one_is_skipped() {
             .unwrap();
     std::fs::write(dir.join("example.ps"), &source).unwrap();
     let loaded = load_all(Some(&dir), PluginLimits::default()).unwrap();
-    assert_eq!(loaded.len(), 1, "the identical directory copy is skipped");
-    assert_eq!(loaded[0].manifest().name, "example");
+    assert_eq!(
+        loaded.len(),
+        2,
+        "the identical directory copy is skipped: embedded goal and example"
+    );
+    assert!(loaded
+        .iter()
+        .any(|plugin| plugin.manifest().name == "example"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -290,6 +323,9 @@ fn malformed_entry_results_are_rejected() {
         assert!(plugin.run_command(&mut view, "bad", "").is_err());
     }
 }
+
+#[path = "psycho_plugin_goal_tests.rs"]
+mod goal_tests;
 
 #[path = "psycho_plugin_host_tests.rs"]
 mod host_tests;

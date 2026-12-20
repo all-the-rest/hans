@@ -2,7 +2,6 @@
 //! dedicated POST; normal messages never reach this module.
 
 use crate::db::{Session, Store};
-use crate::goals::Goal;
 use crate::plugins::Plugins;
 use crate::sandbox::Sandbox;
 use serde_json::Value;
@@ -24,11 +23,7 @@ pub struct CommandContext<'a> {
 impl CommandContext<'_> {
     /// Write a note row into the transcript and stream it to the client.
     pub fn note(&mut self, text: &str) -> Result<(), String> {
-        crate::goals::emit_note(self.store, self.session, self.username, text, self.emit)
-    }
-
-    pub fn emit_goal(&mut self, goal: Option<&Goal>) -> Result<(), String> {
-        crate::goals::emit_goal(self.emit, goal)
+        crate::plugin_session::emit_note(self.store, self.session, self.username, text, self.emit)
     }
 }
 
@@ -79,12 +74,6 @@ fn help(ctx: &mut CommandContext<'_>, _args: &str) -> Result<(), String> {
 
 /// Adding a core slash command is one entry here plus its implementation.
 pub const COMMANDS: &[CommandSpec] = &[
-    CommandSpec::core(
-        "goal",
-        "goal <text>",
-        "Set, show, pause, resume, verify or clear the session goal",
-        crate::goals::command,
-    ),
     CommandSpec::core(
         "automation",
         "automation list|create|stats|events|status|pause|resume|run|delete",

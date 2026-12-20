@@ -83,6 +83,7 @@ struct DirectFixture {
     dir: PathBuf,
     store: Arc<Store>,
     agent: Arc<Agent>,
+    plugins: Arc<hans::plugins::Plugins>,
     provider: ScriptedProvider,
     sandbox: Arc<Sandbox>,
 }
@@ -122,10 +123,18 @@ fn direct_fixture() -> DirectFixture {
         vec![("m1".to_string(), provider.arc())],
         None,
     ))));
+    // The shipped goal plugin is enabled by default: its prompt section must
+    // reach the agent, exactly like the app-wide registry does at startup.
+    let plugins = Arc::new(
+        hans::plugins::Plugins::from_config(&hans::config_plugins::PluginsConfig::default())
+            .unwrap(),
+    );
+    agent.set_plugins(plugins.clone());
     DirectFixture {
         dir,
         store,
         agent: Arc::new(agent),
+        plugins,
         provider,
         sandbox,
     }
@@ -492,7 +501,7 @@ fn compact_agent_history_goals_automation_subagent_and_rekey() {
             session: &session,
             username: "alice",
             automation: None,
-            plugins: None,
+            plugins: Some(fixture.plugins.as_ref()),
             emit: &mut sink,
         };
         hans::commands::run(&mut ctx, "goal", "ship the widget").unwrap();

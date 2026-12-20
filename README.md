@@ -308,12 +308,16 @@ uses. `//text` is the client escape for a literal leading slash.
 - `POST /api/sessions/:id/messages` is unchanged: a `/goal …` sent there is
   ordinary text and never changes state.
 - `GET /api/sessions/:id` includes `goal` (`null` when none) for every reader.
-- `/help` lists the commands. The registry is `src/commands.rs`; adding a
-  command is one `CommandSpec` entry.
+- `/help` lists the commands. Native commands live in `src/commands.rs`;
+  `/goal` is the shipped `goal` plugin (`plugins/goal.ps`, enabled by default),
+  so it follows the same plugin command path as any operator plugin.
 
-`/goal` stores an objective per session. It is encrypted at rest, bound to the
-owner, shown in the web UI as a bar with status and Pause/Resume/Verify/Clear,
-and injected into the system prompt **only while active**.
+`/goal` stores an objective per session in the owner-bound
+`session_plugin_state` row (encrypted at rest). It is shown in the web UI as a
+bar with status and Pause/Resume/Verify/Clear, and injected into the system
+prompt **only while active**. An active or paused goal pins the session against
+retention; `plugins.goal.enabled: false` disables the mechanism and leaves the
+`goal` session field `null`.
 
 | Input | Effect |
 |---|---|
@@ -325,14 +329,16 @@ and injected into the system prompt **only while active**.
 | `/goal verify none` | remove the verification command |
 | `/goal verify` | run it now: exit 0 → `verified`, otherwise → `paused` |
 
-`verified` is written **only** by the server after the verification command
-exits 0; the model's words never change the status. After every successfully
-completed turn, an active goal with a verification command is checked
-automatically, so a goal is either verified green or paused. The working agent
-has no goal tool and no credentials for the HTTP API, and sandbox network
-access is off by default, so it cannot move the state itself. Verification runs
-as the session owner in the normal sandbox (same UID and timeout; output capped
-at 4 KiB).
+`verified` is written **only** by the plugin after the owner's verification
+command exits 0; the model's words never change the status. After every
+successfully completed turn, an active goal with a verification command is
+checked automatically, so a goal is either verified green or paused. The
+working agent has no goal tool and no credentials for the HTTP API, and sandbox
+network access is off by default, so it cannot move the state itself.
+Verification runs as the session owner in the normal sandbox (same UID and
+timeout; output capped at 4 KiB) and its state changes are audited as
+`plugin.goal.*`. Disable the mechanism with `plugins.goal.enabled: false`; the
+`goal` session field then stays `null`.
 
 ## Automations
 

@@ -33,10 +33,6 @@ impl Agent {
         if content.len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
-        // Loaded once per turn from this session only; subagents own a
-        // different (goal-less) session and therefore see no goal here.
-        let goal = crate::goals::load(&self.store, &session.id)?;
-
         let user_message = self.store.add_message(
             &session.id,
             username,
@@ -77,7 +73,6 @@ impl Agent {
                 session,
                 username,
                 depth,
-                goal.as_ref(),
                 effective_model.as_deref(),
                 &mut run_pins,
             );

@@ -43,7 +43,7 @@ fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
         .lock()
         .execute("ALTER TABLE sessions RENAME TO sessions_hidden", [])
         .unwrap();
-    let context = agent.context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    let context = agent.context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert!(
         pins.tools.is_none(),
         "a failed read must not freeze the offer"
@@ -58,7 +58,7 @@ fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
         .lock()
         .execute("ALTER TABLE sessions_hidden RENAME TO sessions", [])
         .unwrap();
-    let context = agent.context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    let context = agent.context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert!(pins.tools.is_some(), "a successful read freezes the offer");
     assert_eq!(
         context.mcp_servers,
@@ -69,7 +69,7 @@ fn a_failed_session_read_does_not_freeze_a_pinned_offer() {
     // does not freeze a fresh offer (only `Stored` is authoritative).
     store.delete_session(&session.id, "alice").unwrap();
     let mut pins = RunPins::new(vec!["fake".to_string()], SystemPromptMode::Default);
-    let context = agent.context_for_step_with_pins(&session, "alice", 0, None, None, &mut pins);
+    let context = agent.context_for_step_with_pins(&session, "alice", 0, None, &mut pins);
     assert!(
         pins.tools.is_none(),
         "a vanished row must not freeze the offer"

@@ -15,10 +15,17 @@ pub struct EmbeddedSource {
     pub source: &'static str,
 }
 
-pub(super) const EMBEDDED: &[EmbeddedSource] = &[EmbeddedSource {
-    name: "example",
-    source: include_str!("../plugins/example.ps"),
-}];
+pub(super) const EMBEDDED: &[EmbeddedSource] = &[
+    // The goal mechanism is a shipped plugin, enabled by default (#144).
+    EmbeddedSource {
+        name: "goal",
+        source: include_str!("../plugins/goal.ps"),
+    },
+    EmbeddedSource {
+        name: "example",
+        source: include_str!("../plugins/example.ps"),
+    },
+];
 
 pub(super) fn is_embedded(name: &str) -> bool {
     EMBEDDED.iter().any(|embedded| embedded.name == name)
