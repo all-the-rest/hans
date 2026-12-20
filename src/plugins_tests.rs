@@ -103,7 +103,8 @@ impl SessionPlugin for Fake {
             .lock()
             .unwrap()
             .push(turn.session().name().to_string());
-        turn.emit(&json!({"type": "fake"}));
+        turn.emit(&json!({"type": format!("{}.fake", turn.session().name())}))
+            .unwrap();
         if self.fail_turn {
             return Err("boom\nwith control".to_string());
         }
@@ -242,7 +243,7 @@ fn capabilities_gate_every_hook() {
         note_events.lock().unwrap().push(event.clone());
         true
     };
-    let notes = plugins.after_turn(&store, &sandbox, &session, &mut emit, 10);
+    let notes = plugins.after_turn(&store, &sandbox, &session, &mut emit, 10, None);
     assert!(notes.is_empty());
     assert!(note_events.lock().unwrap().is_empty());
     assert!(plugins
@@ -289,13 +290,15 @@ fn full_capabilities_expose_commands_prompt_turn_rpc_and_view() {
         events.lock().unwrap().push(event.clone());
         true
     };
-    let notes = plugins.after_turn(&store, &sandbox(), &session, &mut emit, 10);
+    let notes = plugins.after_turn(&store, &sandbox(), &session, &mut emit, 10, None);
     assert!(notes.is_empty());
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["type"], "plugin", "frames are namespaced");
+    assert_eq!(
+        events[0]["type"], "wide.fake",
+        "frames stay in the namespace"
+    );
     assert_eq!(events[0]["plugin"], "wide");
-    assert_eq!(events[0]["frame"]["type"], "fake");
 
     assert_eq!(
         plugins
@@ -318,7 +321,7 @@ fn after_turn_errors_become_sanitized_notes_and_disabled_plugins_stay_quiet() {
     let plugins = registry(vec![failing, disabled], PluginsConfig::default());
     let (store, session) = store_with_session("turn-errors");
     let mut emit = |_event: &Value| true;
-    let notes = plugins.after_turn(&store, &sandbox(), &session, &mut emit, 10);
+    let notes = plugins.after_turn(&store, &sandbox(), &session, &mut emit, 10, None);
     assert_eq!(
         notes,
         vec!["Plugin 'failing' failed after the turn: boom with control"]
@@ -379,8 +382,104 @@ fn state_and_audit_helpers_require_declared_capabilities_and_namespace_audit() {
 }
 
 #[test]
+fn plugin_command_dispatch_ignores_the_native_command_spec_run() {
+    let wide = fake("wide", &[Capability::Commands]);
+    let plugins = registry(vec![wide], PluginsConfig::default());
+    let (store, session) = store_with_session("dispatch");
+    let sandbox = sandbox();
+    let mut emit = |_event: &Value| true;
+    let mut ctx = CommandContext {
+        store: &store,
+        sandbox: &sandbox,
+        session: &session,
+        username: "alice",
+        automation: None,
+        plugins: Some(&plugins),
+        emit: &mut emit,
+    };
+    // The spec carries a native `run`, but plugin dispatch never calls it:
+    // Plugins::run_command routes by plugin identity to run_command.
+    assert!(plugins.command("fake").unwrap().run.is_some());
+    let error = plugins.run_command(&mut ctx, "fake", "").unwrap_err();
+    assert!(error.contains("not implemented"), "{error}");
+}
+
+#[test]
+fn plugin_frames_stay_in_their_namespace_and_goal_stays_identical() {
+    let own = json!({"type": "example", "n": 1});
+    assert_eq!(
+        crate::plugin_session::plugin_frame("example", &own).unwrap(),
+        own,
+        "the plugin's own type is passed through"
+    );
+    let sub =
+        crate::plugin_session::plugin_frame("example", &json!({"type": "example.tick", "n": 1}))
+            .unwrap();
+    assert_eq!(
+        sub,
+        json!({"type": "example.tick", "plugin": "example", "n": 1}),
+        "a namespaced subframe carries the host-injected plugin marker"
+    );
+    let spoof = crate::plugin_session::plugin_frame(
+        "example",
+        &json!({"type": "example.tick", "plugin": "goal"}),
+    )
+    .unwrap();
+    assert_eq!(spoof["plugin"], "example", "the host marker wins");
+
+    for bad in [
+        json!({"type": "done"}),
+        json!({"type": "goal", "goal": {}}),
+        json!({"type": "other.tick"}),
+        json!({"no": "type"}),
+        json!("not an object"),
+    ] {
+        assert!(
+            crate::plugin_session::plugin_frame("example", &bad).is_err(),
+            "must reject {bad}"
+        );
+    }
+
+    // The goal plugin owns the reserved `goal` frame and keeps it identical.
+    let goal = json!({"type": "goal", "goal": {"status": "active"}});
+    assert_eq!(
+        crate::plugin_session::plugin_frame("goal", &goal).unwrap(),
+        goal
+    );
+    assert_eq!(
+        crate::plugin_session::plugin_frame("goal", &json!({"type": "goal.sub"})).unwrap()
+            ["plugin"],
+        "goal"
+    );
+}
+
+#[test]
+fn manifest_names_cannot_take_reserved_core_frame_types() {
+    for name in [
+        "done",
+        "error",
+        "user",
+        "assistant",
+        "step",
+        "tool_call",
+        "tool_result",
+        "note",
+    ] {
+        assert!(
+            validate_manifest(&PluginManifest::new(name, "1")).is_err(),
+            "{name} must be reserved"
+        );
+    }
+    // `goal` is the one owner-approved reserved name (the goal mechanism).
+    validate_manifest(&PluginManifest::new("goal", "1")).unwrap();
+    validate_manifest(&PluginManifest::new("example", "1")).unwrap();
+}
+
+#[test]
 fn unknown_plugin_state_pins_and_pinned_state_blocks_retention() {
-    let pinned = fake_with("pinned", &[], true, |fake| fake.pin = true);
+    let pinned = fake_with("pinned", &[Capability::SessionState], true, |fake| {
+        fake.pin = true
+    });
     let plugins = registry(vec![pinned], PluginsConfig::default());
     assert!(plugins.pins_session("pinned", &json!({"active": true})));
     assert!(

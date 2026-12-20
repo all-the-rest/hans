@@ -173,6 +173,7 @@ pub(crate) fn stream_messages(
                 session,
                 &mut emit,
                 app.config.queue_max_depth,
+                Some(cancel.clone()),
             ) {
                 let _ = crate::goals::emit_note(&app.store, session, username, &note, &mut emit);
             }

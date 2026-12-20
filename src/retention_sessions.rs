@@ -83,15 +83,27 @@ fn pending_in_tree(
     scalar_exists(conn, &sql, root, owner)
 }
 
+/// Read-only inputs shared by every tree evaluation in one retention run.
+struct TreePolicy<'a> {
+    config: &'a Config,
+    plugins: Option<&'a crate::plugins::Plugins>,
+    cutoff: i64,
+    archived_expr: &'a str,
+}
+
 fn evaluate_tree(
     conn: &Connection,
     crypto: &Crypto,
     root: &str,
     owner: &str,
-    config: &Config,
-    cutoff: i64,
-    archived_expr: &str,
+    policy: &TreePolicy<'_>,
 ) -> Result<TreeVerdict, String> {
+    let (config, plugins, cutoff, archived_expr) = (
+        policy.config,
+        policy.plugins,
+        policy.cutoff,
+        policy.archived_expr,
+    );
     if config.user(owner).is_none() {
         return Ok(TreeVerdict::Blocked("ownerRemoved"));
     }
@@ -224,8 +236,10 @@ fn evaluate_tree(
             .map_err(|error| error.to_string())?
     };
     if !plugin_rows.is_empty() {
-        let plugins = crate::plugins::Plugins::from_config(&config.plugins)
-            .map_err(|error| format!("cannot load plugins for retention: {error}"))?;
+        let Some(plugins) = plugins else {
+            // Rows exist but no registry was built: fail closed.
+            return Ok(TreeVerdict::Skipped("pluginRegistryUnavailable"));
+        };
         for (session_id, plugin, row_owner, sealed) in plugin_rows {
             if row_owner != owner {
                 return Ok(TreeVerdict::Skipped("pluginOwnerMismatch"));
@@ -362,6 +376,26 @@ pub fn prune_archived_sessions(
     let cutoff = now - i64::from(retention.archived_days) * DAY_MS;
     report.cutoff_ms = Some(cutoff);
     let crypto = store.crypto().clone();
+    // Build the plugin registry once for the whole run, outside the store
+    // lock: a per-tree rebuild would run every plugin probe VM while holding
+    // the connection. No plugin state rows means nothing to interpret.
+    let has_plugin_state = {
+        let conn = store.lock();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_plugin_state)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|error| error.to_string())?
+    };
+    let plugins = if has_plugin_state {
+        Some(
+            crate::plugins::Plugins::from_config(&config.plugins)
+                .map_err(|error| format!("cannot load plugins for retention: {error}"))?,
+        )
+    } else {
+        None
+    };
     let mut candidates: Vec<(i64, String, String)> = Vec::new();
     {
         let conn = store.lock();
@@ -372,8 +406,14 @@ pub fn prune_archived_sessions(
             "updated_at"
         };
         report.deleted_today = count_deleted_today(&conn, now)?;
+        let policy = TreePolicy {
+            config,
+            plugins: plugins.as_ref(),
+            cutoff,
+            archived_expr,
+        };
         for (root, (owner, _)) in tree_roots(&conn)? {
-            match evaluate_tree(&conn, &crypto, &root, &owner, config, cutoff, archived_expr)? {
+            match evaluate_tree(&conn, &crypto, &root, &owner, &policy)? {
                 TreeVerdict::Eligible {
                     sessions,
                     archived_at,
@@ -413,7 +453,18 @@ pub fn prune_archived_sessions(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let verdict = evaluate_tree(&tx, &crypto, &root, &owner, config, cutoff, archived_expr)?;
+        let verdict = evaluate_tree(
+            &tx,
+            &crypto,
+            &root,
+            &owner,
+            &TreePolicy {
+                config,
+                plugins: plugins.as_ref(),
+                cutoff,
+                archived_expr,
+            },
+        )?;
         let TreeVerdict::Eligible { sessions, .. } = verdict else {
             // Blocker appeared between the scan and the transaction: leave it.
             continue;
@@ -841,6 +892,148 @@ mod tests {
             )
             .unwrap();
         assert_eq!(audit_count, 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_plugin_state_keeps_the_session_and_bad_rows_fail_closed() {
+        let (dir, config, store) = fixture("plugin-pin", 10);
+        let now = now_ms();
+        let old = now - 100 * DAY_MS;
+
+        let pinned = archived_session(&store, "plugin-pinned", None, old, true);
+        crate::plugin_state::save(&store, "example", &pinned, "alice", &json!({"pin": true}))
+            .unwrap();
+        let corrupt = archived_session(&store, "plugin-corrupt", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+                 VALUES (?1, 'example', 'alice', 'not-sealed', ?2)",
+                params![corrupt, old],
+            )
+            .unwrap();
+        let foreign = archived_session(&store, "plugin-foreign", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+                 VALUES (?1, 'example', 'bob', 'sealed-elsewhere', ?2)",
+                params![foreign, old],
+            )
+            .unwrap();
+        let free = archived_session(&store, "plugin-free", None, old, true);
+
+        let dry = prune_archived_sessions(&store, &config, now, false).unwrap();
+        assert_eq!(dry.blockers.get("activePlugin"), Some(&1));
+        assert_eq!(dry.blockers.get("undecryptablePluginState"), Some(&1));
+        assert_eq!(dry.blockers.get("pluginOwnerMismatch"), Some(&1));
+        assert_eq!(dry.skipped_undecryptable_plugin_state, 1);
+        assert_eq!(dry.eligible_trees, 1);
+
+        let applied = prune_archived_sessions(&store, &config, now, true).unwrap();
+        assert_eq!(applied.deleted_trees, 1);
+        let conn = store.lock();
+        for id in [&pinned, &corrupt, &foreign] {
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 1, "{id} must survive");
+        }
+        let free_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                params![free],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(free_left, 0);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_state_pins_block_and_unreadable_rows_fail_closed() {
+        use crate::config_plugins::PluginEntryConfig;
+        let (dir, mut config, store) = fixture("plugins", 10);
+        config.plugins.entries.insert(
+            "example".to_string(),
+            PluginEntryConfig {
+                enabled: Some(true),
+            },
+        );
+        let now = now_ms();
+        let old = now - 100 * DAY_MS;
+
+        let pinned = archived_session(&store, "pinned-plugin", None, old, true);
+        crate::plugin_state::save(&store, "example", &pinned, "alice", &json!({"pin": true}))
+            .unwrap();
+        let unpinned = archived_session(&store, "unpinned-plugin", None, old, true);
+        crate::plugin_state::save(
+            &store,
+            "example",
+            &unpinned,
+            "alice",
+            &json!({"pin": false}),
+        )
+        .unwrap();
+        // A row of another owner and a corrupt sealed row: both fail closed.
+        let foreign = archived_session(&store, "foreign-plugin", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+                 VALUES (?1, 'example', 'bob', 'not-sealed', 1)",
+                params![foreign],
+            )
+            .unwrap();
+        let corrupt = archived_session(&store, "corrupt-plugin", None, old, true);
+        store
+            .lock()
+            .execute(
+                "INSERT INTO session_plugin_state (session_id, plugin, owner, state, updated_at)
+                 VALUES (?1, 'example', 'alice', 'not-sealed', 1)",
+                params![corrupt],
+            )
+            .unwrap();
+
+        let dry = prune_archived_sessions(&store, &config, now, false).unwrap();
+        assert_eq!(dry.blockers.get("activePlugin"), Some(&1), "{dry:?}");
+        assert_eq!(dry.blockers.get("pluginOwnerMismatch"), Some(&1), "{dry:?}");
+        assert_eq!(
+            dry.blockers.get("undecryptablePluginState"),
+            Some(&1),
+            "{dry:?}"
+        );
+        assert_eq!(dry.skipped_undecryptable_plugin_state, 1);
+        assert_eq!(
+            dry.eligible_trees, 1,
+            "only the unpinned plugin is eligible"
+        );
+
+        let applied = prune_archived_sessions(&store, &config, now, true).unwrap();
+        assert_eq!(applied.deleted_trees, 1);
+        let conn = store.lock();
+        for (id, kept) in [
+            (&pinned, true),
+            (&foreign, true),
+            (&corrupt, true),
+            (&unpinned, false),
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, i64::from(kept), "session {id}");
+        }
         drop(conn);
         let _ = std::fs::remove_dir_all(dir);
     }

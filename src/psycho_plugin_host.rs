@@ -14,6 +14,7 @@ use crate::plugins::{Capability, PluginManifest};
 use crate::sandbox::{ExecOptions, Sandbox};
 use psychoscript::{Failure, HostFunction, HostResult, HostValue};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct Bindings {
@@ -25,7 +26,20 @@ pub(crate) struct Bindings {
     events: Option<Arc<Mutex<Vec<Value>>>>,
     /// Set only in a turn hook: the queue depth cap for `hans.enqueue`.
     queue_max_depth: Option<u32>,
+    /// The `get` RPC (and the session-view hook) gets reads only: session
+    /// facts plus `state.load`/`state.loadStamped`, never a mutation.
+    read_only: bool,
+    /// The turn's cancellation token, handed to sandbox commands.
+    cancel: Option<Arc<AtomicBool>>,
+    /// `hans.enqueue` calls made by this invocation; capped at one so a
+    /// plugin cannot turn a hook into an unbounded paid turn loop.
+    enqueues: Arc<AtomicUsize>,
 }
+
+/// At most one `hans.enqueue` per turn hook invocation: a plugin must not
+/// sustain an endless paid turn loop. A plugin that needs several rounds
+/// keeps its own counter (`maxRounds` in the goal port).
+pub(crate) const MAX_ENQUEUES_PER_INVOCATION: usize = 1;
 
 pub(crate) fn session_facts(session: &Session) -> Value {
     json!({"id": session.id, "agent": session.agent})
@@ -41,23 +55,44 @@ impl Bindings {
             sandbox: None,
             events: None,
             queue_max_depth: None,
+            read_only: false,
+            cancel: None,
+            enqueues: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    pub(crate) fn from_turn(turn: &PluginTurn<'_>, manifest: &PluginManifest) -> Self {
+    /// Bindings for the owner-scoped `get` RPC: reads only, so a plugin can
+    /// never mutate state (or write notes/audit rows) from a GET.
+    pub(crate) fn from_rpc(session: &PluginSession<'_>, manifest: &PluginManifest) -> Self {
         Self {
+            read_only: true,
+            ..Self::from_session(session, manifest)
+        }
+    }
+
+    pub(crate) fn from_turn(
+        turn: &PluginTurn<'_>,
+        manifest: &PluginManifest,
+    ) -> Result<Self, String> {
+        let sandbox = if manifest.supports(Capability::SandboxExec) {
+            Some(Arc::clone(turn.sandbox_arc()?))
+        } else {
+            None
+        };
+        Ok(Self {
             plugin: manifest.name.clone(),
             capabilities: manifest.capabilities.clone(),
             store: Arc::clone(turn.session().store()),
             session: turn.session().session().clone(),
-            sandbox: manifest
-                .supports(Capability::SandboxExec)
-                .then(|| Arc::clone(turn.sandbox_arc())),
+            sandbox,
             events: manifest
                 .supports(Capability::Emit)
                 .then(|| Arc::new(Mutex::new(Vec::new()))),
             queue_max_depth: Some(turn.queue_max_depth()),
-        }
+            read_only: false,
+            cancel: turn.cancel(),
+            enqueues: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     pub(crate) fn from_command(
@@ -79,6 +114,9 @@ impl Bindings {
                 .supports(Capability::Emit)
                 .then(|| Arc::new(Mutex::new(Vec::new()))),
             queue_max_depth: None,
+            read_only: false,
+            cancel: None,
+            enqueues: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -99,18 +137,24 @@ impl Bindings {
         if self.capabilities.contains(&Capability::SessionState) {
             hans.push(("state".to_string(), self.state_object()));
         }
-        if self.capabilities.contains(&Capability::Emit) {
-            hans.push(("note".to_string(), self.note_function()));
-            hans.push(("emit".to_string(), self.emit_function()));
-        }
-        if self.capabilities.contains(&Capability::Audit) {
-            hans.push(("audit".to_string(), self.audit_function()));
-        }
-        if self.capabilities.contains(&Capability::SandboxExec) && self.sandbox.is_some() {
-            hans.push(("exec".to_string(), self.exec_function()));
-        }
-        if self.queue_max_depth.is_some() {
-            hans.push(("enqueue".to_string(), self.enqueue_function()));
+        if !self.read_only {
+            if self.capabilities.contains(&Capability::Emit) {
+                hans.push(("note".to_string(), self.note_function()));
+                // Only where an event sink exists (command/turn); in a prompt
+                // section the function is absent instead of always refusing.
+                if self.events.is_some() {
+                    hans.push(("emit".to_string(), self.emit_function()));
+                }
+            }
+            if self.capabilities.contains(&Capability::Audit) {
+                hans.push(("audit".to_string(), self.audit_function()));
+            }
+            if self.capabilities.contains(&Capability::SandboxExec) && self.sandbox.is_some() {
+                hans.push(("exec".to_string(), self.exec_function()));
+            }
+            if self.queue_max_depth.is_some() {
+                hans.push(("enqueue".to_string(), self.enqueue_function()));
+            }
         }
         vec![("hans".to_string(), HostValue::object(hans))]
     }
@@ -124,6 +168,12 @@ impl Bindings {
         let store = Arc::clone(&self.store);
         let plugin = self.plugin.clone();
         let session = self.session.id.clone();
+        let load_stamped =
+            HostFunction::new(move |args, _| state_load_stamped(&store, &plugin, &session, args));
+
+        let store = Arc::clone(&self.store);
+        let plugin = self.plugin.clone();
+        let session = self.session.id.clone();
         let owner = self.session.username.clone();
         let save =
             HostFunction::new(move |args, _| state_save(&store, &plugin, &session, &owner, args));
@@ -131,13 +181,26 @@ impl Bindings {
         let store = Arc::clone(&self.store);
         let plugin = self.plugin.clone();
         let session = self.session.id.clone();
+        let owner = self.session.username.clone();
+        let save_if_current = HostFunction::new(move |args, _| {
+            state_save_if_current(&store, &plugin, &session, &owner, args)
+        });
+
+        let store = Arc::clone(&self.store);
+        let plugin = self.plugin.clone();
+        let session = self.session.id.clone();
         let clear = HostFunction::new(move |args, _| state_clear(&store, &plugin, &session, args));
 
-        HostValue::object([
+        let mut functions = vec![
             ("load", HostValue::from(load)),
-            ("save", HostValue::from(save)),
-            ("clear", HostValue::from(clear)),
-        ])
+            ("loadStamped", HostValue::from(load_stamped)),
+        ];
+        if !self.read_only {
+            functions.push(("save", HostValue::from(save)));
+            functions.push(("saveIfCurrent", HostValue::from(save_if_current)));
+            functions.push(("clear", HostValue::from(clear)));
+        }
+        HostValue::object(functions)
     }
 
     fn note_function(&self) -> HostValue {
@@ -171,8 +234,9 @@ impl Bindings {
     fn exec_function(&self) -> HostValue {
         let sandbox = self.sandbox.clone();
         let owner = self.session.username.clone();
+        let cancel = self.cancel.clone();
         HostValue::from(HostFunction::new(move |args, _| {
-            exec(sandbox.as_ref(), &owner, args)
+            exec(sandbox.as_ref(), &owner, cancel.as_deref(), args)
         }))
     }
 
@@ -181,8 +245,9 @@ impl Bindings {
         let owner = self.session.username.clone();
         let session = self.session.id.clone();
         let max_depth = self.queue_max_depth.unwrap_or(1);
+        let enqueues = Arc::clone(&self.enqueues);
         HostValue::from(HostFunction::new(move |args, _| {
-            enqueue(&store, &owner, &session, max_depth, args)
+            enqueue(&store, &owner, &session, max_depth, &enqueues, args)
         }))
     }
 }
@@ -242,6 +307,23 @@ fn state_load(store: &Arc<Store>, plugin: &str, session: &str, args: Vec<HostVal
     }
 }
 
+fn state_load_stamped(
+    store: &Arc<Store>,
+    plugin: &str,
+    session: &str,
+    args: Vec<HostValue>,
+) -> HostResult {
+    no_args(&args, "hans.state.loadStamped")?;
+    match crate::plugin_state::load_stamped(store, plugin, session) {
+        Ok(Some((value, stamp))) => Ok(HostValue::from_json(&json!({
+            "state": value,
+            "stamp": stamp,
+        }))),
+        Ok(None) => Ok(HostValue::Null),
+        Err(error) => Err(plugin_error(error)),
+    }
+}
+
 fn state_save(
     store: &Arc<Store>,
     plugin: &str,
@@ -253,6 +335,42 @@ fn state_save(
     let stamp =
         crate::plugin_state::save(store, plugin, session, owner, &value).map_err(plugin_error)?;
     Ok(HostValue::Number(stamp as f64))
+}
+
+/// Compare-and-swap: `saveIfCurrent(value, expectedStamp)` returns the new
+/// stamp, or `null` when the row changed (or was cleared) since the read.
+fn state_save_if_current(
+    store: &Arc<Store>,
+    plugin: &str,
+    session: &str,
+    owner: &str,
+    args: Vec<HostValue>,
+) -> HostResult {
+    if args.len() != 2 {
+        return Err(type_error(
+            "hans.state.saveIfCurrent expects a value and an expected stamp",
+        ));
+    }
+    let mut args = args.into_iter();
+    let value = args
+        .next()
+        .and_then(|value| value.to_json())
+        .ok_or_else(|| type_error("hans.state.saveIfCurrent expects a JSON value"))?;
+    let expected = match args.next() {
+        Some(HostValue::Number(number)) if number.is_finite() => number as i64,
+        _ => {
+            return Err(type_error(
+                "hans.state.saveIfCurrent expects a numeric stamp",
+            ))
+        }
+    };
+    let stamp =
+        crate::plugin_state::save_if_current(store, plugin, session, owner, &value, expected)
+            .map_err(plugin_error)?;
+    Ok(match stamp {
+        Some(stamp) => HostValue::Number(stamp as f64),
+        None => HostValue::Null,
+    })
 }
 
 fn state_clear(
@@ -292,7 +410,8 @@ fn emit(plugin: &str, events: Option<&Arc<Mutex<Vec<Value>>>>, args: Vec<HostVal
     let Some(events) = events else {
         return Err(plugin_error("hans.emit is not available in this entry"));
     };
-    lock(events).push(plugin_frame(plugin, &frame));
+    let frame = plugin_frame(plugin, &frame).map_err(plugin_error)?;
+    lock(events).push(frame);
     Ok(HostValue::Undefined)
 }
 
@@ -308,13 +427,25 @@ fn audit(
     Ok(HostValue::Undefined)
 }
 
-fn exec(sandbox: Option<&Arc<Sandbox>>, owner: &str, args: Vec<HostValue>) -> HostResult {
+fn exec(
+    sandbox: Option<&Arc<Sandbox>>,
+    owner: &str,
+    cancel: Option<&AtomicBool>,
+    args: Vec<HostValue>,
+) -> HostResult {
     let command = string_arg(args, "hans.exec")?;
     let Some(sandbox) = sandbox else {
         return Err(plugin_error("hans.exec is not available in this entry"));
     };
     let result = sandbox
-        .exec(owner, &command, ExecOptions::default())
+        .exec(
+            owner,
+            &command,
+            ExecOptions {
+                cancel,
+                ..ExecOptions::default()
+            },
+        )
         .map_err(plugin_error)?;
     Ok(HostValue::from_json(&json!({
         "code": result.code,
@@ -329,11 +460,17 @@ fn enqueue(
     owner: &str,
     session: &str,
     max_depth: u32,
+    enqueues: &AtomicUsize,
     args: Vec<HostValue>,
 ) -> HostResult {
     let text = string_arg(args, "hans.enqueue")?;
     if text.trim().is_empty() {
         return Err(type_error("hans.enqueue expects a non-empty prompt"));
+    }
+    if enqueues.fetch_add(1, Ordering::Relaxed) >= MAX_ENQUEUES_PER_INVOCATION {
+        return Err(plugin_error(format!(
+            "hans.enqueue is limited to {MAX_ENQUEUES_PER_INVOCATION} call per turn hook"
+        )));
     }
     let id = crate::plugin_session::enqueue_prompt(store, owner, session, &text, max_depth)
         .map_err(plugin_error)?;

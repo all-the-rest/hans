@@ -119,6 +119,13 @@ impl Agent {
         }
     }
 
+    /// Replace the plugin registry. `Agent::new` starts with an empty default
+    /// registry, which silently disables every plugin: the app must call this
+    /// with the registry built at startup before serving requests.
+    /// Install the app's plugin registry. Call this once at startup with
+    /// [`crate::plugins::Plugins::from_config`]: the constructor defaults to
+    /// an empty registry, which silently disables every plugin (no command,
+    /// prompt section, turn hook, RPC or session view).
     pub fn set_plugins(&mut self, plugins: Arc<crate::plugins::Plugins>) {
         self.plugins = plugins;
     }

@@ -5,7 +5,6 @@ use crate::config::{SandboxConfig, SandboxRuntime};
 use crate::config_plugins::{PluginEntryConfig, PluginsConfig};
 use crate::crypto::Crypto;
 use crate::db::{now_ms, Store};
-use crate::plugins::Capability;
 use crate::sandbox::Sandbox;
 use serde_json::json;
 use std::path::PathBuf;
@@ -74,162 +73,6 @@ fn header(capabilities: &str, entries: &str, body: &str) -> String {
     )
 }
 
-#[test]
-fn embedded_example_exercises_every_capability() {
-    let (store, session) = store_with_session("embedded");
-    let loaded = load_all(None, PluginLimits::default()).unwrap();
-    assert_eq!(loaded.len(), 1);
-    let plugin = loaded[0].as_ref();
-    for capability in [
-        Capability::Commands,
-        Capability::SessionState,
-        Capability::PromptSection,
-        Capability::TurnHook,
-        Capability::Rpc,
-        Capability::SandboxExec,
-        Capability::Audit,
-        Capability::Emit,
-        Capability::SessionView,
-    ] {
-        assert!(
-            plugin.manifest().supports(capability),
-            "example must declare {}",
-            capability.as_str()
-        );
-    }
-    assert_eq!(plugin.commands().len(), 1);
-    assert_eq!(plugin.commands()[0].name, "example");
-
-    let sandbox = sandbox();
-    let events = Mutex::new(Vec::new());
-    let mut emit = |event: &Value| {
-        events.lock().unwrap().push(event.clone());
-        true
-    };
-    {
-        let mut view = PluginCommand::new(
-            PluginSession::new(&store, &session, plugin),
-            &sandbox,
-            &mut emit,
-        );
-        plugin
-            .run_command(&mut view, "example", "exec echo hi")
-            .unwrap();
-    }
-    let state = crate::plugin_state::load(&store, "example", &session.id)
-        .unwrap()
-        .expect("command saved state");
-    assert_eq!(state["count"], 1);
-    assert_eq!(state["last"], "exec echo hi");
-    {
-        let events = events.lock().unwrap();
-        assert!(
-            events.iter().any(|event| event["type"] == "note"),
-            "hans.note reaches the stream"
-        );
-        assert!(
-            events.iter().any(|event| event["type"] == "plugin"
-                && event["plugin"] == "example"
-                && event["frame"]["type"] == "example"),
-            "hans.emit is namespaced"
-        );
-    }
-    let audits: i64 = store
-        .connection()
-        .query_row(
-            "SELECT COUNT(*) FROM audit_log
-              WHERE action = 'plugin.example.command' AND username = 'alice'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(audits, 1);
-
-    let prompt = {
-        let view = PluginSession::new(&store, &session, plugin);
-        plugin.prompt_section(&view).unwrap().expect("section")
-    };
-    assert_eq!(prompt.label, "example");
-    assert!(prompt.text.contains("1 command"), "{}", prompt.text);
-
-    let rpc = {
-        let view = PluginSession::new(&store, &session, plugin);
-        plugin.rpc(&view, "get", &json!({})).unwrap()
-    };
-    assert_eq!(rpc["state"]["count"], 1);
-    assert_eq!(rpc["agent"], session.agent);
-
-    let view = {
-        let view = PluginSession::new(&store, &session, plugin);
-        plugin.session_view(&view).unwrap().expect("session view")
-    };
-    assert_eq!(view.0, "example");
-    assert_eq!(view.1["state"]["count"], 1);
-
-    {
-        let mut turn = PluginTurn::new(
-            PluginSession::new(&store, &session, plugin),
-            &sandbox,
-            &mut emit,
-            10,
-        );
-        plugin.after_turn(&mut turn).unwrap();
-    }
-    let state = crate::plugin_state::load(&store, "example", &session.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(state["turns"], 1);
-
-    assert!(!plugin.pins_session(&json!({"pin": false})));
-    assert!(plugin.pins_session(&json!({"pin": true})));
-    assert!(!plugin.pins_session(&Value::Null));
-}
-
-const NARROW: &str = r#"// hans-plugin: {"name":"narrow","version":"1.0.0","apiVersion":"1","capabilities":["commands","emit"],"entries":["command"]}
-function command(args, ctx) {
-  hans.emit({
-    exec: typeof hans.exec,
-    state: typeof hans.state,
-    audit: typeof hans.audit,
-    enqueue: typeof hans.enqueue,
-    note: typeof hans.note,
-    emit: typeof hans.emit,
-    session: typeof hans.session
-  });
-}
-"#;
-
-#[test]
-fn undeclared_capabilities_are_absent_globals() {
-    let (store, session) = store_with_session("narrow");
-    let plugin = load(NARROW);
-    let sandbox = sandbox();
-    let events = Mutex::new(Vec::new());
-    let mut emit = |event: &Value| {
-        events.lock().unwrap().push(event.clone());
-        true
-    };
-    {
-        let mut view = PluginCommand::new(
-            PluginSession::new(&store, &session, plugin.as_ref()),
-            &sandbox,
-            &mut emit,
-        );
-        plugin.run_command(&mut view, "narrow", "").unwrap();
-    }
-    let events = events.lock().unwrap();
-    let frame = &events[0]["frame"];
-    for absent in ["exec", "state", "audit", "enqueue"] {
-        assert_eq!(
-            frame[absent], "undefined",
-            "{absent} must be absent, not a refusing function"
-        );
-    }
-    assert_eq!(frame["note"], "function");
-    assert_eq!(frame["emit"], "function");
-    assert_eq!(frame["session"], "object");
-}
-
 const SPIN: &str = r#"// hans-plugin: {"name":"spin","version":"1.0.0","apiVersion":"1","capabilities":["turnHook"],"entries":["afterTurn"]}
 function afterTurn(ctx) { while (true) {} }
 "#;
@@ -268,7 +111,7 @@ fn runaway_hook_hits_the_timeout_and_the_turn_keeps_going() {
         &config,
     )
     .unwrap();
-    let notes = registry.after_turn(&store, &sandbox, &session, &mut emit, 10);
+    let notes = registry.after_turn(&store, &sandbox, &session, &mut emit, 10, None);
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("TimeoutExceeded"), "{}", notes[0]);
 }
@@ -288,42 +131,6 @@ fn an_oversized_result_is_an_error_not_a_silent_cut() {
     let view = PluginSession::new(&store, &session, plugin.as_ref());
     let error = plugin.rpc(&view, "get", &json!({})).unwrap_err();
     assert!(error.contains("exceeded"), "{error}");
-}
-
-const EFFECTS: &str = r#"// hans-plugin: {"name":"effects","version":"1.0.0","apiVersion":"1","capabilities":["commands","audit","emit"],"entries":["command"]}
-function command(args, ctx) {
-  hans.audit("ran");
-  hans.note("owner-bound note");
-}
-"#;
-
-#[test]
-fn effects_are_attributed_to_the_session_owner() {
-    let (store, session) = store_with_session("owner");
-    let plugin = load(EFFECTS);
-    let sandbox = sandbox();
-    let mut emit = |_event: &Value| true;
-    {
-        let mut view = PluginCommand::new(
-            PluginSession::new(&store, &session, plugin.as_ref()),
-            &sandbox,
-            &mut emit,
-        );
-        plugin.run_command(&mut view, "effects", "").unwrap();
-    }
-    let audit_owner: String = store
-        .connection()
-        .query_row(
-            "SELECT username FROM audit_log WHERE action = 'plugin.effects.ran'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(audit_owner, "alice");
-    let messages = store.list_messages(&session.id, "alice", 10).unwrap();
-    assert!(messages
-        .iter()
-        .any(|message| message.content.contains("owner-bound note")));
 }
 
 #[test]
@@ -361,15 +168,37 @@ fn operator_directory_adds_plugins_and_enforces_the_file_stem() {
         .iter()
         .any(|plugin| plugin.manifest().name == "extra"));
 
-    // The file stem must equal the manifest name: no silent renaming.
+    // The file stem must equal the manifest name: no silent renaming. Remove
+    // the valid file first so the stem mismatch is the only error left.
+    std::fs::remove_file(dir.join("extra.ps")).unwrap();
     std::fs::write(dir.join("renamed.ps"), &source).unwrap();
     assert!(load_all(Some(&dir), PluginLimits::default()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
+fn a_directory_source_identical_to_an_embedded_one_is_skipped() {
+    // HANS_DB=./x.db puts the operator directory at the repository's own
+    // plugins/: the embedded example must not load a second time.
+    let dir = std::env::temp_dir().join(format!(
+        "hans-psycho-plugins-embedded-dir-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/plugins/example.ps"))
+            .unwrap();
+    std::fs::write(dir.join("example.ps"), &source).unwrap();
+    let loaded = load_all(Some(&dir), PluginLimits::default()).unwrap();
+    assert_eq!(loaded.len(), 1, "the identical directory copy is skipped");
+    assert_eq!(loaded[0].manifest().name, "example");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn malformed_manifests_and_entries_are_rejected() {
-    let cases: [(&str, String); 11] = [
+    let cases: [(&str, String); 12] = [
         ("missing header", "function command() {}".to_string()),
         (
             "invalid json",
@@ -382,6 +211,10 @@ fn malformed_manifests_and_entries_are_rejected() {
         (
             "bad name",
             header("[]", "[]", "").replace("\"name\":\"p\"", "\"name\":\"bad name\""),
+        ),
+        (
+            "reserved core frame name",
+            header("[]", "[]", "").replace("\"name\":\"p\"", "\"name\":\"done\""),
         ),
         ("unknown capability", header("\"network\"", "[]", "")),
         (
@@ -458,30 +291,8 @@ fn malformed_entry_results_are_rejected() {
     }
 }
 
-const ENQUEUE: &str = r#"// hans-plugin: {"name":"enqueue","version":"1.0.0","apiVersion":"1","capabilities":["turnHook"],"entries":["afterTurn"]}
-function afterTurn(ctx) { hans.enqueue("follow up"); }
-"#;
+#[path = "psycho_plugin_host_tests.rs"]
+mod host_tests;
 
-#[test]
-fn turn_hook_can_enqueue_an_owner_scoped_prompt() {
-    let (store, session) = store_with_session("enqueue");
-    let plugin = load(ENQUEUE);
-    let sandbox = sandbox();
-    let mut emit = |_event: &Value| true;
-    {
-        let mut turn = PluginTurn::new(
-            PluginSession::new(&store, &session, plugin.as_ref()),
-            &sandbox,
-            &mut emit,
-            4,
-        );
-        plugin.after_turn(&mut turn).unwrap();
-    }
-    let queued = store.list_pending_queue("alice", &session.id).unwrap();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].text, "follow up");
-    assert!(store
-        .list_pending_queue("bob", &session.id)
-        .unwrap()
-        .is_empty());
-}
+#[path = "psycho_plugin_binding_tests.rs"]
+mod binding_tests;

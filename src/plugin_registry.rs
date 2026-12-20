@@ -9,8 +9,10 @@ use super::{
 use crate::commands::{CommandContext, CommandSpec};
 use crate::config_plugins::PluginsConfig;
 use crate::db::{Session, Store};
+use crate::plugin_session::sanitize_note;
 use crate::sandbox::Sandbox;
 use serde_json::Value;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 struct Entry {
@@ -154,8 +156,9 @@ impl Plugins {
                 Ok(Some(section)) => sections.push(section),
                 Ok(None) => {}
                 Err(error) => eprintln!(
-                    "hans: plugin '{}' prompt section failed: {error}",
-                    plugin.manifest().name
+                    "hans: plugin '{}' prompt section failed: {}",
+                    plugin.manifest().name,
+                    sanitize_note(&error)
                 ),
             }
         }
@@ -164,6 +167,7 @@ impl Plugins {
 
     /// Run every enabled turn hook. Errors are returned as sanitized note
     /// texts: the caller writes them to the transcript, the turn never fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn after_turn(
         &self,
         store: &Arc<Store>,
@@ -171,6 +175,7 @@ impl Plugins {
         session: &Session,
         emit: &mut dyn FnMut(&Value) -> bool,
         queue_max_depth: u32,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Vec<String> {
         let mut notes = Vec::new();
         for plugin in self.enabled_plugins() {
@@ -178,7 +183,8 @@ impl Plugins {
                 continue;
             }
             let plugin_session = PluginSession::new(store, session, plugin);
-            let mut turn = PluginTurn::new(plugin_session, sandbox, &mut *emit, queue_max_depth);
+            let mut turn = PluginTurn::new(plugin_session, sandbox, &mut *emit, queue_max_depth)
+                .with_cancel(cancel.clone());
             if let Err(error) = plugin.after_turn(&mut turn) {
                 notes.push(format!(
                     "Plugin '{}' failed after the turn: {}",
@@ -221,8 +227,9 @@ impl Plugins {
                 Ok(Some(field)) => fields.push(field),
                 Ok(None) => {}
                 Err(error) => eprintln!(
-                    "hans: plugin '{}' session view failed: {error}",
-                    plugin.manifest().name
+                    "hans: plugin '{}' session view failed: {}",
+                    plugin.manifest().name,
+                    sanitize_note(&error)
                 ),
             }
         }
@@ -230,19 +237,11 @@ impl Plugins {
     }
 
     /// Fail closed: unknown plugin state pins the session rather than being
-    /// silently discarded by retention.
+    /// silently discarded by retention. A plugin without `SessionState` never
+    /// pins (it has no state row it may interpret).
     pub fn pins_session(&self, name: &str, state: &Value) -> bool {
-        self.get(name)
-            .is_none_or(|plugin| plugin.pins_session(state))
+        self.get(name).is_none_or(|plugin| {
+            plugin.manifest().supports(Capability::SessionState) && plugin.pins_session(state)
+        })
     }
-}
-
-/// Keep a plugin-provided note one bounded, printable line.
-fn sanitize_note(text: &str) -> String {
-    let clean: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(300)
-        .collect();
-    clean.trim().to_string()
 }

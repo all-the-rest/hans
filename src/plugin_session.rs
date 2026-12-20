@@ -11,7 +11,7 @@
 use crate::db::{Session, Store};
 use crate::plugins::{Capability, SessionPlugin};
 use crate::sandbox::Sandbox;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Owner-bound view of a session handed to one plugin. The plugin name is
@@ -98,6 +98,7 @@ impl<'a> PluginSession<'a> {
             value,
             expected_updated_at,
         )
+        .map(|stamp| stamp.is_some())
     }
 
     pub fn clear(&self) -> Result<(), String> {
@@ -139,10 +140,51 @@ pub(crate) fn namespaced_audit(plugin: &str, action: &str) -> String {
     }
 }
 
-/// A plugin frame is always wrapped: the outer type is the host's, so a plugin
-/// cannot impersonate a core frame (`done`, `error`, `goal`, ...).
-pub(crate) fn plugin_frame(plugin: &str, frame: &Value) -> Value {
-    json!({"type": "plugin", "plugin": plugin, "frame": frame})
+/// Keep plugin-provided text (a note, a log line, an error detail) to one
+/// bounded, printable line: control characters become spaces and the length
+/// is capped. Server logs and transcript notes use the same rule so a plugin
+/// can never smuggle prompt or state content as raw control output.
+pub(crate) fn sanitize_note(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    clean.trim().to_string()
+}
+
+/// A plugin frame stays inside the plugin's own type namespace: `type` is
+/// exactly the plugin name or starts with `<name>.`. A reserved core type is
+/// only accepted as the plugin's own name (the goal plugin), and that frame is
+/// passed through byte-identical; a namespaced subframe gets `plugin` injected.
+pub(crate) fn plugin_frame(plugin: &str, frame: &Value) -> Result<Value, String> {
+    let object = frame
+        .as_object()
+        .ok_or_else(|| "hans.emit expects an object frame".to_string())?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "hans.emit frame needs a string type".to_string())?;
+    let own = kind == plugin;
+    let namespaced = kind
+        .strip_prefix(plugin)
+        .is_some_and(|rest| rest.starts_with('.'));
+    if !own && !namespaced {
+        return Err(format!(
+            "plugin frame type '{kind}' must be '{plugin}' or start with '{plugin}.'"
+        ));
+    }
+    if crate::plugins::is_reserved_frame_type(kind) && !own {
+        return Err(format!(
+            "plugin frame type '{kind}' is reserved for the core"
+        ));
+    }
+    if own {
+        return Ok(frame.clone());
+    }
+    let mut tagged = object.clone();
+    tagged.insert("plugin".to_string(), Value::String(plugin.to_string()));
+    Ok(Value::Object(tagged))
 }
 
 /// One command invocation, narrowed to what the declared capabilities allow.
@@ -194,10 +236,11 @@ impl<'a> PluginCommand<'a> {
         (self.emit)(event)
     }
 
-    /// One client event, wrapped under the plugin's namespace.
-    pub fn emit(&mut self, event: &Value) -> bool {
-        let wrapped = plugin_frame(self.session.name(), event);
-        self.raw_emit(&wrapped)
+    /// One client event in the plugin's own type namespace. Returns `false`
+    /// when the client is gone; an invalid frame is an error.
+    pub fn emit(&mut self, event: &Value) -> Result<bool, String> {
+        let wrapped = plugin_frame(self.session.name(), event)?;
+        Ok(self.raw_emit(&wrapped))
     }
 }
 
@@ -208,6 +251,9 @@ pub struct PluginTurn<'a> {
     sandbox: &'a Arc<Sandbox>,
     emit: &'a mut dyn FnMut(&Value) -> bool,
     queue_max_depth: u32,
+    /// The turn's cancellation token, passed to sandbox commands so a
+    /// cancelled turn also stops a running `hans.exec`.
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<'a> PluginTurn<'a> {
@@ -222,7 +268,16 @@ impl<'a> PluginTurn<'a> {
             sandbox,
             emit,
             queue_max_depth,
+            cancel: None,
         }
+    }
+
+    pub(crate) fn with_cancel(
+        mut self,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub fn session(&self) -> &PluginSession<'a> {
@@ -236,20 +291,25 @@ impl<'a> PluginTurn<'a> {
 
     /// The shared sandbox, for a plugin runtime that must keep it in a
     /// `'static` host function after this turn view is gone.
-    pub(crate) fn sandbox_arc(&self) -> &'a Arc<Sandbox> {
-        self.sandbox
+    pub(crate) fn sandbox_arc(&self) -> Result<&'a Arc<Sandbox>, String> {
+        self.session.require(Capability::SandboxExec)?;
+        Ok(self.sandbox)
+    }
+
+    pub(crate) fn cancel(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel.clone()
     }
 
     pub(crate) fn raw_emit(&mut self, event: &Value) -> bool {
         (self.emit)(event)
     }
 
-    /// Emit one client event on the command/turn SSE stream, wrapped under
-    /// the plugin's namespace. Returns `false` when the client is gone; a
-    /// plugin should then stop early.
-    pub fn emit(&mut self, event: &Value) -> bool {
-        let wrapped = plugin_frame(self.session.name(), event);
-        self.raw_emit(&wrapped)
+    /// Emit one client event on the command/turn SSE stream, inside the
+    /// plugin's own type namespace. Returns `false` when the client is gone;
+    /// a plugin should then stop early.
+    pub fn emit(&mut self, event: &Value) -> Result<bool, String> {
+        let wrapped = plugin_frame(self.session.name(), event)?;
+        Ok(self.raw_emit(&wrapped))
     }
 
     pub(crate) fn queue_max_depth(&self) -> u32 {

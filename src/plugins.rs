@@ -20,6 +20,25 @@ use std::sync::Arc;
 /// (`api_version`), and a manifest newer than this constant is refused.
 pub const PUBLIC_API_VERSION: &str = "1";
 
+/// Frame `type`s the core host itself emits. A plugin frame may only use one
+/// when it is the plugin's own top-level type (see [`is_reserved_frame_type`]).
+pub const RESERVED_FRAME_TYPES: &[&str] = &[
+    "done",
+    "error",
+    "user",
+    "assistant",
+    "step",
+    "tool_call",
+    "tool_result",
+    "note",
+    "goal",
+];
+
+/// Whether a frame type belongs to the core event vocabulary.
+pub fn is_reserved_frame_type(kind: &str) -> bool {
+    RESERVED_FRAME_TYPES.contains(&kind)
+}
+
 /// What a plugin is allowed to expose. Every hook is additionally gated by
 /// its capability: a plugin that implements `commands()` without declaring
 /// [`Capability::Commands`] never gets a command route.
@@ -125,6 +144,14 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
     {
         return Err(format!(
             "plugin name must match [A-Za-z0-9._-]{{1,64}}: {name:?}"
+        ));
+    }
+    // A reserved core frame type would let the plugin impersonate a core
+    // event. `goal` is the owner-approved exception: the goal mechanism is the
+    // plugin that owns that frame namespace (#144).
+    if is_reserved_frame_type(name) && name != "goal" {
+        return Err(format!(
+            "plugin name '{name}' is a reserved core frame type"
         ));
     }
     if manifest.version.is_empty() || manifest.version.len() > 64 {

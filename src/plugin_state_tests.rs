@@ -65,7 +65,7 @@ fn conditional_save_cannot_resurrect_a_cleared_or_newer_state() {
     let (store, session) = store("conditional");
     let expected = save(&store, "p", &session.id, "alice", &json!({"n": 1})).unwrap();
     clear(&store, "p", &session.id).unwrap();
-    assert!(!save_if_current(
+    assert!(save_if_current(
         &store,
         "p",
         &session.id,
@@ -73,13 +73,14 @@ fn conditional_save_cannot_resurrect_a_cleared_or_newer_state() {
         &json!({"n": 9}),
         expected
     )
-    .unwrap());
+    .unwrap()
+    .is_none());
     assert_eq!(load(&store, "p", &session.id).unwrap(), None);
 
     // A newer owner write also wins over a stale check result.
     let expected = save(&store, "p", &session.id, "alice", &json!({"n": 1})).unwrap();
     save(&store, "p", &session.id, "alice", &json!({"n": 2})).unwrap();
-    assert!(!save_if_current(
+    assert!(save_if_current(
         &store,
         "p",
         &session.id,
@@ -87,7 +88,8 @@ fn conditional_save_cannot_resurrect_a_cleared_or_newer_state() {
         &json!({"n": 9}),
         expected
     )
-    .unwrap());
+    .unwrap()
+    .is_none());
     assert_eq!(
         load(&store, "p", &session.id).unwrap(),
         Some(json!({"n": 2}))
@@ -107,7 +109,11 @@ fn clear_then_save_never_reuses_a_stamp() {
 
     // A check result computed before the clear cannot resurrect the old row.
     clear(&store, "p", &session.id).unwrap();
-    assert!(!save_if_current(&store, "p", &session.id, "alice", &json!({"n": 9}), second).unwrap());
+    assert!(
+        save_if_current(&store, "p", &session.id, "alice", &json!({"n": 9}), second)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(load(&store, "p", &session.id).unwrap(), None);
 }
 
@@ -146,6 +152,49 @@ fn corrupt_or_foreign_owner_rows_are_hard_errors() {
     // Writes and clears are owner-checked too, not only reads.
     assert!(save(&store, "r", &session.id, "bob", &json!({})).is_err());
     assert!(clear(&store, "q", &session.id).is_err());
+
+    // A write never silently takes over a foreign-owner row (UPSERT).
+    let foreign_stamp: i64 = store
+        .connection()
+        .query_row(
+            "SELECT updated_at FROM session_plugin_state WHERE session_id = ?1 AND plugin = 'q'",
+            params![session.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(save(&store, "q", &session.id, "alice", &json!({"stolen": true})).is_err());
+    assert!(save_if_current(
+        &store,
+        "q",
+        &session.id,
+        "alice",
+        &json!({"stolen": true}),
+        foreign_stamp
+    )
+    .is_err());
+    let owner: String = store
+        .connection()
+        .query_row(
+            "SELECT owner FROM session_plugin_state WHERE session_id = ?1 AND plugin = 'q'",
+            params![session.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, "bob", "the foreign row is unchanged");
+
+    // The UPSERT must not take over the foreign row: save and CAS reject it
+    // exactly like load and clear, and the row keeps its owner.
+    assert!(save(&store, "q", &session.id, "alice", &json!({"ok": false})).is_err());
+    assert!(save_if_current(&store, "q", &session.id, "alice", &json!({"ok": false}), 1).is_err());
+    let owner: String = store
+        .connection()
+        .query_row(
+            "SELECT owner FROM session_plugin_state WHERE session_id = ?1 AND plugin = 'q'",
+            params![session.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, "bob");
 }
 
 #[test]
