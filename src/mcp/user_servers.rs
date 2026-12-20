@@ -237,7 +237,12 @@ impl super::McpManager {
         }
     }
 
-    pub(crate) fn remove_user_servers(&self, owner: &str) -> usize {
+    /// Remove every runtime entry of one owner WITHOUT stopping it; dropping
+    /// the guard stops the detached connections. A caller holding the config
+    /// write lock takes them under the lock and drops the guard after release,
+    /// so a concurrent enable that reconciles the persisted rows in between
+    /// keeps its freshly registered entries.
+    pub(crate) fn take_user_servers(&self, owner: &str) -> RetiredServers {
         let removed: Vec<UserServerEntry> = {
             let mut slots = self
                 .user_servers
@@ -248,10 +253,14 @@ impl super::McpManager {
                 .filter_map(|key| slots.remove(&key))
                 .collect()
         };
-        for entry in &removed {
-            entry.server.stop_all();
-        }
-        removed.len()
+        RetiredServers(removed.into_iter().map(|entry| entry.server).collect())
+    }
+
+    pub(crate) fn remove_user_servers(&self, owner: &str) -> usize {
+        let retired = self.take_user_servers(owner);
+        let count = retired.0.len();
+        drop(retired);
+        count
     }
 
     /// Global admin removal of every user server and its live connection.

@@ -11,10 +11,10 @@
 //! admins the state is shared operator state sealed to that first admin, and
 //! every admin may mutate it (mutations decrypt with the row's owner, never
 //! the caller's). All mutation routes are admin-only, so a non-admin can
-//! never approve, enable or run a tool. Deleting the operator owner hands the
-//! rows to the successor (`mcp_operator_handover`) instead of treating them as
-//! the departing admin's tenant data: global policy is re-sealed, never
-//! wiped or stranded.
+//! never approve, enable or run a tool. Deleting an account that owns rows
+//! hands them to the successor (`mcp_operator_handover`), even when it was
+//! disabled or demoted first and is no longer the current owner: global policy
+//! is re-sealed, never wiped or stranded.
 //!
 //! Snapshot lifecycle: the first successful `tools/list` for a server with
 //! no recorded server row bootstraps the approved snapshot (operator

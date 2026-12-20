@@ -16,6 +16,9 @@ pub struct App {
     /// and `runtime_users`.
     pub config: Arc<Config>,
     pub config_store: Arc<ConfigStore>,
+    /// Names reserved by an in-flight delete (account removed, cleanup not
+    /// finished). Shared by every clone so no provisioning path can reuse one.
+    pub deleting: Arc<crate::users_admin::DeletingUsers>,
     pub store: Arc<Store>,
     pub sandbox: Arc<Sandbox>,
     pub agent: Arc<Agent>,
@@ -173,6 +176,7 @@ impl App {
         Ok(Self {
             config,
             config_store,
+            deleting: Arc::new(crate::users_admin::DeletingUsers::default()),
             store,
             sandbox,
             agent,
@@ -235,6 +239,14 @@ impl App {
                 for user in config.user_list() {
                     if live_users.iter().any(|old| old.username == user.username) {
                         continue;
+                    }
+                    // The file must not re-add a name whose delete is still
+                    // cleaning up: the reload would resurrect the identity
+                    // while the wipe destroys its rows.
+                    if self.deleting.contains(&user.username) {
+                        return Err(
+                            "users reload would re-add a user that is being deleted".to_string()
+                        );
                     }
                     if crate::user_wipe::residual_state(
                         &self.store,
