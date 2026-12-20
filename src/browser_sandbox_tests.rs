@@ -1122,7 +1122,8 @@ fn tree_disk_usage_counts_directory_blocks_and_is_bounded() {
     assert!(!error.is_transient(), "a budget error is not retryable");
     let error = error.to_string();
     assert!(error.contains("budget"), "{error}");
-    assert!(error.contains("delete stored browser data"), "{error}");
+    assert!(error.contains("manually"), "{error}");
+    assert!(!error.contains("DELETE /api/sessions"), "{error}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

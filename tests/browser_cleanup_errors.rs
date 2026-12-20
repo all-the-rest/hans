@@ -4,6 +4,7 @@
 //! the ratchet ceiling.
 
 use base64::Engine;
+use hans::browser::control::ControlState;
 use hans::http::{bind, serve_listener, App};
 use serde_json::json;
 use std::io::{Read, Write};
@@ -136,6 +137,105 @@ fn profile_delete_reports_500_when_artifact_cleanup_fails() {
 }
 
 #[test]
+fn session_delete_skips_browser_state_of_a_recreated_id() {
+    let server = start_server("recreated-skip");
+    let session = server.app.store.create_session("alice", "browser").unwrap();
+    let attach = server
+        .app
+        .attachments
+        .attach("alice", &session.id, "browser", 4, json!({}))
+        .unwrap();
+    server
+        .app
+        .browser_control
+        .takeover("alice", &session.id, &attach.attachment_id, "general")
+        .unwrap();
+    let jpeg = b"\xff\xd8\xff\xe0JFIF-recreated-skip\xff\xd9";
+    for _ in 0..2 {
+        server
+            .app
+            .browser_artifacts
+            .insert_frame(
+                "alice",
+                &session.id,
+                "tab-1",
+                &attach.attachment_id,
+                jpeg,
+                640,
+                360,
+                server.app.browser_artifacts.owner_generation("alice"),
+            )
+            .unwrap();
+    }
+    // Recreate the row inside the delete transaction: this models a
+    // concurrent recreate deterministically instead of racing threads.
+    let connection = rusqlite::Connection::open(&server.app.config.db).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE recreate_once (flag INTEGER);
+             INSERT INTO recreate_once VALUES (1);
+             CREATE TRIGGER recreate_session_after_delete
+               AFTER DELETE ON sessions
+               WHEN EXISTS (SELECT 1 FROM recreate_once)
+             BEGIN
+               DELETE FROM recreate_once;
+               INSERT INTO sessions
+                 (id, username, title, agent, parent_id, shared_public,
+                  created_at, updated_at, archived_at)
+               VALUES
+                 (OLD.id, OLD.username, OLD.title, OLD.agent, OLD.parent_id,
+                  OLD.shared_public, OLD.created_at, OLD.updated_at,
+                  OLD.archived_at);
+             END;",
+        )
+        .unwrap();
+    assert_eq!(
+        request(
+            server.port,
+            "DELETE",
+            &format!("/api/sessions/{}", session.id),
+            &basic("alice"),
+        ),
+        204
+    );
+    // The recreated session is a new owner of the id: its control lease and
+    // the frame sequence survive the delete of the old incarnation.
+    assert!(server
+        .app
+        .store
+        .get_session(&session.id, "alice")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        server
+            .app
+            .browser_control
+            .view("alice", &session.id)
+            .control,
+        ControlState::Owner
+    );
+    let third = server
+        .app
+        .browser_artifacts
+        .insert_frame(
+            "alice",
+            &session.id,
+            "tab-1",
+            "att_new",
+            jpeg,
+            640,
+            360,
+            server.app.browser_artifacts.owner_generation("alice"),
+        )
+        .unwrap();
+    assert_eq!(third.seq, 3, "the recreated session kept the sequence");
+    connection
+        .execute_batch("DROP TRIGGER recreate_session_after_delete; DROP TABLE recreate_once")
+        .unwrap();
+    let _ = server.app.wipe_user_data("alice");
+}
+
+#[test]
 fn session_delete_reports_500_when_artifact_cleanup_fails() {
     let server = start_server("session-artifact-failure");
     let session = server.app.store.create_session("alice", "browser").unwrap();
@@ -160,6 +260,7 @@ fn session_delete_reports_500_when_artifact_cleanup_fails() {
     connection
         .execute_batch("DROP TABLE browser_artifacts")
         .unwrap();
+    let events = server.app.events.subscribe("alice", Some(0));
     let status = request(
         server.port,
         "DELETE",
@@ -174,5 +275,22 @@ fn session_delete_reports_500_when_artifact_cleanup_fails() {
         .get_session(&session.id, "alice")
         .unwrap()
         .is_none());
+    // A cleanup failure is not a delete failure: the committed delete is
+    // still audited and announced.
+    let audit = server.app.store.list_audit(100).unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == "session.delete" && entry.detail == session.id),
+        "the committed session delete is audited"
+    );
+    let mut announced = false;
+    while let Ok(event) = events.rx.try_recv() {
+        let event = event.as_ref().clone();
+        if event["type"] == "session.deleted" && event["data"]["sessionId"] == json!(session.id) {
+            announced = true;
+        }
+    }
+    assert!(announced, "the committed session delete is announced");
     drop(connection);
 }

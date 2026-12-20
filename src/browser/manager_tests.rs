@@ -316,8 +316,9 @@ fn a_failure_after_the_owner_generation_bump_is_not_installed() {
 fn the_post_delete_forget_invalidates_a_start_reserved_between_the_two_bumps() {
     // http.rs forgets twice around the DB delete: once before, once after.
     // A start can reserve between them (the row still existed for its
-    // existence check), so only the second bump invalidates it.
-    let (manager, _source) = manager_with(json!({}));
+    // existence check), so only the second bump invalidates it. The second
+    // bump goes through the exact helper http.rs calls.
+    let (manager, _source) = manager_with(json!({"maxConcurrentPerUser": 8}));
     let key = ("alice".to_string(), "ses_1".to_string());
     let _first = {
         let mut inner = manager.inner.lock().unwrap();
@@ -328,11 +329,54 @@ fn the_post_delete_forget_invalidates_a_start_reserved_between_the_two_bumps() {
         let mut inner = manager.inner.lock().unwrap();
         manager.reserve(&mut inner, "alice", &key).unwrap()
     };
-    manager.forget_session("alice", "ses_1");
-    let inner = manager.inner.lock().unwrap();
+    // A recreated id is a new session: the helper must not bump or clean up.
+    assert!(!crate::http::session_cleanup::forget_deleted_session(
+        &manager,
+        "alice",
+        "ses_1",
+        Ok(true)
+    ));
     assert!(
-        !inner.install_allowed(&key, between, true),
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .install_allowed(&key, between, true),
+        "a recreated session keeps its fresh context"
+    );
+    // The id is really gone: the post-delete bump invalidates the start.
+    assert!(crate::http::session_cleanup::forget_deleted_session(
+        &manager,
+        "alice",
+        "ses_1",
+        Ok(false)
+    ));
+    assert!(
+        !manager
+            .inner
+            .lock()
+            .unwrap()
+            .install_allowed(&key, between, true),
         "the post-delete bump must invalidate a start reserved after the first one"
+    );
+    // A lookup error forgets too: the anti-TOCTOU bump wins over availability.
+    let after_error = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    assert!(crate::http::session_cleanup::forget_deleted_session(
+        &manager,
+        "alice",
+        "ses_1",
+        Err("store lookup failed".to_string())
+    ));
+    assert!(
+        !manager
+            .inner
+            .lock()
+            .unwrap()
+            .install_allowed(&key, after_error, true),
+        "a lookup error must forget instead of trusting the id"
     );
 }
 

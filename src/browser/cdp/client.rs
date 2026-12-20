@@ -229,9 +229,12 @@ impl CdpClient {
         }
     }
 
-    /// Test-only handle with no browser behind it: a socketpair end keeps
-    /// `is_closed()` false so fast-path tests can install a Ready CDP context
-    /// without a real CDP server.
+    /// Test-only handle with no browser behind it. `closed` starts false and
+    /// no reader thread is installed, so `is_closed()` (which only reads that
+    /// flag) stays false and fast-path tests can install a Ready CDP context
+    /// without a real CDP server. The socketpair writer only satisfies the
+    /// field: the peer end is dropped immediately, so a real request would
+    /// fail - the stub is for state checks, never for traffic.
     #[cfg(test)]
     pub(crate) fn stub() -> Self {
         let (stream, _peer) = UnixStream::pair().expect("CDP stub socketpair");
