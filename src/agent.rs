@@ -119,9 +119,6 @@ impl Agent {
         }
     }
 
-    /// Replace the plugin registry. `Agent::new` starts with an empty default
-    /// registry, which silently disables every plugin: the app must call this
-    /// with the registry built at startup before serving requests.
     /// Install the app's plugin registry. Call this once at startup with
     /// [`crate::plugins::Plugins::from_config`]: the constructor defaults to
     /// an empty registry, which silently disables every plugin (no command,

@@ -82,7 +82,7 @@ The block is keyed by manifest name:
 }
 ```
 
-- Absent block or absent `enabled`: the manifest's `enabled_by_default` wins.
+- Absent block or absent `enabled`: the manifest's `enabledByDefault` wins.
 - Unknown plugin name, unknown key or a non-boolean `enabled` is a startup
   error (fail closed, like the other config blocks).
 - The registry is built when the app starts; a `plugins` config change is
@@ -305,10 +305,6 @@ of the last stamp handed out.
 - **No migration**: the AEAD namespace changed during the unreleased stage-1
   work. No released build ever wrote the old namespace, so there is no
   migration; a development row under it fails to decrypt and must be cleared.
-- **No migration**: the AEAD namespace changed during the unreleased stage-1
-  work. No released build ever wrote the old namespace, so there is no
-  migration; a development row under the old one fails to decrypt and must be
-  cleared.
 
 ## Surfaces
 

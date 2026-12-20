@@ -20,18 +20,51 @@ use std::sync::Arc;
 /// (`api_version`), and a manifest newer than this constant is refused.
 pub const PUBLIC_API_VERSION: &str = "1";
 
-/// Frame `type`s the core host itself emits. A plugin frame may only use one
-/// when it is the plugin's own top-level type (see [`is_reserved_frame_type`]).
+/// Frame `type`s and event namespaces the core host itself emits. A plugin
+/// frame may only use one when it is the plugin's own top-level type (see
+/// [`is_reserved_frame_type`] and `plugin_frame`).
+///
+/// A plugin frame type is always `<plugin>` or `<plugin>.<rest>`, so reserving
+/// every plain turn-stream type plus the first segment of every core event
+/// namespace is enough to make impersonation impossible.
 pub const RESERVED_FRAME_TYPES: &[&str] = &[
+    // Plain turn-stream frames.
     "done",
     "error",
     "user",
     "assistant",
+    "message",
     "step",
     "tool_call",
     "tool_result",
+    "text_delta",
+    "reasoning_delta",
+    "tool_args_delta",
+    "ui",
+    "subagent",
     "note",
     "goal",
+    "permission_asked",
+    "permission_replied",
+    "form_asked",
+    "form_replied",
+    "handoff_requested",
+    // First segments of core event namespaces (dotted events).
+    "session",
+    "queue",
+    "automation",
+    "job",
+    "attachment",
+    "mcp",
+    "config",
+    "provider",
+    "run",
+    "notification",
+    "permission",
+    "form",
+    "handoff",
+    "tool",
+    "turn",
 ];
 
 /// Whether a frame type belongs to the core event vocabulary.

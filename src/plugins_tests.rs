@@ -429,6 +429,13 @@ fn plugin_frames_stay_in_their_namespace_and_goal_stays_identical() {
 
     for bad in [
         json!({"type": "done"}),
+        json!({"type": "text_delta"}),
+        json!({"type": "reasoning_delta"}),
+        json!({"type": "tool_args_delta"}),
+        json!({"type": "ui"}),
+        json!({"type": "subagent"}),
+        json!({"type": "permission_asked"}),
+        json!({"type": "session.created"}),
         json!({"type": "goal", "goal": {}}),
         json!({"type": "other.tick"}),
         json!({"no": "type"}),
@@ -455,16 +462,11 @@ fn plugin_frames_stay_in_their_namespace_and_goal_stays_identical() {
 
 #[test]
 fn manifest_names_cannot_take_reserved_core_frame_types() {
-    for name in [
-        "done",
-        "error",
-        "user",
-        "assistant",
-        "step",
-        "tool_call",
-        "tool_result",
-        "note",
-    ] {
+    for name in RESERVED_FRAME_TYPES
+        .iter()
+        .copied()
+        .filter(|name| *name != "goal")
+    {
         assert!(
             validate_manifest(&PluginManifest::new(name, "1")).is_err(),
             "{name} must be reserved"
