@@ -618,6 +618,35 @@ fn cancelled_message_error_body_returns_aborted_promptly() {
 }
 
 #[test]
+fn stalled_message_error_body_without_cancel_keeps_status_classification() {
+    let fake = start(Behavior {
+        prompt_error_status: Some(500),
+        stall_error_body: Some(Duration::from_secs(10)),
+        ..Behavior::default()
+    });
+    let provider = create_provider(&config(&fake.url, 200));
+    let started = std::time::Instant::now();
+    let error = provider
+        .chat_for_session(
+            "s",
+            "alice",
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert!(error.contains("HTTP 500"), "{error}");
+    assert!(error.contains("code server_error"), "{error}");
+    assert!(!error.contains("aborted"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn server_and_network_errors_are_sanitized() {
     let fake = start(Behavior {
         mode: Mode::Error,
