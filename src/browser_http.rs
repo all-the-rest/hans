@@ -544,16 +544,18 @@ fn control_patch(
             cookie,
         );
     }
+    // Every transition, including release, belongs to the active controller
+    // (same rule as the WebSocket path).
+    let active = match app
+        .attachments
+        .require_attachment(username, session_id, "browser")
+    {
+        Ok(active) => active,
+        Err(_) => return conflict(stream, cookie, ERR_ATTACHMENT),
+    };
     let view = if control == "agent" || release {
         app.browser_control.release(username, session_id)
     } else {
-        let active = match app
-            .attachments
-            .require_attachment(username, session_id, "browser")
-        {
-            Ok(active) => active,
-            Err(_) => return conflict(stream, cookie, ERR_ATTACHMENT),
-        };
         match app
             .browser_control
             .takeover(username, session_id, &active.id, &session.agent)
@@ -569,13 +571,8 @@ fn control_patch(
             }
         }
     };
-    if let Ok(active) = app
-        .attachments
-        .require_attachment(username, session_id, "browser")
-    {
-        app.attachments
-            .touch_attachment(username, session_id, "browser", &active.id);
-    }
+    app.attachments
+        .touch_attachment(username, session_id, "browser", &active.id);
     app.store.audit_best_effort(
         username,
         "browser.control",

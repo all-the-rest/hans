@@ -457,12 +457,17 @@ fn browser_version(binary: Option<&Path>) -> Value {
         }
         let _ = sender.send(output);
     });
-    let output = receiver
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .unwrap_or_default();
+    let (output, finished) = match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(output) => (output, true),
+        Err(_) => (Vec::new(), false),
+    };
     let _ = child.kill();
     let _ = child.wait();
-    let _ = reader.join();
+    // Only join a reader that already reported: a descendant may still hold
+    // the pipe open, and doctor must not wait for it.
+    if finished {
+        let _ = reader.join();
+    }
     let text = String::from_utf8_lossy(&output);
     match browser_version_line(&text) {
         Some(version) => json!({"detected": true, "version": version}),

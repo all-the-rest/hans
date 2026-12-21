@@ -618,7 +618,10 @@ fn close(stream: &mut TcpStream, code: u16, reason: &str) {
 }
 
 /// Marks the attachment disconnected when the last live stream for it ends,
-/// so a closed viewer does not hold a slot until the idle TTL.
+/// so a closed viewer does not hold a slot until the idle TTL. A client that
+/// mixes this stream with HTTP calls on the same attachment counts as
+/// disconnected when its last stream ends; the HTTP token keeps working
+/// during the disconnect grace.
 struct StreamGuard<'a> {
     app: &'a App,
     username: &'a str,
