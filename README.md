@@ -210,6 +210,13 @@ answer `404`):
   their sessions). This is the only HTTP deletion path; session deletion keeps
   the data.
 
+The live WebSocket transport (#149), multiple viewer attachments per
+owner/session (#150), the browser provisioning and verification guide (#152)
+and the owner-only sign-in handoff (#153) build on this surface. The stable
+contract for external clients, including OpenCode, is
+[docs/browser-client-protocol.md](docs/browser-client-protocol.md); operator
+setup is [docs/browser-provisioning.md](docs/browser-provisioning.md).
+
 ### Session sharing and residual risk
 
 `sharing` is a separate, disabled-by-default opt-in for **per-session chat sharing** (#30). An owner may grant read-only access to named configured users and, if `allowPublic` is set, to **all authenticated configured users** — never to anonymous callers. Recipients see the whole transcript (including subagent sessions) but cannot write, rename, interrupt, delete or re-share it. `allowedUsers` is a strict list of existing usernames; unknown targets, duplicates and self-shares are rejected. The single gate is `Config::can_share_with`, and the API returns `403` when sharing (or public sharing) is off, regardless of whether the session exists.

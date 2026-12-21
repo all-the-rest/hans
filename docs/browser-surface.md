@@ -1,8 +1,10 @@
 # Browser / computer surface — evaluation, sandbox foundation and deferral
 
 Status: **#90 browser sandbox profile, #88 external HTTP-MCP backend, #91
-shared headless browser tools and #92 visible frame streaming/remote actions
-are implemented; sign-in handoff (#66) remains deferred.** This document remains the
+shared headless browser tools, #92 visible frame streaming/remote actions,
+#149 live WebSocket transport, #150 multi-viewer attachments and a minimal
+owner-only sign-in handoff (#153, follow-up of #66) are implemented; the
+broader sign-in/takeover design (#66) remains deferred.** This document remains the
 design-first deliverable for #66: an evaluation of an agent browser/computer
 surface (headless browser tooling, owner takeover, website sign-in handoff)
 and the documented decision not to build the *visible/takeover/sign-in*
@@ -367,13 +369,17 @@ from tool arguments or client headers.
   participates in the drive lock and the gate is re-checked under it; the
   drive lock still serializes the actual browser use, so the window is one
   request, not concurrent browser access.
-- **Client status.** `hans_rune_ui` ships pure wire helpers
-  (`frame_path`, `action_body`, `control_path`/`control_body`,
+- **Client status.** The bundled web UI (`assets/ui.html`, #148) renders the
+  owner pane: attach as viewer (default) or controller, JPEG frames from the
+  authenticated endpoint, click/fill/Enter/scroll actions, and the
+  control toggle; it also subscribes to `GET /api/events` for
+  `browser.frame`/`browser.control` metadata. `hans_rune_ui` ships pure wire
+  helpers (`frame_path`, `action_body`, `control_path`/`control_body`,
   `parse_control_view`, `parse_frame_event`) with unit tests that both Rune
-  clients can consume. A fully rendered scrollable
-  image pane is **not** implemented yet — clients can fetch the authenticated
-  JPEG and send the strict action/control bodies, but shipping a decoded
-  in-app pane is remaining work and is not claimed as verified.
+  clients can consume. A rendered Rune image pane is still **not**
+  implemented: Rune has no verified JPEG decoding path, so desktop-rune and
+  web-rune remain wire-helper-only and this is documented, not claimed as
+  verified. The TUI is unchanged.
 
 **Tests.** `tests/browser_streaming.rs` uses a fake `AF_UNIX` CDP peer and no
 real browser/Node/network: scrub-before-capture, bounded dimensions/bytes,
@@ -538,7 +544,7 @@ connector: Hans never starts, installs, or discovers a browser.
 - **Verdict:** This is the shipped v0.9.0 reality — headless tools (#88/#91),
   no visible surface (#92/#66 deferred).
 
-## Takeover model (implemented by #92; sign-in design remains)
+## Takeover model (implemented by #92; sign-in handoff by #153)
 
 The exclusive-control state below is implemented by #92; the rules keep later
 work from improvising it:
@@ -578,7 +584,16 @@ work from improvising it:
   content), and form field *values* — above all password fields — must
   be scrubbed before any artifact leaves the sidecar.
 
-## Sign-in handoff (future design, not built)
+## Sign-in handoff (#153 implements the minimal form; the rest is design)
+
+Implemented by #153: `POST /api/sessions/:id/browser/signin` (owner-only,
+controller attachment plus control lease, `plan` forbidden, 10/min) drives a
+fixed sequence through the existing whitelisted actions: optional username +
+Tab, password, optional Enter. The bundled web UI has a private password form
+that clears the field before the request. Values are never persisted; audit
+records only `browser.signin` with ids and `ok`/`failed`.
+
+Remaining design, not built:
 
 - Credentials are submitted through a **private form outside the chat
   transcript**: a dedicated, authenticated, owner-only endpoint/UI,
@@ -674,6 +689,8 @@ headless tool surface (#91/#88) and the owner-only visible surface (#92) — all
 disabled by default and behind strict gates. #92 uses the #90 profile and #91
 engine unchanged: frames are bounded, scrubbed, owner-bound encrypted
 artifacts, and remote input verbs are routed through that engine, never raw
-CDP from a client. Sign-in/credential handoff (#66) remains the documented
-deferral: no form, no credential transport, no saved logins. The future
-triggers above are retained for that handoff and any broader computer surface.
+CDP from a client. The minimal owner-only sign-in handoff landed in #153;
+the broader sign-in/takeover design (#66) remains the documented deferral:
+no saved logins. The stable client contract lives in
+[docs/browser-client-protocol.md](browser-client-protocol.md) and operator
+setup in [docs/browser-provisioning.md](browser-provisioning.md).

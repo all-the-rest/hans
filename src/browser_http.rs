@@ -160,6 +160,26 @@ pub(crate) fn handle(
             _ => method_not_allowed(stream, cookie),
         };
     }
+    if action == "browser/signin" {
+        return match request.method.as_str() {
+            "POST" => signin_post(app, stream, cookie, session_id, username, ip, request),
+            _ => method_not_allowed(stream, cookie),
+        };
+    }
+    if action == "browser/stream-ticket" {
+        return match request.method.as_str() {
+            "POST" => stream_ticket_post(app, stream, cookie, session_id, username, request),
+            _ => method_not_allowed(stream, cookie),
+        };
+    }
+    if action == "browser/stream" {
+        return match request.method.as_str() {
+            "GET" => {
+                crate::browser::stream::handle(app, stream, cookie, session_id, username, request)
+            }
+            _ => method_not_allowed(stream, cookie),
+        };
+    }
     let Some(raw_frame) = action.strip_prefix("browser/frames/") else {
         return not_found(stream, cookie);
     };
@@ -170,6 +190,165 @@ pub(crate) fn handle(
         return not_found(stream, cookie);
     };
     frame_get(app, stream, cookie, session_id, username, &frame_id)
+}
+
+/// Owner-only credential handoff (#153). Values stay in memory: the strict
+/// body is parsed here, driven through the whitelisted input actions and
+/// never written to events, audit, logs or errors.
+fn signin_post(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    ip: Option<&str>,
+    request: &Request,
+) -> HandlerResult {
+    if request.body_len() > crate::browser::signin::MAX_SIGNIN_BODY_BYTES {
+        return json_response(stream, 413, &json!({"_tag": "PayloadTooLarge"}), cookie);
+    }
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("browser-signin:{username}"),
+        10,
+        60_000,
+        now_ms().max(0) as u64,
+    ) {
+        audit_rate_limited(
+            app,
+            &format!("browser-signin:{username}"),
+            username,
+            "browser",
+            ip,
+        );
+        return send_rate_limited(stream, retry_after_ms, cookie);
+    }
+    let body = request.json()?;
+    let signin = match crate::browser::signin::parse(&body) {
+        Ok(signin) => signin,
+        Err(message) => return bad_request(stream, cookie, &message),
+    };
+    let object = body.as_object().expect("parse validated an object");
+    let Some(attachment_id) = object.get("attachmentID").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "attachmentID must be a string");
+    };
+    let Some(tab_id) = object.get("tabID").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "tabID must be a string");
+    };
+    if !valid_id(attachment_id) || !valid_id(tab_id) {
+        return not_found(stream, cookie);
+    }
+    let session = app
+        .store
+        .get_session(session_id, username)
+        .ok()
+        .flatten()
+        .ok_or_else(|| HttpError::new(404, "Not found"))?;
+    if session.agent == "plan" {
+        return json_response(
+            stream,
+            403,
+            &json!({"_tag": "ForbiddenError", "message": ERR_PLAN}),
+            cookie,
+        );
+    }
+    let active = match app
+        .attachments
+        .require_attachment(username, session_id, "browser")
+    {
+        Ok(active) if active.id == attachment_id => active,
+        _ => return conflict(stream, cookie, ERR_ATTACHMENT),
+    };
+    if active.role != crate::attachment::AttachmentRole::Controller {
+        return conflict(stream, cookie, ERR_ATTACHMENT);
+    }
+    if app
+        .browser_control
+        .authorize_owner(username, session_id, attachment_id)
+        .is_err()
+    {
+        return conflict(stream, cookie, ERR_CONTROL);
+    }
+    let agent = session.agent.clone();
+    let outcome = crate::browser::signin::run(&signin, |action, args| {
+        app.browser
+            .owner_action(username, session_id, &agent, tab_id, action, args)
+            .map(|_| ())
+    });
+    match outcome {
+        Ok(()) => {
+            app.store.audit_best_effort(
+                username,
+                "browser.signin",
+                &format!("{session_id}:{attachment_id}:ok"),
+                ip,
+            );
+            json_response(stream, 200, &json!({"ok": true}), cookie)
+        }
+        Err(_) => {
+            app.store.audit_best_effort(
+                username,
+                "browser.signin",
+                &format!("{session_id}:{attachment_id}:failed"),
+                ip,
+            );
+            conflict(stream, cookie, ERR_ACTION)
+        }
+    }
+}
+
+/// Mint a single-use ticket for the live browser WebSocket (#149). The
+/// attachment must be an active browser attachment of this owner/session;
+/// the ticket is bound to it and is never accepted from a URL.
+fn stream_ticket_post(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    request: &Request,
+) -> HandlerResult {
+    let body = request.json()?;
+    let Some(object) = body.as_object() else {
+        return bad_request(stream, cookie, "body must be a JSON object");
+    };
+    if let Some(key) = object.keys().find(|key| key.as_str() != "attachmentID") {
+        return bad_request(stream, cookie, &format!("unknown field: {key}"));
+    }
+    let Some(attachment_id) = object.get("attachmentID").and_then(Value::as_str) else {
+        return bad_request(stream, cookie, "attachmentID must be a string");
+    };
+    if !valid_id(attachment_id) {
+        return not_found(stream, cookie);
+    }
+    let active = match app.attachments.require_owned_attachment(
+        username,
+        session_id,
+        "browser",
+        attachment_id,
+    ) {
+        Ok(active) => active,
+        _ => return conflict(stream, cookie, ERR_ATTACHMENT),
+    };
+    if active.owner != username || active.session_id != session_id {
+        return not_found(stream, cookie);
+    }
+    match app
+        .browser_frames
+        .stream_tickets()
+        .mint(username, session_id, attachment_id)
+    {
+        Ok((ticket, expires_at)) => json_response(
+            stream,
+            200,
+            &json!({
+                "ticket": ticket,
+                "expiresAt": expires_at,
+                "attachmentID": attachment_id,
+            }),
+            cookie,
+        ),
+        Err(message) => conflict(stream, cookie, &message),
+    }
 }
 
 fn frame_get(
@@ -188,6 +367,10 @@ fn frame_get(
     let Ok(Some((_, bytes))) = frame else {
         return not_found(stream, cookie);
     };
+    // A client that reads frames is watching: refresh the attachments of
+    // this key so the idle TTL does not reap them mid-stream.
+    app.attachments
+        .touch_surface(username, session_id, "browser");
     let headers = response_headers(200, "image/jpeg", bytes.len(), cookie);
     stream
         .write_all(headers.as_bytes())
@@ -269,6 +452,8 @@ fn actions_post(
     if active.owner != username || active.session_id != session_id {
         return not_found(stream, cookie);
     }
+    app.attachments
+        .touch_attachment(username, session_id, "browser", attachment_id);
     if app
         .browser_control
         .authorize_owner(username, session_id, &active.id)
@@ -384,6 +569,13 @@ fn control_patch(
             }
         }
     };
+    if let Ok(active) = app
+        .attachments
+        .require_attachment(username, session_id, "browser")
+    {
+        app.attachments
+            .touch_attachment(username, session_id, "browser", &active.id);
+    }
     app.store.audit_best_effort(
         username,
         "browser.control",

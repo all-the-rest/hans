@@ -1,15 +1,16 @@
 //! Session-bound client attachments (#89) — in-memory control plane only.
 //!
-//! Attachments are keyed by `(owner, session_id, surface)`; at most one is
-//! active per key. They carry only IDs, status and small bounded JSON command
-//! payloads. No browser/CDP/frame bytes or database rows exist here, and no
-//! command argument or result value is ever published on the event bus, in
-//! audit rows or persisted.
+//! Attachments are keyed by `(owner, session_id, surface)`: at most one
+//! controller plus a bounded number of viewers per key. They carry only IDs,
+//! status and small bounded JSON command payloads. No browser/CDP/frame bytes
+//! or database rows exist here, and no command argument or result value is
+//! ever published on the event bus, in audit rows or persisted.
 //!
 //! Semantics:
-//! - A new attach for the same key invalidates the old token, fails its
-//!   pending commands and emits `attachment.replaced`; the old attachment
-//!   never auto-returns.
+//! - A new controller attach for the same key replaces the old controller,
+//!   fails its pending commands and emits `attachment.replaced`; the old
+//!   attachment never auto-returns. Viewers never replace anyone and never
+//!   receive commands.
 //! - Explicit detach, disconnect and idle-TTL expiry invalidate the token and
 //!   fail every pending request; commands are delivered at most once and are
 //!   never replayed.
@@ -40,6 +41,12 @@ pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_TOOL_LEN: usize = 128;
 /// Maximum undelivered + delivered-awaiting-result commands per attachment.
 pub const MAX_QUEUE_DEPTH: usize = 16;
+/// Viewer attachments allowed per `(owner, session, surface)` in addition to
+/// the single controller attachment.
+pub const MAX_VIEWERS_PER_KEY: usize = 4;
+/// Total live attachments per owner, and across all owners.
+pub const MAX_ATTACHMENTS_PER_OWNER: usize = 16;
+pub const MAX_ATTACHMENTS_GLOBAL: usize = 64;
 /// Grace after `disconnect` before the attachment is removed and
 /// `attachment.detached` (reason `disconnected`) is emitted.
 pub const DISCONNECT_GRACE_MS: i64 = 10_000;
@@ -56,6 +63,7 @@ pub enum AttachmentError {
     NotFound,
     BadRequest(String),
     PayloadTooLarge,
+    LimitReached,
 }
 
 impl fmt::Display for AttachmentError {
@@ -64,6 +72,32 @@ impl fmt::Display for AttachmentError {
             AttachmentError::NotFound => write!(f, "Not found"),
             AttachmentError::BadRequest(message) => write!(f, "{message}"),
             AttachmentError::PayloadTooLarge => write!(f, "payload too large"),
+            AttachmentError::LimitReached => write!(f, "attachment limit reached"),
+        }
+    }
+}
+
+/// A viewer may read the owner surface (and keep the frame pump alive) but
+/// never drives the browser; exactly one controller per key receives commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentRole {
+    Viewer,
+    Controller,
+}
+
+impl AttachmentRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttachmentRole::Viewer => "viewer",
+            AttachmentRole::Controller => "controller",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "viewer" => Some(AttachmentRole::Viewer),
+            "controller" => Some(AttachmentRole::Controller),
+            _ => None,
         }
     }
 }
@@ -81,6 +115,7 @@ pub fn valid_surface(surface: &str) -> bool {
 pub struct AttachmentSummary {
     pub id: String,
     pub surface: String,
+    pub role: AttachmentRole,
     pub connected: bool,
     pub last_seen: i64,
 }
@@ -90,6 +125,7 @@ impl AttachmentSummary {
         json!({
             "surface": self.surface,
             "id": self.id,
+            "role": self.role.as_str(),
             "connected": self.connected,
             "lastSeen": self.last_seen,
         })
@@ -100,6 +136,7 @@ impl AttachmentSummary {
 pub struct AttachResult {
     pub attachment_id: String,
     pub seq: u64,
+    pub role: AttachmentRole,
     pub replaced: Option<String>,
 }
 
@@ -109,6 +146,7 @@ pub struct ActiveAttachment {
     pub owner: String,
     pub session_id: String,
     pub surface: String,
+    pub role: AttachmentRole,
     pub version: i64,
     pub seq: u64,
     pub connected: bool,
@@ -131,6 +169,7 @@ struct AttachmentRecord {
     owner: String,
     session_id: String,
     surface: String,
+    role: AttachmentRole,
     version: i64,
     /// Kept server-side only; never listed, evented, audited or persisted.
     _capabilities: Value,
@@ -211,11 +250,14 @@ impl AttachmentRegistry {
             let Some(mut record) = inner.attachments.remove(&id) else {
                 continue;
             };
-            inner.active.remove(&(
+            let key = (
                 record.owner.clone(),
                 record.session_id.clone(),
                 record.surface.clone(),
-            ));
+            );
+            if inner.active.get(&key) == Some(&record.id) {
+                inner.active.remove(&key);
+            }
             let reason = if disconnected {
                 ERR_ATTACHMENT_DISCONNECTED
             } else {
@@ -245,6 +287,8 @@ impl AttachmentRegistry {
         self.reap_at(now_ms())
     }
 
+    /// Attach the single controller for `(owner, session, surface)`; kept as
+    /// the five-argument entry point for existing callers.
     pub fn attach(
         &self,
         owner: &str,
@@ -252,6 +296,28 @@ impl AttachmentRegistry {
         surface: &str,
         version: i64,
         capabilities: Value,
+    ) -> Result<AttachResult, AttachmentError> {
+        self.attach_with_role(
+            owner,
+            session_id,
+            surface,
+            version,
+            capabilities,
+            AttachmentRole::Controller,
+        )
+    }
+
+    /// Attach a controller (replacing the previous controller) or an
+    /// additional read-only viewer. Viewers never enter the controller slot,
+    /// so they can neither receive commands nor invalidate the controller.
+    pub fn attach_with_role(
+        &self,
+        owner: &str,
+        session_id: &str,
+        surface: &str,
+        version: i64,
+        capabilities: Value,
+        role: AttachmentRole,
     ) -> Result<AttachResult, AttachmentError> {
         if owner.is_empty() || session_id.is_empty() {
             return Err(AttachmentError::BadRequest(
@@ -286,6 +352,41 @@ impl AttachmentRegistry {
         );
         let mut inner = lock(&self.inner);
         self.sweep_locked(&mut inner, now);
+        if role == AttachmentRole::Viewer {
+            let viewers = inner
+                .attachments
+                .values()
+                .filter(|record| {
+                    record.role == AttachmentRole::Viewer
+                        && record.owner == owner
+                        && record.session_id == session_id
+                        && record.surface == surface
+                })
+                .count();
+            if viewers >= MAX_VIEWERS_PER_KEY {
+                return Err(AttachmentError::LimitReached);
+            }
+        }
+        // A controller attach replaces the existing controller of this key, so
+        // it is net-zero for the owner/global caps (a page reload at the cap
+        // must not fail).
+        let replaces = role == AttachmentRole::Controller
+            && inner
+                .active
+                .get(&key)
+                .is_some_and(|id| inner.attachments.contains_key(id));
+        if !replaces {
+            let owner_total = inner
+                .attachments
+                .values()
+                .filter(|record| record.owner == owner)
+                .count();
+            if owner_total >= MAX_ATTACHMENTS_PER_OWNER
+                || inner.attachments.len() >= MAX_ATTACHMENTS_GLOBAL
+            {
+                return Err(AttachmentError::LimitReached);
+            }
+        }
         let attachment_id = loop {
             let candidate = crate::db::random_id("att_");
             if !inner.attachments.contains_key(&candidate) {
@@ -298,20 +399,23 @@ impl AttachmentRegistry {
             *entry
         };
         let mut replaced = None;
-        if let Some(old_id) = inner.active.remove(&key) {
-            if let Some(mut old) = inner.attachments.remove(&old_id) {
-                fail_pending(&mut old, ERR_ATTACHMENT_REPLACED);
-                replaced = Some(old_id.clone());
-                self.events.publish(
-                    owner,
-                    "attachment.replaced",
-                    json!({
-                        "sessionId": session_id,
-                        "attachmentId": attachment_id,
-                        "replacedAttachmentId": old_id,
-                        "surface": surface,
-                    }),
-                );
+        if role == AttachmentRole::Controller {
+            if let Some(old_id) = inner.active.remove(&key) {
+                if let Some(mut old) = inner.attachments.remove(&old_id) {
+                    fail_pending(&mut old, ERR_ATTACHMENT_REPLACED);
+                    replaced = Some(old_id.clone());
+                    self.events.publish(
+                        owner,
+                        "attachment.replaced",
+                        json!({
+                            "sessionId": session_id,
+                            "attachmentId": attachment_id,
+                            "replacedAttachmentId": old_id,
+                            "surface": surface,
+                            "role": role.as_str(),
+                        }),
+                    );
+                }
             }
         }
         if replaced.is_none() {
@@ -322,6 +426,7 @@ impl AttachmentRegistry {
                     "sessionId": session_id,
                     "attachmentId": attachment_id,
                     "surface": surface,
+                    "role": role.as_str(),
                     "seq": seq,
                 }),
             );
@@ -333,6 +438,7 @@ impl AttachmentRegistry {
                 owner: owner.to_string(),
                 session_id: session_id.to_string(),
                 surface: surface.to_string(),
+                role,
                 version,
                 _capabilities: capabilities,
                 seq,
@@ -343,11 +449,14 @@ impl AttachmentRegistry {
                 pending: BTreeMap::new(),
             },
         );
-        inner.active.insert(key, attachment_id.clone());
+        if role == AttachmentRole::Controller {
+            inner.active.insert(key, attachment_id.clone());
+        }
         self.cv.notify_all();
         Ok(AttachResult {
             attachment_id,
             seq,
+            role,
             replaced,
         })
     }
@@ -370,7 +479,8 @@ impl AttachmentRegistry {
             record.session_id.clone(),
             record.surface.clone(),
         );
-        if inner.active.get(&key).map(String::as_str) != Some(attachment_id) {
+        let is_controller = inner.active.get(&key).map(String::as_str) == Some(attachment_id);
+        if !is_controller && record.role != AttachmentRole::Viewer {
             return Err(AttachmentError::NotFound);
         }
         Ok(key)
@@ -388,7 +498,9 @@ impl AttachmentRegistry {
         let Some(mut record) = inner.attachments.remove(attachment_id) else {
             return Err(AttachmentError::NotFound);
         };
-        inner.active.remove(&key);
+        if inner.active.get(&key).map(String::as_str) == Some(attachment_id) {
+            inner.active.remove(&key);
+        }
         fail_pending(&mut record, ERR_ATTACHMENT_DETACHED);
         let surface = record.surface.clone();
         drop(inner);
@@ -444,11 +556,14 @@ impl AttachmentRegistry {
             .collect();
         for id in ids {
             if let Some(mut record) = inner.attachments.remove(&id) {
-                inner.active.remove(&(
+                let key = (
                     record.owner.clone(),
                     record.session_id.clone(),
                     record.surface.clone(),
-                ));
+                );
+                if inner.active.get(&key) == Some(&record.id) {
+                    inner.active.remove(&key);
+                }
                 fail_pending(&mut record, ERR_ATTACHMENT_DISCONNECTED);
             }
         }
@@ -467,6 +582,7 @@ impl AttachmentRegistry {
             .map(|record| AttachmentSummary {
                 id: record.id.clone(),
                 surface: record.surface.clone(),
+                role: record.role,
                 connected: record.connected,
                 last_seen: record.last_seen_ms,
             })
@@ -486,27 +602,35 @@ impl AttachmentRegistry {
     pub fn active_browser(&self) -> Vec<(String, String, String)> {
         let mut inner = lock(&self.inner);
         self.sweep_locked(&mut inner, now_ms());
-        let mut out: Vec<(String, String, String)> = inner
+        // One capture per owner/session, no matter how many viewers watch it:
+        // the controller wins, otherwise any connected viewer keeps it alive.
+        let mut primary: BTreeMap<(String, String), String> = BTreeMap::new();
+        for record in inner
             .attachments
             .values()
             .filter(|record| record.surface == "browser" && record.connected)
-            .filter(|record| {
-                inner.active.get(&(
-                    record.owner.clone(),
-                    record.session_id.clone(),
-                    record.surface.clone(),
-                )) == Some(&record.id)
-            })
-            .map(|record| {
-                (
-                    record.owner.clone(),
-                    record.session_id.clone(),
-                    record.id.clone(),
-                )
-            })
-            .collect();
-        out.sort();
-        out
+        {
+            let key = (record.owner.clone(), record.session_id.clone());
+            let is_controller = inner.active.get(&(
+                record.owner.clone(),
+                record.session_id.clone(),
+                record.surface.clone(),
+            )) == Some(&record.id);
+            match primary.entry(key) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if is_controller {
+                        entry.insert(record.id.clone());
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(record.id.clone());
+                }
+            }
+        }
+        primary
+            .into_iter()
+            .map(|((owner, session), id)| (owner, session, id))
+            .collect()
     }
 
     /// Long-poll for the next queued command for an active attachment token.
@@ -758,535 +882,168 @@ impl AttachmentRegistry {
             owner: record.owner.clone(),
             session_id: record.session_id.clone(),
             surface: record.surface.clone(),
+            role: record.role,
             version: record.version,
             seq: record.seq,
             connected: record.connected,
             last_seen_ms: record.last_seen_ms,
         })
     }
+
+    /// Require one specific connected attachment of this owner/session/surface.
+    /// Unlike [`Self::require_view_attachment`], this never falls back to another
+    /// attachment: a client that attached as the second viewer keeps its own
+    /// identity, role and ticket binding. Counts as activity for the idle TTL.
+    pub fn require_owned_attachment(
+        &self,
+        owner: &str,
+        session_id: &str,
+        surface: &str,
+        attachment_id: &str,
+    ) -> Result<ActiveAttachment, String> {
+        let mut inner = lock(&self.inner);
+        self.sweep_locked(&mut inner, now_ms());
+        let record = inner
+            .attachments
+            .get_mut(attachment_id)
+            .ok_or_else(|| ERR_ATTACHMENT_UNAVAILABLE.to_string())?;
+        if record.owner != owner || record.session_id != session_id || record.surface != surface {
+            return Err(ERR_ATTACHMENT_UNAVAILABLE.to_string());
+        }
+        if !record.connected {
+            return Err(ERR_ATTACHMENT_UNAVAILABLE.to_string());
+        }
+        record.last_seen_ms = now_ms();
+        Ok(ActiveAttachment {
+            id: record.id.clone(),
+            owner: record.owner.clone(),
+            session_id: record.session_id.clone(),
+            surface: record.surface.clone(),
+            role: record.role,
+            version: record.version,
+            seq: record.seq,
+            connected: record.connected,
+            last_seen_ms: record.last_seen_ms,
+        })
+    }
+
+    /// Refresh `lastSeen` for every connected attachment of this key. A frame
+    /// read means a client is actively watching (and the frame pump must not
+    /// keep an idle attachment alive by itself). Never authorizes anything.
+    /// Returns how many attachments were touched.
+    pub fn touch_surface(&self, owner: &str, session_id: &str, surface: &str) -> usize {
+        let mut inner = lock(&self.inner);
+        let now = now_ms();
+        let mut touched = 0;
+        for record in inner.attachments.values_mut() {
+            if record.connected
+                && record.owner == owner
+                && record.session_id == session_id
+                && record.surface == surface
+            {
+                record.last_seen_ms = now;
+                touched += 1;
+            }
+        }
+        touched
+    }
+
+    /// Mark client activity on one attachment (WebSocket messages, frame
+    /// reads). Unknown or foreign ids are ignored: this never reveals
+    /// existence and never authorizes anything.
+    pub fn touch_attachment(
+        &self,
+        owner: &str,
+        session_id: &str,
+        surface: &str,
+        attachment_id: &str,
+    ) -> bool {
+        let mut inner = lock(&self.inner);
+        let Some(record) = inner.attachments.get_mut(attachment_id) else {
+            return false;
+        };
+        if record.owner != owner || record.session_id != session_id || record.surface != surface {
+            return false;
+        }
+        record.last_seen_ms = now_ms();
+        true
+    }
+
+    /// Require any connected attachment for read-only consumers (the frame
+    /// pump): the controller if connected, otherwise the connected viewer with
+    /// the smallest id. Never authorizes commands; callers that drive the
+    /// browser must use [`Self::require_attachment`] and check
+    /// [`ActiveAttachment::role`].
+    pub fn require_view_attachment(
+        &self,
+        owner: &str,
+        session_id: &str,
+        surface: &str,
+    ) -> Result<ActiveAttachment, String> {
+        let mut inner = lock(&self.inner);
+        self.sweep_locked(&mut inner, now_ms());
+        let key = (
+            owner.to_string(),
+            session_id.to_string(),
+            surface.to_string(),
+        );
+        let controller = inner.active.get(&key).cloned();
+        let id = match controller {
+            Some(id) => {
+                let connected = inner
+                    .attachments
+                    .get(&id)
+                    .is_some_and(|record| record.connected);
+                if connected {
+                    id
+                } else if let Some(viewer) =
+                    Self::first_connected(&inner, owner, session_id, surface)
+                {
+                    viewer
+                } else {
+                    return Err(ERR_ATTACHMENT_UNAVAILABLE.to_string());
+                }
+            }
+            None => Self::first_connected(&inner, owner, session_id, surface)
+                .ok_or_else(|| format!("attachment required for surface '{surface}'"))?,
+        };
+        let record = inner
+            .attachments
+            .get(&id)
+            .ok_or_else(|| ERR_ATTACHMENT_UNAVAILABLE.to_string())?;
+        Ok(ActiveAttachment {
+            id: record.id.clone(),
+            owner: record.owner.clone(),
+            session_id: record.session_id.clone(),
+            surface: record.surface.clone(),
+            role: record.role,
+            version: record.version,
+            seq: record.seq,
+            connected: record.connected,
+            last_seen_ms: record.last_seen_ms,
+        })
+    }
+
+    fn first_connected(
+        inner: &Inner,
+        owner: &str,
+        session_id: &str,
+        surface: &str,
+    ) -> Option<String> {
+        inner
+            .attachments
+            .values()
+            .filter(|record| {
+                record.connected
+                    && record.owner == owner
+                    && record.session_id == session_id
+                    && record.surface == surface
+            })
+            .map(|record| record.id.clone())
+            .min()
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn setup(ttl: u64) -> (Arc<AttachmentRegistry>, Arc<EventBus>) {
-        let bus = Arc::new(EventBus::new());
-        (Arc::new(AttachmentRegistry::new(bus.clone(), ttl)), bus)
-    }
-
-    fn event_types(bus: &EventBus, owner: &str, since: u64) -> Vec<Value> {
-        let sub = bus.subscribe(owner, Some(since));
-        let mut out = Vec::new();
-        while let Ok(event) = sub.rx.try_recv() {
-            out.push(event.as_ref().clone());
-        }
-        out
-    }
-
-    fn next_control(sub: &crate::events::Subscription) -> Value {
-        loop {
-            let event = sub.rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            if event["type"] == "attachment.control" {
-                return event.as_ref().clone();
-            }
-        }
-    }
-
-    #[test]
-    fn remove_owner_forgets_attachments_and_sequence() {
-        let (registry, _) = setup(300);
-        registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        registry
-            .attach("bob", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        registry.remove_owner("alice");
-        assert!(registry.list("alice", "ses_1").is_empty());
-        assert_eq!(registry.list("bob", "ses_1").len(), 1);
-        let again = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        assert_eq!(again.seq, 1, "a re-created name starts a fresh sequence");
-    }
-
-    #[test]
-    fn attach_list_require_and_owner_isolation() {
-        let (registry, _) = setup(300);
-        let first = registry
-            .attach(
-                "alice",
-                "ses_1",
-                "browser",
-                4,
-                json!({"secret": "cap-marker"}),
-            )
-            .unwrap();
-        assert!(first.attachment_id.starts_with("att_"));
-        assert_eq!(first.seq, 1);
-        let list = registry.list("alice", "ses_1");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, first.attachment_id);
-        assert_eq!(list[0].surface, "browser");
-        assert!(list[0].connected);
-        // Foreign owner and foreign session see nothing and cannot use it.
-        assert!(registry.list("bob", "ses_1").is_empty());
-        assert!(registry.list("alice", "ses_2").is_empty());
-        assert_eq!(
-            registry
-                .detach("bob", "ses_1", &first.attachment_id)
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert!(registry
-            .submit_result("bob", "ses_1", &first.attachment_id, "atr_x", Ok(json!({})))
-            .is_err());
-        // Same session id string for another owner is a separate key.
-        let bob = registry
-            .attach("bob", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        assert_ne!(bob.attachment_id, first.attachment_id);
-        assert!(registry
-            .require_attachment("alice", "ses_1", "browser")
-            .is_ok());
-        assert!(registry
-            .require_attachment("bob", "ses_1", "browser")
-            .is_ok());
-        assert!(registry
-            .require_attachment("alice", "ses_2", "browser")
-            .is_err());
-        // Invalid inputs are hard errors.
-        for (surface, version, caps) in [
-            ("", 4, json!({})),
-            ("bad space", 4, json!({})),
-            ("x".repeat(65).as_str(), 4, json!({})),
-            ("browser", 0, json!({})),
-            ("browser", 101, json!({})),
-            ("browser", 4, json!("not-object")),
-            ("browser", 4, json!({"big": "x".repeat(5000)})),
-        ] {
-            assert!(registry
-                .attach("alice", "ses_1", surface, version, caps)
-                .is_err());
-        }
-    }
-
-    #[test]
-    fn replace_invalidates_old_and_fails_pending() {
-        let (registry, bus) = setup(300);
-        let first = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        let old_id = first.attachment_id.clone();
-        let runner = {
-            let registry = registry.clone();
-            std::thread::spawn(move || {
-                registry.request(
-                    "alice",
-                    "ses_1",
-                    "browser",
-                    "browser_open",
-                    &json!({"url": "https://secret.invalid/args-marker"}),
-                    Duration::from_secs(5),
-                )
-            })
-        };
-        // Wait for the pending command to be queued (control event).
-        let sub = bus.subscribe("alice", None);
-        let control = next_control(&sub);
-        assert_eq!(control["type"], "attachment.control");
-        let request_id = control["data"]["requestId"].as_str().unwrap().to_string();
-        let second = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        assert_eq!(second.replaced.as_deref(), Some(old_id.as_str()));
-        let rejected = runner.join().unwrap();
-        assert_eq!(rejected.unwrap_err(), ERR_ATTACHMENT_REPLACED);
-        // Old token cannot command or result; new token works.
-        assert_eq!(
-            registry
-                .poll_command("alice", "ses_1", &old_id, Duration::from_millis(10))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert_eq!(
-            registry
-                .submit_result(
-                    "alice",
-                    "ses_1",
-                    &old_id,
-                    &request_id,
-                    Ok(json!({"leak": "result-marker"}))
-                )
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert_eq!(
-            registry
-                .require_attachment("alice", "ses_1", "browser")
-                .unwrap()
-                .id,
-            second.attachment_id
-        );
-        // Event mentions IDs/status only, never arguments/urls/capabilities.
-        let events = event_types(&bus, "alice", 0);
-        assert!(events.iter().any(|e| e["type"] == "attachment.replaced"));
-        let text = serde_json::to_string(&events).unwrap();
-        assert!(!text.contains("args-marker"));
-        assert!(!text.contains("secret.invalid"));
-        assert!(!text.contains("result-marker"));
-        let replaced_event = events
-            .iter()
-            .find(|e| e["type"] == "attachment.replaced")
-            .unwrap();
-        assert_eq!(
-            replaced_event["data"]["replacedAttachmentId"],
-            old_id.as_str()
-        );
-        assert_eq!(
-            replaced_event["data"]["attachmentId"],
-            second.attachment_id.as_str()
-        );
-    }
-
-    #[test]
-    fn command_result_roundtrip_at_most_once_and_caps() {
-        let (registry, bus) = setup(300);
-        let attach = registry
-            .attach(
-                "alice",
-                "ses_1",
-                "browser",
-                4,
-                json!({"token": "cap-secret"}),
-            )
-            .unwrap();
-        let id = attach.attachment_id.clone();
-        let args_marker = "args-secret-marker";
-        let result_marker = "result-secret-marker";
-        let runner = {
-            let registry = registry.clone();
-            std::thread::spawn(move || {
-                registry.request(
-                    "alice",
-                    "ses_1",
-                    "browser",
-                    "browser_click",
-                    &json!({"url": format!("https://user:pass@example.invalid/{args_marker}")}),
-                    Duration::from_secs(5),
-                )
-            })
-        };
-        let command = loop {
-            match registry
-                .poll_command("alice", "ses_1", &id, Duration::from_millis(500))
-                .unwrap()
-            {
-                Some(command) => break command,
-                None => continue,
-            }
-        };
-        assert!(command["requestID"].as_str().unwrap().starts_with("atr_"));
-        assert_eq!(command["tool"], "browser_click");
-        assert!(command["args"]
-            .to_string()
-            .contains("https://user:pass@example.invalid"));
-        // Delivered at most once: another poll does not replay it.
-        assert_eq!(
-            registry
-                .poll_command("alice", "ses_1", &id, Duration::from_millis(20))
-                .unwrap(),
-            None
-        );
-        // Wrong request id rejected.
-        assert_eq!(
-            registry
-                .submit_result("alice", "ses_1", &id, "atr_wrong", Ok(json!({"x": 1})))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        let request_id = command["requestID"].as_str().unwrap().to_string();
-        // Oversized result rejected and stays pending.
-        assert_eq!(
-            registry
-                .submit_result(
-                    "alice",
-                    "ses_1",
-                    &id,
-                    &request_id,
-                    Ok(json!({"big": "x".repeat(MAX_RESULT_BYTES + 1)}))
-                )
-                .unwrap_err(),
-            AttachmentError::PayloadTooLarge
-        );
-        registry
-            .submit_result(
-                "alice",
-                "ses_1",
-                &id,
-                &request_id,
-                Ok(json!({"text": result_marker, "n": 7})),
-            )
-            .unwrap();
-        let result = runner.join().unwrap().unwrap();
-        assert_eq!(result["text"], result_marker);
-        assert_eq!(result["n"], 7);
-        // Retry after result is rejected (no replay).
-        assert_eq!(
-            registry
-                .submit_result("alice", "ses_1", &id, &request_id, Ok(json!({})))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        // Events never carry arguments, result, URL or credentials.
-        let sub = bus.subscribe("alice", Some(0));
-        let mut events = Vec::new();
-        while let Ok(event) = sub.rx.try_recv() {
-            events.push(event.as_ref().clone());
-        }
-        assert!(events.iter().any(|e| e["type"] == "attachment.control"));
-        let text = serde_json::to_string(&events).unwrap();
-        for marker in [
-            args_marker,
-            result_marker,
-            "https://",
-            "user:pass",
-            "cap-secret",
-            "browser_click",
-        ] {
-            assert!(!text.contains(marker), "event leaked {marker}: {text}");
-        }
-    }
-
-    #[test]
-    fn timeout_detach_disconnect_and_old_token_fail_without_replay() {
-        let (registry, bus) = setup(300);
-        let attach = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        let id = attach.attachment_id.clone();
-        let sub = bus.subscribe("alice", None);
-        // Timeout fails pending and removes the command queue entry.
-        let timed_out = registry.request(
-            "alice",
-            "ses_1",
-            "browser",
-            "browser_open",
-            &json!({}),
-            Duration::from_millis(40),
-        );
-        assert_eq!(timed_out.unwrap_err(), "attachment command timed out");
-        let control = next_control(&sub);
-        let timed_out_id = control["data"]["requestId"].as_str().unwrap().to_string();
-        assert_eq!(
-            registry
-                .poll_command("alice", "ses_1", &id, Duration::from_millis(20))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            registry
-                .submit_result("alice", "ses_1", &id, &timed_out_id, Ok(json!({})))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-
-        // Detach fails a pending request and old token is dead.
-        let runner = {
-            let registry = registry.clone();
-            std::thread::spawn(move || {
-                registry.request(
-                    "alice",
-                    "ses_1",
-                    "browser",
-                    "browser_open",
-                    &json!({}),
-                    Duration::from_secs(5),
-                )
-            })
-        };
-        let control = next_control(&sub);
-        let detach_request = control["data"]["requestId"].as_str().unwrap().to_string();
-        registry.detach("alice", "ses_1", &id).unwrap();
-        assert_eq!(runner.join().unwrap().unwrap_err(), ERR_ATTACHMENT_DETACHED);
-        assert_eq!(
-            registry
-                .poll_command("alice", "ses_1", &id, Duration::from_millis(10))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert_eq!(
-            registry
-                .submit_result("alice", "ses_1", &id, &detach_request, Ok(json!({})))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert_eq!(
-            registry.detach("alice", "ses_1", &id).unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert!(registry.list("alice", "ses_1").is_empty());
-
-        // Disconnect fails pending immediately; after grace sweep detaches.
-        let second = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        let id2 = second.attachment_id.clone();
-        let runner = {
-            let registry = registry.clone();
-            std::thread::spawn(move || {
-                registry.request(
-                    "alice",
-                    "ses_1",
-                    "browser",
-                    "browser_open",
-                    &json!({}),
-                    Duration::from_secs(5),
-                )
-            })
-        };
-        let control = next_control(&sub);
-        let disconnect_request = control["data"]["requestId"].as_str().unwrap().to_string();
-        registry.disconnect("alice", "ses_1", &id2).unwrap();
-        assert_eq!(
-            runner.join().unwrap().unwrap_err(),
-            ERR_ATTACHMENT_DISCONNECTED
-        );
-        assert!(registry
-            .require_attachment("alice", "ses_1", "browser")
-            .is_err());
-        assert_eq!(
-            registry
-                .poll_command("alice", "ses_1", &id2, Duration::from_millis(10))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert_eq!(
-            registry
-                .submit_result("alice", "ses_1", &id2, &disconnect_request, Ok(json!({})))
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        assert!(!registry.list("alice", "ses_1")[0].connected);
-        let now = registry.list("alice", "ses_1")[0].last_seen;
-        assert_eq!(registry.reap_at(now + DISCONNECT_GRACE_MS - 1), 0);
-        assert_eq!(registry.reap_at(now + DISCONNECT_GRACE_MS), 1);
-        assert!(registry.list("alice", "ses_1").is_empty());
-    }
-
-    #[test]
-    fn idle_ttl_expires_lazily_and_attachment_lookup_fails_closed() {
-        let (registry, bus) = setup(300);
-        // Visible-surface routes require an active attachment of the same
-        // owner/session; headless agent tools do not consult this registry.
-        assert!(registry
-            .require_attachment("alice", "ses_1", "browser")
-            .is_err());
-        let attach = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        assert!(registry
-            .require_attachment("alice", "ses_1", "browser")
-            .is_ok());
-        // Same owner but different session, or different owner, fail closed.
-        assert!(registry
-            .require_attachment("alice", "ses_other", "browser")
-            .is_err());
-        assert!(registry
-            .require_attachment("bob", "ses_1", "browser")
-            .is_err());
-        // TTL expiry triggers on an operation and emits detached reason idle.
-        let last_seen = registry.list("alice", "ses_1")[0].last_seen;
-        assert_eq!(registry.reap_at(last_seen + 299_999), 0);
-        assert_eq!(registry.reap_at(last_seen + 300_000), 1);
-        assert!(registry
-            .require_attachment("alice", "ses_1", "browser")
-            .is_err());
-        assert_eq!(
-            registry
-                .detach("alice", "ses_1", &attach.attachment_id)
-                .unwrap_err(),
-            AttachmentError::NotFound
-        );
-        let sub = bus.subscribe("alice", Some(0));
-        let mut events = Vec::new();
-        while let Ok(event) = sub.rx.try_recv() {
-            events.push(event.as_ref().clone());
-        }
-        let detached = events
-            .iter()
-            .find(|e| e["type"] == "attachment.detached")
-            .unwrap();
-        assert_eq!(detached["data"]["reason"], "idle");
-        assert_eq!(
-            detached["data"]["attachmentId"],
-            attach.attachment_id.as_str()
-        );
-    }
-
-    #[test]
-    fn csprng_identifiers_and_full_queue_depth() {
-        let (registry, _bus) = setup(300);
-        let first = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        let second = registry
-            .attach("alice", "ses_2", "browser", 4, json!({}))
-            .unwrap();
-        for id in [&first.attachment_id, &second.attachment_id] {
-            assert!(id.starts_with("att_"));
-            assert_eq!(id.len(), 4 + 24, "att ids use 96-bit random hex: {id}");
-            assert!(id[4..].chars().all(|c| c.is_ascii_hexdigit()));
-        }
-        assert_ne!(first.attachment_id, second.attachment_id);
-
-        let (registry, bus) = setup(300);
-        let attach = registry
-            .attach("alice", "ses_1", "browser", 4, json!({}))
-            .unwrap();
-        let id = attach.attachment_id.clone();
-        let sub = bus.subscribe("alice", None);
-        let mut threads = Vec::new();
-        for _ in 0..MAX_QUEUE_DEPTH {
-            let registry = registry.clone();
-            threads.push(std::thread::spawn(move || {
-                registry.request(
-                    "alice",
-                    "ses_1",
-                    "browser",
-                    "browser_open",
-                    &json!({}),
-                    Duration::from_secs(5),
-                )
-            }));
-        }
-        let mut request_ids = std::collections::HashSet::new();
-        for _ in 0..MAX_QUEUE_DEPTH {
-            let control = next_control(&sub);
-            let request_id = control["data"]["requestId"].as_str().unwrap().to_string();
-            assert!(request_id.starts_with("atr_"));
-            assert_eq!(request_id.len(), 4 + 24);
-            assert!(request_id[4..].chars().all(|c| c.is_ascii_hexdigit()));
-            request_ids.insert(request_id);
-        }
-        assert_eq!(request_ids.len(), MAX_QUEUE_DEPTH);
-        assert_eq!(
-            registry
-                .request(
-                    "alice",
-                    "ses_1",
-                    "browser",
-                    "browser_open",
-                    &json!({}),
-                    Duration::from_millis(50),
-                )
-                .unwrap_err(),
-            "attachment command queue is full"
-        );
-        registry.detach("alice", "ses_1", &id).unwrap();
-        for thread in threads {
-            assert_eq!(thread.join().unwrap().unwrap_err(), ERR_ATTACHMENT_DETACHED);
-        }
-    }
-}
+#[path = "attachment_tests.rs"]
+mod tests;

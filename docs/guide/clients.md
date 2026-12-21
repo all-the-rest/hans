@@ -6,6 +6,13 @@ app, or remote access through a tunnel. All clients use the same HTTP
 API, the same sessions and the same auth; subagent sessions are ordinary
 sessions everywhere.
 
+The bundled web UI also carries the owner browser pane (#148): attach a
+viewer (read-only) or a controller, watch the JPEG frames of the
+server-side Chromium, send the whitelisted input actions and switch the
+control lease. Rune clients currently expose only the wire helpers.
+Third-party clients (including OpenCode) use the same documented contract:
+[browser client protocol](../browser-client-protocol.md).
+
 ## Bundled web UI (default)
 
 The single-page UI at `/` is bundled into the server binary — nothing to

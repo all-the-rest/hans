@@ -340,6 +340,27 @@
     .doc-head, .doc-controls { padding: 8px; gap: 5px; }
     .doc-preview, .doc-diff { padding: 8px; }
   }
+  #browser { border-bottom: 1px solid var(--line); background: var(--panel); padding: 8px 22px 10px; }
+  #browser .browser-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #browser .browser-head b { font-size: 13px; }
+  #browser-status { color: var(--muted); font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #browser button {
+    padding: 4px 9px; border: 1px solid var(--line); border-radius: 7px;
+    background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  #browser button:hover { border-color: var(--accent); }
+  #browser-frame-wrap { margin-top: 8px; max-height: 46vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: #000; }
+  #browser-frame { display: block; max-width: 100%; cursor: crosshair; }
+  #browser-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  #browser-text,
+  #browser-signin input[type="text"],
+  #browser-signin input[type="password"] {
+    flex: 1; min-width: 140px; padding: 5px 8px; border-radius: 7px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px;
+  }
+  #browser-signin { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  #browser-signin label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 4px; align-items: center; }
+  .signin-hint { color: var(--muted); font-size: 11px; }
 </style>
 </head>
 <body>
@@ -386,6 +407,33 @@
       <div id="share-status" role="status" aria-live="polite"></div>
     </section>
     <div id="subagents"></div>
+    <section id="browser" aria-label="Browser view" hidden>
+      <div class="browser-head">
+        <b>Browser</b>
+        <span id="browser-status" role="status" aria-live="polite"></span>
+        <button id="browser-attach" type="button">Attach viewer</button>
+        <button id="browser-controller" type="button">Attach as controller</button>
+        <button id="browser-control" type="button" hidden>Take control</button>
+        <button id="browser-detach" type="button" hidden>Detach</button>
+      </div>
+      <div id="browser-body" hidden>
+        <div id="browser-frame-wrap"><img id="browser-frame" alt="Browser frame" /></div>
+        <div id="browser-actions">
+          <input id="browser-text" type="text" placeholder="Text for fill" autocomplete="off" />
+          <button id="browser-fill" type="button">Type</button>
+          <button id="browser-enter" type="button">Enter</button>
+          <button id="browser-scroll-up" type="button">Scroll ↑</button>
+          <button id="browser-scroll-down" type="button">Scroll ↓</button>
+        </div>
+        <div id="browser-signin" hidden>
+          <input id="signin-user" type="text" placeholder="Username (optional)" autocomplete="off" />
+          <input id="signin-password" type="password" placeholder="Password" autocomplete="off" />
+          <label><input id="signin-submit" type="checkbox" checked /> Submit</label>
+          <button id="signin-send" type="button">Sign in</button>
+          <span class="signin-hint">Focus the field in the page first; values are never stored.</span>
+        </div>
+      </div>
+    </section>
     <section id="messages"></section>
     <form id="composer" aria-busy="false">
       <textarea id="input" placeholder="Ask Hans to inspect, build or change something in your workspace…"></textarea>
@@ -399,7 +447,7 @@
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, goal: null, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0 };
+  var state = { me: null, sessions: [], session: null, goal: null, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0, browser: { sessionID: null, attachmentID: null, role: null, tabID: null, frameID: null, width: 0, height: 0, control: "agent", leaseExpiresAt: null } };
   // Only the most recently requested open may apply its response. The initial
   // auto-open and a user click can overlap, and the older response would
   // otherwise replace the transcript (or the subagent bar) of the newer one.
@@ -425,6 +473,16 @@
   var shareButton = $("share-button");
   var sharingEl = $("sharing");
   var shareStatusEl = $("share-status");
+  var browserEl = $("browser");
+  var browserStatusEl = $("browser-status");
+  var browserBodyEl = $("browser-body");
+  var browserFrameEl = $("browser-frame");
+  var browserAttachEl = $("browser-attach");
+  var browserControllerEl = $("browser-controller");
+  var browserControlEl = $("browser-control");
+  var browserDetachEl = $("browser-detach");
+  var eventStreamStarted = false;
+  var eventStreamAbort = null;
 
   function setDrawer(open) {
     panelEl.classList.toggle("open", open);
@@ -1536,6 +1594,247 @@
     scrollDown();
   }
 
+  // ── Owner browser pane (#148) ──────────────────────────────────────────
+  // Frames are JPEG artifacts fetched from the authenticated endpoint; the
+  // pane never holds a token in a URL. The global event stream only carries
+  // ids/metadata, so the image bytes stay on their owner-scoped route.
+  function browserStatus(text) { browserStatusEl.textContent = text || ""; }
+
+  function browserError(error) {
+    browserStatus(error && error.message ? error.message : String(error));
+  }
+
+  function browserCanDrive() {
+    return !!state.browser.attachmentID && state.browser.role === "controller" && state.browser.control === "owner";
+  }
+
+  function browserRender() {
+    var attached = !!state.browser.attachmentID;
+    var drive = browserCanDrive();
+    browserAttachEl.hidden = attached;
+    browserControllerEl.hidden = attached;
+    browserDetachEl.hidden = !attached;
+    browserControlEl.hidden = !(attached && state.browser.role === "controller");
+    browserControlEl.textContent = state.browser.control === "owner" ? "Release control" : "Take control";
+    $("browser-signin").hidden = !drive;
+    $("browser-actions").hidden = !drive;
+    browserFrameEl.style.cursor = drive ? "crosshair" : "default";
+    browserBodyEl.hidden = !attached;
+  }
+
+  function browserDetach(silent) {
+    var sessionID = state.browser.sessionID;
+    var attachmentID = state.browser.attachmentID;
+    state.browser.attachmentID = null;
+    state.browser.role = null;
+    state.browser.tabID = null;
+    state.browser.frameID = null;
+    browserFrameEl.removeAttribute("src");
+    if (sessionID && attachmentID) {
+      api("/api/sessions/" + encodeURIComponent(sessionID) + "/attachments/" + encodeURIComponent(attachmentID), { method: "DELETE" }).catch(function () {});
+    }
+    if (!silent) browserStatus("detached");
+    browserRender();
+  }
+
+  function browserAttach(role) {
+    if (!state.session || !isOwner()) return;
+    var sessionID = state.session.id;
+    browserDetach(true);
+    api("/api/sessions/" + encodeURIComponent(sessionID) + "/attachments", {
+      method: "POST",
+      body: { surface: "browser", version: 1, capabilities: {}, role: role }
+    }).then(function (result) {
+      if (!state.session || state.session.id !== sessionID) return;
+      state.browser.sessionID = sessionID;
+      state.browser.attachmentID = result.attachmentID;
+      state.browser.role = result.role;
+      browserStatus("attached as " + result.role);
+      browserRender();
+      return loadBrowserControl();
+    }).catch(browserError);
+  }
+
+  function loadBrowserControl() {
+    if (!state.session) return Promise.resolve();
+    return api("/api/sessions/" + encodeURIComponent(state.session.id) + "/browser/control")
+      .then(function (view) {
+        if (plainObject(view)) {
+          state.browser.control = view.control === "owner" ? "owner" : "agent";
+          state.browser.leaseExpiresAt = view.leaseExpiresAt || null;
+        }
+        browserRender();
+      }).catch(function () {});
+  }
+
+  function toggleBrowserControl() {
+    if (!state.session || !state.browser.attachmentID || state.browser.role !== "controller") return;
+    var owner = state.browser.control !== "owner";
+    api("/api/sessions/" + encodeURIComponent(state.session.id) + "/browser/control", {
+      method: "PATCH",
+      body: owner ? { control: "owner" } : { control: "agent", release: true }
+    }).then(function (view) {
+      state.browser.control = view && view.control === "owner" ? "owner" : "agent";
+      browserStatus("control: " + state.browser.control);
+      browserRender();
+    }).catch(browserError);
+  }
+
+  function browserAction(action, args) {
+    if (!browserCanDrive()) {
+      browserStatus("attach as controller and take control first");
+      return;
+    }
+    if (!state.session || !state.browser.attachmentID || !state.browser.tabID) {
+      browserStatus("no attached browser tab yet");
+      return;
+    }
+    api("/api/sessions/" + encodeURIComponent(state.session.id) + "/browser/actions", {
+      method: "POST",
+      body: { attachmentID: state.browser.attachmentID, action: action, tabID: state.browser.tabID, args: args }
+    }).then(function () {
+      browserStatus(action + " sent");
+    }).catch(browserError);
+  }
+
+  function browserFrame(data) {
+    if (!data || typeof data.frameID !== "string" || typeof data.sessionId !== "string") return;
+    if (typeof data.tabID === "string") state.browser.tabID = data.tabID;
+    state.browser.frameID = data.frameID;
+    state.browser.width = Number(data.width) || 0;
+    state.browser.height = Number(data.height) || 0;
+    browserFrameEl.src = "/api/sessions/" + encodeURIComponent(data.sessionId) +
+      "/browser/frames/" + encodeURIComponent(data.frameID);
+  }
+
+  function handleBusEvent(event) {
+    if (!plainObject(event) || !plainObject(event.data)) return;
+    var data = event.data;
+    if (!state.session || data.sessionId !== state.session.id) return;
+    if (event.type === "browser.frame") {
+      browserFrame(data);
+    } else if (event.type === "browser.control") {
+      state.browser.control = data.control === "owner" ? "owner" : "agent";
+      state.browser.leaseExpiresAt = data.leaseExpiresAt || null;
+      browserRender();
+    } else if (event.type === "attachment.replaced" && data.surface === "browser") {
+      if (state.browser.attachmentID && data.replacedAttachmentId === state.browser.attachmentID) {
+        state.browser.attachmentID = null;
+        state.browser.role = null;
+        browserStatus("controller replaced by another client");
+        browserRender();
+      }
+    }
+  }
+
+  function consumeEventStream(body) {
+    var reader = body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = "";
+    function pump() {
+      return reader.read().then(function (result) {
+        if (result.done) return;
+        buffer += decoder.decode(result.value, { stream: true });
+        var blocks = buffer.split("\n\n");
+        buffer = blocks.pop();
+        blocks.forEach(function (block) {
+          block.split("\n").forEach(function (line) {
+            if (line.indexOf("data:") !== 0) return;
+            try { handleBusEvent(JSON.parse(line.slice(5).trim())); } catch (e) {}
+          });
+        });
+        return pump();
+      });
+    }
+    return pump();
+  }
+
+  function ensureEventStream() {
+    if (eventStreamStarted) return;
+    eventStreamStarted = true;
+    connectEventStream();
+  }
+
+  function connectEventStream() {
+    if (eventStreamAbort) return;
+    var controller = new AbortController();
+    eventStreamAbort = controller;
+    fetch("/api/events", { credentials: "same-origin", signal: controller.signal })
+      .then(function (response) {
+        if (!response.ok || !response.body) return null;
+        return consumeEventStream(response.body);
+      })
+      .catch(function () {})
+      .then(function () {
+        if (eventStreamAbort === controller) eventStreamAbort = null;
+        if (eventStreamStarted) setTimeout(connectEventStream, 5000);
+      });
+  }
+
+  function browserOnSession() {
+    browserDetach(true);
+    state.browser.sessionID = state.session ? state.session.id : null;
+    state.browser.control = "agent";
+    state.browser.leaseExpiresAt = null;
+    browserEl.hidden = !isOwner();
+    browserStatus("");
+    browserRender();
+    if (isOwner()) {
+      ensureEventStream();
+      loadBrowserControl();
+    }
+  }
+
+  browserAttachEl.addEventListener("click", function () { browserAttach("viewer"); });
+  browserControllerEl.addEventListener("click", function () {
+    if (window.confirm("Attach as controller? This replaces the controller on any other device.")) {
+      browserAttach("controller");
+    }
+  });
+  browserDetachEl.addEventListener("click", function () { browserDetach(false); });
+  browserControlEl.addEventListener("click", toggleBrowserControl);
+  $("browser-fill").addEventListener("click", function () {
+    var value = $("browser-text").value;
+    if (value) browserAction("fill", { value: value });
+  });
+  $("browser-enter").addEventListener("click", function () { browserAction("press", { key: "Enter" }); });
+  $("browser-scroll-up").addEventListener("click", function () { browserAction("scroll", { deltaX: 0, deltaY: -400 }); });
+  $("browser-scroll-down").addEventListener("click", function () { browserAction("scroll", { deltaX: 0, deltaY: 400 }); });
+  $("signin-send").addEventListener("click", function () {
+    if (!state.session || !state.browser.attachmentID || !state.browser.tabID) {
+      browserStatus("no attached browser tab yet");
+      return;
+    }
+    var password = $("signin-password").value;
+    if (!password) { browserStatus("password required"); return; }
+    var body = {
+      attachmentID: state.browser.attachmentID,
+      tabID: state.browser.tabID,
+      password: password,
+      submit: $("signin-submit").checked
+    };
+    var username = $("signin-user").value;
+    if (username) body.username = username;
+    // Clear before the request: the field never keeps a credential around.
+    $("signin-password").value = "";
+    api("/api/sessions/" + encodeURIComponent(state.session.id) + "/browser/signin", {
+      method: "POST",
+      body: body
+    }).then(function () {
+      browserStatus("sign-in step sent");
+    }).catch(browserError);
+  });
+  browserFrameEl.addEventListener("click", function (event) {
+    if (!browserCanDrive()) return;
+    if (!state.browser.width || !state.browser.height) return;
+    var rect = browserFrameEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    var x = (event.clientX - rect.left) * state.browser.width / rect.width;
+    var y = (event.clientY - rect.top) * state.browser.height / rect.height;
+    if (x < 0 || y < 0 || x > state.browser.width || y > state.browser.height) return;
+    browserAction("click", { x: Math.round(x), y: Math.round(y), button: "left" });
+  });
+
   function openSession(id) {
     if (state.busy) return;
     setDrawer(false);
@@ -1553,6 +1852,7 @@
       renderStored(session.messages || []);
       loadSubagents(session.id);
       loadShares();
+      browserOnSession();
       inputEl.focus();
     }).catch(showError);
   }
@@ -1569,6 +1869,7 @@
       sharingEl.hidden = true;
       shareStatus("");
       syncShareButton();
+      browserOnSession();
       renderGoal(null);
       // On narrow viewports the list is an off-canvas drawer; leaving it open
       // would hide the new (empty) transcript and composer (#15).
