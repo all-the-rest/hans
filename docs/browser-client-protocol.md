@@ -153,9 +153,9 @@ POST /api/sessions/{session}/browser/signin
 ```
 
 Owner-only, controller attachment plus the control lease, `plan` is `403`,
-10 attempts per user per minute. The server focuses the current page field and
-drives a fixed sequence (optional username + Tab, password, optional Enter)
-through the same whitelisted actions. Values are kept in memory only: never in
+10 attempts per user per minute. The owner focuses the page field first; the
+server then drives a fixed sequence (optional username + Tab, password,
+optional Enter) through the same whitelisted actions. Values are kept in memory only: never in
 messages, events, audit rows, logs, errors or the database. The owner form is
 private UI, never a chat message.
 

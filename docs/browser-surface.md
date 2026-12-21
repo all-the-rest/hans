@@ -370,7 +370,7 @@ from tool arguments or client headers.
   drive lock still serializes the actual browser use, so the window is one
   request, not concurrent browser access.
 - **Client status.** The bundled web UI (`assets/ui.html`, #148) renders the
-  owner pane: attach as viewer (default) or controller, JPEG frames from the
+  owner pane: attach as controller (API default) or viewer, JPEG frames from the
   authenticated endpoint, click/fill/Enter/scroll actions, and the
   control toggle; it also subscribes to `GET /api/events` for
   `browser.frame`/`browser.control` metadata. `hans_rune_ui` ships pure wire
