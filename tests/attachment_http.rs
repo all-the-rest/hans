@@ -395,11 +395,15 @@ fn owner_only_foreign_404_grantee_403_and_sanitized_list() {
         .map(String::as_str)
         .collect();
     for key in &keys {
-        assert!(matches!(*key, "surface" | "id" | "connected" | "lastSeen"));
+        assert!(matches!(
+            *key,
+            "surface" | "id" | "role" | "connected" | "lastSeen"
+        ));
     }
-    assert_eq!(keys.len(), 4);
+    assert_eq!(keys.len(), 5);
     assert_eq!(rows[0]["surface"], "browser");
     assert_eq!(rows[0]["id"], attached_id);
+    assert_eq!(rows[0]["role"], "controller");
     assert_eq!(rows[0]["connected"], true);
     assert!(rows[0]["lastSeen"].as_i64().unwrap() > 0);
     assert!(!list_body.contains(marker));
@@ -1107,4 +1111,78 @@ fn failed_long_poll_write_marks_attachment_disconnected() {
         saw_disconnected,
         "failed long-poll write must mark disconnected"
     );
+}
+
+#[test]
+fn viewer_coexists_with_controller_and_cannot_take_its_slot() {
+    let server = start("viewer", Options::default());
+    let alice = basic("alice");
+    let id = create(server.port, &alice, "viewer");
+    let (status, controller) = attach(server.port, &alice, &id, "browser", 4, json!({}));
+    assert_eq!(status, 200);
+    assert_eq!(controller["role"], "controller");
+    assert_eq!(controller["protocol"], 1);
+    let controller_id = controller["attachmentID"].as_str().unwrap().to_string();
+
+    let (status, viewer) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{id}/attachments"),
+        Some(&alice),
+        Some(
+            &json!({"surface": "browser", "version": 4, "capabilities": {},
+                    "role": "viewer"})
+            .to_string(),
+        ),
+    );
+    assert_eq!(status, 200);
+    let viewer = json_body(&viewer);
+    assert_eq!(viewer["role"], "viewer");
+    let viewer_id = viewer["attachmentID"].as_str().unwrap().to_string();
+    assert_ne!(viewer_id, controller_id);
+
+    let (_, list) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{id}/attachments"),
+        Some(&alice),
+        None,
+    );
+    let list = json_body(&list);
+    let entries = list["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|entry| entry["role"] == "viewer"));
+    assert!(entries.iter().any(|entry| entry["role"] == "controller"));
+
+    // Detaching the viewer must not clear the controller slot.
+    assert_eq!(
+        request(
+            server.port,
+            "DELETE",
+            &format!("/api/sessions/{id}/attachments/{viewer_id}"),
+            Some(&alice),
+            None
+        )
+        .0,
+        204
+    );
+    let active = server
+        .attachments
+        .require_attachment("alice", &id, "browser")
+        .unwrap();
+    assert_eq!(active.id, controller_id);
+
+    // Unknown roles are rejected before anything is registered.
+    let (status, _) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{id}/attachments"),
+        Some(&alice),
+        Some(
+            &json!({"surface": "browser", "version": 4, "capabilities": {},
+                    "role": "admin"})
+            .to_string(),
+        ),
+    );
+    assert_eq!(status, 400);
 }

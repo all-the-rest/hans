@@ -96,8 +96,8 @@ error bodies, automation payloads or keys.
 | `form.asked` | `{"sessionId", "formId"}` | the question tool opened a form (#56); never the question body |
 | `form.replied` | `{"sessionId", "formId", "decision"}` | a question form was answered/expired/cancelled; never the answer text |
 | `handoff.requested` | `{"sessionId", "handoffId", "ruleId"}` | a custom `handoff` rule (#64) stopped a tool call and persisted a handoff item for the owner; ids only, never tool arguments |
-| `attachment.attached` | `{"sessionId", "attachmentId", "surface", "seq"}` | an owner attached a client surface on a session (#89); no capabilities/URLs/credentials |
-| `attachment.replaced` | `{"sessionId", "attachmentId", "replacedAttachmentId", "surface"}` | a new attach replaced the active token for the same `(owner, session, surface)`; the old token cannot return |
+| `attachment.attached` | `{"sessionId", "attachmentId", "surface", "role", "seq"}` | an owner attached a client surface (`role`: `controller`/`viewer`) on a session (#89/#150); no capabilities/URLs/credentials |
+| `attachment.replaced` | `{"sessionId", "attachmentId", "replacedAttachmentId", "surface", "role"}` | a new controller attach replaced the active controller token for the same `(owner, session, surface)`; the old token cannot return |
 | `attachment.detached` | `{"sessionId", "attachmentId", "surface", "reason"}` | explicit detach, idle TTL expiry or disconnect grace expired (`reason`: `requested`/`idle`/`disconnected`) |
 | `attachment.control` | `{"sessionId", "attachmentId", "requestId", "status"}` | a server-side command was queued for an active attachment; announces the request id only, **never** tool arguments, tool names, results, URLs or credentials |
 | `resync_required` | `{}` | replay was requested across a ring gap (`since+1` below the oldest retained seq), or from a `since` beyond the last issued seq (a restarted server reset it); refetch state afterwards |

@@ -130,15 +130,20 @@ Session-bound client attachments (`attachments` config block, #89) are an
 owner-only, in-memory control plane for future browser panes/remote actions —
 not a browser or sandbox feature. Endpoints live under
 `/api/sessions/:id/attachments`: `POST` attach with
-`{"surface","version","capabilities"}`, `GET` sanitized list
-(`surface,id,connected,lastSeen`), `DELETE /:attId`, long-poll
+`{"surface","version","capabilities","role"?}`, `GET` sanitized list
+(`surface,id,role,connected,lastSeen`), `DELETE /:attId`, long-poll
 `GET /:attId/command`, and `POST /:attId/result`.
 
 - Only the session owner may use them; foreign/invisible ids answer `404`
   and readable sharing recipients answer `403`.
-- One active attachment per `(owner, session, surface)`. A second attach
-  replaces it, invalidates the old token and emits `attachment.replaced`;
-  the old client never auto-returns.
+- One **controller** plus up to four **viewers** per
+  `(owner, session, surface)`. `role` is `"controller"` (default) or
+  `"viewer"`. A second controller attach replaces the old controller,
+  invalidates its token and emits `attachment.replaced`; viewers are never
+  replaced and never receive commands. A viewer can read the owner surface
+  but cannot drive the browser: action/control routes require the
+  controller. Hard caps are 4 viewers per key, 16 attachments per owner and
+  64 globally (`409` beyond them).
 - `attachments.idleTtlSeconds` (strict block, default 300, 1..=3600) expires
   idle attachments; a peer loss detected when a command/result write fails
   marks the attachment disconnected with a documented 10 s grace. Expiry/

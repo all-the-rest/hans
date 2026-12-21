@@ -9,6 +9,7 @@
 use super::artifacts::{BrowserArtifacts, FrameMeta};
 use super::control::BrowserControl;
 use super::manager::BrowserManager;
+use super::stream::StreamTickets;
 use crate::attachment::AttachmentRegistry;
 use crate::db::now_ms;
 use std::collections::BTreeMap;
@@ -35,6 +36,7 @@ pub struct FramePump {
     agent_for: Arc<AgentResolver>,
     interval_ms: i64,
     last: Mutex<BTreeMap<Key, i64>>,
+    stream_tickets: StreamTickets,
 }
 
 impl FramePump {
@@ -72,6 +74,7 @@ impl FramePump {
             artifacts,
             attachments,
             control,
+            stream_tickets: StreamTickets::new(clock.clone()),
             clock,
             agent_for,
             interval_ms: (1000u32 / fps.max(1)) as i64,
@@ -115,7 +118,7 @@ impl FramePump {
         }
         let active = self
             .attachments
-            .require_attachment(owner, session_id, "browser")?;
+            .require_view_attachment(owner, session_id, "browser")?;
         if active.id != attachment_id {
             return Ok(None);
         }
@@ -168,5 +171,10 @@ impl FramePump {
     pub fn remove_user(&self, owner: &str) {
         let mut guard = self.last.lock().unwrap_or_else(|error| error.into_inner());
         guard.retain(|(username, _), _| username != owner);
+        self.stream_tickets.remove_user(owner);
+    }
+
+    pub fn stream_tickets(&self) -> &StreamTickets {
+        &self.stream_tickets
     }
 }

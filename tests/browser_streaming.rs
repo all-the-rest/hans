@@ -1411,3 +1411,6 @@ fn all_new_files_stay_under_the_ratchet_ceiling() {
         assert!(lines <= 1427, "{name} has {lines} lines");
     }
 }
+
+#[path = "browser_streaming/signin.rs"]
+mod signin;

@@ -416,6 +416,60 @@ fn storage_report(config: &Config) -> Value {
     report
 }
 
+/// First dotted numeric token of a browser `--version` line. Deliberately
+/// drops every other token (paths, build ids, vendor text) so `hans doctor`
+/// can report a version without leaking the binary path or build metadata.
+fn browser_version_line(output: &str) -> Option<String> {
+    output.split_whitespace().find_map(|token| {
+        let parts: Vec<&str> = token.split('.').collect();
+        (parts.len() >= 2
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())))
+        .then(|| token.to_string())
+    })
+}
+
+/// Sanitized version probe for `hans doctor`. It executes the operator's
+/// configured binary with `--version`; only the dotted version is reported and
+/// the output read is bounded.
+fn browser_version(binary: Option<&Path>) -> Value {
+    use std::io::Read;
+    let Some(binary) = binary else {
+        return Value::Null;
+    };
+    let Ok(mut child) = std::process::Command::new(binary)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return json!({"detected": false});
+    };
+    // Bounded read and bounded wait: a binary that floods stdout or never
+    // exits must not hang `hans doctor`.
+    let stdout = child.stdout.take();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        if let Some(handle) = stdout {
+            let _ = handle.take(4096).read_to_end(&mut output);
+        }
+        let _ = sender.send(output);
+    });
+    let output = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_default();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    let text = String::from_utf8_lossy(&output);
+    match browser_version_line(&text) {
+        Some(version) => json!({"detected": true, "version": version}),
+        None => json!({"detected": false}),
+    }
+}
+
 fn doctor(config: &Config) -> Value {
     let mut warn = |message: &str| eprintln!("{message}");
     let sandbox = Sandbox::create(config.sandbox.clone(), None, &mut warn);
@@ -474,6 +528,7 @@ fn doctor(config: &Config) -> Value {
         "sandbox": config.browser.sandbox.enabled,
         "binaryConfigured": config.browser.sandbox.binary.is_some(),
         "socketDirConfigured": config.browser.sandbox.socket_dir.is_some(),
+        "version": browser_version(config.browser.sandbox.binary.as_deref()),
         "networkAllowed": config.sandbox.allow_network,
         "maxTextBytes": config.browser.max_text_bytes,
         "idleTTLSecs": config.browser.idle_ttl_seconds,
@@ -1133,4 +1188,24 @@ fn main() {
         waker.wake();
     });
     serve_listener(app, listener, shutdown);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::browser_version_line;
+
+    #[test]
+    fn browser_version_is_reduced_to_a_dotted_number() {
+        assert_eq!(
+            browser_version_line("Chromium 120.0.6099.109 (build /usr/lib/chromium)"),
+            Some("120.0.6099.109".to_string())
+        );
+        assert_eq!(
+            browser_version_line("Google Chrome 131.0.6778.85"),
+            Some("131.0.6778.85".to_string())
+        );
+        assert_eq!(browser_version_line("no version here"), None);
+        assert_eq!(browser_version_line(""), None);
+        assert_eq!(browser_version_line("1"), None);
+    }
 }

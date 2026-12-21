@@ -54,6 +54,15 @@ fn method_not_allowed(stream: &mut TcpStream, cookie: Option<&str>) -> HandlerRe
     json_response(stream, 405, &json!({"_tag": "MethodNotAllowed"}), cookie)
 }
 
+fn conflict(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> HandlerResult {
+    json_response(
+        stream,
+        409,
+        &json!({"_tag": "ConflictError", "message": message}),
+        cookie,
+    )
+}
+
 fn no_content(stream: &mut TcpStream, cookie: Option<&str>) -> HandlerResult {
     let headers = response_headers(204, "application/json; charset=utf-8", 0, cookie);
     stream
@@ -187,10 +196,12 @@ fn attach(
     let Some(object) = body.as_object() else {
         return bad_request(stream, cookie, "body must be a JSON object");
     };
-    if let Some(key) = object
-        .keys()
-        .find(|key| !matches!(key.as_str(), "surface" | "version" | "capabilities"))
-    {
+    if let Some(key) = object.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "surface" | "version" | "capabilities" | "role"
+        )
+    }) {
         return bad_request(stream, cookie, &format!("unknown field: {key}"));
     }
     let Some(surface) = object.get("surface").and_then(Value::as_str) else {
@@ -202,10 +213,26 @@ fn attach(
     let Some(capabilities) = object.get("capabilities").cloned() else {
         return bad_request(stream, cookie, "capabilities is required");
     };
-    match app
-        .attachments
-        .attach(username, session_id, surface, version, capabilities)
-    {
+    let role = match object.get("role") {
+        None => crate::attachment::AttachmentRole::Controller,
+        Some(value) => match value
+            .as_str()
+            .and_then(crate::attachment::AttachmentRole::parse)
+        {
+            Some(role) => role,
+            None => {
+                return bad_request(stream, cookie, "role must be \"controller\" or \"viewer\"")
+            }
+        },
+    };
+    match app.attachments.attach_with_role(
+        username,
+        session_id,
+        surface,
+        version,
+        capabilities,
+        role,
+    ) {
         Ok(result) => {
             app.store.audit_best_effort(
                 username,
@@ -213,21 +240,22 @@ fn attach(
                 &format!("{}:{}", session_id, result.attachment_id),
                 ip,
             );
-            json_response(
-                stream,
-                200,
-                &json!({
-                    "attachmentID": result.attachment_id,
-                    "seq": result.seq,
-                }),
-                cookie,
-            )
+            let mut response = json!({
+                "attachmentID": result.attachment_id,
+                "seq": result.seq,
+                "role": result.role.as_str(),
+            });
+            if surface == "browser" {
+                response["protocol"] = json!(crate::browser::CLIENT_PROTOCOL);
+            }
+            json_response(stream, 200, &response, cookie)
         }
         Err(AttachmentError::BadRequest(message)) => bad_request(stream, cookie, &message),
         Err(AttachmentError::PayloadTooLarge) => {
             too_large(stream, cookie, "capabilities must not exceed 4 KiB")
         }
         Err(AttachmentError::NotFound) => not_found(stream, cookie),
+        Err(AttachmentError::LimitReached) => conflict(stream, cookie, "attachment limit reached"),
     }
 }
 
@@ -253,6 +281,7 @@ fn detach(
         Err(AttachmentError::NotFound) => not_found(stream, cookie),
         Err(AttachmentError::BadRequest(message)) => bad_request(stream, cookie, &message),
         Err(AttachmentError::PayloadTooLarge) => too_large(stream, cookie, "payload too large"),
+        Err(AttachmentError::LimitReached) => conflict(stream, cookie, "attachment limit reached"),
     }
 }
 
@@ -304,6 +333,7 @@ fn command(
         Err(AttachmentError::NotFound) => not_found(stream, cookie),
         Err(AttachmentError::BadRequest(message)) => bad_request(stream, cookie, &message),
         Err(AttachmentError::PayloadTooLarge) => too_large(stream, cookie, "payload too large"),
+        Err(AttachmentError::LimitReached) => conflict(stream, cookie, "attachment limit reached"),
     }
 }
 
@@ -384,5 +414,6 @@ fn result(
         Err(AttachmentError::PayloadTooLarge) => {
             too_large(stream, cookie, "result payload must not exceed 64 KiB")
         }
+        Err(AttachmentError::LimitReached) => conflict(stream, cookie, "attachment limit reached"),
     }
 }

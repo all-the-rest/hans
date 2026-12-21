@@ -16,6 +16,8 @@ pub mod engine;
 pub mod frame_config;
 pub mod frames;
 pub mod manager;
+pub mod signin;
+pub mod stream;
 pub mod tools;
 
 pub use config::{role_can_use_browser, validate_browser_config};
@@ -28,6 +30,11 @@ pub use tools::{
     is_browser_surface_name, is_browser_tool, validate_browser_url, BROWSER_MCP_PERMISSION,
     BROWSER_PERMISSION,
 };
+
+/// Wire protocol for external browser-surface clients (#154). An attach
+/// response for `surface: "browser"` and the live WebSocket `ready` message
+/// carry this number; incompatible changes bump it.
+pub const CLIENT_PROTOCOL: u32 = 1;
 
 /// Headless tool names, in stable publication order.
 pub const TOOL_NAMES: &[&str] = &[
