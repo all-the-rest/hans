@@ -100,9 +100,12 @@ bleiben exklusiv dem Owner.
    Im Root-Betrieb ist die per-User-Basis root-owned `0710` (Gruppe =
    Benutzer-GID), sodass der Sandbox-Benutzer `browser/` nicht umbenennen oder
    durch einen Symlink ersetzen kann; Profil-Cleanup löscht FD-relativ mit
-   `O_NOFOLLOW` und folgt keinen Links. Der CDP-Socket ist immer
-   `<profile>/cdp.sock` (AF_UNIX, kein TCP-Listener, kein Tool-/Session-Pfad).
-   Der Root-Server verbindet sich nur, wenn `lstat` dort einen echten Socket
+   `O_NOFOLLOW` und folgt keinen Links. Nur mit `transport: "socket"` gibt
+   es einen CDP-Socket `<profile>/cdp.sock` (AF_UNIX, kein TCP-Listener,
+   kein Tool-/Session-Pfad); der Default `transport: "pipe"` spricht
+   NUL-delimitiertes CDP-JSON über stdin/stdout des Helpers (Chromium fds
+   3/4) und erzeugt keinen Socket. Im Socket-Modus verbindet sich der
+   Root-Server nur, wenn `lstat` dort einen echten Socket
    der Sandbox-UID sieht (kein Symlink); weil der Pfad zwischen Prüfung und
    `connect` getauscht werden kann, kann ein so ersetzter fremder Socket noch
    kontaktiert werden, aber nach dem Verbinden prüft der Server

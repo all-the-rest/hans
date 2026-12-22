@@ -179,6 +179,7 @@ types and out-of-range values fail startup even while disabled. Key fields:
   "engine": "cdp",
   "sandbox": {
     "enabled": true,
+    "transport": "pipe",
     "binary": "/opt/browser/chrome-headless",
     "socketDir": "/run/hans-browser",
     "idleTTL": 300,
@@ -199,9 +200,10 @@ POSIX names and rejects `HANS_*`, secret-like (`*_KEY`, `*_SECRET`, `*_TOKEN`,
 password/credential words), auth/session/agent/netrc names and `PROXY`
 variables plus dynamic-loader/interpreter hook names (`LD_*`, `PYTHON*`,
 `NODE_*`, `BASH_ENV`, ...); fixed `PATH`, `HOME=<profile>`,
-`TMPDIR=<profile>/tmp`, `USER=hans-<username>`, `LANG=C.UTF-8`,
-`NO_COLOR=1` and `HANS_BROWSER_SOCKET=<profile>/cdp.sock` are set by the
-helper.
+`TMPDIR=<profile>/tmp`, `USER=hans-<username>`, `LANG=C.UTF-8` and
+`NO_COLOR=1` are set by the helper, plus
+`HANS_BROWSER_SOCKET=<profile>/cdp.sock` only with `transport: "socket"`
+(the default `transport: "pipe"` has no socket).
 
 There is exactly one persistent profile per user, shared by all of that
 user's sessions, at `<sandbox.dataDir>/<username>/browser/profile`; session
@@ -214,9 +216,11 @@ symlinks. An existing `browser/` directory is only accepted when it is exactly
 root:999/mode `0710` (otherwise browser startup refuses it), the profile
 itself is owned by the user's dedicated sandbox UID/GID and mode `0700`, its
 path is verified against the opened directory device/inode and canonical path,
-and cleanup uses FD-relative `O_NOFOLLOW` deletion; the only CDP socket is
-`<profile>/cdp.sock` (AF_UNIX, never TCP loopback or a tool-supplied path).
-Before connecting, the root server `lstat`s the path and refuses anything
+and cleanup uses FD-relative `O_NOFOLLOW` deletion. With
+`transport: "socket"` the only CDP socket is `<profile>/cdp.sock` (AF_UNIX,
+never TCP loopback or a tool-supplied path); the default `transport: "pipe"`
+uses the helper's stdin/stdout and creates no socket at all.
+In socket mode the root server `lstat`s the path before connecting and refuses anything
 that is not a real socket of the profile's sandbox UID (a symlink is never
 followed); the path can still be swapped between that check and `connect`,
 so after connecting and before sending the WebSocket handshake, the server

@@ -5,8 +5,10 @@
 //! that user. In root mode the per-user base is root-owned `0710` (group = the
 //! user's sandbox GID), the shared `browser/` parent is root-owned `0710` with
 //! the reserved traversal GID `999`, and the profile itself is owned by the
-//! user's dedicated sandbox UID/GID with mode `0700`. The derived CDP socket is
-//! always `<profile>/cdp.sock`; no tool argument ever supplies a path.
+//! user's dedicated sandbox UID/GID with mode `0700`. Only with
+//! `browser.sandbox.transport: "socket"` is a CDP socket derived at
+//! `<profile>/cdp.sock`; the default pipe transport uses the helper's
+//! stdin/stdout and creates none. No tool argument ever supplies a path.
 //!
 //! Exactly one browser process runs per user: `start` reuses a live profile and
 //! a per-owner lock serializes start/stop/reap, while the browser manager
@@ -546,17 +548,23 @@ impl BrowserProfiles {
             .base
             .join("browser")
             .join(BROWSER_PROFILE_DIR_NAME);
-        let socket = profile.join(BROWSER_SOCKET_NAME);
-        if socket.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
-            return Err(format!(
-                "browser socket path is too long for AF_UNIX (max {MAX_UNIX_SOCKET_PATH_BYTES} bytes)"
-            ));
+        // The AF_UNIX path limit only applies to the socket transport; the
+        // default pipe transport creates no socket, so a deep dataDir stays
+        // usable there.
+        if self.config.sandbox.transport == BrowserTransport::Socket {
+            let socket = profile.join(BROWSER_SOCKET_NAME);
+            if socket.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+                return Err(format!(
+                    "browser socket path is too long for AF_UNIX (max {MAX_UNIX_SOCKET_PATH_BYTES} bytes)"
+                ));
+            }
         }
         Ok(profile)
     }
 
-    /// Derived CDP socket path: always directly inside the per-user profile
-    /// directory and never influenced by tool input or session content.
+    /// Derived CDP socket path for `transport: "socket"`: directly inside
+    /// the per-user profile directory and never influenced by tool input or
+    /// session content. The pipe transport creates no socket.
     pub fn socket_path(&self, username: &str) -> Result<PathBuf, String> {
         let profile = self.profile_dir(username)?;
         Ok(profile.join(BROWSER_SOCKET_NAME))
@@ -1385,3 +1393,7 @@ impl Drop for BrowserProfiles {
 #[cfg(test)]
 #[path = "browser_sandbox_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "browser_sandbox_cdp_tests.rs"]
+mod cdp_tests;

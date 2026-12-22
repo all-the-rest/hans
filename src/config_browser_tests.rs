@@ -655,3 +655,25 @@ fn env_allowlist_rejects_secret_and_proxy_names() {
     let value = json!({"sandbox": {"envAllowlist": ["TZ", "LANG", "NO_COLOR", "GIT_AUTHOR_NAME"]}});
     assert!(parse_config(Some(&value), &context).is_ok());
 }
+
+#[test]
+fn binary_directory_granted_read_only_must_not_be_sticky_or_world_writable() {
+    let fixture = Fixture::new("binary-sticky");
+    let context = fixture.context();
+    let sticky = fixture.dir.join("sticky");
+    std::fs::create_dir_all(&sticky).unwrap();
+    let binary = sticky.join("browser");
+    std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Sticky alone does not make the directory writable, but the helper grants
+    // it recursively read-only: sticky protects replacement, not reading.
+    std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1755)).unwrap();
+    let value = json!({"sandbox": {"binary": binary}});
+    let error = parse_config(Some(&value), &context).unwrap_err();
+    assert!(error.contains("granted recursively read-only"), "{error}");
+    std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(parse_config(Some(&value), &context).is_err());
+    // A dedicated directory is accepted.
+    std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(parse_config(Some(&value), &context).is_ok());
+}

@@ -87,9 +87,9 @@ real-browser smoke.
 There is deliberately no hard version allowlist: it would force operators to
 stay on old, vulnerable browsers.
 
-Tested pair (a report, not a requirement): Hans v0.17.1 (the first release
-with #157, the pipe transport) with Chromium `159.0.8154.6`, SHA-256
-`24eb0a14de64ab0c9c2e283a5512ca817db64af8fd853cdb4d818f19a8e23b9b`.
+Tested pair (a report, not a requirement): Hans v0.17.1 or any build of
+`main` after #157 (commit `ca05290` or later), with Chromium `159.0.8154.6`,
+SHA-256 `24eb0a14de64ab0c9c2e283a5512ca817db64af8fd853cdb4d818f19a8e23b9b`.
 
 ## Verification status
 
