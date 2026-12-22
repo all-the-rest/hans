@@ -694,6 +694,43 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
         }
     }
 
+    // Fork the supervisor/browser pair (#159). The supervisor is a child
+    // subreaper and drains every adopted descendant; the browser stays in the
+    // same process group, which the server stops. The supervisor is set up
+    // *before* the fork so no orphan can escape to PID 1 in between.
+    let supervisor = unsafe { libc::getpid() };
+    if let Err(error) = crate::browser_reap::become_subreaper() {
+        return fail_125(error);
+    }
+    match unsafe { libc::fork() } {
+        -1 => {
+            return fail_125(format!(
+                "cannot fork the browser supervisor: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+        0 => {
+            // Browser child: re-arm the parent-death signal against the
+            // supervisor (fork clears it) and close the race where the
+            // supervisor already died before this point. A server exit then
+            // SIGKILLs the supervisor, which SIGKILLs the browser tree.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != supervisor {
+                    libc::_exit(125);
+                }
+            }
+        }
+        child => {
+            // The server stops the group with SIGTERM first. The supervisor
+            // must survive it to drain the browser's descendants, so it
+            // ignores it; the browser child keeps the default disposition
+            // and SIGKILL remains the backstop.
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+            return crate::browser_reap::supervise(child);
+        }
+    }
+
     if cdp_pipe {
         // Chromium's --remote-debugging-pipe reads CDP commands from fd 3 and
         // writes replies to fd 4. The server spawns this helper with stdin and

@@ -36,6 +36,7 @@ pub mod browser;
 pub mod browser_http;
 mod browser_paths;
 mod browser_profile_dirs;
+pub(crate) mod browser_reap;
 pub mod browser_sandbox;
 pub mod cgroup;
 pub mod codemode;
