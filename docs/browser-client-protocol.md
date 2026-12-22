@@ -32,7 +32,8 @@ POST /api/sessions/{session}/attachments
   four viewers exist per `(owner, session, surface)`. A new controller
   replaces the old one (`attachment.replaced`); viewers never replace anyone
   and never receive commands. Limits: 4 viewers per key, 16 attachments per
-  owner, 64 global (`409`).
+  owner, 64 global (`409`). The global pool is shared between owners, so
+  `409` is retryable with backoff (see hans#156).
 
 ```
 GET    /api/sessions/{session}/attachments
