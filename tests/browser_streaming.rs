@@ -150,16 +150,18 @@ fn handle_conn(mut stream: UnixStream, state: Arc<FakeState>) {
                     "Page.captureScreenshot" => {
                         // A screenshot taken before the scrub script is
                         // deliberately polluted with the form-value marker.
-                        let mut jpeg = b"\xff\xd8\xff\xe0JFIF".to_vec();
+                        // The bytes are a marker stream with a real SOF0
+                        // header (640x360): CDP returns no dimensions, so
+                        // metadata must come from the JPEG itself (#160).
+                        let mut jpeg = vec![
+                            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0x68, 0x02, 0x80, 1, 1,
+                            0x11, 0,
+                        ];
                         if !state.scrubbed.load(Ordering::SeqCst) {
                             jpeg.extend_from_slice(SECRET.as_bytes());
                         }
-                        jpeg.extend_from_slice(b"\xff\xd9");
-                        json!({
-                            "data": base64::engine::general_purpose::STANDARD.encode(&jpeg),
-                            "width": 640,
-                            "height": 360,
-                        })
+                        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+                        json!({"data": base64::engine::general_purpose::STANDARD.encode(&jpeg)})
                     }
                     _ => json!({}),
                 };
@@ -433,8 +435,8 @@ fn frames_are_scrubbed_bounded_and_metadata_only() {
         .unwrap()
         .unwrap();
     assert!(meta.frame_id.starts_with("bfr_"));
-    assert_eq!(meta.width, 640);
-    assert_eq!(meta.height, 360);
+    assert_eq!(meta.width, Some(640));
+    assert_eq!(meta.height, Some(360));
     let methods = fx.state.methods();
     let scrub = methods
         .iter()
@@ -1418,5 +1420,7 @@ fn all_new_files_stay_under_the_ratchet_ceiling() {
     }
 }
 
+#[path = "browser_streaming/restart_hold.rs"]
+mod restart_hold;
 #[path = "browser_streaming/signin.rs"]
 mod signin;

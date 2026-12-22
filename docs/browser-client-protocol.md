@@ -68,7 +68,9 @@ Envelope: `{"id": "evt_…", "seq": 1, "created": 173…, "type": "…", "data":
 | `attachment.control` | `sessionId, attachmentId, requestId, status` |
 
 Events carry ids and metadata only: never frame bytes, page content, form
-values, URLs or credentials.
+values, URLs or credentials. `browser.frame` `width`/`height` are the encoded
+JPEG size or `null` when the server could not read the frame header - clients
+must treat `null` as unknown, never as zero.
 
 ## Frames
 
@@ -130,10 +132,12 @@ request). The server answers
 `{"type": "ready", "protocol": 1, "attachmentID": "…", "role": "…", "control": "…"}`
 and then pushes:
 
-- text `{"type": "frame", "frameID": "…", "tabID": "…", "width": 1280, "height": 720}`
+- text `{"type": "frame", "frameID": "…", "tabID": "…", "width": 800, "height": 600}`
   immediately followed by one binary message with the JPEG frame (same
-  caps/scrub as the artifact store). `width`/`height` are the page viewport,
-  so a client maps pointer positions to page coordinates;
+  caps/scrub as the artifact store). `width`/`height` are the actual encoded
+  JPEG dimensions (the captured viewport after caps, not the requested clip),
+  so a client maps pointer positions to page coordinates; both are `null`
+  when the server cannot read the JPEG frame header (never a guessed size).
 - text `{"type": "control", "control": "agent"|"owner"}`;
 - text `{"type": "pong"}` in reply to `{"type": "ping"}`;
 - text `{"type": "action", "action": "…", "ok": true}` or

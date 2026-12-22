@@ -115,8 +115,15 @@ pub fn parse_control_view(text: &str) -> Result<(String, Option<i64>), String> {
     ))
 }
 
+/// Parsed `browser.frame` payload: `(frameID, tabID, attachmentID, width,
+/// height, seq)`. Dimensions are `None` when the server published `null`.
+pub type FrameEvent = (String, String, String, Option<u32>, Option<u32>, u64);
+
 /// Parse the ids/status-only `browser.frame` event payload.
-pub fn parse_frame_event(data: &Value) -> Result<(String, String, String, u32, u32, u64), String> {
+///
+/// `width`/`height` are the encoded JPEG size or `None` when the server could
+/// not read the frame header (published as `null`, never a guessed value).
+pub fn parse_frame_event(data: &Value) -> Result<FrameEvent, String> {
     let frame = data
         .get("frameID")
         .and_then(Value::as_str)
@@ -132,12 +139,17 @@ pub fn parse_frame_event(data: &Value) -> Result<(String, String, String, u32, u
     if !valid_id(frame) || !valid_id(tab) || !valid_id(attachment) {
         return Err("invalid frame event ids".to_string());
     }
+    let dimension = |field: &str| {
+        data.get(field)
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+    };
     Ok((
         frame.to_string(),
         tab.to_string(),
         attachment.to_string(),
-        data.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
-        data.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        dimension("width"),
+        dimension("height"),
         data.get("seq").and_then(Value::as_u64).unwrap_or(0),
     ))
 }
@@ -193,10 +205,32 @@ mod tests {
                 "bfr_1".to_string(),
                 "tab-1".to_string(),
                 "att_1".to_string(),
-                640,
-                360,
+                Some(640),
+                Some(360),
                 2
             )
         );
+        // Unknown dimensions are explicit null, never a made-up 0.
+        let unknown = json!({
+            "frameID": "bfr_1", "tabID": "tab-1", "attachmentID": "att_1",
+            "width": null, "height": null, "seq": 3
+        });
+        assert_eq!(
+            parse_frame_event(&unknown).unwrap(),
+            (
+                "bfr_1".to_string(),
+                "tab-1".to_string(),
+                "att_1".to_string(),
+                None,
+                None,
+                3
+            )
+        );
+        // Missing fields are unknown too.
+        let missing = json!({
+            "frameID": "bfr_1", "tabID": "tab-1", "attachmentID": "att_1"
+        });
+        let parsed = parse_frame_event(&missing).unwrap();
+        assert_eq!((parsed.3, parsed.4), (None, None));
     }
 }

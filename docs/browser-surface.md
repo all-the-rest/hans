@@ -128,7 +128,18 @@ reuses the same directory. Only owner-initiated deletion removes it:
 `DELETE /api/sessions/:id/browser/profile` (owner-only; a foreign session is a
 uniform `404`) and `App::wipe_user_data` (the owner-wipe hook that calls
 `remove_user` before removing the sandbox base tree; no user-removal HTTP
-route exists yet). A per-user disk cap (512 MiB, matching the helper's
+route exists yet). An owner deletion also holds implicit starts: the frame
+pump does not restart the browser for the attachment that was active during
+the deletion (the manager keeps the hold across the shared profile), and
+nothing starts again until an explicit `browser_open` or a new attachment
+(#158). The hold lives in memory only and is dropped on user removal and
+server shutdown, so a later account with the same name starts normally. The
+browser helper forks a supervisor that sets `PR_SET_CHILD_SUBREAPER` and
+drains its adopted Chromium descendants with blocking `waitpid(-1)` until
+`ECHILD` (never a process-group match, so there is no PID-reuse race), passing
+the browser's exit status through; the server itself never becomes a
+subreaper and never adopts orphans of unrelated children. `maxProcesses`
+remains the hard limit against real process floods (#159). A per-user disk cap (512 MiB, matching the helper's
 per-file `RLIMIT_FSIZE`) is measured over the whole `browser/` tree (allocated
 blocks via an FD-relative walk that never follows symlinks, counts directory
 blocks and is bounded by a depth cap and an entry budget) and checked before
@@ -375,6 +386,10 @@ from tool arguments or client headers.
   textareas, selects and password fields, then captures a JPEG still with a
   clip bounded to `browser.frameMaxWidth` (default/maximum 1280 px) and a
   quality/byte budget (`browser.frameMaxBytes`, default/maximum 256 KiB).
+  The delivered JPEG can be smaller than the clip (it is capped by the
+  viewport): event and HTTP metadata carry the dimensions parsed from the
+  JPEG's own frame header, or an explicit `null` when it cannot be read -
+  never the requested maximum (#160).
   `FramePump` reuses the 200 ms server reaper and enforces `browser.frameFps`
   (default 5). While the owner holds control, the lease-holder attachment
   keeps producing the owner's own live view; every other attachment and

@@ -118,5 +118,5 @@ A real-browser smoke must run on a root-capable deployment:
 3. Open a session in the web UI, attach as controller, take control, open a
    page, confirm a frame appears and a click action is applied.
 4. Confirm `DELETE /api/sessions/:id/browser/profile` stops the process and
-   removes the profile (detach active browser attachments first: the frame
-   pump restarts the browser otherwise).
+   removes the profile even with an active browser attachment: the frame pump
+   stays held until an explicit `browser_open` or a new attachment (#158).

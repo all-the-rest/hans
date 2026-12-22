@@ -12,7 +12,7 @@ use super::manager::BrowserManager;
 use super::stream::StreamTickets;
 use crate::attachment::AttachmentRegistry;
 use crate::db::now_ms;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// Mask form controls before a still is taken. The script is fixed and never
@@ -36,6 +36,11 @@ pub struct FramePump {
     agent_for: Arc<AgentResolver>,
     interval_ms: i64,
     last: Mutex<BTreeMap<Key, i64>>,
+    /// Attachment ids that were active when the owner deleted its browser
+    /// profile. While the manager holds implicit starts, these attachments
+    /// must not restart the browser; a different (new) attachment is owner
+    /// intent and lifts the hold (#158).
+    restart_holds: RestartHolds,
     stream_tickets: StreamTickets,
 }
 
@@ -79,6 +84,7 @@ impl FramePump {
             agent_for,
             interval_ms: (1000u32 / fps.max(1)) as i64,
             last: Mutex::new(BTreeMap::new()),
+            restart_holds: RestartHolds::default(),
         }
     }
 
@@ -122,6 +128,9 @@ impl FramePump {
         if active.id != attachment_id {
             return Ok(None);
         }
+        if !self.restart_allowed(owner, &active.id) {
+            return Ok(None);
+        }
         // Read the artifact generation before the capture: a profile delete
         // that runs meanwhile bumps it and the insert below is rejected.
         let generation = self.artifacts.owner_generation(owner);
@@ -134,8 +143,8 @@ impl FramePump {
             &captured.tab_id,
             &active.id,
             &captured.jpeg,
-            captured.width,
-            captured.height,
+            captured.width.unwrap_or(0),
+            captured.height.unwrap_or(0),
             generation,
         )?;
         Ok(Some(meta))
@@ -169,12 +178,135 @@ impl FramePump {
     }
 
     pub fn remove_user(&self, owner: &str) {
+        // Remember which attachments were active at deletion time. The same
+        // attachment must not restart the deleted profile; a later, different
+        // attachment is a new explicit start (#158).
+        let active: BTreeSet<String> = self
+            .attachments
+            .active_browser()
+            .into_iter()
+            .filter(|(username, _, _)| username == owner)
+            .map(|(_, _, attachment_id)| attachment_id)
+            .collect();
+        self.restart_holds.note_deleted(owner, active);
         let mut guard = self.last.lock().unwrap_or_else(|error| error.into_inner());
         guard.retain(|(username, _), _| username != owner);
         self.stream_tickets.remove_user(owner);
     }
 
+    /// Whether this attachment may start the browser again after an owner
+    /// profile deletion. The hold is owner-wide: an explicit start
+    /// (`browser_open`) has already lifted it in the manager, and a different
+    /// attachment counts as a new start and lifts it here (#158).
+    fn restart_allowed(&self, owner: &str, attachment_id: &str) -> bool {
+        let starts_held = self.manager.starts_held(owner);
+        self.restart_holds
+            .allowed(owner, attachment_id, starts_held, || {
+                self.manager.lift_start_hold(owner)
+            })
+    }
+
     pub fn stream_tickets(&self) -> &StreamTickets {
         &self.stream_tickets
+    }
+}
+
+/// Attachment snapshot behind a profile-deletion restart hold. Kept separate
+/// from the manager-wide hold so a pump tick can decide without ever
+/// discarding a snapshot it did not explicitly lift.
+#[derive(Default)]
+struct RestartHolds {
+    held: Mutex<BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl RestartHolds {
+    fn note_deleted(&self, owner: &str, attachment_ids: BTreeSet<String>) {
+        self.held
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(owner.to_string(), attachment_ids);
+    }
+
+    /// Whether `attachment_id` may start the browser while the manager holds
+    /// implicit starts. A snapshot is only dropped when a *different*
+    /// attachment lifts the hold: a tick that races a fresh deletion (it read
+    /// `starts_held == false` just before the hold appeared) must not discard
+    /// it, or the hold would become unreachable and even a new attachment
+    /// could never lift it. Returning `true` without a snapshot while the
+    /// manager hold is gone is safe: the next deletion replaces it.
+    fn allowed(
+        &self,
+        owner: &str,
+        attachment_id: &str,
+        starts_held: bool,
+        lift: impl FnOnce(),
+    ) -> bool {
+        if !starts_held {
+            return true;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+        match held.get(owner) {
+            Some(ids) if ids.contains(attachment_id) => false,
+            Some(_) => {
+                held.remove(owner);
+                drop(held);
+                lift();
+                true
+            }
+            // No pump snapshot of the deleted attachments: stay conservative
+            // and require an explicit `browser_open`.
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn ids(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn the_attachment_active_during_a_profile_delete_never_restarts_it() {
+        let holds = RestartHolds::default();
+        holds.note_deleted("alice", ids(&["att_1"]));
+        assert!(!holds.allowed("alice", "att_1", true, || panic!(
+            "the held attachment must not lift the hold"
+        )));
+    }
+
+    #[test]
+    fn a_new_attachment_lifts_the_hold_through_the_manager() {
+        let holds = RestartHolds::default();
+        holds.note_deleted("alice", ids(&["att_1"]));
+        let lifted = Cell::new(false);
+        assert!(holds.allowed("alice", "att_2", true, || lifted.set(true)));
+        assert!(lifted.get(), "the manager hold must be lifted");
+        // The snapshot was consumed: a second decision cannot lift again.
+        assert!(!holds.allowed("alice", "att_2", true, || panic!("already lifted")));
+    }
+
+    #[test]
+    fn a_racing_tick_never_discards_the_hold_snapshot() {
+        // Regression for the #158 race: a pump tick reads `starts_held` as
+        // false just before a concurrent profile deletion sets it. It must
+        // not drop the snapshot; otherwise the hold would be permanently
+        // unreachable and even a new attachment could not lift it.
+        let holds = RestartHolds::default();
+        holds.note_deleted("alice", ids(&["att_1"]));
+        assert!(holds.allowed("alice", "att_1", false, || panic!(
+            "nothing to lift while the manager hold is absent"
+        )));
+        // The hold is visible again on the next tick; a new attachment is
+        // still owner intent and lifts it.
+        let lifted = Cell::new(false);
+        assert!(holds.allowed("alice", "att_2", true, || lifted.set(true)));
+        assert!(
+            lifted.get(),
+            "a new attachment must lift a hold that survived the race"
+        );
     }
 }
