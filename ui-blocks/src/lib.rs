@@ -15,6 +15,7 @@ pub mod diff;
 pub use apps::{find_bundle, validate_applet_metadata, validate_document, AppBundle};
 pub use browser::{
     action_body, control_body, control_path, frame_path, parse_control_view, parse_frame_event,
+    FrameEvent,
 };
 pub use diff::line_diff;
 

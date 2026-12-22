@@ -418,6 +418,62 @@ fn owner_generation_invalidates_a_start_that_reserved_before_the_delete() {
 }
 
 #[test]
+fn restart_holds_do_not_outlive_owner_removal_or_shutdown() {
+    let (manager, _source) = manager_with(json!({}));
+    manager.clear_owner_data("alice").unwrap();
+    assert!(
+        manager.starts_held("alice"),
+        "a profile delete holds implicit starts"
+    );
+    // User removal drops the hold: a recreated account of the same name must
+    // start normally (#158).
+    manager.remove_user("alice").unwrap();
+    assert!(
+        !manager.starts_held("alice"),
+        "the hold must not survive the owner removal"
+    );
+    manager.clear_owner_data("alice").unwrap();
+    assert!(manager.starts_held("alice"));
+    manager.stop_all();
+    assert!(
+        !manager.starts_held("alice"),
+        "shutdown resets the in-memory restart hold"
+    );
+}
+
+#[test]
+fn profile_delete_holds_implicit_starts_until_an_explicit_open() {
+    let (manager, source) = manager_with(json!({}));
+    let key = ("alice".to_string(), "ses_1".to_string());
+    manager.clear_owner_data("alice").unwrap();
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    let drive = manager.acquire_drive_lock("alice");
+    let _drive = drive.lock().unwrap();
+    assert_eq!(
+        manager.ensure_context("alice", "ses_1", reservation),
+        Err(BROWSER_START_ERROR.to_string()),
+        "an implicit start after the owner deletion must be refused"
+    );
+    assert_eq!(
+        source.starts.load(Ordering::SeqCst),
+        0,
+        "the hold is checked before any source/start call"
+    );
+    // browser_open lifts the hold; the same start path then reaches the
+    // source again (the counting source deliberately fails afterwards).
+    manager.lift_start_hold("alice");
+    let reservation = {
+        let mut inner = manager.inner.lock().unwrap();
+        manager.reserve(&mut inner, "alice", &key).unwrap()
+    };
+    let _ = manager.ensure_context("alice", "ses_1", reservation);
+    assert_eq!(source.starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_forgotten_session_never_regains_a_context_through_a_failure() {
     let (manager, _source) = manager_with(json!({}));
     let key = ("alice".to_string(), "ses_1".to_string());

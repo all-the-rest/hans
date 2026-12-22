@@ -105,6 +105,50 @@ fn get_frame_returns_each_frames_own_persisted_seq() {
 }
 
 #[test]
+fn unknown_dimensions_are_published_as_null_and_half_known_is_rejected() {
+    let (_, events, artifacts, _) = fixture("unknown-dimensions");
+    let subscription = events.subscribe("alice", Some(0));
+    let meta = artifacts
+        .insert_frame(
+            "alice",
+            "ses_1",
+            "tab-1",
+            "att_1",
+            &tiny_jpeg(b"unknown"),
+            0,
+            0,
+            current(&artifacts),
+        )
+        .unwrap();
+    assert_eq!(meta.width, None);
+    assert_eq!(meta.height, None);
+    let event = subscription
+        .rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("browser.frame event");
+    assert!(event["data"]["width"].is_null());
+    assert!(event["data"]["height"].is_null());
+    let (stored, _) = artifacts
+        .get_frame("alice", "ses_1", &meta.frame_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((stored.width, stored.height), (None, None));
+    // Exactly one known side is never accepted as a partial size.
+    assert!(artifacts
+        .insert_frame(
+            "alice",
+            "ses_1",
+            "tab-1",
+            "att_1",
+            &tiny_jpeg(b"half"),
+            640,
+            0,
+            current(&artifacts),
+        )
+        .is_err());
+}
+
+#[test]
 fn insert_is_owner_bound_encrypted_and_capped() {
     let (_, events, artifacts, _) = fixture("encrypted");
     let jpeg = tiny_jpeg(b"frame-marker");

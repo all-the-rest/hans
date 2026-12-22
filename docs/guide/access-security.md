@@ -230,7 +230,13 @@ transaction), offline retention pruning of archived trees and server shutdown
 stop the process group at most and keep the data; the next start reuses it.
 The owner can delete it with `DELETE /api/sessions/:id/browser/profile`
 (owner-only, foreign session `404`), and the owner-wipe hook
-`App::wipe_user_data` removes it on user wipe. A 512 MiB per-user disk cap is
+`App::wipe_user_data` removes it on user wipe. An owner deletion outranks
+running captures: the frame pump does not restart the browser for the
+attachment that was active during the deletion, and nothing starts again
+until an explicit `browser_open` or a new attachment. The server is a child
+subreaper and reaps adopted browser descendants after terminating the
+browser process group, so their zombies do not count against the sandbox
+UID's process limit. A 512 MiB per-user disk cap is
 checked before every start and re-checked by the idle reaper (at most every
 5 s per user while a ready process is live), which stops a browser that grew
 past it (symlink-safe allocated-block walk including directory blocks,

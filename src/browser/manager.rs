@@ -15,7 +15,7 @@ use super::engine::{
 use super::frames::SCRUB_SCRIPT;
 use super::tools::{
     finalize_browser_error, finalize_browser_output, is_browser_surface_name, is_browser_tool,
-    parse_browser_call, validate_result_url,
+    parse_browser_call, validate_result_url, BrowserCall,
 };
 use crate::browser_sandbox::BrowserProfiles;
 use crate::config::BrowserEngine;
@@ -101,6 +101,10 @@ struct Inner {
     /// two sessions never drive that profile in parallel. Locks are only
     /// taken outside `inner`.
     owner_drive_locks: BTreeMap<String, Arc<Mutex<()>>>,
+    /// Owners whose implicit starts are on hold after an owner-initiated
+    /// profile deletion. The frame pump must not recreate the profile it just
+    /// deleted; `browser_open` or a new attachment lifts the hold (#158).
+    restart_holds: BTreeMap<String, ()>,
     /// Shared pipe CDP connection per owner (pipe transport only).
     owner_pipes: BTreeMap<String, OwnerPipe>,
 }
@@ -164,8 +168,11 @@ pub struct BrowserManager {
 #[derive(Clone, Debug)]
 pub struct CapturedFrame {
     pub jpeg: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
+    /// Encoded JPEG size, or `None` when the bytes carry no readable frame
+    /// header. Callers publish that as an explicit "unknown", never a guess
+    /// (#160).
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub tab_id: String,
 }
 
@@ -199,6 +206,7 @@ impl BrowserManager {
                 next_forget: 0,
                 owner_generations: BTreeMap::new(),
                 owner_drive_locks: BTreeMap::new(),
+                restart_holds: BTreeMap::new(),
                 owner_pipes: BTreeMap::new(),
             }),
             wait: DEFAULT_ENGINE_WAIT,
@@ -363,6 +371,14 @@ impl BrowserManager {
         // `inner` via install_allowed below.
         let existing = {
             let inner = lock(&self.inner);
+            // An owner profile deletion outranks implicit starts: the frame
+            // pump (or any other non-explicit caller) must not recreate the
+            // profile until `browser_open` or a new attachment lifts the
+            // hold (#158). Checked before the fast path so even a leftover
+            // context cannot be driven while the owner's data is gone.
+            if inner.restart_holds.contains_key(username) {
+                return Err(BROWSER_START_ERROR.to_string());
+            }
             if inner.reservation_current(&key, reservation) {
                 inner.contexts.get(&key).cloned()
             } else {
@@ -600,6 +616,12 @@ impl BrowserManager {
         let max_bytes = self.config.browser.max_text_bytes;
         let call = parse_browser_call(tool, args)
             .map_err(|error| finalize_browser_error(&error, &self.secrets, max_bytes))?;
+        // An explicit `browser_open` is owner/agent intent to start again
+        // after a profile deletion; it lifts the pump hold (#158). Other
+        // tools do not: they need a tab that the deletion removed anyway.
+        if matches!(call, BrowserCall::Open { .. }) {
+            self.lift_start_hold(username);
+        }
         let key = (username.to_string(), session_id.to_string());
         let reservation = {
             let mut inner = lock(&self.inner);
@@ -748,18 +770,15 @@ impl BrowserManager {
                 if jpeg.is_empty() || jpeg.len() > max_frame_bytes {
                     return Err("frame exceeds the byte cap".to_string());
                 }
+                // `Page.captureScreenshot` returns no dimensions, and the
+                // clip is capped at the viewport: report the size actually
+                // encoded in the JPEG (after caps) or an explicit unknown
+                // (#160), never the requested maximum.
+                let (width, height) = super::jpeg::jpeg_dimension_fields(&jpeg);
                 Ok(CapturedFrame {
                     jpeg,
-                    width: result
-                        .get("width")
-                        .and_then(Value::as_u64)
-                        .map(|value| value.min(max_width as u64) as u32)
-                        .unwrap_or(max_width),
-                    height: result
-                        .get("height")
-                        .and_then(Value::as_u64)
-                        .map(|value| value.min(max_width as u64) as u32)
-                        .unwrap_or(max_width),
+                    width,
+                    height,
                     tab_id,
                 })
             });
@@ -957,7 +976,14 @@ impl BrowserManager {
         }
     }
 
+    /// Owner removal (user wipe): drop everything of this owner, including a
+    /// restart hold from an earlier profile deletion. A recreated account with
+    /// the same name must not inherit it (#158).
     pub fn remove_user(&self, username: &str) -> Result<(), String> {
+        self.remove_user_records(username, false)
+    }
+
+    fn remove_user_records(&self, username: &str, keep_restart_hold: bool) -> Result<(), String> {
         // Serialize with in-flight drives before dropping their CDP clients
         // and the shared profile.
         let drive_lock = self.acquire_drive_lock(username);
@@ -967,6 +993,9 @@ impl BrowserManager {
             inner.contexts.retain(|(owner, _), _| owner != username);
             // Drop the shared pipe client with the owner's browser.
             inner.owner_pipes.remove(username);
+            if !keep_restart_hold {
+                inner.restart_holds.remove(username);
+            }
             // Waiting starts of this owner carry the old generation and will
             // refuse to install; tombstones of the owner are obsolete.
             *inner
@@ -981,8 +1010,30 @@ impl BrowserManager {
     /// Owner-initiated deletion of stored browser data (#105). Serialized
     /// with in-flight calls of the same owner; every session context of that
     /// owner is dropped because the shared profile/process is gone.
+    ///
+    /// The hold is set *before* the removal: a capture that reserves between
+    /// the deletion's generation bump and a later hold would otherwise start
+    /// the browser again. In-flight starts carry the old generation and are
+    /// refused; later implicit starts are refused by the hold (#158).
     pub fn clear_owner_data(&self, username: &str) -> Result<(), String> {
-        self.remove_user(username)
+        lock(&self.inner)
+            .restart_holds
+            .insert(username.to_string(), ());
+        // Keep the hold through the removal: it is what blocks implicit
+        // starts until `browser_open` or a new attachment (#158).
+        self.remove_user_records(username, true)
+    }
+
+    /// Whether implicit starts are on hold for `owner` after a profile
+    /// deletion (#158).
+    pub(crate) fn starts_held(&self, owner: &str) -> bool {
+        lock(&self.inner).restart_holds.contains_key(owner)
+    }
+
+    /// Lift the restart hold: an explicit start (`browser_open`) or a new
+    /// browser attachment is owner intent to start again (#158).
+    pub(crate) fn lift_start_hold(&self, owner: &str) {
+        lock(&self.inner).restart_holds.remove(owner);
     }
 
     pub fn stop_all(&self) {
@@ -990,6 +1041,10 @@ impl BrowserManager {
             let mut inner = lock(&self.inner);
             inner.contexts.clear();
             inner.owner_pipes.clear();
+            // Shutdown resets the in-memory lifecycle: a restart hold (and
+            // the attachment snapshot behind it) must not survive into the
+            // next run or a recreated owner (#158).
+            inner.restart_holds.clear();
         }
         // Shutdown terminates processes but keeps persistent profile data.
         self.source.stop_all();

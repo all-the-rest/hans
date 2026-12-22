@@ -85,8 +85,11 @@ pub struct FrameMeta {
     pub tab_id: String,
     #[serde(rename = "attachmentID")]
     pub attachment_id: String,
-    pub width: u32,
-    pub height: u32,
+    /// `width`/`height` are the encoded JPEG size, `None` when the frame
+    /// header could not be read (published as `null`, never a guessed
+    /// dimension, #160).
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub seq: u64,
     pub byte_len: usize,
     pub created_at: i64,
@@ -96,6 +99,7 @@ pub struct FrameMeta {
 impl FrameMeta {
     /// Event payload contract: ids and dimensions only, comfortably under
     /// the 8 KiB event cap. `byte_len` is a count, never an artifact body.
+    /// Unknown dimensions are explicit `null`, not the configured maximum.
     pub fn event_json(&self, session_id: &str) -> Value {
         json!({
             "sessionId": session_id,
@@ -222,9 +226,22 @@ impl BrowserArtifacts {
         if jpeg.is_empty() || jpeg.len() > self.max_frame_bytes {
             return Err("frame exceeds the byte cap".to_string());
         }
-        if width == 0 || height == 0 || width > self.max_width || height > self.max_width {
-            return Err("frame exceeds the dimension cap".to_string());
-        }
+        // 0/0 is the explicit "unknown" sentinel from the capture path; a
+        // half-known or oversized size is a hard error, never silently
+        // stored. Unknown stays unknown (published as null, #160).
+        let dimensions = match (width, height) {
+            (0, 0) => (None, None),
+            (width, height)
+                if width > 0
+                    && height > 0
+                    && width <= self.max_width
+                    && height <= self.max_width =>
+            {
+                (Some(width), Some(height))
+            }
+            _ => return Err("frame exceeds the dimension cap".to_string()),
+        };
+        let (width, height) = dimensions;
         if !self.store.crypto().enabled() {
             return Err("browser frames require encryption".to_string());
         }
@@ -330,8 +347,8 @@ impl BrowserArtifacts {
                     sealed,
                     jpeg.len() as i64,
                     seq as i64,
-                    width as i64,
-                    height as i64,
+                    width.unwrap_or(0) as i64,
+                    height.unwrap_or(0) as i64,
                     now,
                     expires_at,
                 ],
@@ -412,8 +429,8 @@ impl BrowserArtifacts {
                 frame_id: id,
                 tab_id,
                 attachment_id,
-                width: width.max(0) as u32,
-                height: height.max(0) as u32,
+                width: u32::try_from(width).ok().filter(|value| *value > 0),
+                height: u32::try_from(height).ok().filter(|value| *value > 0),
                 seq: seq.max(0) as u64,
                 byte_len: byte_len.max(0) as usize,
                 created_at: 0,

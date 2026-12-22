@@ -15,6 +15,7 @@ pub mod control;
 pub mod engine;
 pub mod frame_config;
 pub mod frames;
+pub mod jpeg;
 pub mod manager;
 pub mod signin;
 pub mod stream;
