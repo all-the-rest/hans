@@ -64,8 +64,11 @@ implemented, sign-in handoff is not.
 - `sandbox` keys: `enabled` (default `true`), `binary` (canonical pinned
   executable), `socketDir` (canonical writable directory that must not
   overlap `sandbox.dataDir`, the database, config, `sharedFolders` or any
-  workspace), `idleTTL` (default 300 s), `maxMemory` (bytes, default 2 GiB),
-  `maxProcesses` (default 64), `envAllowlist` (names; `HANS_*`, secret-like
+  workspace), `idleTTL` (default 300 s), `maxMemory` (bytes, default 2 GiB;
+  an RSS cap only with a configured cgroup, otherwise a finite address-space
+  backstop applies),
+  `maxProcesses` (default 64), `transport` (`"pipe"` default or `"socket"`),
+  `envAllowlist` (names; `HANS_*`, secret-like
   and proxy names are rejected). `enabled: true` requires `sandbox.enabled:
   true` plus `binary` and `socketDir`. There is no auto-install,
   auto-download or discovery of a browser binary.
@@ -73,7 +76,9 @@ implemented, sign-in handoff is not.
   user's sessions: `<sandbox.dataDir>/<username>/browser/profile`, owned by
   the user's dedicated sandbox UID/GID with mode `0700`. The path is a
   server-side constant; session IDs are still validated
-  (`^[A-Za-z0-9_-]{1,128}$`) but never select it. The only CDP socket path is
+  (`^[A-Za-z0-9_-]{1,128}$`) but never select it. With the default
+  `transport: "pipe"` Hans talks CDP over the helper's stdin/stdout pipe and no
+  socket exists; `transport: "socket"` uses
   `<profile>/cdp.sock` (AF_UNIX, direct child, never TCP loopback and never a
   caller-supplied path). Before writing the WebSocket handshake the root
   server verifies the connected peer's UID (`SO_PEERCRED`) against the
@@ -108,9 +113,13 @@ implemented, sign-in handoff is not.
   `TMPDIR`/`USER`/`LANG`/`NO_COLOR` plus only explicitly allowlisted
   non-secret values, drops UID/GID, applies Landlock ABI ≥ 4 with write access only to
   the profile (no workspace, shared folders, dataDir, config, database,
-  secrets, `/proc` or `/dev/shm`), seccomp (`AF_UNIX` only unless
+  secrets, `/proc` or `/dev/shm`) plus read-only access to the binary's
+  directory (startup validation rejects `/` and any directory containing
+  those protected paths), seccomp (`AF_UNIX` only unless
   `--allow-network`, then `AF_INET`/`AF_INET6`), dedicated limits without
-  the short-command `RLIMIT_CPU` kill, optional sibling cgroup
+  the short-command `RLIMIT_CPU` kill (a finite 1 TiB `RLIMIT_AS` backstop;
+  `maxMemory` caps RSS only through the optional cgroup `memory.max`),
+  optional sibling cgroup
   `hans-browser-<uid>`, process-group termination on stop/reap/shutdown
   (stored profile data is kept) and `PR_SET_PDEATHSIG` (direct browser process on server death; descendants
   rely on normal process-group cleanup). Config validation rejects
@@ -152,7 +161,9 @@ share one result formatter.
 - `browser.engine: "cdp"` (default) uses the #90 profile registry: lazy start
   through `hans sandbox-exec --browser`, `starting→ready→failed|unsupported`
   with a bounded wait, idle TTL, prewarm and per-user/global concurrency caps.
-  The CDP socket is always the registry's `AF_UNIX` path; there is no TCP
+  The CDP channel is Hans' private pipe to the browser (Chromium
+  `--remote-debugging-pipe`; legacy `transport: "socket"` uses the registry's
+  `AF_UNIX` path); there is no TCP
   listener, browser discovery or download.
 - `browser.engine: "mcp"` forwards to a configured HTTP MCP server named by
   `browser.server`. That server must have a `principalSecret` and a `permission`;

@@ -12,6 +12,6 @@ mod framing;
 mod peer;
 mod reader;
 
-pub use client::CdpClient;
+pub use client::{CdpClient, EventWait};
 pub use framing::{encode_ws_frame, parse_ws_frame, websocket_accept, WsFrame};
 pub use reader::EventCallback;

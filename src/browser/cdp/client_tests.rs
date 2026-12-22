@@ -2,6 +2,7 @@ use super::super::framing::{encode_ws_frame, parse_ws_frame, WsFrame};
 use super::*;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::net::UnixStream;
 
 fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -200,9 +201,10 @@ fn callback_panic_closes_reader_and_fails_pending_calls() {
     let closed = Arc::new(AtomicBool::new(false));
     let state = ReaderState {
         pending,
+        event_waiters: Arc::new(Mutex::new(HashMap::new())),
         closed: closed.clone(),
         on_event: Arc::new(|_event| panic!("hostile callback")),
-        writer: Arc::new(Mutex::new(left)),
+        writer: Arc::new(Writer::websocket(left)),
     };
     state.dispatch_message(br#"{"method":"Runtime.consoleAPICalled"}"#);
     assert!(closed.load(Ordering::SeqCst));
@@ -277,6 +279,120 @@ fn ping_is_answered_with_pong() {
     server.join().unwrap();
     drop(client);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pipe_client_multiplexes_events_and_responses_over_nul_messages() {
+    use std::io::{pipe, BufRead, BufReader};
+
+    let (command_reader, command_writer) = pipe().unwrap();
+    let (response_reader, mut response_writer) = pipe().unwrap();
+    let seen_events = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen_events.clone();
+    let client = CdpClient::from_pipe(
+        response_reader,
+        command_writer,
+        Arc::new(move |event| sink.lock().unwrap().push(event.clone())),
+    )
+    .unwrap();
+
+    let peer = std::thread::spawn(move || {
+        let mut commands = BufReader::new(command_reader);
+        let mut message = Vec::new();
+        commands.read_until(0, &mut message).unwrap();
+        assert_eq!(message.pop(), Some(0));
+        let request: Value = serde_json::from_slice(&message).unwrap();
+        assert_eq!(request["method"], "Browser.getVersion");
+        assert_eq!(request["params"], json!({}));
+        let id = request["id"].as_u64().unwrap();
+        // An event and the response: the event is a complete NUL message,
+        // the response is deliberately fragmented across two writes.
+        response_writer
+            .write_all(br#"{"method":"Runtime.consoleAPICalled","params":{"args":[]}}"#)
+            .unwrap();
+        response_writer.write_all(&[0]).unwrap();
+        let response = format!(r#"{{"id":{id},"result":{{"product":"fake"}}}}"#);
+        let (head, tail) = response.split_at(7);
+        response_writer.write_all(head.as_bytes()).unwrap();
+        response_writer.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        response_writer.write_all(tail.as_bytes()).unwrap();
+        response_writer.write_all(&[0]).unwrap();
+        response_writer.flush().unwrap();
+        // Wait for the client to close the command pipe.
+        message.clear();
+        let _ = commands.read_until(0, &mut message);
+    });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = client
+        .request(
+            "Browser.getVersion",
+            json!({}),
+            None,
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(result["product"], "fake");
+    {
+        let events = seen_events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["method"], "Runtime.consoleAPICalled");
+    }
+    client.close();
+    peer.join().unwrap();
+}
+
+#[test]
+fn pipe_client_completes_a_command_from_its_event_when_no_reply_arrives() {
+    use std::io::{pipe, BufRead, BufReader};
+
+    let (command_reader, command_writer) = pipe().unwrap();
+    let (response_reader, mut response_writer) = pipe().unwrap();
+    let client = CdpClient::from_pipe(response_reader, command_writer, Arc::new(|_| {})).unwrap();
+
+    let peer = std::thread::spawn(move || {
+        let mut commands = BufReader::new(command_reader);
+        let mut message = Vec::new();
+        commands.read_until(0, &mut message).unwrap();
+        assert_eq!(message.pop(), Some(0));
+        let request: Value = serde_json::from_slice(&message).unwrap();
+        assert_eq!(request["method"], "Target.attachToTarget");
+        // Headless Chrome sends no reply for this command, only the event.
+        response_writer
+            .write_all(
+                br#"{"method":"Target.attachedToTarget","params":{"sessionId":"flat-1","targetInfo":{"targetId":"target-1"}}}"#,
+            )
+            .unwrap();
+        response_writer.write_all(&[0]).unwrap();
+        response_writer.flush().unwrap();
+        message.clear();
+        let _ = commands.read_until(0, &mut message);
+    });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let event = client
+        .request_with_event(
+            "Target.attachToTarget",
+            json!({"targetId": "target-1", "flatten": true}),
+            None,
+            EventWait::new("Target.attachedToTarget", |event| {
+                event
+                    .pointer("/params/targetInfo/targetId")
+                    .and_then(Value::as_str)
+                    == Some("target-1")
+            }),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        event.pointer("/params/sessionId").and_then(Value::as_str),
+        Some("flat-1")
+    );
+    client.close();
+    peer.join().unwrap();
 }
 
 #[path = "client_root_tests.rs"]

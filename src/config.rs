@@ -1,5 +1,7 @@
 use crate::automations::AutomationConfig;
-pub use crate::config_browser::{BrowserConfig, BrowserEngine, BrowserSandboxConfig};
+pub use crate::config_browser::{
+    BrowserConfig, BrowserEngine, BrowserSandboxConfig, BrowserTransport,
+};
 use crate::config_plugins::PluginsConfig;
 pub use crate::config_retention::{
     AuditLogRetention, DisposableRetention, RetentionConfig, SessionRetention,

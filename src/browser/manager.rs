@@ -6,9 +6,11 @@
 //! a page. Every call passes the same gates, cap and untrusted-data formatter.
 
 use super::actions::parse_action;
+use super::cdp::CdpClient;
 use super::control::BrowserControl;
 use super::engine::{
-    Context, EngineState, ProfileSource, ResolvedProfile, SandboxProfileSource, DEFAULT_ENGINE_WAIT,
+    Context, EngineState, EventBuffers, ProfileSource, ResolvedProfile, SandboxProfileSource,
+    DEFAULT_ENGINE_WAIT,
 };
 use super::frames::SCRUB_SCRIPT;
 use super::tools::{
@@ -30,6 +32,8 @@ pub const BROWSER_GATE_ERROR: &str = "browser tools are unavailable (disabled, n
 pub const BROWSER_START_ERROR: &str = "browser engine is unavailable (start failed or unsupported)";
 pub const BROWSER_BUSY_ERROR: &str = "browser is busy (concurrency limit reached)";
 pub const BROWSER_TAB_ERROR: &str = "unknown or stale tabID for this session";
+/// Fixed pipe failure: in pipe mode there is no Unix socket to fall back to.
+pub const BROWSER_PIPE_ERROR: &str = "browser CDP pipe is unavailable";
 
 #[path = "manager_offer.rs"]
 mod offer_impl;
@@ -46,6 +50,17 @@ pub type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub type SessionExists = dyn Fn(&str, &str) -> bool + Send + Sync;
 
 type Key = (String, String);
+
+/// One shared CDP connection per owner for the pipe transport. Chromium's
+/// `--remote-debugging-pipe` is a single duplex connection for the whole
+/// browser process, unlike the socket transport where every session context
+/// can open its own WebSocket. All session contexts of the owner therefore
+/// share the client (and its event buffers); the entry lives until the
+/// owner's browser is stopped.
+struct OwnerPipe {
+    client: Arc<CdpClient>,
+    buffers: EventBuffers,
+}
 
 struct Inner {
     /// Contexts are keyed by the authenticated `(username, session_id)`.
@@ -86,6 +101,8 @@ struct Inner {
     /// two sessions never drive that profile in parallel. Locks are only
     /// taken outside `inner`.
     owner_drive_locks: BTreeMap<String, Arc<Mutex<()>>>,
+    /// Shared pipe CDP connection per owner (pipe transport only).
+    owner_pipes: BTreeMap<String, OwnerPipe>,
 }
 
 /// What a start saw under `inner` when it reserved its in-flight slot. Both
@@ -182,6 +199,7 @@ impl BrowserManager {
                 next_forget: 0,
                 owner_generations: BTreeMap::new(),
                 owner_drive_locks: BTreeMap::new(),
+                owner_pipes: BTreeMap::new(),
             }),
             wait: DEFAULT_ENGINE_WAIT,
             clock: Arc::new(|| crate::db::now_ms().max(0) as u64),
@@ -400,30 +418,10 @@ impl BrowserManager {
                         ..Default::default()
                     };
                     if self.config.browser.engine == BrowserEngine::Cdp {
-                        let callback = context.buffers.callback();
-                        match crate::browser::cdp::CdpClient::connect(
-                            &resolved.socket_path,
-                            resolved.expected_peer_uid,
-                            CDP_TIMEOUT,
-                            callback,
-                        ) {
-                            Ok(client) => {
-                                let cancel = Arc::new(AtomicBool::new(false));
-                                for method in [
-                                    "Runtime.enable",
-                                    "Log.enable",
-                                    "Network.enable",
-                                    "Page.enable",
-                                ] {
-                                    let _ = client.request(
-                                        method,
-                                        json!({}),
-                                        None,
-                                        CDP_TIMEOUT,
-                                        &cancel,
-                                    );
-                                }
-                                context.client = Some(Arc::new(client));
+                        match self.cdp_client(username, &resolved) {
+                            Ok((client, buffers)) => {
+                                context.client = Some(client);
+                                context.buffers = buffers;
                             }
                             Err(error) => {
                                 let mut inner = lock(&self.inner);
@@ -491,6 +489,88 @@ impl BrowserManager {
                 }
             }
         }
+    }
+
+    /// Resolve the CDP client for one owner.
+    ///
+    /// Pipe transport: the browser process has exactly one CDP connection, so
+    /// the first session context creates it from the process pipe and every
+    /// later context of that owner shares the same `Arc` and event buffers. A
+    /// cached client whose browser died is replaced on the next start.
+    ///
+    /// Socket transport (or a test source without a pipe): each context keeps
+    /// its own RFC 6455 client over `<profile>/cdp.sock`.
+    fn cdp_client(
+        &self,
+        username: &str,
+        resolved: &ResolvedProfile,
+    ) -> Result<(Arc<CdpClient>, EventBuffers), String> {
+        if self.config.browser.sandbox.transport == crate::config::BrowserTransport::Pipe {
+            let cached = {
+                let inner = lock(&self.inner);
+                inner
+                    .owner_pipes
+                    .get(username)
+                    .map(|pipe| (pipe.client.clone(), pipe.buffers.clone()))
+            };
+            if let Some((client, buffers)) = cached {
+                if !client.is_closed() {
+                    return Ok((client, buffers));
+                }
+            }
+            let Some(pipe) = self.source.take_pipe(username) else {
+                // The client is gone (closed pipe, already taken, or the
+                // browser died) and pipe mode never creates a Unix socket:
+                // falling through to the WebSocket path would connect to a
+                // path that does not exist - or, worse, a stale planted one.
+                // Fail closed: stop the owner browser and drop the cached
+                // client so the next call starts a fresh browser/pipe.
+                let _ = self.source.stop(username);
+                lock(&self.inner).owner_pipes.remove(username);
+                return Err(BROWSER_PIPE_ERROR.to_string());
+            };
+            let buffers = EventBuffers::default();
+            let client = Arc::new(CdpClient::from_pipe(
+                pipe.stdout,
+                pipe.stdin,
+                buffers.callback(),
+            )?);
+            let cancel = Arc::new(AtomicBool::new(false));
+            for method in [
+                "Runtime.enable",
+                "Log.enable",
+                "Network.enable",
+                "Page.enable",
+            ] {
+                let _ = client.request(method, json!({}), None, CDP_TIMEOUT, &cancel);
+            }
+            let mut inner = lock(&self.inner);
+            inner.owner_pipes.insert(
+                username.to_string(),
+                OwnerPipe {
+                    client: client.clone(),
+                    buffers: buffers.clone(),
+                },
+            );
+            return Ok((client, buffers));
+        }
+        let buffers = EventBuffers::default();
+        let client = CdpClient::connect(
+            &resolved.socket_path,
+            resolved.expected_peer_uid,
+            CDP_TIMEOUT,
+            buffers.callback(),
+        )?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        for method in [
+            "Runtime.enable",
+            "Log.enable",
+            "Network.enable",
+            "Page.enable",
+        ] {
+            let _ = client.request(method, json!({}), None, CDP_TIMEOUT, &cancel);
+        }
+        Ok((Arc::new(client), buffers))
     }
 
     /// Validate one shared browser tool call end to end. Chat tools and Code
@@ -842,6 +922,9 @@ impl BrowserManager {
             };
             if stop {
                 let _ = self.source.stop(owner);
+                // The process is gone: its pipe client (if any) is dead and
+                // must not be reused by the next start.
+                lock(&self.inner).owner_pipes.remove(owner);
             }
         }
         // In-flight reservations are untouched: only contexts were reaped.
@@ -882,6 +965,8 @@ impl BrowserManager {
         {
             let mut inner = lock(&self.inner);
             inner.contexts.retain(|(owner, _), _| owner != username);
+            // Drop the shared pipe client with the owner's browser.
+            inner.owner_pipes.remove(username);
             // Waiting starts of this owner carry the old generation and will
             // refuse to install; tombstones of the owner are obsolete.
             *inner
@@ -904,6 +989,7 @@ impl BrowserManager {
         {
             let mut inner = lock(&self.inner);
             inner.contexts.clear();
+            inner.owner_pipes.clear();
         }
         // Shutdown terminates processes but keeps persistent profile data.
         self.source.stop_all();

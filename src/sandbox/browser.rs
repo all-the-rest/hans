@@ -31,6 +31,16 @@ const BROWSER_FSIZE: libc::rlim_t = 512 * 1024 * 1024;
 const DEFAULT_BROWSER_MEMORY_MAX: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_BROWSER_PIDS_MAX: u32 = 512;
 
+/// Finite address-space backstop for the browser helper. Chromium reserves
+/// huge virtual ranges (V8 cage, partitioned allocator, GPU mappings) far
+/// beyond its resident set, so the old 2 GiB `RLIMIT_AS` killed it; the #157
+/// smoke showed 64 GiB still failing. 1 TiB let the pinned
+/// `chrome-headless-shell` 159.0.8154.6 start, render and click. This is only
+/// a runaway backstop for impossible reservations: the RSS deck is the cgroup
+/// `memory.max` (`browser.sandbox.maxMemory`) when `sandbox.cgroupRoot` is
+/// configured, and no RLIMIT can replace it without a cgroup.
+const BROWSER_RLIMIT_AS: libc::rlim_t = 1 << 40;
+
 /// Server-side launch request for a browser sandbox helper child.
 pub struct BrowserLaunch<'a> {
     pub username: &'a str,
@@ -43,6 +53,10 @@ pub struct BrowserLaunch<'a> {
     pub memory_max_bytes: u64,
     pub max_processes: u32,
     pub env_allowlist: &'a [String],
+    /// Hand the browser its CDP connection as Chromium's
+    /// `--remote-debugging-pipe` fds (helper stdin/stdout moved to fd 3/fd 4)
+    /// instead of expecting it to listen on `$HANS_BROWSER_SOCKET`.
+    pub cdp_pipe: bool,
 }
 
 fn fail_125(message: impl Into<String>) -> i32 {
@@ -289,14 +303,81 @@ fn prepare_browser_env(
     Ok(())
 }
 
-fn apply_browser_limits(memory_max: u64) {
+fn apply_browser_limits() {
     limit(libc::RLIMIT_CORE, 0);
     limit(libc::RLIMIT_NOFILE, BROWSER_NOFILE);
     limit(libc::RLIMIT_FSIZE, BROWSER_FSIZE);
-    limit(libc::RLIMIT_AS, memory_max as libc::rlim_t);
+    // A finite address-space backstop, not a usable memory cap: Chromium
+    // reserves huge virtual ranges (V8 cage, partitioned allocator, GPU
+    // mappings) far beyond its resident set, so 2 GiB and even 64 GiB killed
+    // it (SIGTRAP) while 1 TiB runs. The RSS deck is the cgroup `memory.max`
+    // (browser.sandbox.maxMemory) when one is configured; without a cgroup
+    // this limit only stops runaway reservations. RLIMIT_NPROC is applied
+    // after the UID drop (it is accounted per UID), CORE/NOFILE/FSIZE stay.
+    limit(libc::RLIMIT_AS, BROWSER_RLIMIT_AS);
     // No RLIMIT_CPU: a long-lived browser is reaped by the server idle TTL,
-    // never by the short-command helper's 300 s CPU kill. RLIMIT_NPROC is
-    // applied after the UID drop (it is accounted per UID).
+    // never by the short-command helper's 300 s CPU kill.
+}
+
+/// The binary's whole directory is granted read/execute (Chromium loads
+/// `icudtl.dat`, `*.pak` and locales next to the executable), so it must never
+/// be `/` or contain the browser profile. Fixed text, no path.
+fn binary_dir_problem(binary_dir: &Path, profile: &Path) -> Option<&'static str> {
+    if binary_dir == Path::new("/") {
+        return Some("browser binary must not live directly in /");
+    }
+    if profile.starts_with(binary_dir) {
+        return Some("browser binary directory must not contain the browser profile");
+    }
+    None
+}
+
+/// Whether the binary directory's write access blocks the read-only Landlock
+/// rule. A root-owned sticky directory such as `/tmp` cannot have its entries
+/// replaced by an unprivileged sandbox UID, so it is allowed - the same policy
+/// the server-side spawn validation in `browser_paths` applies.
+fn binary_dir_write_refused(access_writable: bool, sticky_root_owned: bool) -> bool {
+    access_writable && !sticky_root_owned
+}
+
+/// Move the helper's stdin/stdout to Chromium's CDP fds and then point 0/1 at
+/// `/dev/null`, so Browser children (renderer, network service, ...) never
+/// inherit the reply pipe as their stdout. `dup2` keeps fd 0/1 open, so the
+/// pipe ends survive as fd 3/4 across the exec.
+fn install_cdp_pipe_fds() -> Result<(), String> {
+    install_cdp_pipe_fds_with(
+        &mut |from, to| unsafe { libc::dup2(from, to) } >= 0,
+        &mut || unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) },
+        &mut |fd| {
+            unsafe { libc::close(fd) };
+        },
+    )
+}
+
+/// Testable core of [`install_cdp_pipe_fds`]: the exact dup2/close order and
+/// error handling without touching the test process's own descriptors.
+fn install_cdp_pipe_fds_with(
+    dup2: &mut dyn FnMut(libc::c_int, libc::c_int) -> bool,
+    open_null: &mut dyn FnMut() -> libc::c_int,
+    close: &mut dyn FnMut(libc::c_int),
+) -> Result<(), String> {
+    if !dup2(0, 3) || !dup2(1, 4) {
+        return Err("cannot install CDP pipe descriptors".to_string());
+    }
+    let null = open_null();
+    if null < 0 {
+        return Err("cannot open /dev/null for the browser".to_string());
+    }
+    let redirected = dup2(null, 0) && dup2(null, 1);
+    // 0/1 are still the pipe ends when /dev/null is opened, so a real fd is
+    // never 0 or 1; the guard keeps the edge case safe anyway.
+    if null > 1 {
+        close(null);
+    }
+    if !redirected {
+        return Err("cannot redirect the browser stdin/stdout to /dev/null".to_string());
+    }
+    Ok(())
 }
 
 fn apply_browser_landlock(
@@ -349,6 +430,39 @@ fn apply_browser_landlock(
         add_path(ruleset_fd, profile, rw, true)?;
         // Read-only operator-pinned binary plus system runtime paths.
         add_path(ruleset_fd, binary, ro, true)?;
+        // Chromium loads data files next to its executable (icudtl.dat,
+        // *.pak, locales, ...), so the binary's directory must be readable
+        // too - but only when the browser's own sandbox identity cannot write
+        // it, or a compromised renderer could rewrite the files it executes.
+        // The check runs after the UID drop, so `access(W_OK)` answers for the
+        // real sandbox UID/GID (including ACLs). Fixed error texts: the path
+        // never appears.
+        let binary_dir = binary
+            .parent()
+            .ok_or_else(|| "browser binary has no parent directory".to_string())?;
+        if let Some(problem) = binary_dir_problem(binary_dir, profile) {
+            return Err(problem.to_string());
+        }
+        let dir_metadata = std::fs::symlink_metadata(binary_dir)
+            .map_err(|_| "cannot inspect the browser binary directory".to_string())?;
+        if dir_metadata.file_type().is_symlink() || !dir_metadata.is_dir() {
+            return Err("browser binary directory must be a real directory".to_string());
+        }
+        let dir_path = CString::new(binary_dir.as_os_str().as_bytes())
+            .map_err(|_| "browser binary directory contains a NUL byte".to_string())?;
+        let access_writable = unsafe { libc::access(dir_path.as_ptr(), libc::W_OK) } == 0;
+        let sticky_root_owned = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            dir_metadata.permissions().mode() & 0o1000 != 0 && dir_metadata.uid() == 0
+        };
+        if binary_dir_write_refused(access_writable, sticky_root_owned) {
+            return Err(
+                "browser binary directory is writable by the browser sandbox UID/GID class"
+                    .to_string(),
+            );
+        }
+        add_path(ruleset_fd, binary_dir, ro, true)
+            .map_err(|_| "landlock rule for the browser binary directory failed".to_string())?;
         // Note: `/opt` is deliberately not granted: an operator shared folder
         // could live there, and the pinned binary itself is already allowed
         // by its exact canonical path above.
@@ -396,6 +510,7 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
     let mut parent_pid: Option<u32> = None;
     let mut env_names: Vec<String> = Vec::new();
     let mut command: Vec<String> = Vec::new();
+    let mut cdp_pipe = false;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -406,6 +521,11 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
         }
         if arg == "--allow-network" {
             allow_network = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--cdp-pipe" {
+            cdp_pipe = true;
             index += 1;
             continue;
         }
@@ -500,7 +620,7 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
         return fail_125(error);
     }
 
-    apply_browser_limits(memory_max);
+    apply_browser_limits();
     if let Some(root) = &cgroup_root {
         let dir = match crate::cgroup::apply_browser(root, uid, Some(memory_max), Some(pids_max)) {
             Ok(dir) => dir,
@@ -571,6 +691,19 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
             if libc::getppid() as u32 != expected {
                 return 125;
             }
+        }
+    }
+
+    if cdp_pipe {
+        // Chromium's --remote-debugging-pipe reads CDP commands from fd 3 and
+        // writes replies to fd 4. The server spawns this helper with stdin and
+        // stdout as the pipe ends; move them into place immediately before
+        // exec so helper diagnostics still go to stderr. dup2 clears
+        // FD_CLOEXEC on the new descriptors, so they survive the exec. fd 0/1
+        // are then pointed at /dev/null: Chromium children must not inherit
+        // the CDP reply pipe as their stdout.
+        if let Err(error) = install_cdp_pipe_fds() {
+            return fail_125(error);
         }
     }
 
@@ -742,6 +875,9 @@ impl Sandbox {
         if self.config.allow_network {
             process.arg("--allow-network");
         }
+        if launch.cdp_pipe {
+            process.arg("--cdp-pipe");
+        }
         if let Some(root) = &self.config.cgroup_root {
             process.arg("--cgroup-root").arg(root);
         }
@@ -782,11 +918,124 @@ impl Sandbox {
         for (name, value) in selected {
             process.env(name, value);
         }
-        process
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        if launch.cdp_pipe {
+            // The pipe ends are the browser's fd 3 (commands) and fd 4
+            // (replies) after the helper's dup2; stderr stays discarded.
+            process
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+        } else {
+            process
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        }
         process.process_group(0);
         spawn_browser_command(process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdp_pipe_install_moves_pipe_ends_and_nulls_stdio() {
+        let mut dup_calls: Vec<(libc::c_int, libc::c_int)> = Vec::new();
+        let mut closed: Vec<libc::c_int> = Vec::new();
+        let mut dup2 = |from, to| {
+            dup_calls.push((from, to));
+            true
+        };
+        let mut open_null = || 5;
+        let mut close = |fd| closed.push(fd);
+        assert_eq!(
+            install_cdp_pipe_fds_with(&mut dup2, &mut open_null, &mut close),
+            Ok(())
+        );
+        // stdin/stdout become Chromium's fd 3/4, then both are /dev/null; the
+        // temporary /dev/null fd is closed again (no fd leak).
+        assert_eq!(dup_calls, vec![(0, 3), (1, 4), (5, 0), (5, 1)]);
+        assert_eq!(closed, vec![5]);
+    }
+
+    #[test]
+    fn cdp_pipe_install_stops_before_open_when_dup2_fails() {
+        let mut calls = 0;
+        let mut dup2 = |_, _| {
+            calls += 1;
+            calls == 1
+        };
+        let mut opened = false;
+        let mut open_null = || {
+            opened = true;
+            5
+        };
+        let mut close = |_| panic!("nothing to close");
+        assert_eq!(
+            install_cdp_pipe_fds_with(&mut dup2, &mut open_null, &mut close),
+            Err("cannot install CDP pipe descriptors".to_string())
+        );
+        assert!(!opened);
+    }
+
+    #[test]
+    fn cdp_pipe_install_fails_when_dev_null_cannot_be_opened() {
+        let mut dup2 = |_, _| true;
+        let mut open_null = || -1;
+        let mut close = |_| panic!("nothing to close");
+        assert_eq!(
+            install_cdp_pipe_fds_with(&mut dup2, &mut open_null, &mut close),
+            Err("cannot open /dev/null for the browser".to_string())
+        );
+    }
+
+    #[test]
+    fn cdp_pipe_install_closes_dev_null_when_redirect_fails() {
+        let mut calls = 0;
+        let mut dup2 = |_, _| {
+            calls += 1;
+            // 0->3, 1->4 and null->0 succeed; null->1 fails.
+            calls != 4
+        };
+        let mut open_null = || 6;
+        let mut closed: Vec<libc::c_int> = Vec::new();
+        let mut close = |fd| closed.push(fd);
+        assert_eq!(
+            install_cdp_pipe_fds_with(&mut dup2, &mut open_null, &mut close),
+            Err("cannot redirect the browser stdin/stdout to /dev/null".to_string())
+        );
+        assert_eq!(closed, vec![6], "the temporary fd must not leak");
+    }
+
+    #[test]
+    fn binary_dir_is_refused_at_root_or_around_the_profile() {
+        assert!(binary_dir_problem(Path::new("/"), Path::new("/data/u/browser/profile")).is_some());
+        assert!(binary_dir_problem(
+            Path::new("/opt/chrome"),
+            Path::new("/opt/chrome/data/u/browser/profile")
+        )
+        .is_some());
+        assert_eq!(
+            binary_dir_problem(
+                Path::new("/opt/chrome"),
+                Path::new("/data/u/browser/profile")
+            ),
+            None
+        );
+        // Component-wise: a common string prefix is not containment.
+        assert_eq!(
+            binary_dir_problem(Path::new("/opt/chrome"), Path::new("/opt/chrome2/profile")),
+            None
+        );
+    }
+
+    #[test]
+    fn root_owned_sticky_binary_dirs_are_allowed_like_the_server_policy() {
+        assert!(binary_dir_write_refused(true, false));
+        assert!(!binary_dir_write_refused(true, true));
+        assert!(!binary_dir_write_refused(false, false));
+        assert!(!binary_dir_write_refused(false, true));
     }
 }

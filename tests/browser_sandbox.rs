@@ -40,7 +40,11 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str) -> Self {
         let dir = temp_dir(name);
-        let binary = dir.join("fake-browser");
+        // The browser helper grants the binary's whole directory read-only;
+        // keep it out of the tree that holds dataDir/db/config/socketDir.
+        let binary_dir = dir.join("bin");
+        std::fs::create_dir_all(&binary_dir).unwrap();
+        let binary = binary_dir.join("fake-browser");
         std::fs::write(&binary, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let socket_dir = dir.join("run");
@@ -428,7 +432,11 @@ fn helper_browser_mode_fails_closed_for_bad_paths_and_env() {
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = profile.join("cdp.sock");
     let marker = dir.join("executed-marker");
-    let binary = dir.join("fake-browser");
+    // The binary's parent is granted read-only, so it must not contain the
+    // profile; keep the binary in a sibling directory.
+    let binary_dir = dir.join("bin");
+    std::fs::create_dir_all(&binary_dir).unwrap();
+    let binary = binary_dir.join("fake-browser");
     std::fs::write(
         &binary,
         format!("#!/bin/sh\nprintf ran > '{}'\nexit 0\n", marker.display()),
@@ -878,7 +886,11 @@ fn helper_browser_mode_accepts_existing_valid_arguments_only_as_root() {
     let profile = dir.join("profile");
     std::fs::create_dir_all(&profile).unwrap();
     let socket = profile.join("cdp.sock");
-    let binary = dir.join("fake-browser");
+    // The binary's parent is granted read-only, so it must not contain the
+    // profile; keep the binary in a sibling directory.
+    let binary_dir = dir.join("bin");
+    std::fs::create_dir_all(&binary_dir).unwrap();
+    let binary = binary_dir.join("fake-browser");
     std::fs::write(
         &binary,
         "#!/bin/sh\nprintf ran > \"$HOME/helper-ran-marker\"\nexit 0\n",

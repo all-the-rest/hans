@@ -1,5 +1,6 @@
 use super::*;
 use crate::browser::engine::{Context, EngineState, ResolvedProfile};
+use crate::browser_sandbox::CdpPipe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -90,6 +91,74 @@ fn install_context(manager: &BrowserManager, session: &str, last_used: u64) {
     );
 }
 
+/// Profile source with at most one CDP pipe (like the real registry) and a
+/// ready profile, so `cdp_client` is exercised without a live browser.
+struct PipeSource {
+    pipe: Mutex<Option<CdpPipe>>,
+    stops: AtomicUsize,
+}
+
+impl ProfileSource for PipeSource {
+    fn ensure_ready(
+        &self,
+        _username: &str,
+        _session_id: &str,
+        _args: &[String],
+    ) -> Result<ResolvedProfile, String> {
+        Ok(resolved_for_pipe_test())
+    }
+    fn touch(&self, _username: &str, _session_id: &str) {}
+    fn take_pipe(&self, _username: &str) -> Option<CdpPipe> {
+        self.pipe.lock().unwrap().take()
+    }
+    fn stop(&self, _username: &str) -> Result<bool, String> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+    fn remove_user(&self, _username: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn stop_all(&self) -> usize {
+        0
+    }
+}
+
+fn resolved_for_pipe_test() -> ResolvedProfile {
+    ResolvedProfile {
+        // Pipe mode never touches this: a socket fallback would try to
+        // connect here and fail with a different error.
+        socket_path: std::path::PathBuf::from("/nonexistent/hans-cdp.sock"),
+        expected_peer_uid: 0,
+        state: EngineState::Ready,
+    }
+}
+
+fn manager_with_pipe_source(pipe: Option<CdpPipe>) -> (BrowserManager, Arc<PipeSource>) {
+    let config = test_config(json!({"sandbox": {"transport": "pipe"}}));
+    let source = Arc::new(PipeSource {
+        pipe: Mutex::new(pipe),
+        stops: AtomicUsize::new(0),
+    });
+    let manager = BrowserManager::with_test_source(
+        config.clone(),
+        Arc::new(crate::mcp::McpManager::new(&config.mcp)),
+        source.clone(),
+        Duration::from_millis(10),
+        Arc::new(|| 0),
+    );
+    (manager, source)
+}
+
+fn install_owner_pipe(manager: &BrowserManager) {
+    manager.inner.lock().unwrap().owner_pipes.insert(
+        "alice".to_string(),
+        OwnerPipe {
+            client: Arc::new(crate::browser::cdp::CdpClient::stub()),
+            buffers: EventBuffers::default(),
+        },
+    );
+}
+
 fn install_cdp_context(manager: &BrowserManager, session: &str, last_used: u64) {
     manager.inner.lock().unwrap().contexts.insert(
         ("alice".to_string(), session.to_string()),
@@ -99,6 +168,77 @@ fn install_cdp_context(manager: &BrowserManager, session: &str, last_used: u64) 
             client: Some(Arc::new(crate::browser::cdp::CdpClient::stub())),
             ..Default::default()
         })),
+    );
+}
+
+#[test]
+fn pipe_transport_shares_one_client_per_owner() {
+    // `cat` echoes the enable requests back as replies, so the pipe client
+    // completes without a real browser.
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = CdpPipe {
+        stdin: child.stdin.take().unwrap(),
+        stdout: child.stdout.take().unwrap(),
+    };
+    let (manager, _source) = manager_with_pipe_source(Some(pipe));
+    let resolved = resolved_for_pipe_test();
+    let (first, first_buffers) = manager.cdp_client("alice", &resolved).unwrap();
+    let (second, second_buffers) = manager.cdp_client("alice", &resolved).unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "all sessions of one owner must share the single browser pipe"
+    );
+    assert!(Arc::ptr_eq(&first_buffers.console, &second_buffers.console));
+    assert_eq!(manager.inner.lock().unwrap().owner_pipes.len(), 1);
+    drop(first);
+    drop(second);
+    drop(manager);
+    let _ = child.wait();
+}
+
+#[test]
+fn missing_pipe_fails_closed_without_socket_fallback() {
+    let (manager, source) = manager_with_pipe_source(None);
+    let error = manager
+        .cdp_client("alice", &resolved_for_pipe_test())
+        .err()
+        .unwrap();
+    assert_eq!(error, BROWSER_PIPE_ERROR);
+    assert_eq!(
+        source.stops.load(Ordering::SeqCst),
+        1,
+        "the owner browser must be stopped so the next call starts fresh"
+    );
+    assert!(manager.inner.lock().unwrap().owner_pipes.is_empty());
+}
+
+#[test]
+fn owner_pipes_are_cleaned_up_on_reap_remove_and_shutdown() {
+    let (manager, _source) = manager_with(json!({"idleTTL": 1, "sandbox": {"idleTTL": 1}}));
+    install_context(&manager, "ses_1", 0);
+    install_owner_pipe(&manager);
+    manager.reap_idle(1_000_000);
+    assert!(
+        manager.inner.lock().unwrap().owner_pipes.is_empty(),
+        "idle reap must drop the pipe of the stopped browser"
+    );
+
+    install_owner_pipe(&manager);
+    manager.remove_user("alice").unwrap();
+    assert!(
+        manager.inner.lock().unwrap().owner_pipes.is_empty(),
+        "owner removal must drop the pipe"
+    );
+
+    install_owner_pipe(&manager);
+    manager.stop_all();
+    assert!(
+        manager.inner.lock().unwrap().owner_pipes.is_empty(),
+        "shutdown must drop the pipe"
     );
 }
 
