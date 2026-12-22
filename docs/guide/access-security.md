@@ -237,10 +237,12 @@ The owner can delete it with `DELETE /api/sessions/:id/browser/profile`
 `App::wipe_user_data` removes it on user wipe. An owner deletion outranks
 running captures: the frame pump does not restart the browser for the
 attachment that was active during the deletion, and nothing starts again
-until an explicit `browser_open` or a new attachment. The server is a child
-subreaper and reaps adopted browser descendants after terminating the
-browser process group, so their zombies do not count against the sandbox
-UID's process limit. A 512 MiB per-user disk cap is
+until an explicit `browser_open` or a new attachment. The browser helper's
+supervisor (not the server) is the child subreaper: it reaps adopted browser
+descendants from the start, and after the browser itself ends the drain is
+bounded, so their zombies do not count against the sandbox UID's process
+limit. The server keeps ordinary child behavior and only stops the browser
+process group. A 512 MiB per-user disk cap is
 checked before every start and re-checked by the idle reaper (at most every
 5 s per user while a ready process is live), which stops a browser that grew
 past it (symlink-safe allocated-block walk including directory blocks,

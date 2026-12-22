@@ -140,10 +140,13 @@ nothing starts again until an explicit `browser_open` or a new attachment
 (#158). The hold lives in memory only and is dropped on user removal and
 server shutdown, so a later account with the same name starts normally. The
 browser helper forks a supervisor that sets `PR_SET_CHILD_SUBREAPER` and
-drains its adopted Chromium descendants with blocking `waitpid(-1)` until
-`ECHILD` (never a process-group match, so there is no PID-reuse race), passing
-the browser's exit status through; the server itself never becomes a
-subreaper and never adopts orphans of unrelated children. `maxProcesses`
+reaps its adopted Chromium descendants with `waitpid(-1)` from the start
+(never a process-group match, so there is no PID-reuse race), passing the
+browser's exit status through; after the browser ends the drain is bounded
+(about 10 s), because a descendant that escaped the process group with
+`setsid` is only best effort and must not keep the supervisor alive forever.
+The server itself never becomes a subreaper and never adopts orphans of
+unrelated children. `maxProcesses`
 remains the hard limit against real process floods (#159). A per-user disk cap (512 MiB, matching the helper's
 per-file `RLIMIT_FSIZE`) is measured over the whole `browser/` tree (allocated
 blocks via an FD-relative walk that never follows symlinks, counts directory

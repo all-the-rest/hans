@@ -336,6 +336,13 @@ fn binary_dir_problem(binary_dir: &Path, profile: &Path) -> Option<&'static str>
     None
 }
 
+/// Whether the directory granted recursively read-only is owned by the
+/// sandbox UID/GID itself. An owner can always `chmod` it writable later, so
+/// `access(W_OK)` and the current mode bits do not rule out modification.
+fn read_grant_dir_owned(owner_uid: u32, owner_gid: u32, uid: u32, gid: u32) -> bool {
+    owner_uid == uid || owner_gid == gid
+}
+
 /// Move the helper's stdin/stdout to Chromium's CDP fds and then point 0/1 at
 /// `/dev/null`, so Browser children (renderer, network service, ...) never
 /// inherit the reply pipe as their stdout. `dup2` keeps fd 0/1 open, so the
@@ -379,6 +386,8 @@ fn install_cdp_pipe_fds_with(
 fn apply_browser_landlock(
     profile: &Path,
     binary: &Path,
+    uid: u32,
+    gid: u32,
     allow_network: bool,
 ) -> Result<(), String> {
     let abi = landlock_abi();
@@ -447,13 +456,22 @@ fn apply_browser_landlock(
         let dir_path = CString::new(binary_dir.as_os_str().as_bytes())
             .map_err(|_| "browser binary directory contains a NUL byte".to_string())?;
         let access_writable = unsafe { libc::access(dir_path.as_ptr(), libc::W_OK) } == 0;
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            dir_metadata.permissions().mode()
+        let (mode, owner_uid, owner_gid) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (
+                dir_metadata.permissions().mode(),
+                dir_metadata.uid(),
+                dir_metadata.gid(),
+            )
         };
-        if crate::config_browser::read_grant_dir_refused(access_writable, mode) {
+        // The owner can chmod the directory writable at any time, so ownership
+        // by the sandbox UID/GID is refused even when access(W_OK) and the
+        // current mode bits look harmless (same rule as the server checks).
+        if crate::config_browser::read_grant_dir_refused(access_writable, mode)
+            || read_grant_dir_owned(owner_uid, owner_gid, uid, gid)
+        {
             return Err(
-                "browser binary directory is writable or sticky for the browser sandbox UID/GID class"
+                "browser binary directory is writable, sticky or owned by the browser sandbox UID/GID class"
                     .to_string(),
             );
         }
@@ -674,7 +692,7 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
     if let Err(error) = std::env::set_current_dir(&profile) {
         return fail_125(format!("chdir {} failed: {error}", profile.display()));
     }
-    if let Err(error) = apply_browser_landlock(&profile, &binary, allow_network) {
+    if let Err(error) = apply_browser_landlock(&profile, &binary, uid, gid, allow_network) {
         eprintln!("hans-browser: {error}");
         return 126;
     }
@@ -1085,5 +1103,19 @@ mod tests {
         // access(W_OK) after the UID drop still refuses writable dirs even
         // when the mode bits look harmless to another class.
         assert!(read_grant_dir_refused(true, 0o700));
+    }
+
+    #[test]
+    fn binary_dir_read_grant_refuses_directories_owned_by_the_sandbox_ids() {
+        let (uid, gid) = (1500, 1500);
+        // The owner can chmod at any time, so a harmless-looking mode is not
+        // enough: UID or GID ownership by the sandbox identity is refused.
+        assert!(read_grant_dir_owned(uid, 0, uid, gid));
+        assert!(read_grant_dir_owned(0, gid, uid, gid));
+        assert!(read_grant_dir_owned(uid, gid, uid, gid));
+        // Root-owned (the normal operator install) stays accepted.
+        assert!(!read_grant_dir_owned(0, 0, uid, gid));
+        // A different owner is judged by access/mode, not by ownership.
+        assert!(!read_grant_dir_owned(uid + 1, gid + 1, uid, gid));
     }
 }
