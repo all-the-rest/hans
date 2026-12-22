@@ -85,3 +85,19 @@ fn recursive_removal_stops_at_the_entry_budget() {
     unsafe { libc::close(fd) };
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn read_granted_binary_dir_rejects_sticky_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("read-grant");
+    let binary = dir.join("browser");
+    std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1755)).unwrap();
+    let error = binary_accessible_for_ids(&binary, 20000, 20000).unwrap_err();
+    assert!(error.contains("world-writable/sticky"), "{error}");
+    // A dedicated directory (0755) is accepted.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    binary_accessible_for_ids(&binary, 20000, 20000).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

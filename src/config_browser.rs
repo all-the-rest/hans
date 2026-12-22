@@ -8,10 +8,13 @@
 //! canonical writable directory that must not overlap dataDir, workspaces,
 //! `sandbox.sharedFolders`, the database or the config file.
 //!
-//! The browser profile's CDP socket itself lives inside the persistent
-//! per-user profile at `dataDir/<username>/browser/profile/cdp.sock`;
-//! `socketDir` is the operator-approved base directory validated for future
-//! socket artifacts and never accepted from tool input.
+//! Only `transport: "socket"` uses a CDP socket: it lives inside the
+//! persistent per-user profile at
+//! `dataDir/<username>/browser/profile/cdp.sock`. The default
+//! `transport: "pipe"` uses Chromium's `--remote-debugging-pipe` on the
+//! helper's stdin/stdout and creates no socket at all. `socketDir` is the
+//! operator-approved base directory validated for socket artifacts and never
+//! accepted from tool input.
 
 use crate::config::{canonicalize_nearest, paths_overlap, valid_mcp_server_name};
 use serde_json::Value;
@@ -368,6 +371,21 @@ pub fn validate_env_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Sticky/group/world-write bits that make a directory unsafe as the browser's
+/// recursive read-only Landlock grant. Sticky protects entries from being
+/// replaced, not from being read: a world-writable sticky directory such as
+/// `/tmp` would expose every world-readable file to the browser (and to a
+/// compromised renderer), so the granted directory is held to a stricter
+/// policy than pure traversal ancestors.
+const READ_GRANT_UNSAFE_MODE_BITS: u32 = 0o1022;
+
+/// Whether a directory must be refused as the browser's recursive read grant.
+/// `access_writable` is the post-UID-drop `access(W_OK)` answer (helper) or a
+/// mode-based check (server validation).
+pub(crate) fn read_grant_dir_refused(access_writable: bool, mode: u32) -> bool {
+    access_writable || mode & READ_GRANT_UNSAFE_MODE_BITS != 0
+}
+
 pub fn validate_browser_binary(candidate: &Path, uid_base: u32) -> Result<PathBuf, String> {
     if !candidate.is_absolute() {
         return fail(format!(
@@ -422,6 +440,7 @@ pub fn validate_browser_binary(candidate: &Path, uid_base: u32) -> Result<PathBu
             ));
         }
         let mut ancestor = canonical.parent();
+        let mut read_granted = true;
         while let Some(dir) = ancestor {
             let meta = std::fs::symlink_metadata(dir).map_err(|error| {
                 format!(
@@ -436,7 +455,7 @@ pub fn validate_browser_binary(candidate: &Path, uid_base: u32) -> Result<PathBu
                 ));
             }
             let mode = meta.permissions().mode();
-            let sticky_root_dir = mode & 0o1000 != 0 && meta.uid() == 0;
+            let sticky_root_dir = !read_granted && mode & 0o1000 != 0 && meta.uid() == 0;
             if mode & 0o020 != 0 && !sticky_root_dir {
                 return fail(format!(
                     "browser.sandbox.binary ancestor must not be group-writable: {}",
@@ -446,6 +465,15 @@ pub fn validate_browser_binary(candidate: &Path, uid_base: u32) -> Result<PathBu
             if mode & 0o002 != 0 && !sticky_root_dir {
                 return fail(format!(
                     "browser.sandbox.binary ancestor must not be world-writable: {}",
+                    dir.display()
+                ));
+            }
+            // The helper grants this first ancestor recursively read-only:
+            // sticky does not protect against reading, so /tmp-like modes are
+            // refused here even though pure traversal ancestors stay exempt.
+            if read_granted && read_grant_dir_refused(false, mode) {
+                return fail(format!(
+                    "browser.sandbox.binary directory must not be sticky or writable (it is granted recursively read-only): {}",
                     dir.display()
                 ));
             }
@@ -459,6 +487,7 @@ pub fn validate_browser_binary(candidate: &Path, uid_base: u32) -> Result<PathBu
             if dir == Path::new("/") {
                 break;
             }
+            read_granted = false;
             ancestor = dir.parent();
         }
     }

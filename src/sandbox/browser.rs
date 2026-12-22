@@ -269,7 +269,7 @@ fn prepare_browser_env(
     env_names: &[String],
     profile: &Path,
     tmp: &Path,
-    socket: &Path,
+    socket: Option<&Path>,
 ) -> Result<(), String> {
     validate_env_names(env_names)?;
     let mut allowed: Vec<(String, std::ffi::OsString)> = Vec::new();
@@ -296,7 +296,11 @@ fn prepare_browser_env(
     std::env::set_var("USER", user);
     std::env::set_var("LANG", "C.UTF-8");
     std::env::set_var("NO_COLOR", "1");
-    std::env::set_var("HANS_BROWSER_SOCKET", socket);
+    // Only the socket transport has a socket for the browser to listen on;
+    // the pipe transport must not point a wrapper at a path that never exists.
+    if let Some(socket) = socket {
+        std::env::set_var("HANS_BROWSER_SOCKET", socket);
+    }
     for (name, value) in allowed {
         std::env::set_var(name, value);
     }
@@ -330,14 +334,6 @@ fn binary_dir_problem(binary_dir: &Path, profile: &Path) -> Option<&'static str>
         return Some("browser binary directory must not contain the browser profile");
     }
     None
-}
-
-/// Whether the binary directory's write access blocks the read-only Landlock
-/// rule. A root-owned sticky directory such as `/tmp` cannot have its entries
-/// replaced by an unprivileged sandbox UID, so it is allowed - the same policy
-/// the server-side spawn validation in `browser_paths` applies.
-fn binary_dir_write_refused(access_writable: bool, sticky_root_owned: bool) -> bool {
-    access_writable && !sticky_root_owned
 }
 
 /// Move the helper's stdin/stdout to Chromium's CDP fds and then point 0/1 at
@@ -451,13 +447,13 @@ fn apply_browser_landlock(
         let dir_path = CString::new(binary_dir.as_os_str().as_bytes())
             .map_err(|_| "browser binary directory contains a NUL byte".to_string())?;
         let access_writable = unsafe { libc::access(dir_path.as_ptr(), libc::W_OK) } == 0;
-        let sticky_root_owned = {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            dir_metadata.permissions().mode() & 0o1000 != 0 && dir_metadata.uid() == 0
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            dir_metadata.permissions().mode()
         };
-        if binary_dir_write_refused(access_writable, sticky_root_owned) {
+        if crate::config_browser::read_grant_dir_refused(access_writable, mode) {
             return Err(
-                "browser binary directory is writable by the browser sandbox UID/GID class"
+                "browser binary directory is writable or sticky for the browser sandbox UID/GID class"
                     .to_string(),
             );
         }
@@ -585,12 +581,16 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
         Some(Err(error)) => return fail_125(error),
         None => return fail_125("--profile is required"),
     };
-    let socket = match socket.as_deref() {
-        Some(path) => match validate_socket_path(&profile, path) {
-            Ok(path) => path,
+    // The socket path only exists for the socket transport. With --cdp-pipe
+    // the CDP channel is fd 3/4, so neither the AF_UNIX length limit nor a
+    // --socket argument applies (a deep dataDir stays usable).
+    let socket = match (socket.as_deref(), cdp_pipe) {
+        (_, true) => None,
+        (Some(path), false) => match validate_socket_path(&profile, path) {
+            Ok(path) => Some(path),
             Err(error) => return fail_125(error),
         },
-        None => return fail_125("--socket is required"),
+        (None, false) => return fail_125("--socket is required"),
     };
     if command.is_empty() {
         return fail_125("no browser binary given (use -- <binary> args)");
@@ -616,7 +616,7 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
         Ok(tmp) => tmp,
         Err(error) => return fail_125(error),
     };
-    if let Err(error) = prepare_browser_env(&env_names, &profile, &tmp, &socket) {
+    if let Err(error) = prepare_browser_env(&env_names, &profile, &tmp, socket.as_deref()) {
         return fail_125(error);
     }
 
@@ -905,10 +905,13 @@ impl Sandbox {
             .arg(launch.gid.to_string())
             .arg("--profile")
             .arg(launch.profile)
-            .arg("--socket")
-            .arg(launch.socket)
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
+        if !launch.cdp_pipe {
+            // No socket exists for the pipe transport; passing the derived
+            // path anyway would only trip the AF_UNIX length validation.
+            process.arg("--socket").arg(launch.socket);
+        }
         if self.config.allow_network {
             process.arg("--allow-network");
         }
@@ -1069,10 +1072,18 @@ mod tests {
     }
 
     #[test]
-    fn root_owned_sticky_binary_dirs_are_allowed_like_the_server_policy() {
-        assert!(binary_dir_write_refused(true, false));
-        assert!(!binary_dir_write_refused(true, true));
-        assert!(!binary_dir_write_refused(false, false));
-        assert!(!binary_dir_write_refused(false, true));
+    fn binary_dir_read_grant_refuses_sticky_and_world_writable_directories() {
+        use crate::config_browser::read_grant_dir_refused;
+        // A dedicated root-owned directory (0755) is accepted.
+        assert!(!read_grant_dir_refused(false, 0o755));
+        // Sticky only protects against replacement, not reading: /tmp (1777)
+        // must never be granted recursively read.
+        assert!(read_grant_dir_refused(false, 0o1777));
+        assert!(read_grant_dir_refused(false, 0o1755));
+        assert!(read_grant_dir_refused(false, 0o775));
+        assert!(read_grant_dir_refused(false, 0o777));
+        // access(W_OK) after the UID drop still refuses writable dirs even
+        // when the mode bits look harmless to another class.
+        assert!(read_grant_dir_refused(true, 0o700));
     }
 }

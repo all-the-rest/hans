@@ -395,5 +395,32 @@ fn pipe_client_completes_a_command_from_its_event_when_no_reply_arrives() {
     peer.join().unwrap();
 }
 
+#[test]
+fn pipe_write_error_closes_the_client() {
+    use std::io::pipe;
+
+    // The command pipe has no reader, so the first write fails with EPIPE.
+    let (command_reader, command_writer) = pipe().unwrap();
+    drop(command_reader);
+    let (response_reader, response_writer) = pipe().unwrap();
+    let client = CdpClient::from_pipe(response_reader, command_writer, Arc::new(|_| {})).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let error = client
+        .request(
+            "Browser.getVersion",
+            json!({}),
+            None,
+            Duration::from_secs(1),
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(error, "browser CDP write failed");
+    assert!(
+        client.is_closed(),
+        "a failed pipe write must close the client instead of leaving it half-open"
+    );
+    drop(response_writer);
+}
+
 #[path = "client_root_tests.rs"]
 mod root;

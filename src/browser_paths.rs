@@ -395,6 +395,7 @@ pub(crate) fn binary_accessible_for_ids(binary: &Path, uid: u32, gid: u32) -> Re
         ));
     }
     let mut directory = binary.parent();
+    let mut read_granted = true;
     while let Some(dir) = directory {
         let metadata = std::fs::symlink_metadata(dir).map_err(|error| {
             format!(
@@ -414,15 +415,27 @@ pub(crate) fn binary_accessible_for_ids(binary: &Path, uid: u32, gid: u32) -> Re
                 dir.display()
             ));
         }
-        if path_writable_by_sandbox(&metadata, uid, gid, true) {
+        let writable = path_writable_by_sandbox(&metadata, uid, gid, true);
+        // The helper grants the first ancestor recursively read-only. Sticky
+        // only protects entries from replacement, not from reading, so the
+        // /tmp exception that is acceptable for pure traversal does not apply
+        // to the granted directory itself.
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode()
+        };
+        if (read_granted && crate::config_browser::read_grant_dir_refused(writable, mode))
+            || writable
+        {
             return Err(format!(
-                "browser binary directory is writable by sandbox UID {uid}/GID {gid} (or world-writable): {}",
+                "browser binary directory is writable by sandbox UID {uid}/GID {gid} (or world-writable/sticky): {}",
                 dir.display()
             ));
         }
         if dir == Path::new("/") {
             break;
         }
+        read_granted = false;
         directory = dir.parent();
     }
     Ok(())

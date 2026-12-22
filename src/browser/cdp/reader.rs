@@ -11,13 +11,22 @@ use super::framing::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub type EventCallback = Arc<dyn Fn(&Value) + Send + Sync>;
 pub(super) type PendingCalls = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>;
+
+/// Upper bound for one CDP command write on the pipe transport. A browser
+/// that stops reading fd 3 must not hold the per-owner writer mutex forever;
+/// on expiry the write fails with [`PIPE_WRITE_TIMEOUT_ERROR`], the pipe is
+/// dropped (EOF to Chromium) and the caller closes the client.
+pub(super) const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const PIPE_WRITE_TIMEOUT_ERROR: &str = "browser CDP write timed out";
 
 /// One caller waiting for a CDP event instead of (or in addition to) the
 /// command reply. Chrome's headless shell emits `Target.attachedToTarget` but
@@ -32,12 +41,21 @@ pub(super) struct EventWaiter {
 
 pub(super) type EventWaiters = Arc<Mutex<HashMap<u64, EventWaiter>>>;
 
+/// One pipe write side: the fd is kept for poll-based bounded writes and the
+/// deadline bounds a browser that stops reading.
+pub(super) struct PipeSink {
+    writer: Box<dyn Write + Send>,
+    fd: RawFd,
+    timeout: Duration,
+}
+
 /// One write side for either transport. The pipe variant is an `Option` so
-/// `close` can drop the write end (Chromium reads EOF and shuts down); the
-/// WebSocket variant keeps the socket for the RFC 6455 close frame.
+/// `close` (or a timed-out write) can drop the write end (Chromium reads EOF
+/// and shuts down); the WebSocket variant keeps the socket for the RFC 6455
+/// close frame.
 pub(super) enum WriterKind {
     WebSocket(UnixStream),
-    Pipe(Option<Box<dyn Write + Send>>),
+    Pipe(Option<PipeSink>),
 }
 
 pub(super) struct Writer {
@@ -51,10 +69,25 @@ impl Writer {
         }
     }
 
-    pub(super) fn pipe(writer: Box<dyn Write + Send>) -> Self {
-        Self {
-            kind: Mutex::new(WriterKind::Pipe(Some(writer))),
+    /// Wrap a pipe write end. The descriptor is switched to non-blocking so a
+    /// full pipe returns `EAGAIN` and [`write_all_bounded`] can enforce the
+    /// timeout with `poll` instead of blocking while holding the mutex.
+    pub(super) fn pipe(
+        writer: Box<dyn Write + Send>,
+        fd: RawFd,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err("browser CDP pipe setup failed".to_string());
         }
+        Ok(Self {
+            kind: Mutex::new(WriterKind::Pipe(Some(PipeSink {
+                writer,
+                fd,
+                timeout,
+            }))),
+        })
     }
 
     /// Write one CDP request: a masked WebSocket text frame on the socket
@@ -79,12 +112,25 @@ impl Writer {
                     .flush()
                     .map_err(|_| "browser CDP write failed".to_string())
             }
-            WriterKind::Pipe(Some(writer)) => writer
-                .write_all(text.as_bytes())
-                .and_then(|_| writer.write_all(&[0]))
-                .and_then(|_| writer.flush())
-                .map_err(|_| "browser CDP write failed".to_string()),
-            WriterKind::Pipe(None) => Err("browser CDP connection closed".to_string()),
+            WriterKind::Pipe(slot) => {
+                let Some(sink) = slot.as_mut() else {
+                    return Err("browser CDP connection closed".to_string());
+                };
+                let result = write_all_bounded(sink, text.as_bytes())
+                    .and_then(|_| write_all_bounded(sink, &[0]))
+                    .and_then(|_| {
+                        sink.writer
+                            .flush()
+                            .map_err(|_| "browser CDP write failed".to_string())
+                    });
+                if result.is_err() {
+                    // A timed-out or failed pipe is unusable: dropping the
+                    // write end gives Chromium EOF, and later writes report
+                    // the closed connection instead of blocking again.
+                    slot.take();
+                }
+                result
+            }
         }
     }
 
@@ -125,13 +171,54 @@ impl Writer {
                 .map(|encoded| stream.write_all(&encoded));
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
-            WriterKind::Pipe(writer) => {
+            WriterKind::Pipe(sink) => {
                 // Dropping the child's stdin closes the command pipe; Chromium
                 // treats EOF as browser shutdown.
-                writer.take();
+                sink.take();
             }
         }
     }
+}
+
+/// Write `bytes` completely, waiting at most the sink's timeout for a full
+/// pipe. The descriptor is non-blocking, so a browser that stops reading
+/// returns `EAGAIN`; `poll(POLLOUT)` then waits for the remaining budget.
+fn write_all_bounded(sink: &mut PipeSink, mut bytes: &[u8]) -> Result<(), String> {
+    let deadline = Instant::now() + sink.timeout;
+    while !bytes.is_empty() {
+        match sink.writer.write(bytes) {
+            Ok(0) => return Err("browser CDP write failed".to_string()),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || !wait_writable(sink.fd, remaining)? {
+                    return Err(PIPE_WRITE_TIMEOUT_ERROR.to_string());
+                }
+            }
+            Err(_) => return Err("browser CDP write failed".to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// Wait until `fd` accepts more bytes or the timeout expires. Returns whether
+/// it became writable; an interrupted poll retries through the caller's loop.
+fn wait_writable(fd: RawFd, timeout: Duration) -> Result<bool, String> {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+    if ready < 0 {
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            return Ok(true);
+        }
+        return Err("browser CDP write failed".to_string());
+    }
+    Ok(ready > 0)
 }
 
 pub(super) struct ReaderState {
@@ -339,3 +426,7 @@ pub(super) fn pipe_reader_loop<R: Read>(mut reader: R, state: Arc<ReaderState>) 
     }
     state.finish("browser CDP connection closed");
 }
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod tests;

@@ -49,12 +49,16 @@ true` (there is no unsandboxed browser mode), a pinned canonical executable
 even while the feature is disabled. `binary` must be absolute, canonical
 (no symlink), exist, be executable, must not be writable by the sandbox
 UID/GID class (group-, world- or sandbox-eligible-UID-owned paths, including
-the reserved GID 999; sticky root directories such as `/tmp` are exempt), and
+the reserved GID 999; a root-owned sticky ancestor such as `/tmp` stays exempt
+for pure traversal only), and
 must not overlap `sandbox.dataDir`, `sandbox.sharedFolders`, a configured
 user workspace or `sandbox.socketDir`; no auto-install, auto-download or
 discovery exists. The helper grants the binary's **whole directory**
 read/execute (Chromium loads `icudtl.dat`, `*.pak` and locales next to the
-executable), so validation also rejects `/` as that directory and every
+executable), so that directory must not be sticky or world-writable either
+(sticky protects entries from replacement, not from reading: `/tmp` would
+expose every world-readable file), and validation also rejects `/` as that
+directory and every
 directory that contains `sandbox.dataDir`, `browser.sandbox.socketDir`,
 `sandbox.sharedFolders`, a user workspace, the database or the config file
 (fixed errors that name no path). `socketDir` must be absolute, canonical, an existing
@@ -85,12 +89,13 @@ profile per user, shared by all sessions of that user:
 constant and is never derived from a session ID or tool argument; session IDs
 are still validated at the start boundary (`^[A-Za-z0-9_-]{1,128}$`, path
 separators, `..`, dots and overlong IDs rejected) but no longer select the
-profile path. The CDP socket is always `<profile>/cdp.sock`, a direct child of
-the profile and at most 107 bytes for `AF_UNIX`; it is never TCP loopback,
-never discovered and never a caller-supplied path. This socket path applies to
-`transport: "socket"` only; the default `transport: "pipe"` talks
-NUL-delimited CDP JSON over the helper's stdin/stdout pipe (Chromium fds 3/4)
-and creates no socket. Before `connect`, the
+profile path. With `transport: "socket"` the CDP socket is
+`<profile>/cdp.sock`, a direct child of the profile and at most 107 bytes for
+`AF_UNIX`; it is never TCP loopback, never discovered and never a
+caller-supplied path. The default `transport: "pipe"` talks NUL-delimited CDP
+JSON over the helper's stdin/stdout pipe (Chromium fds 3/4) and creates no
+socket, so neither the socket path nor its length limit applies there.
+In socket mode, before `connect`, the
 root server `lstat`s the path and refuses anything that is not a real socket
 of the profile's sandbox UID; a planted symlink is never followed. The path
 can still be swapped between that check and `connect`, so a raced replacement
@@ -187,18 +192,23 @@ next tick instead of dropping the context.
 `-- <binary> args...`. The helper refuses to run unless euid is root and
 `--uid`/`--gid`
 are dedicated IDs `>= 1000` (no local fallback, no UID 0, no system IDs and no reserved `999`); it validates the
-profile, direct-child socket (no existing path/symlink, AF_UNIX length),
-canonical executable and env names before dropping, chowns/chmods the profile
+profile, canonical executable and env names before dropping, plus - only for
+the socket transport - the direct-child socket (no existing path/symlink,
+AF_UNIX length); `--socket` is not required with `--cdp-pipe`. It
+chowns/chmods the profile
 and `tmp/` to the dedicated UID/GID `0700`, scrubs the environment to fixed
 `PATH`/`HOME=<profile>`/`TMPDIR=<profile>/tmp`/`USER=hans-<username>`/
 `LANG=C.UTF-8`/`NO_COLOR=1` plus only explicitly allowlisted non-secret
-values plus `HANS_BROWSER_SOCKET=<profile>/cdp.sock`, drops supplementary
+values plus `HANS_BROWSER_SOCKET=<profile>/cdp.sock` (socket transport only),
+drops supplementary
 groups to the reserved `999` traversal group then `setgid`/`setuid`,
 re-checks executable access after the drop, `chdir`s into the profile and
 `exec`s the binary. The server additionally refuses to spawn if the pinned
 binary or any ancestor directory is not executable/traversable by the
 target UID/GID, or is writable by that UID/GID (or the reserved traversal
-GID) or world-writable outside a root-owned sticky directory. With
+GID) or world-writable outside a root-owned sticky directory - except that
+the binary's own directory, which is granted recursively read-only, gets no
+sticky exemption. With
 `--cdp-pipe` it `dup2`s stdin to fd 3 and stdout to fd 4 immediately before
 `exec` (Chromium's `--remote-debugging-pipe` protocol); the server spawns the
 helper with piped stdin/stdout and discarded stderr, so no `pre_exec`
@@ -215,10 +225,11 @@ to a sibling group `<root>/hans-browser-<uid>` so they never overwrite the
 shell-command group `<root>/hans-<uid>`; missing controller files fail closed.
 Landlock ABI >= 4 is required: writable access is only the profile hierarchy
 (including `tmp/`), read-only system runtime plus the exact binary path and,
-after the UID drop proves it is not writable by the sandbox UID/GID class, the
+after the UID drop proves it is neither writable by the sandbox UID/GID class
+nor sticky/world-writable, the
 binary's directory (Chromium loads `icudtl.dat`, `*.pak` and locales next to
-the executable; a writable directory fails closed with a fixed error that
-names no path). Deliberately
+the executable; a refused directory fails closed with a fixed error that
+names no path - sticky only prevents replacement, not reading). Deliberately
 **no** workspace, `sandbox.sharedFolders`, `dataDir`, config, database,
 secrets, `/proc` or `/dev/shm`. `/opt` is not granted as a whole, but the
 binary's own directory is granted recursively - including `/opt/chrome` when

@@ -6,12 +6,13 @@ use super::framing::websocket_accept;
 use super::peer::{check_peer_uid, check_socket_path};
 use super::reader::{
     pipe_reader_loop, reader_loop, EventCallback, EventWaiter, EventWaiters, PendingCalls,
-    ReaderState, Writer,
+    ReaderState, Writer, PIPE_WRITE_TIMEOUT,
 };
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -167,9 +168,10 @@ impl CdpClient {
     pub fn from_pipe<R, W>(reader: R, writer: W, on_event: EventCallback) -> Result<Self, String>
     where
         R: Read + Send + 'static,
-        W: Write + Send + 'static,
+        W: Write + AsRawFd + Send + 'static,
     {
-        let writer = Arc::new(Writer::pipe(Box::new(writer)));
+        let fd = writer.as_raw_fd();
+        let writer = Arc::new(Writer::pipe(Box::new(writer), fd, PIPE_WRITE_TIMEOUT)?);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let event_waiters: EventWaiters = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -228,6 +230,9 @@ impl CdpClient {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
+            // A failed write (including a pipe write timeout) leaves the
+            // connection unusable; close it so no later call blocks on it.
+            self.close();
             return Err(error);
         }
         self.await_response(id, None, &receiver, timeout, cancel)
@@ -277,6 +282,8 @@ impl CdpClient {
         }
         if let Err(error) = self.writer.write_message(&message.to_string()) {
             self.cleanup(id, Some(waiter));
+            // See `request`: a failed write closes the connection.
+            self.close();
             return Err(error);
         }
         self.await_response(id, Some(waiter), &receiver, timeout, cancel)

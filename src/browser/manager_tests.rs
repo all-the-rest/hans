@@ -217,6 +217,63 @@ fn missing_pipe_fails_closed_without_socket_fallback() {
 }
 
 #[test]
+fn closed_cached_pipe_is_replaced_from_a_fresh_browser_pipe() {
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = CdpPipe {
+        stdin: child.stdin.take().unwrap(),
+        stdout: child.stdout.take().unwrap(),
+    };
+    let (manager, _source) = manager_with_pipe_source(Some(pipe));
+    install_owner_pipe(&manager);
+    let stale = {
+        let inner = manager.inner.lock().unwrap();
+        inner.owner_pipes.get("alice").unwrap().client.clone()
+    };
+    stale.close();
+    let (client, _buffers) = manager
+        .cdp_client("alice", &resolved_for_pipe_test())
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&client, &stale),
+        "a closed cached client must be replaced, not reused"
+    );
+    assert!(!client.is_closed());
+    drop(client);
+    drop(manager);
+    let _ = child.wait();
+}
+
+#[test]
+fn closed_cached_pipe_without_replacement_stops_the_browser() {
+    let (manager, source) = manager_with_pipe_source(None);
+    install_owner_pipe(&manager);
+    manager
+        .inner
+        .lock()
+        .unwrap()
+        .owner_pipes
+        .get("alice")
+        .unwrap()
+        .client
+        .close();
+    let error = manager
+        .cdp_client("alice", &resolved_for_pipe_test())
+        .err()
+        .unwrap();
+    assert_eq!(error, BROWSER_PIPE_ERROR);
+    assert_eq!(
+        source.stops.load(Ordering::SeqCst),
+        1,
+        "the owner browser must be stopped so the next call starts fresh"
+    );
+    assert!(manager.inner.lock().unwrap().owner_pipes.is_empty());
+}
+
+#[test]
 fn owner_pipes_are_cleaned_up_on_reap_remove_and_shutdown() {
     let (manager, _source) = manager_with(json!({"idleTTL": 1, "sandbox": {"idleTTL": 1}}));
     install_context(&manager, "ses_1", 0);
