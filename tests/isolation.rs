@@ -1222,5 +1222,57 @@ time.sleep(60)
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("inet=0 unix=1"), "{stdout}");
     let _ = std::fs::remove_dir_all(&no_net_profile);
+
+    // The helper forks a supervisor (#159): it must pass the browser's exit
+    // status through and must not exit before an adopted grandchild is
+    // reaped. The grandchild closes the captured pipes and sleeps briefly
+    // after its parent (the "browser") exits 7; without the supervisor drain
+    // the helper would return immediately and leave the grandchild to PID 1.
+    {
+        let supervisor_profile = dir.join("supervisor");
+        std::fs::create_dir_all(&supervisor_profile).unwrap();
+        std::fs::set_permissions(&supervisor_profile, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_hans"))
+            .arg("sandbox-exec")
+            .arg("--browser")
+            .arg("--uid")
+            .arg("20000")
+            .arg("--gid")
+            .arg("20000")
+            .arg("--profile")
+            .arg(&supervisor_profile)
+            .arg("--socket")
+            .arg(supervisor_profile.join("cdp.sock"))
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
+            .arg("--")
+            .arg(&python)
+            .arg("-c")
+            .arg(
+                "import os, sys, time\n\
+                 pid = os.fork()\n\
+                 if pid == 0:\n os.close(1); os.close(2); time.sleep(1.5); os._exit(0)\n\
+                 sys.exit(7)\n",
+            )
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run browser helper with a forking browser");
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "the helper must pass the browser exit status through: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the helper must wait for adopted descendants before exiting ({:?})",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&supervisor_profile);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

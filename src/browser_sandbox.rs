@@ -269,6 +269,10 @@ impl BrowserProcess for RealBrowserProcess {
         if !self.reaped {
             return;
         }
+        // Adopted descendants are drained by the supervisor inside the
+        // browser helper (a subreaper that only ever waits for its own
+        // descendants, #159): the server never adopts browser orphans, so
+        // there is nothing to reap here.
         // Even when the leader was already a zombie, descendants may remain
         // in the process group. Confirm the group is gone after SIGKILL (the
         // leader's pid/pgid was pinned until the reap above).

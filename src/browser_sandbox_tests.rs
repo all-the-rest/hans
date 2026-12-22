@@ -555,6 +555,12 @@ fn stop_kills_whole_browser_process_group_including_children() {
     profiles.stop("alice").unwrap();
     wait_dead(leader);
     wait_dead(child_pid);
+    // The leader is reaped by `terminate` (try_wait), not merely a zombie:
+    // `/proc/<pid>` disappears only for a fully reaped process.
+    assert!(
+        !std::path::Path::new(&format!("/proc/{leader}")).exists(),
+        "the group leader must be reaped, not left as a zombie"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
