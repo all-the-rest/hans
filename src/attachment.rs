@@ -369,8 +369,8 @@ impl AttachmentRegistry {
             }
         }
         // A controller attach replaces the existing controller of this key, so
-        // it is net-zero for the owner/global caps (a page reload at the cap
-        // must not fail).
+        // it is net-zero for the per-owner cap (a page reload at the cap must
+        // not fail).
         let replaces = role == AttachmentRole::Controller
             && inner
                 .active

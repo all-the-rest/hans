@@ -716,6 +716,22 @@ fn there_is_no_global_cap_between_owners() {
 }
 
 #[test]
+fn owner_cap_is_128_attachments() {
+    let (registry, _) = setup(300);
+    // Pin the value, not just the constant: a regression to any value >= 33
+    // would keep the other cap tests green.
+    for index in 0..128 {
+        registry
+            .attach("user", &format!("ses_{index}"), "browser", 4, json!({}))
+            .unwrap();
+    }
+    assert_eq!(
+        registry.attach("user", "ses_128", "browser", 4, json!({})),
+        Err(AttachmentError::LimitReached)
+    );
+}
+
+#[test]
 fn controller_reattach_at_the_owner_cap_replaces_instead_of_failing() {
     let (registry, _) = setup(300);
     // Fill the owner cap: one controller per fifth session, viewers elsewhere.
