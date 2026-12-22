@@ -142,8 +142,8 @@ not a browser or sandbox feature. Endpoints live under
   invalidates its token and emits `attachment.replaced`; viewers are never
   replaced and never receive commands. A viewer can read the owner surface
   but cannot drive the browser: action/control routes require the
-  controller. Hard caps are 4 viewers per key, 16 attachments per owner and
-  64 globally (`409` beyond them).
+  controller. Hard caps are 4 viewers per key and 128 attachments per owner
+  (`409` beyond them); there is no global cap across owners.
 - `attachments.idleTtlSeconds` (strict block, default 300, 1..=3600) expires
   idle attachments; a peer loss detected when a command/result write fails
   marks the attachment disconnected with a documented 10 s grace. Expiry/

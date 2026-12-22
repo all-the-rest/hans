@@ -44,9 +44,10 @@ pub const MAX_QUEUE_DEPTH: usize = 16;
 /// Viewer attachments allowed per `(owner, session, surface)` in addition to
 /// the single controller attachment.
 pub const MAX_VIEWERS_PER_KEY: usize = 4;
-/// Total live attachments per owner, and across all owners.
-pub const MAX_ATTACHMENTS_PER_OWNER: usize = 16;
-pub const MAX_ATTACHMENTS_GLOBAL: usize = 64;
+/// Total live attachments per owner. There is no global cap: the pool is
+/// shared between owners and a fixed global limit let a few accounts block
+/// everyone else (hans#156).
+pub const MAX_ATTACHMENTS_PER_OWNER: usize = 128;
 /// Grace after `disconnect` before the attachment is removed and
 /// `attachment.detached` (reason `disconnected`) is emitted.
 pub const DISCONNECT_GRACE_MS: i64 = 10_000;
@@ -381,9 +382,7 @@ impl AttachmentRegistry {
                 .values()
                 .filter(|record| record.owner == owner)
                 .count();
-            if owner_total >= MAX_ATTACHMENTS_PER_OWNER
-                || inner.attachments.len() >= MAX_ATTACHMENTS_GLOBAL
-            {
+            if owner_total >= MAX_ATTACHMENTS_PER_OWNER {
                 return Err(AttachmentError::LimitReached);
             }
         }

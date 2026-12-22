@@ -695,6 +695,27 @@ fn viewer_and_owner_caps_are_enforced() {
 }
 
 #[test]
+fn there_is_no_global_cap_between_owners() {
+    let (registry, _) = setup(300);
+    // Formerly a global cap of 64 stopped the 65th attachment across owners,
+    // so two accounts could block everyone else (hans#156).
+    for owner in 0..2 {
+        for index in 0..33 {
+            registry
+                .attach(
+                    &format!("user{owner}"),
+                    &format!("ses_{index}"),
+                    "browser",
+                    4,
+                    json!({}),
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(registry.list("user1", "ses_32").len(), 1);
+}
+
+#[test]
 fn controller_reattach_at_the_owner_cap_replaces_instead_of_failing() {
     let (registry, _) = setup(300);
     // Fill the owner cap: one controller per fifth session, viewers elsewhere.
