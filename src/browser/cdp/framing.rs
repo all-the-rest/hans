@@ -151,6 +151,31 @@ pub fn parse_ws_frame(
     )))
 }
 
+/// NUL-delimited JSON framing of Chromium's `--remote-debugging-pipe`
+/// transport. Returns `Ok(None)` while no complete message is buffered.
+/// A message longer than `max_message` is rejected (and dropped from the
+/// buffer) instead of being accumulated without bound; callers close the
+/// connection on an error.
+pub fn take_nul_message(
+    buffer: &mut Vec<u8>,
+    max_message: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(end) = buffer.iter().position(|byte| *byte == 0) else {
+        if buffer.len() > max_message {
+            buffer.clear();
+            return Err("browser CDP message too large".to_string());
+        }
+        return Ok(None);
+    };
+    if end > max_message {
+        buffer.drain(..=end);
+        return Err("browser CDP message too large".to_string());
+    }
+    let mut message: Vec<u8> = buffer.drain(..=end).collect();
+    message.pop();
+    Ok(Some(message))
+}
+
 fn sha1(input: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     let bit_len = (input.len() as u64).wrapping_mul(8);

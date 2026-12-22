@@ -59,3 +59,36 @@ fn large_payload_length_roundtrips() {
     assert_eq!(used, encoded.len());
     assert_eq!(parsed.payload, payload);
 }
+
+#[test]
+fn nul_messages_split_multiple_complete_and_partial() {
+    let mut buffer = b"{\"id\":1}\0{\"id\":2,\"method\":\"x\"}\0{\"id\":3".to_vec();
+    assert_eq!(
+        take_nul_message(&mut buffer, 1024).unwrap().unwrap(),
+        b"{\"id\":1}"
+    );
+    assert_eq!(
+        take_nul_message(&mut buffer, 1024).unwrap().unwrap(),
+        b"{\"id\":2,\"method\":\"x\"}"
+    );
+    assert_eq!(take_nul_message(&mut buffer, 1024).unwrap(), None);
+    buffer.extend_from_slice(b"}\0");
+    assert_eq!(
+        take_nul_message(&mut buffer, 1024).unwrap().unwrap(),
+        b"{\"id\":3}"
+    );
+    assert!(buffer.is_empty());
+    assert_eq!(take_nul_message(&mut buffer, 1024).unwrap(), None);
+}
+
+#[test]
+fn nul_message_cap_rejects_instead_of_growing_unbounded() {
+    // No terminator yet and already over the cap.
+    let mut buffer = vec![b'a'; 17];
+    assert!(take_nul_message(&mut buffer, 16).is_err());
+    assert!(buffer.is_empty());
+    // A terminated message over the cap is rejected and drained too.
+    let mut buffer = b"0123456789abcdefg\0tail".to_vec();
+    assert!(take_nul_message(&mut buffer, 16).is_err());
+    assert_eq!(buffer, b"tail");
+}

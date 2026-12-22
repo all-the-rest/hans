@@ -7,6 +7,7 @@
 use super::{
     BrowserManager, BROWSER_GATE_ERROR, BROWSER_START_ERROR, BROWSER_TAB_ERROR, CDP_TIMEOUT,
 };
+use crate::browser::cdp::EventWait;
 use crate::browser::engine::{format_ax_tree, Context, Tab};
 use crate::browser::tools::{validate_result_url, BrowserCall};
 use crate::mcp::McpPrincipal;
@@ -45,13 +46,23 @@ impl BrowserManager {
                     .get("targetId")
                     .and_then(Value::as_str)
                     .ok_or("CDP createTarget returned no targetId")?;
-                let attached = request(
+                let target = target_id.to_string();
+                let attached = client.request_with_event(
                     "Target.attachToTarget",
                     json!({"targetId": target_id, "flatten": true}),
                     None,
+                    EventWait::new("Target.attachedToTarget", move |event| {
+                        event
+                            .pointer("/params/targetInfo/targetId")
+                            .and_then(Value::as_str)
+                            == Some(target.as_str())
+                    }),
+                    CDP_TIMEOUT,
+                    cancel,
                 )?;
                 let session = attached
-                    .get("sessionId")
+                    .pointer("/params/sessionId")
+                    .or_else(|| attached.get("sessionId"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();

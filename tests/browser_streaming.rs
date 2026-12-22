@@ -245,7 +245,11 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn config_value(dir: &Path, browser: Value) -> Value {
-    let binary = dir.join("fake-browser");
+    // The binary's directory is granted read-only to the browser, so it must
+    // not contain dataDir/socketDir/db/config.
+    let binary_dir = dir.join("bin");
+    std::fs::create_dir_all(&binary_dir).unwrap();
+    let binary = binary_dir.join("fake-browser");
     std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&binary, Permissions::from_mode(0o755)).unwrap();
     let socket_dir = dir.join("run");
@@ -277,8 +281,10 @@ fn engine_config(dir: &Path) -> Config {
         json!({"enabled": true, "engine": "cdp", "maxTextBytes": 4096}),
     );
     value["browser"]["sandbox"] = json!({
-        "binary": dir.join("fake-browser"),
+        "binary": dir.join("bin").join("fake-browser"),
         "socketDir": dir.join("run"),
+        // The fake source speaks CDP over an AF_UNIX socket, never a pipe.
+        "transport": "socket",
     });
     validate_config(&value, "streaming-engine-test").unwrap()
 }

@@ -26,7 +26,7 @@ use crate::browser_paths::{binary_accessible_for_ids, remove_browser_tree_in_bas
 use crate::browser_profile_dirs::{
     ensure_profile_dir, remove_stale_socket, tree_disk_usage, WalkError, BROWSER_PROFILE_DIR_NAME,
 };
-use crate::config::Config;
+use crate::config::{BrowserTransport, Config};
 use crate::db::now_ms;
 use crate::sandbox::{BrowserLaunch, Sandbox, BROWSER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES};
 use std::collections::BTreeMap;
@@ -36,6 +36,10 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+#[path = "browser_sandbox_cdp.rs"]
+mod cdp;
+pub use cdp::CdpPipe;
 
 pub const BROWSER_UNAVAILABLE_PREFIX: &str = "browser sandbox unavailable: ";
 
@@ -121,6 +125,11 @@ trait BrowserProcess: Send {
     fn pid(&self) -> u32;
     fn is_alive(&mut self) -> bool;
     fn terminate(&mut self);
+    /// Move the CDP pipe ends out of the process exactly once. The default
+    /// keeps test/in-process processes (no pipe) unchanged.
+    fn take_cdp_pipe(&mut self) -> Option<CdpPipe> {
+        None
+    }
 }
 
 struct RealBrowserProcess {
@@ -205,6 +214,13 @@ impl BrowserProcess for RealBrowserProcess {
         // not evidence that the process exited: keep treating it as alive so a
         // live browser is never reaped/deleted by mistake.
         !self.leader_exited_nowait()
+    }
+
+    fn take_cdp_pipe(&mut self) -> Option<CdpPipe> {
+        if self.reaped {
+            return None;
+        }
+        CdpPipe::take(&mut self.child)
     }
 
     fn terminate(&mut self) {
@@ -912,6 +928,21 @@ impl BrowserProfiles {
             return Err(unavailable("browser profiles are shutting down"));
         }
 
+        let cdp_pipe = self.config.sandbox.transport == BrowserTransport::Pipe;
+        // Hans builds the Chromium arguments for its own launcher; the test
+        // backend keeps the caller's raw args (its fake browser inspects them).
+        let launch_args: Vec<String> = match &self.backend {
+            Backend::Sandbox => {
+                let mut combined = Vec::new();
+                if cdp_pipe {
+                    combined.extend(cdp::default_browser_args(&profile_dir));
+                }
+                combined.extend(args.iter().cloned());
+                combined
+            }
+            #[cfg(test)]
+            Backend::Test(_) => args.to_vec(),
+        };
         let spawned: Result<Box<dyn BrowserProcess>, String> = match &self.backend {
             Backend::Sandbox => {
                 let launch = BrowserLaunch {
@@ -921,10 +952,11 @@ impl BrowserProfiles {
                     profile: &profile_dir,
                     socket: &socket_path,
                     binary: &binary,
-                    args,
+                    args: &launch_args,
                     memory_max_bytes: max_memory,
                     max_processes,
                     env_allowlist: &env_allowlist,
+                    cdp_pipe,
                 };
                 match self.sandbox.spawn_browser_process(&launch) {
                     Ok(child) => {

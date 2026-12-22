@@ -92,8 +92,11 @@ bleiben exklusiv dem Owner.
    Nicht-Secrets (`HANS_*`, Provider-Keys, Secret-/Auth-/Session-/Proxy-Namen
    werden schon in der Config und erneut im Helper abgewiesen), setzt
    Landlock nur auf Profil (rw) plus System-Runtime/Binary (ro) — ohne
-   Workspace, Shared Folders, `dataDir`, Config, DB, Secrets, `/proc`,
-   `/dev/shm` oder `/opt` — und startet ohne `sandbox.allowNetwork` gar nicht.
+   Workspace, Shared Folders, `dataDir`, Config, DB, Secrets, `/proc` oder
+   `/dev/shm`; `/opt` wird nicht pauschal freigegeben, aber das
+   Binary-Verzeichnis selbst (z. B. `/opt/chrome`) ist rekursiv lesbar, und
+   die Config-Validierung lehnt `/` sowie jedes Verzeichnis ab, das
+   geschützte Pfade enthält — und startet ohne `sandbox.allowNetwork` gar nicht.
    Im Root-Betrieb ist die per-User-Basis root-owned `0710` (Gruppe =
    Benutzer-GID), sodass der Sandbox-Benutzer `browser/` nicht umbenennen oder
    durch einen Symlink ersetzen kann; Profil-Cleanup löscht FD-relativ mit

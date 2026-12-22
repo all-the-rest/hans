@@ -208,11 +208,15 @@ struct Fixture {
 }
 
 fn config(dir: &Path, browser: Value, allow_network: bool) -> Config {
-    let binary = dir.join("fake-browser");
+    // The binary's directory is granted read-only to the browser, so it must
+    // not contain dataDir/socketDir/db/config.
+    let binary_dir = dir.join("bin");
+    std::fs::create_dir_all(&binary_dir).unwrap();
+    let binary = binary_dir.join("fake-browser");
     std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let socket_dir = dir.join("run");
-    std::fs::create_dir_all(&socket_dir).unwrap();
+    let run = dir.join("run");
+    std::fs::create_dir_all(&run).unwrap();
     let hash = hans::auth::hash_password("pw").unwrap();
     let mut value = json!({
         "secret": "0123456789abcdef0123456789abcdef",
@@ -234,7 +238,7 @@ fn config(dir: &Path, browser: Value, allow_network: bool) -> Config {
     });
     let mut browser = browser;
     if browser.get("engine").and_then(Value::as_str) != Some("mcp") {
-        browser["sandbox"] = json!({"binary": binary, "socketDir": socket_dir});
+        browser["sandbox"] = json!({"binary": binary, "socketDir": run, "transport": "socket"});
     }
     value["browser"] = browser;
     hans::config::validate_config(&value, "browser-engine-test").unwrap()

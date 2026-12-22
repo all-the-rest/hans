@@ -829,7 +829,11 @@ time.sleep(60)
     let socket_dir = dir.join("run");
     std::fs::create_dir_all(&socket_dir).unwrap();
     std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let binary = dir.join("fake-browser");
+    // The binary's directory is granted read-only to the browser, so it must
+    // not contain dataDir/shared/config/db.
+    let binary_dir = dir.join("bin");
+    std::fs::create_dir_all(&binary_dir).unwrap();
+    let binary = binary_dir.join("fake-browser");
     std::fs::write(&binary, SCRIPT).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
 

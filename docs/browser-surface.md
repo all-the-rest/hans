@@ -52,18 +52,29 @@ UID/GID class (group-, world- or sandbox-eligible-UID-owned paths, including
 the reserved GID 999; sticky root directories such as `/tmp` are exempt), and
 must not overlap `sandbox.dataDir`, `sandbox.sharedFolders`, a configured
 user workspace or `sandbox.socketDir`; no auto-install, auto-download or
-discovery exists. `socketDir` must be absolute, canonical, an existing
+discovery exists. The helper grants the binary's **whole directory**
+read/execute (Chromium loads `icudtl.dat`, `*.pak` and locales next to the
+executable), so validation also rejects `/` as that directory and every
+directory that contains `sandbox.dataDir`, `browser.sandbox.socketDir`,
+`sandbox.sharedFolders`, a user workspace, the database or the config file
+(fixed errors that name no path). `socketDir` must be absolute, canonical, an existing
 writable non-world-writable directory and must not overlap `sandbox.dataDir`,
 the database, the config file, `sandbox.sharedFolders` or a configured user
 workspace. `sandbox` accepts exactly `enabled` (default `true`), `binary`,
 `socketDir`, `idleTTL` (seconds, default 300, 1..=86400), `maxMemory` (bytes,
-default 2 GiB, >0), `maxProcesses` (default 64, >0) and `envAllowlist`
+default 2 GiB, >0; enforced as the cgroup `memory.max` RSS deck only when
+`sandbox.cgroupRoot` is configured - without a cgroup the browser gets just
+the finite address-space backstop described below), `maxProcesses` (default
+64, >0), `transport` (`"pipe"` default or `"socket"`) and `envAllowlist`
 (array of unique POSIX env names; secret-like names — `HANS_*`, `*_KEY`,
 `*_SECRET`, `*_TOKEN`, `*_PASSWORD`/`*_PASSWD`/`*_PASS`, `*_CREDENTIAL*`,
 secret/auth/session/agent/netrc words — and any `PROXY` variable are rejected
 at startup and again in the helper). `browser.sandbox.socketDir` is
-operator-validated config; the actual CDP socket is always `<profile>/cdp.sock`
-inside the per-user profile directory. The session ID is validated at the start
+operator-validated config and stays required with both transports; with the
+default `transport: "pipe"` no socket is created at all (the CDP channel is
+the helper's stdin/stdout pair), and only `transport: "socket"` uses the
+actual `<profile>/cdp.sock` inside the per-user profile directory. The
+session ID is validated at the start
 boundary but never selects the path, and no caller-supplied socket path is
 accepted. `hans doctor`
 reports a sanitized `browser` summary (no paths or env values).
@@ -76,7 +87,10 @@ are still validated at the start boundary (`^[A-Za-z0-9_-]{1,128}$`, path
 separators, `..`, dots and overlong IDs rejected) but no longer select the
 profile path. The CDP socket is always `<profile>/cdp.sock`, a direct child of
 the profile and at most 107 bytes for `AF_UNIX`; it is never TCP loopback,
-never discovered and never a caller-supplied path. Before `connect`, the
+never discovered and never a caller-supplied path. This socket path applies to
+`transport: "socket"` only; the default `transport: "pipe"` talks
+NUL-delimited CDP JSON over the helper's stdin/stdout pipe (Chromium fds 3/4)
+and creates no socket. Before `connect`, the
 root server `lstat`s the path and refuses anything that is not a real socket
 of the profile's sandbox UID; a planted symlink is never followed. The path
 can still be swapped between that check and `connect`, so a raced replacement
@@ -157,9 +171,10 @@ outlives the process TTL; a contended owner lock only defers a reap to the
 next tick instead of dropping the context.
 
 **Helper mode `hans sandbox-exec --browser`.** Accepts `--uid`, `--gid`,
-`--profile`, `--socket`, `--allow-network`, `--parent-pid`, `--cgroup-root`,
-`--memory-max`, `--pids-max`, repeatable `--env NAME` and `-- <binary>
-args...`. The helper refuses to run unless euid is root and `--uid`/`--gid`
+`--profile`, `--socket`, `--allow-network`, `--cdp-pipe`, `--parent-pid`,
+`--cgroup-root`, `--memory-max`, `--pids-max`, repeatable `--env NAME` and
+`-- <binary> args...`. The helper refuses to run unless euid is root and
+`--uid`/`--gid`
 are dedicated IDs `>= 1000` (no local fallback, no UID 0, no system IDs and no reserved `999`); it validates the
 profile, direct-child socket (no existing path/symlink, AF_UNIX length),
 canonical executable and env names before dropping, chowns/chmods the profile
@@ -172,18 +187,33 @@ re-checks executable access after the drop, `chdir`s into the profile and
 `exec`s the binary. The server additionally refuses to spawn if the pinned
 binary or any ancestor directory is not executable/traversable by the
 target UID/GID, or is writable by that UID/GID (or the reserved traversal
-GID) or world-writable outside a root-owned sticky directory. It uses
+GID) or world-writable outside a root-owned sticky directory. With
+`--cdp-pipe` it `dup2`s stdin to fd 3 and stdout to fd 4 immediately before
+`exec` (Chromium's `--remote-debugging-pipe` protocol); the server spawns the
+helper with piped stdin/stdout and discarded stderr, so no `pre_exec`
+file-descriptor trick is needed in the multithreaded server. It uses
 dedicated limits — `RLIMIT_CORE=0`, `RLIMIT_NOFILE=4096`, `RLIMIT_FSIZE=512
-MiB`, `RLIMIT_AS=maxMemory`, `RLIMIT_NPROC=maxProcesses` after the drop and
+MiB`, `RLIMIT_AS=1 TiB` (a finite backstop, not a usable cap: Chromium
+reserves huge virtual address ranges, 2 GiB and 64 GiB empirically killed it
+and 1 TiB ran; `maxMemory` is the RSS deck only via cgroup `memory.max`, and
+without a cgroup only this VA backstop exists), `RLIMIT_NPROC=maxProcesses`
+after the drop and
 **no `RLIMIT_CPU`** (no short-command 300 s CPU kill; long-lived browsers are
 stopped by the server idle TTL). With `sandbox.cgroupRoot`, browser limits go
 to a sibling group `<root>/hans-browser-<uid>` so they never overwrite the
 shell-command group `<root>/hans-<uid>`; missing controller files fail closed.
 Landlock ABI >= 4 is required: writable access is only the profile hierarchy
-(including `tmp/`), read-only system runtime plus the exact binary path, and deliberately
+(including `tmp/`), read-only system runtime plus the exact binary path and,
+after the UID drop proves it is not writable by the sandbox UID/GID class, the
+binary's directory (Chromium loads `icudtl.dat`, `*.pak` and locales next to
+the executable; a writable directory fails closed with a fixed error that
+names no path). Deliberately
 **no** workspace, `sandbox.sharedFolders`, `dataDir`, config, database,
-secrets, `/proc`, `/dev/shm` or `/opt` (the binary itself is still allowed by
-exact path if placed elsewhere). Because Landlock cannot subtract from the
+secrets, `/proc` or `/dev/shm`. `/opt` is not granted as a whole, but the
+binary's own directory is granted recursively - including `/opt/chrome` when
+the binary lives there - after startup validation proved it is not `/` and
+contains none of the protected paths above. The binary itself is still
+allowed by exact path if placed elsewhere. Because Landlock cannot subtract from the
 read-only system roots (`/usr`, `/bin`, `/lib*`, `/etc/ssl`, `/etc/fonts`,
 `/etc/hosts`, ...), startup validation rejects `sandbox.sharedFolders`,
 `dataDir`, db and config file paths overlapping those roots whenever the
@@ -200,6 +230,27 @@ signal while the server lives; grandchildren are not guaranteed on abrupt
 server death) and process
 groups terminated on normal stop/reap/session/user cleanup ensure the
 browser process tree is cleaned up on normal stop.
+
+**Chromium arguments.** Hans builds them itself (`default_browser_args`) and
+takes none from tool input or an operator wrapper: `--remote-debugging-pipe`,
+`--user-data-dir=<profile>`, `--headless=new`, `--no-sandbox` (Chromium's own
+sandbox cannot initialize inside Hans' Landlock/seccomp/UID sandbox, which
+replaces it), `--disable-dev-shm-usage`, `--disable-gpu`, `--no-first-run`,
+`--no-default-browser-check`, `--no-zygote`, `--in-process-gpu` and
+`--use-gl=swiftshader`. The zygote probes `/proc` (deliberately not exposed)
+and dies, and the child draws another process to confine; software GL is
+what lets the confined tree composite a screenshot at all. The operator pins
+only the binary.
+
+**`--no-sandbox` trade-off.** Hans' Landlock/seccomp/UID sandbox is one
+domain over the whole browser tree, not a per-renderer sandbox. Chromium's
+own sandbox is disabled (`--no-sandbox`) because it cannot initialize inside
+that domain, so a compromised renderer is not contained by a second Chromium
+boundary: it reaches the browser process and the owner's profile (cookies,
+logins) under the same sandbox UID. The kernel sandbox still bounds the whole
+tree to the profile plus read-only runtime, and per-user UID separation keeps
+it away from other owners and the server, but the profile is
+credential-equivalent and must be treated as such.
 
 **Fail-closed gates.** `sandbox.allowNetwork: false` means no browser process
 is started and no page traffic occurs. Start also refuses without creating a
@@ -272,8 +323,9 @@ Identity comes from the authenticated principal, never from tool arguments.
 
 - `engine: "cdp"` (built-in): lazily resolves a #90 `BrowserProfiles` profile
   through `SandboxProfileSource`, waits `starting→ready→failed|unsupported`
-  with a bounded barrier, and connects a minimal RFC 6455 client to the
-  registry's `AF_UNIX` `cdp.sock`. Idle TTL, prewarm and per-user/global
+  with a bounded barrier, and connects a minimal CDP client over the default
+  stdio pipe (or the RFC 6455 WebSocket on `transport: "socket"` against the
+  registry's `AF_UNIX` `cdp.sock`). Idle TTL, prewarm and per-user/global
   concurrency caps live in the shared manager; the slow start never holds the
   context lock, so caps are visible to concurrent calls. No profile is started
   when any gate fails.

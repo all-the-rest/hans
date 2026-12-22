@@ -6,10 +6,11 @@ one. The operator pins an executable and Hans validates it fail-closed.
 ## Supported engine
 
 - Engine: a Chromium/Chrome (or headless-shell) binary that speaks the Chrome
-  DevTools Protocol over `AF_UNIX` and supports
-  `--remote-debugging-pipe`-free `DevToolsActivePort`-style startup on a Unix
-  socket. Hans connects to `<profile>/cdp.sock`, so the binary must be able to
-  listen on a Unix socket.
+  DevTools Protocol. The default `transport: "pipe"` drives stock Chromium
+  through `--remote-debugging-pipe` (NUL-delimited CDP JSON on fds 3/4), so no
+  operator wrapper is needed. The legacy `transport: "socket"` expects the
+  binary to listen on `$HANS_BROWSER_SOCKET` (`AF_UNIX`); use it only with an
+  existing wrapper.
 - There is no version allowlist yet: CDP is negotiated at runtime and an
   incompatible binary fails the start (fixed error, no page traffic). Report a
   version with `hans doctor` (see below) when filing a bug.
@@ -66,9 +67,33 @@ reports only the first dotted numeric version token (`{"detected": true,
 "version": "120.0.6099.109"}`); paths, vendor text and build metadata are
 dropped. Without a configured binary the field is `null`.
 
+## Version pinning and upgrades
+
+The operator pins the executable (`browser.sandbox.binary`), its version and
+its checksum in the deployment; Hans never downloads or updates it. With the
+default `transport: "pipe"` Hans builds every Chromium argument itself
+(including `--remote-debugging-pipe` and `--user-data-dir`), so a stock
+headless-shell runs unmodified. `transport: "socket"` is the compatibility
+path: Hans then starts the pinned executable with no arguments, so it must
+listen for CDP on `$HANS_BROWSER_SOCKET`; a stock Chromium binary does not do
+that by itself.
+
+An upgrade is independent of a Hans release: CDP is negotiated at runtime, so
+a new browser version needs no new Hans build. The risk is a CDP
+incompatibility (a removed or renamed domain/method), not a Hans version
+bound. After every upgrade re-run `hans doctor` (the version probe) and the
+real-browser smoke.
+
+There is deliberately no hard version allowlist: it would force operators to
+stay on old, vulnerable browsers.
+
+Tested pair (a report, not a requirement): Hans v0.17.1 (the first release
+with #157, the pipe transport) with Chromium `159.0.8154.6`, SHA-256
+`24eb0a14de64ab0c9c2e283a5512ca817db64af8fd853cdb4d818f19a8e23b9b`.
+
 ## Verification status
 
-Verified on this host without a real browser:
+Verified without a real browser (CI gates):
 
 - `tests/browser_engine.rs` and `tests/browser_streaming.rs` drive a fake
   `AF_UNIX` CDP peer through the real engine, frame pump, artifact store and
@@ -77,10 +102,15 @@ Verified on this host without a real browser:
   single-use ticket and controller-only action rejection.
 - `e2e/tests/browser.spec.js` covers the #148 web pane attach/detach flow.
 
-Not verified here: a real Chromium under the sandbox helper. The helper
-requires root (`hans sandbox-exec --browser` refuses non-root), and this
-development host runs as an unprivileged user. A real-browser smoke must run
-on a root-capable deployment:
+Verified once by hand in this change with a real browser (root via `sudo`,
+pinned `chrome-headless-shell` `159.0.8154.6`, pipe transport): `hans serve`
+with `browser.enabled: true`, a scripted `browser_open` on a local page,
+controller attachment, owner takeover, JPEG frames with the expected colors,
+a click that navigated to the linked page, and
+`DELETE /api/sessions/:id/browser/profile` removing the profile. The smoke
+is a report from one host, not a gate; CI still uses fake CDP only.
+
+A real-browser smoke must run on a root-capable deployment:
 
 1. `hans doctor` with the pinned binary configured (version detected).
 2. Start `hans serve` with `browser.enabled: true` and a `browser`-permitted
@@ -88,7 +118,5 @@ on a root-capable deployment:
 3. Open a session in the web UI, attach as controller, take control, open a
    page, confirm a frame appears and a click action is applied.
 4. Confirm `DELETE /api/sessions/:id/browser/profile` stops the process and
-   removes the profile.
-
-CI deliberately uses fake CDP only; the real-browser smoke is a manual
-deployment check, not a gate.
+   removes the profile (detach active browser attachments first: the frame
+   pump restarts the browser otherwise).

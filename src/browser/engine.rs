@@ -6,7 +6,7 @@
 //! its CDP socket path comes exclusively from the #90 profile registry.
 
 use super::cdp::{CdpClient, EventCallback};
-use crate::browser_sandbox::BrowserProfiles;
+use crate::browser_sandbox::{BrowserProfiles, CdpPipe};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -48,6 +48,12 @@ pub trait ProfileSource: Send + Sync {
         args: &[String],
     ) -> Result<ResolvedProfile, String>;
     fn touch(&self, username: &str, session_id: &str);
+    /// Move the browser's CDP pipe ends out exactly once (pipe transport).
+    /// The default `None` keeps test sources and the socket transport on the
+    /// existing `AF_UNIX`/WebSocket path.
+    fn take_pipe(&self, _username: &str) -> Option<CdpPipe> {
+        None
+    }
     /// Terminate the owner's shared browser process. Stored profile data is
     /// kept on disk.
     fn stop(&self, username: &str) -> Result<bool, String>;
@@ -93,6 +99,9 @@ impl ProfileSource for SandboxProfileSource {
     }
     fn touch(&self, username: &str, session_id: &str) {
         self.profiles.touch(username, session_id);
+    }
+    fn take_pipe(&self, username: &str) -> Option<CdpPipe> {
+        self.profiles.take_cdp_pipe(username)
     }
     fn stop(&self, username: &str) -> Result<bool, String> {
         self.profiles.stop(username)
