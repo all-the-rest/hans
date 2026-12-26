@@ -47,3 +47,25 @@ strip = "symbols"
 [workspace]
 members = ["."]
 exclude = ["vendor/psychoscript", "legacy", "ui-blocks"]
+
+# --- Disk usage of dev builds (2026-12-26) ------------------------------------
+# Full debug info (the dev default) makes target/ grow to tens of GB over
+# time (measured across the owner's repos: 32G prime-photos, 45G hex;
+# hex upstream documented ~19G per worktree for full debug info).
+# "line-tables-only" keeps function names and file:line in backtraces;
+# dependencies carry no debug info at all. Incremental compilation stays
+# on (dev default) — the saving is debug data, not recompile speed.
+# Full debug info on demand: cargo build|test --profile debug (below).
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+debug = false
+
+# Escape hatch: full debug info for everything (own crates and deps).
+[profile.debug]
+debug = true
+
+[profile.debug.package."*"]
+debug = true
