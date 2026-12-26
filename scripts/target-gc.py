@@ -39,9 +39,11 @@ SAFETY (fail-closed)
 --------------------
 - The resolved target must be a real (non-symlinked) directory inside this
   checkout, carrying Cargo's CACHEDIR.TAG signature and a debug/ or release/
-  directory; it must not be the checkout root or an ancestor of it. All path
-  components inside the checkout must be real directories, never symlinks or
-  junctions. Default roots are the four declared paths; an explicit
+  directory; it must not be the checkout root or an ancestor of it. The
+  final component and the resolved path are checked (no symlinked root, no
+  escape from the checkout via symlinked parents); components are validated
+  on the resolved path, so a symlinked parent that stays inside the
+  checkout is accepted. Default roots are the four declared paths; an explicit
   --target-dir / $CARGO_TARGET_DIR overrides them with exactly one validated
   root and never sweeps the defaults. Sibling workspaces are never traversed.
 - Only regular files whose every link's mtime is at least --min-age-days old
@@ -226,7 +228,7 @@ def is_safe_target(target: str, repo_root: str) -> bool:
         current = os.path.join(current, part)
         try:
             if is_reparse_or_link(current) or not stat.S_ISDIR(os.lstat(current).st_mode):
-                return False  # no symlinked parent directories inside the checkout
+                return False  # components of the resolved path inside the checkout
         except OSError:
             return False
     for name in (".git", "Cargo.toml", LOCK_NAME):
