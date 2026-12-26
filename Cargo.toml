@@ -55,7 +55,7 @@ exclude = ["vendor/psychoscript", "legacy", "ui-blocks"]
 # "line-tables-only" keeps function names and file:line in backtraces;
 # dependencies carry no debug info at all. Incremental compilation stays
 # on (dev default) — the saving is debug data, not recompile speed.
-# Full debug info on demand: cargo build|test --profile debug (below).
+# Full debug info on demand: cargo build|test --profile dev-fulldebug (below).
 [profile.dev]
 debug = "line-tables-only"
 incremental = true
@@ -64,8 +64,9 @@ incremental = true
 debug = false
 
 # Escape hatch: full debug info for everything (own crates and deps).
-[profile.debug]
+[profile.dev-fulldebug]
+inherits = "dev"
 debug = true
 
-[profile.debug.package."*"]
+[profile.dev-fulldebug.package."*"]
 debug = true
