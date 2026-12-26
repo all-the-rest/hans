@@ -20,8 +20,11 @@ use std::time::Duration;
 const ALICE_HASH: &str = "scrypt$16$test-salt-alice$PD5g5MXSF24JN7QKJ19OriT_q48tuOyOVOYeaCgJSPU";
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hans-browser-test-{name}-{}-{}",
+    // Config/helper paths must be canonical; use short canonical /tmp
+    // instead of macOS's long /private/var/... per-user temp tree.
+    let tmp_root = std::fs::canonicalize("/tmp").unwrap();
+    let dir = tmp_root.join(format!(
+        "hans-bt-{name}-{}-{}",
         std::process::id(),
         hans::db::now_ms()
     ));

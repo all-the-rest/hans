@@ -36,39 +36,68 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 const HELPER_COMMAND: &str = "sandbox-exec";
 
 // Landlock syscall numbers are the same on every architecture (generic table).
+#[cfg(target_os = "linux")]
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+#[cfg(target_os = "linux")]
 const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+#[cfg(target_os = "linux")]
 const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+#[cfg(target_os = "linux")]
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+#[cfg(target_os = "linux")]
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
+#[cfg(target_os = "linux")]
 const ACCESS_EXECUTE: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
 const ACCESS_WRITE_FILE: u64 = 1 << 1;
+#[cfg(target_os = "linux")]
 const ACCESS_READ_FILE: u64 = 1 << 2;
+#[cfg(target_os = "linux")]
 const ACCESS_READ_DIR: u64 = 1 << 3;
+#[cfg(target_os = "linux")]
 const ACCESS_REMOVE_DIR: u64 = 1 << 4;
+#[cfg(target_os = "linux")]
 const ACCESS_REMOVE_FILE: u64 = 1 << 5;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_CHAR: u64 = 1 << 6;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_DIR: u64 = 1 << 7;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_REG: u64 = 1 << 8;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_SOCK: u64 = 1 << 9;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_FIFO: u64 = 1 << 10;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_BLOCK: u64 = 1 << 11;
+#[cfg(target_os = "linux")]
 const ACCESS_MAKE_SYM: u64 = 1 << 12;
+#[cfg(target_os = "linux")]
 const ACCESS_REFER: u64 = 1 << 13;
+#[cfg(target_os = "linux")]
 const ACCESS_TRUNCATE: u64 = 1 << 14;
 
+#[cfg(target_os = "linux")]
 const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
 const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
+#[cfg(target_os = "linux")]
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+#[cfg(target_os = "linux")]
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+#[cfg(target_os = "linux")]
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
+#[cfg(target_os = "linux")]
 const BPF_LD_W_ABS: u16 = 0x20;
+#[cfg(target_os = "linux")]
 const BPF_JMP_JEQ_K: u16 = 0x15;
+#[cfg(target_os = "linux")]
 const BPF_RET_K: u16 = 0x06;
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
@@ -76,12 +105,14 @@ struct RulesetAttr {
     scoped: u64,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C, packed)]
 struct PathBeneathAttr {
     allowed_access: u64,
     parent_fd: i32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SockFilter {
@@ -91,12 +122,14 @@ struct SockFilter {
     k: u32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct SockFprog {
     len: u16,
     filter: *const SockFilter,
 }
 
+#[cfg(target_os = "linux")]
 fn landlock_abi() -> i32 {
     let result = unsafe {
         libc::syscall(
@@ -109,6 +142,7 @@ fn landlock_abi() -> i32 {
     result.max(0) as i32
 }
 
+#[cfg(target_os = "linux")]
 fn fs_rights(abi: i32, writable: bool) -> u64 {
     let mut rights = ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_READ_DIR;
     if writable {
@@ -132,6 +166,7 @@ fn fs_rights(abi: i32, writable: bool) -> u64 {
     rights
 }
 
+#[cfg(target_os = "linux")]
 fn add_path(ruleset_fd: i32, path: &Path, requested: u64, required: bool) -> Result<(), String> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("path contains a NUL byte: {}", path.display()))?;
@@ -182,6 +217,7 @@ fn add_path(ruleset_fd: i32, path: &Path, requested: u64, required: bool) -> Res
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn apply_landlock(
     workspace: &Path,
     tmp: &Path,
@@ -281,6 +317,7 @@ fn apply_landlock(
     Ok(abi)
 }
 
+#[cfg(target_os = "linux")]
 fn audit_arch() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -296,6 +333,7 @@ fn audit_arch() -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn denied_syscalls() -> Vec<libc::c_long> {
     let mut denied: Vec<libc::c_long> = vec![
         libc::SYS_mount,
@@ -346,6 +384,7 @@ fn denied_syscalls() -> Vec<libc::c_long> {
     denied
 }
 
+#[cfg(target_os = "linux")]
 fn apply_seccomp(allow_network: bool) -> Result<(), String> {
     let mut filter: Vec<SockFilter> = Vec::with_capacity(512);
     let push = |filter: &mut Vec<SockFilter>, code: u16, k: u32, jt: u8, jf: u8| {
@@ -414,6 +453,31 @@ fn apply_seccomp(allow_network: bool) -> Result<(), String> {
     Ok(())
 }
 
+// Non-Linux platforms have no Landlock/seccomp: report unavailable so
+// `create` falls back to Local outside the helper, and the helper itself
+// (sandbox_exec_main) fails closed instead of exec'ing unsandboxed.
+#[cfg(not(target_os = "linux"))]
+fn landlock_abi() -> i32 {
+    -1
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_landlock(
+    _workspace: &Path,
+    _tmp: &Path,
+    _shared: &[PathBuf],
+    _data_dir: &Path,
+    _allow_network: bool,
+) -> Result<i32, String> {
+    Err("Landlock is unavailable on this platform".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_seccomp(_allow_network: bool) -> Result<(), String> {
+    Err("seccomp is unavailable on this platform".to_string())
+}
+
+#[cfg(target_os = "linux")]
 fn limit(resource: libc::__rlimit_resource_t, value: libc::rlim_t) {
     let limit = libc::rlimit {
         rlim_cur: value,
@@ -424,12 +488,19 @@ fn limit(resource: libc::__rlimit_resource_t, value: libc::rlim_t) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn apply_limits() {
     limit(libc::RLIMIT_CORE, 0);
     limit(libc::RLIMIT_NOFILE, 1024);
     limit(libc::RLIMIT_FSIZE, 256 * 1024 * 1024);
     limit(libc::RLIMIT_CPU, 300);
     limit(libc::RLIMIT_AS, 2 * 1024 * 1024 * 1024);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_limits() {
+    // No __rlimit_resource_t on this platform's libc; the helper fails
+    // closed earlier via apply_landlock/apply_seccomp, so this is inert.
 }
 
 fn parse_number(text: &str, name: &str) -> Result<u32, String> {
@@ -607,6 +678,7 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
             );
             return 125;
         }
+        #[cfg(target_os = "linux")]
         limit(libc::RLIMIT_NPROC, 512);
     }
 
@@ -630,7 +702,9 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     }
 
     unsafe {
+        #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
         // The server may legitimately be PID 1 in a container, so compare with
         // the PID it passed rather than treating 1 as "parent died".

@@ -73,7 +73,7 @@ fn connect_rejects_a_cross_uid_peer_after_lstat_passes_when_root() {
 /// Minimal CDP peer for the root-only accept test: binds `cdp.sock` as the
 /// sandbox UID, answers the WebSocket upgrade and exits.
 const SECOND_PROCESS_CDP: &str = r#"
-import base64, hashlib, socket, sys
+import base64, hashlib, socket, sys, time
 path, ready = sys.argv[1], sys.argv[2]
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(path)
@@ -93,6 +93,9 @@ for line in data.decode("latin1").split("\r\n"):
         key = line.split(":", 1)[1].strip()
 accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
 conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n").encode())
+# Keep the peer open while the client finishes setup (macOS rejects
+# SO_RCVTIMEO changes on a socket already at EOF); then close.
+time.sleep(2)
 conn.close()
 "#;
 

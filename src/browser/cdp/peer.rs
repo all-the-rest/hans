@@ -46,23 +46,48 @@ pub(super) fn check_socket_path(path: &Path, expected_uid: u32) -> Result<(), St
 /// CDP socket or a root-accessible `AF_UNIX` socket. The error text is fixed
 /// and never echoes the path or the observed credentials.
 pub(super) fn check_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), String> {
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream` owns a live AF_UNIX fd; `credentials` and `len` are
-    // valid writable storage of the size passed to `getsockopt`.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(credentials).cast(),
-            &mut len,
-        )
+    #[cfg(target_os = "linux")]
+    let peer_uid = {
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `stream` owns a live AF_UNIX fd; `credentials` and `len` are
+        // valid writable storage of the size passed to `getsockopt`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::addr_of_mut!(credentials).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err("browser CDP peer credentials unavailable".to_string());
+        }
+        credentials.uid
     };
-    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
-        return Err("browser CDP peer credentials unavailable".to_string());
-    }
-    if !peer_uid_allowed(credentials.uid, expected_uid) {
+    #[cfg(not(target_os = "linux"))]
+    let peer_uid = {
+        // macOS/BSD equivalent: LOCAL_PEERCRED yields an `xucred`.
+        let mut credentials: libc::xucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+        // SAFETY: `stream` owns a live AF_UNIX fd; `credentials` and `len` are
+        // valid writable storage of the size passed to `getsockopt`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERCRED,
+                std::ptr::addr_of_mut!(credentials).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::xucred>() {
+            return Err("browser CDP peer credentials unavailable".to_string());
+        }
+        credentials.cr_uid
+    };
+    if !peer_uid_allowed(peer_uid, expected_uid) {
         return Err("browser CDP peer rejected".to_string());
     }
     Ok(())

@@ -563,7 +563,9 @@ fn shared_tmp(name: &str) -> std::path::PathBuf {
     ));
     std::fs::create_dir_all(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    // Config paths must be canonical (no symlink components); macOS's
+    // per-user temp under /var/... resolves through /private/var.
+    std::fs::canonicalize(&path).unwrap()
 }
 
 #[test]

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! #77: sandboxed stdio MCP servers per `(server, session_id)` pool entry.
 //! Uses a tiny Python MCP stdio server inside the real Landlock sandbox so
 //! confinement, env allowlisting, workspace cwd and per-session process

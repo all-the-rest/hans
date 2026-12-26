@@ -169,8 +169,8 @@ pub fn disposable_candidates(
               WHERE EXISTS (
                 SELECT 1 FROM session_compactions n
                  WHERE n.session_id = c.session_id
-                   AND (n.created_at, n.upto_message_id, n.id)
-                       > (c.created_at, c.upto_message_id, c.id))",
+                   AND (n.created_at, n.upto_message_id, n.rowid)
+                       > (c.created_at, c.upto_message_id, c.rowid))",
         )?,
         drafts: scalar(
             &conn,
@@ -275,9 +275,9 @@ pub fn sweep_disposable(
                     WHERE EXISTS (
                       SELECT 1 FROM session_compactions n
                        WHERE n.session_id = c.session_id
-                         AND (n.created_at, n.upto_message_id, n.id)
-                             > (c.created_at, c.upto_message_id, c.id))
-                    ORDER BY c.created_at, c.upto_message_id, c.id LIMIT ?1)",
+                         AND (n.created_at, n.upto_message_id, n.rowid)
+                             > (c.created_at, c.upto_message_id, c.rowid))
+                    ORDER BY c.created_at, c.upto_message_id, c.rowid LIMIT ?1)",
                 params![batch],
             )
             .map_err(|error| error.to_string())? as u64;
@@ -685,7 +685,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             latest.id, "cmp_c",
-            "reader order is created_at, upto, id DESC"
+            "reader order is created_at, upto, rowid DESC"
         );
         let candidates = disposable_candidates(&store, &config.retention, now).unwrap();
         assert_eq!(candidates.compactions, 2, "dry-run uses reader ordering");

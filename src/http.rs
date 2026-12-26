@@ -1376,6 +1376,12 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // The listener is non-blocking only to poll shutdown; the
+                // per-connection handlers expect blocking streams. On
+                // macOS/BSD an accepted socket inherits O_NONBLOCK from
+                // the listener, which would break blocking reads (and
+                // make disconnect watchers in SSE handlers cancel turns).
+                let _ = stream.set_nonblocking(false);
                 if active.load(Ordering::Relaxed) >= 512 {
                     drop(stream);
                     continue;
