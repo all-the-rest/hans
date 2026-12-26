@@ -419,6 +419,19 @@ class TargetGCTests(unittest.TestCase):
                 self.assertTrue(any("cannot create lock" in line for line in lines))
             self.assertTrue(messages)
 
+    def test_dry_run_needs_no_lock_and_touches_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            old = target / "debug" / "old"
+            make_file(old, MIB, 2 * DAY)
+            lock = target / gc_mod.LOCK_NAME
+            lock.write_text("99999\n")
+            result, _ = run_gc(target, 0, dry_run=True)
+            # A held lock must not blind a dry run: it acquires none.
+            self.assertEqual(result.freed_bytes, MIB)
+            self.assertTrue(old.exists())
+            self.assertEqual(lock.read_text(), "99999\n")
+
     def test_lock_write_failure_removes_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "target"
@@ -1267,24 +1280,26 @@ class HansRootsAndIntegrationTests(unittest.TestCase):
                     capture_output=True, text=True, env=env,
                 )
                 self.assertEqual(proc.returncode, expected_code)
-                self.assertIn("==> target gc", proc.stdout)
-                self.assertIn("freed", proc.stdout)
-                for artifact in artifacts:
-                    self.assertFalse(artifact.exists(), str(artifact))
+                if expected_code == 0:
+                    self.assertIn("==> target gc", proc.stdout)
+                    self.assertIn("freed", proc.stdout)
+                    for artifact in artifacts:
+                        self.assertFalse(artifact.exists(), str(artifact))
+                else:
+                    # GC runs only after a fully green gate, never on failure.
+                    self.assertNotIn("==> target gc", proc.stdout)
+                    for artifact in artifacts:
+                        self.assertTrue(artifact.exists(), str(artifact))
                 self.assertTrue((sibling / "debug" / "sibling-old").exists())
 
-    def test_ci_workflow_invokes_gc_after_canonical_checks_without_schedule(self):
+    def test_ci_workflow_does_not_run_gc_or_schedule_sweep(self):
+        # CI must not run GC: a step would execute before Swatinem/rust-cache's
+        # post-save and evict the oldest restored cache artefacts into the
+        # persisted cache. GC is local-only via scripts/check.sh.
         text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("schedule:", text)  # no daily sweep
-        self.assertEqual(text.count("python3 scripts/target-gc.py || true"), 2)
-        ui_test = text.index("name: Test the shared UI block schema")
-        first_gc = text.index("name: Bound Cargo target growth", ui_test)
-        self.assertLess(ui_test, first_gc)
-        wasm_check = text.index("name: Check the wasm32 Web port")
-        second_gc = text.index("name: Bound Cargo target growth", wasm_check)
-        self.assertLess(wasm_check, second_gc)
-        for marker in (text[first_gc:first_gc + 120], text[second_gc:second_gc + 120]):
-            self.assertIn("if: always()", marker)
+        self.assertNotIn("python3 scripts/target-gc.py", text)
+        self.assertNotIn("Bound Cargo target growth", text)
 
 
 if __name__ == "__main__":

@@ -13,11 +13,13 @@ die Defektklassen, die der Standard-Stack nicht sieht, und die offenen Flächen.
 | visual | `e2e: pnpm run test:screenshots` (separate Config, `@screenshot`) | „Sieht das gut aus?“ – Pixel-Sektionen plus Coverage-JSON für Desktop und 390px, bewusst **nicht** in CI. |
 
 `scripts/check.sh` führt den Fast-Tier in dieser Reihenfolge aus und begrenzt
-danach im `EXIT`-Trap die vier Cargo-Target-Roots (`target`,
-`clients/desktop-rune/target`, `clients/web-rune/target`, `ui-blocks/target`)
-per `scripts/target-gc.py`, ohne den ursprünglichen Exit-Status zu maskieren;
-CI ruft denselben Schritt am Ende der Jobs `test` und `rune-clients` auf.
-Regeln, Fail-Closed-Prüfungen und Regressionstests: `docs/target-gc.md`.
+danach im `EXIT`-Trap **nur bei vollständig grünem Lauf** die vier
+Cargo-Target-Roots (`target`, `clients/desktop-rune/target`,
+`clients/web-rune/target`, `ui-blocks/target`) per `scripts/target-gc.py`,
+ohne den ursprünglichen Exit-Status zu maskieren; in CI läuft kein GC
+(er würde vor dem Post-Save des Rust-Caches die restaurierten Artefakte
+besen). Regeln, Fail-Closed-Prüfungen und Regressionstests:
+`docs/target-gc.md`.
 
 Beide Tiers sind lokal reproduzierbar. Der Browser-Smoke des Rune-Web-Bundles
 mit WebGPU läuft zusätzlich mit Chromium/Lavapipe; seine Evidenz liegt in

@@ -3,10 +3,10 @@
 #
 #   scripts/check.sh    all fast-tier checks, then target GC
 #
-# Runs the canonical per-client checks in order. Once on exit (after all stages,
-# including when an earlier stage fails), scripts/target-gc.py bounds the four
-# independent Cargo target roots. GC's own status never masks this script's
-# exit code. No scheduled/daily sweep exists.
+# Runs the canonical per-client checks in order. Only after a fully green run
+# does scripts/target-gc.py bound the four independent Cargo target roots —
+# never on a failed gate, and GC's own status never masks this script's exit
+# code. No scheduled/daily sweep exists.
 set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -18,8 +18,10 @@ stage() {
 finish() {
     local code=$?
     trap - EXIT
-    stage "target gc"
-    python3 scripts/target-gc.py || true
+    if [ "$code" -eq 0 ]; then
+        stage "target gc"
+        python3 scripts/target-gc.py || true
+    fi
     exit "$code"
 }
 trap finish EXIT

@@ -2,7 +2,10 @@
 
 `scripts/target-gc.py` begrenzt die vier unabhängigen Cargo-Ausgabeverzeichnisse
 dieses Checkouts mit einem abhängigkeitsfreien Python-Standardlibrary-Skript.
-Es läuft **nach den kanonischen Client-Checks**, nicht als täglicher Sweep.
+Es läuft **nur nach einem vollständig erfolgreichen Lauf** der kanonischen
+Client-Checks (`scripts/check.sh`), nicht als täglicher Sweep und nicht in
+CI (dort würde es vor dem Post-Save des Rust-Caches laufen und restaurierte
+Cache-Artefakte besen).
 
 ## Policy und Integration
 
@@ -15,11 +18,13 @@ Es läuft **nach den kanonischen Client-Checks**, nicht als täglicher Sweep.
 - `--target-dir` oder `$CARGO_TARGET_DIR` überschreibt die vier Defaults durch
   **genau ein** validiertes Root; es findet kein Sweep über die Defaults statt.
 - `scripts/check.sh` führt die kanonischen Fast-Tier-Checks in der Reihenfolge
-  aus `AGENTS.md` aus und ruft im `EXIT`-Trap `python3 scripts/target-gc.py || true`
-  auf. Der ursprüngliche Exit-Status der Checks bleibt erhalten.
-- `.github/workflows/ci.yml` ruft das Skript als letzten Schritt (`if: always()`,
-  `|| true`) in den Jobs `test` und `rune-clients` auf — nach den jeweiligen
-  kanonischen Rust-/Client-Checks, ohne deren Status zu maskieren.
+  aus `AGENTS.md` aus und ruft im `EXIT`-Trap **nur bei Exit-Status 0**
+  `python3 scripts/target-gc.py || true` auf. Der ursprüngliche Exit-Status
+  der Checks bleibt in jedem Fall erhalten.
+- `.github/workflows/ci.yml` ruft das Skript **nicht** auf: GitHub-Runner sind
+  ephemer, und ein Schritt vor dem Post-Save von `Swatinem/rust-cache` würde
+  die ältesten restaurierten Cache-Artefakte eviktieren und den beschnittenen
+  Zustand zurück in den Cache schreiben.
 - Es gibt keinen `schedule`-Trigger und keinen täglichen Hintergrundlauf.
 
 ```sh
@@ -31,7 +36,8 @@ python3 scripts/test_target_gc.py
 ## Fail-Closed-Validierung des Targets
 
 Ein Root wird nur akzeptiert, wenn es ein echtes Verzeichnis **innerhalb dieses
-Checkouts** ist (kein Symlink/Junction, keine symlink-Komponente im Pfad), nicht
+Checkouts** ist (das Root selbst kein Symlink/Junction und kein Ausbruch aus
+dem Checkout über Symlink-Komponenten; geprüft wird der aufgelöste Pfad), nicht
 das Checkout-Root oder ein Vorfahr davon ist, Cargos `CACHEDIR.TAG`-Signatur
 (`8a477f597d28d172789f06886806bc55`) trägt und ein echtes `debug/`- oder
 `release/`-Verzeichnis enthält. `.git`, `Cargo.toml`, `CACHEDIR.TAG`,

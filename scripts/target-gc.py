@@ -760,9 +760,13 @@ def gc(
         return empty
     target_real = os.path.realpath(os.path.abspath(target))
 
-    lock_fd = acquire_lock(target_real, log_fn=log_fn, windows=windows)
-    if lock_fd is None:
-        return empty
+    # Dry runs must not touch the filesystem at all — not even a transient
+    # lock file — so they skip lock acquisition (read-only scan only).
+    lock_fd: int | None = None
+    if not dry_run:
+        lock_fd = acquire_lock(target_real, log_fn=log_fn, windows=windows)
+        if lock_fd is None:
+            return empty
 
     root_fd: int | None = None
     if supports_dir_fd():
@@ -771,7 +775,8 @@ def gc(
             root_fd = os.open(target_real, root_flags)
         except OSError as exc:
             log_fn(f"cannot anchor target root {target_real}: {exc} — refusing to delete")
-            release_lock(lock_fd, target_real, windows=windows)
+            if lock_fd is not None:
+                release_lock(lock_fd, target_real, windows=windows)
             return GCResult(0, 0, 0)
 
     try:
@@ -835,7 +840,8 @@ def gc(
                 except OSError as exc:
                     log_fn(f"WARN: cannot close target root fd: {exc}")
         finally:
-            release_lock(lock_fd, target_real, windows=windows)
+            if lock_fd is not None:
+                release_lock(lock_fd, target_real, windows=windows)
 
 
 def nonnegative_float(name: str):
