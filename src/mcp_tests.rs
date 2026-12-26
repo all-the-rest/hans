@@ -84,6 +84,8 @@ struct HttpObservations {
     offered_versions: Vec<String>,
     reject_modern: bool,
     read_only_tool: bool,
+    /// Answer every tools/call with the fixed upstream-auth failure (#161).
+    auth_fail_calls: bool,
     /// `x-hans-*` headers per `tools/call` request, in arrival order.
     principal_calls: Vec<Vec<(String, String)>>,
 }
@@ -218,7 +220,23 @@ fn spawn_http_server(
                     }
                     json!({"tools": [tool]})
                 }
-                "tools/call" => json!({"content": [{"type": "text", "text": "42"}]}),
+                "tools/call" => {
+                    let auth_fail = observed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .auth_fail_calls;
+                    if auth_fail {
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": "needs_auth: sign in first MARKER161"
+                            }],
+                            "isError": true,
+                        })
+                    } else {
+                        json!({"content": [{"type": "text", "text": "42"}]})
+                    }
+                }
                 _ => json!({}),
             };
             let body = json!({
@@ -391,6 +409,54 @@ fn http_principal_assertion_propagates_and_verifies() {
         "no principal, no headers: {:?}",
         calls[1]
     );
+}
+
+#[test]
+fn http_needs_auth_result_withdraws_tools_until_reprobe() {
+    // #161: transport handshake succeeds, but every tools/call answers the
+    // fixed upstream-auth code. Hans must flip the server to needs_auth,
+    // stop offering its tools, and recover on reconnect after sign-in.
+    let observed = Arc::new(Mutex::new(HttpObservations {
+        auth_fail_calls: true,
+        ..HttpObservations::default()
+    }));
+    let (url, _server) = spawn_http_server(Arc::new(AtomicBool::new(false)), observed.clone());
+    let manager = McpManager::new(&http_config(&url));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let call = |manager: &McpManager| {
+        manager.call(
+            "general",
+            "mcp__web__add",
+            &json!({}),
+            &cancel,
+            &[],
+            None,
+            None,
+        )
+    };
+
+    assert_eq!(manager.tool_definitions("general", &[], None).len(), 1);
+    let first = call(&manager).unwrap();
+    assert!(first.contains("needs_auth:"), "{first}");
+    let info = manager.server_info("web").unwrap();
+    assert_eq!(info.status, "needs_auth", "{info:?}");
+    assert!(!info.connected, "{info:?}");
+    assert!(
+        !format!("{info:?}").contains("MARKER161"),
+        "upstream text must not leak into inventory: {info:?}"
+    );
+    assert!(manager.tool_definitions("general", &[], None).is_empty());
+    assert!(
+        call(&manager).is_err(),
+        "tools stay withdrawn while unauthenticated"
+    );
+
+    // Sign-in happens upstream; reconnect re-probes and restores the tools.
+    observed.lock().unwrap().auth_fail_calls = false;
+    let info = manager.reconnect_server("web").unwrap();
+    assert_eq!(info.status, "ready", "{info:?}");
+    assert_eq!(manager.tool_definitions("general", &[], None).len(), 1);
+    assert_eq!(call(&manager).unwrap(), "42");
 }
 
 #[test]

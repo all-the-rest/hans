@@ -111,7 +111,10 @@ toggled, backoff or auth state.
 
 When a real connect handshake fails with HTTP 401/403, the server's
 inventory status becomes `needs_auth` (#58 statuses otherwise unchanged:
-`disabled`, `ready`, `backing-off`, `failed`, `starting`).
+`disabled`, `ready`, `backing-off`, `failed`, `starting`). A runtime
+401/403 on a tool call — or a tool result carrying the fixed `needs_auth:`
+upstream-auth code (#161) — sets the same status and withdraws the tools
+until a reconnect succeeds.
 `…/reconnect` re-runs the handshake for real: success clears
 `needs_auth` and leaves the server ready; failure keeps the record with
 a fixed error code. Completing an OAuth flow is out of scope — if the
