@@ -12,7 +12,9 @@
 //! its tools unavailable until the retry succeeds.
 
 use crate::config::{McpConfig, McpServerConfig};
-pub use crate::mcp_errors::{classify_probe_error, AUTH_REQUIRED};
+pub use crate::mcp_errors::{
+    auth_required_result, classify_probe_error, is_auth_failure, AUTH_REQUIRED,
+};
 
 mod connection;
 mod reconcile;
