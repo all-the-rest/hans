@@ -13,7 +13,8 @@ fn temp_base(name: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // See config/tests.rs: fixtures must use canonical paths (no /var symlink).
+    std::fs::canonicalize(&dir).unwrap()
 }
 
 struct Fixture {

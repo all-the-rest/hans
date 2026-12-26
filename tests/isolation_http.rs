@@ -18,6 +18,7 @@ struct TestServer {
     port: u16,
     shutdown: Arc<AtomicBool>,
     store: Arc<Store>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dir: PathBuf,
 }
 impl Drop for TestServer {
@@ -34,7 +35,7 @@ fn config(dir: &Path, script: Value, limits: Value) -> Config {
             {"username": "alice", "passwordHash": hash_password("alice-password").unwrap(), "role": "admin"},
             {"username": "bob", "passwordHash": hash_password("bob-password").unwrap(), "role": "user"}
         ],
-        "sandbox": {"runtime": "landlock", "dataDir": dir.join("sandboxes"), "uidBase": 26000,
+        "sandbox": {"runtime": "auto", "dataDir": dir.join("sandboxes"), "uidBase": 26000,
             "commandTimeoutMs": 10_000, "maxOutputBytes": 65_536,
             "codeTimeoutMs": 5_000, "codeMaxOutputBytes": 65_536, "codeMaxHeapBytes": 33_554_432},
         "provider": {"type": "fake", "script": script},
@@ -183,6 +184,7 @@ fn alice_cannot_mutate_bobs_session_and_no_audit_row_is_written_for_her() {
     assert_eq!(detail(p, &bob, &bob_id)["title"], "bob keeps");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shortcuts_cannot_cross_user_workspaces_in_either_direction() {
     let server = start("workspace", json!([]), json!({}));

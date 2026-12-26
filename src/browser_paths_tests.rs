@@ -10,7 +10,8 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // See config/tests.rs: fixtures must use canonical paths (no /var symlink).
+    std::fs::canonicalize(&dir).unwrap()
 }
 
 #[test]
@@ -89,7 +90,16 @@ fn recursive_removal_stops_at_the_entry_budget() {
 #[test]
 fn read_granted_binary_dir_rejects_sticky_directories() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = temp_dir("read-grant");
+    // This check walks ancestors for sandbox-UID traversability, so the
+    // fixture cannot live under macOS's per-user 0700 temp tree; /tmp is
+    // world-traversable on both Linux and macOS.
+    let tmp_root = std::fs::canonicalize("/tmp").unwrap();
+    let dir = tmp_root.join(format!(
+        "hans-browser-paths-read-grant-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
     let binary = dir.join("browser");
     std::fs::write(&binary, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();

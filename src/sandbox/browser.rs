@@ -5,11 +5,14 @@
 //! drop, seccomp socket families gated by `allowNetwork`, and limits without
 //! the short-command `RLIMIT_CPU` kill.
 
+#[cfg(target_os = "linux")]
 use super::{
-    add_path, apply_seccomp, executable, fs_rights, landlock_abi, limit, make_private_dir,
-    parse_number, CommandExt, RulesetAttr, Sandbox, SandboxKind, Stdio, DEFAULT_PATH,
-    HELPER_COMMAND, LANDLOCK_ACCESS_NET_BIND_TCP, LANDLOCK_ACCESS_NET_CONNECT_TCP,
-    SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF,
+    add_path, fs_rights, limit, RulesetAttr, LANDLOCK_ACCESS_NET_BIND_TCP,
+    LANDLOCK_ACCESS_NET_CONNECT_TCP, SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF,
+};
+use super::{
+    apply_seccomp, executable, landlock_abi, make_private_dir, parse_number, CommandExt, Sandbox,
+    SandboxKind, Stdio, DEFAULT_PATH, HELPER_COMMAND,
 };
 use crate::config::valid_username;
 use std::ffi::CString;
@@ -26,7 +29,9 @@ pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 /// started with an empty supplementary group list, so a same-UID shell cannot
 /// traverse that directory or reach another profile's CDP socket.
 pub const BROWSER_TRAVERSAL_GID: u32 = 999;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const BROWSER_NOFILE: libc::rlim_t = 4096;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const BROWSER_FSIZE: libc::rlim_t = 512 * 1024 * 1024;
 const DEFAULT_BROWSER_MEMORY_MAX: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_BROWSER_PIDS_MAX: u32 = 512;
@@ -39,6 +44,7 @@ const DEFAULT_BROWSER_PIDS_MAX: u32 = 512;
 /// a runaway backstop for impossible reservations: the RSS deck is the cgroup
 /// `memory.max` (`browser.sandbox.maxMemory`) when `sandbox.cgroupRoot` is
 /// configured, and no RLIMIT can replace it without a cgroup.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const BROWSER_RLIMIT_AS: libc::rlim_t = 1 << 40;
 
 /// Server-side launch request for a browser sandbox helper child.
@@ -307,6 +313,7 @@ fn prepare_browser_env(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn apply_browser_limits() {
     limit(libc::RLIMIT_CORE, 0);
     limit(libc::RLIMIT_NOFILE, BROWSER_NOFILE);
@@ -323,9 +330,16 @@ fn apply_browser_limits() {
     // never by the short-command helper's 300 s CPU kill.
 }
 
+#[cfg(not(target_os = "linux"))]
+fn apply_browser_limits() {
+    // Inert off-Linux (see sandbox::apply_limits): the browser helper fails
+    // closed in apply_browser_landlock before any browser starts.
+}
+
 /// The binary's whole directory is granted read/execute (Chromium loads
 /// `icudtl.dat`, `*.pak` and locales next to the executable), so it must never
 /// be `/` or contain the browser profile. Fixed text, no path.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn binary_dir_problem(binary_dir: &Path, profile: &Path) -> Option<&'static str> {
     if binary_dir == Path::new("/") {
         return Some("browser binary must not live directly in /");
@@ -339,6 +353,7 @@ fn binary_dir_problem(binary_dir: &Path, profile: &Path) -> Option<&'static str>
 /// Whether the directory granted recursively read-only is owned by the
 /// sandbox UID/GID itself. An owner can always `chmod` it writable later, so
 /// `access(W_OK)` and the current mode bits do not rule out modification.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn read_grant_dir_owned(owner_uid: u32, owner_gid: u32, uid: u32, gid: u32) -> bool {
     owner_uid == uid || owner_gid == gid
 }
@@ -383,6 +398,7 @@ fn install_cdp_pipe_fds_with(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn apply_browser_landlock(
     profile: &Path,
     binary: &Path,
@@ -509,6 +525,17 @@ fn apply_browser_landlock(
     })();
     unsafe { libc::close(ruleset_fd) };
     result
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_browser_landlock(
+    _profile: &Path,
+    _binary: &Path,
+    _uid: u32,
+    _gid: u32,
+    _allow_network: bool,
+) -> Result<(), String> {
+    Err("Landlock is unavailable on this platform".to_string())
 }
 
 /// Internal helper mode: `hans sandbox-exec --browser ...`.
@@ -671,6 +698,7 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
     if unsafe { libc::geteuid() } != uid || unsafe { libc::getegid() } != gid {
         return fail_125("UID/GID drop did not take effect");
     }
+    #[cfg(target_os = "linux")]
     limit(libc::RLIMIT_NPROC, pids_max as libc::rlim_t);
 
     // The pre-drop executable check ran as root. Re-check access with the
@@ -701,7 +729,9 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
         return 126;
     }
     unsafe {
+        #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         // The server may legitimately be PID 1 in a container, so compare with
         // the PID it passed rather than treating 1 as "parent died".
@@ -733,6 +763,7 @@ pub fn browser_exec_main(args: &[String]) -> i32 {
             // supervisor already died before this point. A server exit then
             // SIGKILLs the supervisor, which SIGKILLs the browser tree.
             unsafe {
+                #[cfg(target_os = "linux")]
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 if libc::getppid() != supervisor {
                     libc::_exit(125);

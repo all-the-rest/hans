@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! #77 review regressions: dynamic confinement loss must persist the
 //! `sandbox-unavailable` state and stop every pooled sandboxed process,
 //! including when an inventory read observes the transition first, and a

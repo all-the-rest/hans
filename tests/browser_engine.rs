@@ -190,8 +190,8 @@ impl ProfileSource for SessionGateSource {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hans-browser-engine-{name}-{}-{}",
+    let dir = std::fs::canonicalize("/tmp").unwrap().join(format!(
+        "hans-be-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -209,7 +209,7 @@ struct Fixture {
 
 fn config(dir: &Path, browser: Value, allow_network: bool) -> Config {
     // The binary's directory is granted read-only to the browser, so it must
-    // not contain dataDir/socketDir/db/config.
+    // not contain dataDir/socketDir/db/config; short canonical /tmp also fits macOS AF_UNIX limits.
     let binary_dir = dir.join("bin");
     std::fs::create_dir_all(&binary_dir).unwrap();
     let binary = binary_dir.join("fake-browser");

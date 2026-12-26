@@ -99,7 +99,14 @@ impl DirNames {
     /// [`Self::next_name`] keeping the raw OS error (see [`Self::open_io`]).
     pub(crate) fn next_name_io(&mut self) -> Result<Option<CString>, std::io::Error> {
         loop {
-            unsafe { *libc::__errno_location() = 0 };
+            #[cfg(target_os = "linux")]
+            unsafe {
+                *libc::__errno_location() = 0
+            };
+            #[cfg(not(target_os = "linux"))]
+            unsafe {
+                *libc::__error() = 0
+            };
             let entry = unsafe { libc::readdir(self.directory) };
             if entry.is_null() {
                 let errno = std::io::Error::last_os_error();

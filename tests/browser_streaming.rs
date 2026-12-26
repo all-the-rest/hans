@@ -237,8 +237,8 @@ const ALICE_HASH: &str = "scrypt$16$test-salt-alice$PD5g5MXSF24JN7QKJ19OriT_q48t
 const BOB_HASH: &str = "scrypt$16$test-salt-bob$7MCNcKUH6fd9hirS3dcnN7BLQKuDS0_Fol-aTFHalqQ";
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hans-streaming-{name}-{}-{}",
+    let dir = std::fs::canonicalize("/tmp").unwrap().join(format!(
+        "hans-st-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -248,7 +248,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn config_value(dir: &Path, browser: Value) -> Value {
     // The binary's directory is granted read-only to the browser, so it must
-    // not contain dataDir/socketDir/db/config.
+    // not contain dataDir/socketDir/db/config; canonical /tmp keeps it valid on macOS.
     let binary_dir = dir.join("bin");
     std::fs::create_dir_all(&binary_dir).unwrap();
     let binary = binary_dir.join("fake-browser");

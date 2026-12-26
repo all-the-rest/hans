@@ -31,6 +31,7 @@ const DRAIN_POLL: Duration = Duration::from_millis(50);
 /// Make this process a child subreaper, so orphaned browser descendants are
 /// reparented here instead of a non-reaping PID 1. Called by the browser
 /// helper before it forks the supervisor/browser pair.
+#[cfg(target_os = "linux")]
 pub(crate) fn become_subreaper() -> Result<(), String> {
     let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
     if rc != 0 {
@@ -39,6 +40,14 @@ pub(crate) fn become_subreaper() -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    Ok(())
+}
+
+/// Non-Linux platforms have no child-subreaper concept (the nearest
+/// ancestor reaps); the browser helper fails closed earlier on such
+/// platforms, so this is unreachable in practice and simply a no-op.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn become_subreaper() -> Result<(), String> {
     Ok(())
 }
 
@@ -121,7 +130,7 @@ fn exit_code(status: i32) -> i32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
