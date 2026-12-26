@@ -218,6 +218,17 @@ impl Entry {
             .record_failure();
     }
 
+    /// Mark an HTTP 401/403 failure (#161): the server needs (upstream)
+    /// authorization, so inventory reads `needs_auth` and cached tools are
+    /// withdrawn until a later handshake succeeds (which clears the flag in
+    /// `ensure`). Other errors leave the flag untouched.
+    fn note_auth_failure(&self, error: &str) {
+        if super::is_auth_failure(error) {
+            self.needs_auth.store(true, Ordering::Relaxed);
+            self.clear_tools();
+        }
+    }
+
     fn force_reset(&self) {
         self.needs_auth.store(false, Ordering::Relaxed);
         *self.backoff.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::default();
@@ -277,9 +288,7 @@ impl Entry {
             }
             Err(error) => {
                 drop(connection);
-                if error.contains(super::AUTH_REQUIRED) {
-                    self.needs_auth.store(true, Ordering::Relaxed);
-                }
+                self.note_auth_failure(&error);
                 if !is_sandbox_unavailable_error(&error) {
                     self.record_failure();
                 }
@@ -315,6 +324,7 @@ impl Entry {
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
+                self.note_auth_failure(&error);
                 if error != "MCP call aborted" && !error.starts_with("MCP error:") {
                     self.invalidate();
                 }
@@ -345,8 +355,23 @@ impl Entry {
             )
         };
         match result {
-            Ok(value) => Ok(flatten_result(&value)),
+            Ok(value) => {
+                let text = flatten_result(&value);
+                // Upstream-auth failure reported as an `isError` result
+                // (#161): the handshake was fine, but this server's tools
+                // need a sign-in it does not have. Withdraw the tools and
+                // mark `needs_auth`; the backoff retry in `ensure` re-probes
+                // after sign-in and clears the flag on success. The caller
+                // still receives this call's fixed error text verbatim.
+                if super::auth_required_result(&value) {
+                    self.needs_auth.store(true, Ordering::Relaxed);
+                    self.clear_tools();
+                    self.invalidate();
+                }
+                Ok(text)
+            }
             Err(error) => {
+                self.note_auth_failure(&error);
                 if error != "MCP call aborted" {
                     self.invalidate();
                 }
@@ -365,7 +390,8 @@ pub struct McpServerInfo {
     pub permission: Option<String>,
     pub connected: bool,
     /// Deterministic runtime status: `disabled`, `ready`, `needs_auth`
-    /// (last handshake failed 401/403, #62), `backing-off`, `failed`
+    /// (last handshake or tool call failed 401/403, or a tool reported the
+    /// fixed `needs_auth:` upstream-auth code, #62/#161), `backing-off`, `failed`
     /// (a previous start warned), `starting`, `stopped`, or
     /// `sandbox-unavailable` (#77 fail-closed sandboxed stdio).
     pub status: String,
