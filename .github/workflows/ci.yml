@@ -32,6 +32,11 @@ jobs:
       - name: Test the shared UI block schema (excluded from the workspace)
         run: cargo test --locked
         working-directory: ui-blocks
+      # Post-build soft threshold across all four Cargo target roots; never
+      # masks the canonical check result.
+      - name: Bound Cargo target growth
+        if: always()
+        run: python3 scripts/target-gc.py || true
 
   tui:
     runs-on: ubuntu-24.04
@@ -92,6 +97,9 @@ jobs:
       - name: Check the wasm32 Web port
         run: cargo check --locked --target wasm32-unknown-unknown
         working-directory: clients/web-rune
+      - name: Bound Cargo target growth
+        if: always()
+        run: python3 scripts/target-gc.py || true
 
   e2e:
     runs-on: ubuntu-24.04

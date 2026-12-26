@@ -70,6 +70,11 @@ cargo test --locked --all-targets
 ratchet check --no-ratchet                       # CI: never writes baselines
 ```
 
+`scripts/check.sh` bündelt diese Fast-Tier-Checks und führt danach im
+`EXIT`-Trap `scripts/target-gc.py` über die vier unabhängigen Cargo-Targets
+aus, ohne den Check-Exit-Status zu maskieren (kein täglicher Sweep; Details:
+`docs/target-gc.md`).
+
 Each client carries its own lockfile; never reuse another client's
 install. Slow tier: `e2e/` Playwright against a real `hans serve`
 (`pnpm exec playwright test`, parallel; only the fake-provider-script
