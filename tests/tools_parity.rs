@@ -23,11 +23,14 @@ impl Drop for Fixture {
 }
 
 fn fixture(name: &str, timeout_ms: u64) -> Fixture {
-    let dir = std::env::temp_dir().join(format!(
+    // Canonical short /tmp: macOS per-user temp is /var-symlinked, which
+    // breaks workspace-relative glob/grep prefixes.
+    let dir = std::fs::canonicalize("/tmp").unwrap().join(format!(
         "hans-parity-{name}-{}-{}",
         std::process::id(),
         now_ms()
     ));
+    std::fs::create_dir_all(&dir).unwrap();
     let config = SandboxConfig {
         runtime: SandboxRuntime::Local,
         data_dir: dir.clone(),
@@ -210,10 +213,13 @@ fn edit_file_replace_all_changes_every_occurrence_within_the_workspace() {
         "dog dog dog"
     );
 
+    // Existing target outside the workspace (macOS has no /etc/hostname).
+    let outside_target = f.dir.join("outside-target.txt");
+    std::fs::write(&outside_target, "outside").unwrap();
     invoke(
         &f,
         "shell",
-        json!({"command": "ln -s /etc/hostname outside"}),
+        json!({"command": format!("ln -s '{}' outside", outside_target.display())}),
     )
     .unwrap();
     for path in ["../notes.txt", "/etc/hostname", "outside"] {
@@ -298,6 +304,7 @@ fn shell_workdir_and_timeout_are_bounded_and_cannot_escape() {
 /// Shared folders are reachable from `shell` (see tests/isolation.rs), never
 /// implicitly from the workspace-scoped file tools. This is an intended
 /// non-goal, not an oversight.
+#[cfg(target_os = "linux")]
 #[test]
 fn shared_folders_are_not_implicitly_exposed_to_file_tools() {
     use std::os::unix::fs::PermissionsExt;

@@ -143,7 +143,7 @@ fn http_config(dir: &Path, script: Value, tool_gates: Option<Value>) -> Config {
     let mut value = json!({
         "secret": "0123456789abcdef0123456789abcdef", "host": "127.0.0.1", "db": dir.join("hans.db"),
         "users": [{"username": "alice", "passwordHash": hash_password("alice-password").unwrap(), "role": "admin"}, {"username": "bob", "passwordHash": hash_password("bob-password").unwrap(), "role": "user"}],
-        "sandbox": {"runtime": "landlock", "dataDir": dir.join("sandboxes"), "uidBase": 25000, "commandTimeoutMs": 10_000, "maxOutputBytes": 65_536, "codeTimeoutMs": 10_000, "codeMaxOutputBytes": 65_536, "codeMaxHeapBytes": 33_554_432},
+        "sandbox": {"runtime": "auto", "dataDir": dir.join("sandboxes"), "uidBase": 25000, "commandTimeoutMs": 10_000, "maxOutputBytes": 65_536, "codeTimeoutMs": 10_000, "codeMaxOutputBytes": 65_536, "codeMaxHeapBytes": 33_554_432},
         "provider": {"type": "fake", "script": script}, "agent": {"maxSteps": 6, "historyMessages": 20},
         "limits": {"loginPerMinute": 100000, "messagesPerMinute": 100000, "toolCallsPerMinute": 100000}
     });

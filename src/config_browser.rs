@@ -67,7 +67,13 @@ pub const BROWSER_READONLY_ROOTS: &[&str] = &[
 
 fn reject_readonly_root_overlap(path: &Path, label: &str) -> Result<(), String> {
     for root in BROWSER_READONLY_ROOTS {
-        if paths_overlap(path, Path::new(root)) {
+        // `path` arrives canonicalized (nearest existing ancestor), so
+        // compare against the canonical form of the root too: on macOS
+        // /etc is a symlink to /private/etc and a purely lexical check
+        // would let /private/etc/... slip past the /etc roots.
+        let canonical_root =
+            canonicalize_nearest(Path::new(root)).unwrap_or_else(|_| PathBuf::from(root));
+        if paths_overlap(path, Path::new(root)) || paths_overlap(path, &canonical_root) {
             return fail(format!(
                 "{label} must not overlap browser read-only system root {root}: {}",
                 path.display()

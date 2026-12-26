@@ -37,18 +37,28 @@ pub(super) fn connect_with_timeout(path: &Path, timeout: Duration) -> Result<Uni
     let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
     // SAFETY: plain socket creation; the fd is owned here and closed on every
     // error path before `UnixStream::from_raw_fd` takes it over.
-    let fd: RawFd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
+    #[cfg(target_os = "linux")]
+    let socket_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(target_os = "linux"))]
+    let socket_type = libc::SOCK_STREAM;
+    let fd: RawFd = unsafe { libc::socket(libc::AF_UNIX, socket_type, 0) };
     if fd < 0 {
         return Err(format!(
             "browser CDP socket unavailable: {}",
             std::io::Error::last_os_error()
         ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // No SOCK_CLOEXEC/SOCK_NONBLOCK socket flags on this platform:
+        // set the same fd properties right after creation.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
     }
     // SAFETY: `fd` is a live descriptor owned by this function; every caller
     // closes it exactly once on an error path.

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! The security boundary: Landlock, seccomp and per-user workspaces.
 
 use hans::config::{SandboxConfig, SandboxRuntime};

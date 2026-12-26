@@ -21,7 +21,8 @@ fn temp_dir(name: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // See config/tests.rs: fixtures must use canonical paths (no /var symlink).
+    std::fs::canonicalize(&dir).unwrap()
 }
 
 const FAKE_BROWSER: &str = r#"#!/bin/sh
@@ -567,7 +568,15 @@ fn stop_kills_whole_browser_process_group_including_children() {
 #[test]
 fn binary_must_be_executable_by_sandbox_uid_and_gid() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = temp_dir("binary-access");
+    // Ancestors must be traversable by the sandbox UID; macOS's per-user
+    // temp tree is 0700, so use world-traversable /tmp like the sticky test.
+    let tmp_root = std::fs::canonicalize("/tmp").unwrap();
+    let dir = tmp_root.join(format!(
+        "hans-browser-sandbox-binary-access-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let binary = dir.join("fake-browser");
     std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
@@ -1046,7 +1055,15 @@ fn legacy_session_dirs_are_pruned_on_start_without_following_symlinks() {
 
 #[test]
 fn stale_socket_cleanup_refuses_planted_entries_and_removes_a_real_socket() {
-    let dir = temp_dir("stale-socket");
+    // AF_UNIX paths are capped at ~104 bytes on macOS; keep this fixture
+    // short under /tmp instead of the long canonical per-user temp path.
+    let tmp_root = std::fs::canonicalize("/tmp").unwrap();
+    let dir = tmp_root.join(format!(
+        "hans-stale-sock-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
     let profile = dir.join("profile");
     std::fs::create_dir_all(&profile).unwrap();
     let outside = dir.join("outside.txt");

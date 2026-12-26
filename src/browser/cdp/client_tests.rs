@@ -42,12 +42,30 @@ fn no_pending_connection(listener: &std::os::unix::net::UnixListener) {
 /// not one WebSocket handshake byte: read until EOF (the client drops the
 /// stream on rejection) and require an empty result.
 fn assert_no_bytes(mut stream: UnixStream) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    use std::os::fd::AsRawFd;
+    // Accepted sockets inherit the listener's non-blocking flag on some
+    // platforms, and macOS rejects SO_RCVTIMEO changes on a socket already
+    // at EOF, so bound the wait with `poll` instead of a read timeout.
+    stream.set_nonblocking(false).unwrap();
     let mut received = Vec::new();
     let mut chunk = [0u8; 64];
     loop {
+        let mut poll_fd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut poll_fd, 1, 2_000) };
+        if rc == 0 {
+            break;
+        }
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            panic!("poll on rejected peer failed: {error}");
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => received.extend_from_slice(&chunk[..n]),
@@ -185,9 +203,15 @@ fn connect_times_out_instead_of_blocking_on_a_full_listen_backlog() {
     let error = receiver
         .recv_timeout(Duration::from_secs(10))
         .expect("connect must be bounded by its timeout");
-    assert_eq!(
-        error.as_deref(),
-        Some("browser CDP socket connect timed out")
+    // Linux reports the full backlog at connect time; macOS may complete
+    // the kernel connect and only fail the handshake. Either way the
+    // measured attempt must be bounded by its timeout, never block.
+    assert!(
+        matches!(
+            error.as_deref(),
+            Some("browser CDP socket connect timed out" | "browser CDP handshake timed out")
+        ),
+        "bounded timeout expected, got {error:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

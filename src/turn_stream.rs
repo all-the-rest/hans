@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Commands use the exact SSE framing of a message turn, but no session lock:
 /// they never run the model and only touch plugin state and the note transcript.
@@ -125,11 +126,27 @@ pub(crate) fn stream_messages(
     let watch_cancel = cancel.clone();
     let watch_done = done.clone();
     std::thread::spawn(move || {
+        // The cloned socket shares the connection's read timeout (30 s,
+        // set for request parsing) and may be non-blocking on macOS/BSD
+        // (inherited from the listener): clear both so this watcher blocks
+        // until the client actually disconnects instead of cancelling a
+        // healthy long turn on the first WouldBlock/timeout.
+        let _ = watch.set_nonblocking(false);
+        let _ = watch.set_read_timeout(None);
         let mut buffer = [0u8; 256];
         loop {
             match watch.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(_) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 Err(_) => break,
             }
         }
