@@ -52,7 +52,7 @@ fn invalidated_still_is_discarded_and_each_retry_prepares_again() {
         .filter(|p| p["contextId"] == 42)
         .collect();
     assert_eq!(scripts.len(), 4);
-    for pair in scripts.chunks_exact(2) {
+    for pair in scripts.as_chunks::<2>().0 {
         assert!(pair[0]["expression"]
             .as_str()
             .unwrap()
