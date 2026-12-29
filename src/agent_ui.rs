@@ -84,7 +84,7 @@ impl Agent {
         };
         self.emit_ui(session_id, username, vec![block], emit)?;
         Ok(format!(
-            "Pinned app \"{title}\" v{version} displayed in all connected clients."
+            "Pinned app \"{title}\" v{version} stored as a typed UI block for supported clients."
         ))
     }
 

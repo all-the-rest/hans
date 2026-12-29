@@ -137,7 +137,7 @@ impl Agent {
                 }
                 let mut emit = queued_emit(events.clone());
                 handle.emit_ui(&session_id, &username, blocks, &mut emit)?;
-                Ok("Widgets displayed in all connected clients.".to_string())
+                Ok("Typed UI blocks stored for supported clients.".to_string())
             })
         };
 

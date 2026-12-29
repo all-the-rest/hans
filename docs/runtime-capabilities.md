@@ -164,7 +164,9 @@ providers fail explicitly.
   shareable; this is not a content-loss-prevention system.
 
 The regression fixture captured actual native serialized request payloads of
-14,625 bytes with zero versus 100 additional on-demand entries. This is measured
+14,625 bytes with zero versus 100 additional on-demand entries at the #174 E2
+stage. After integrating the #175 prompt contract and #179 instruction lifecycle,
+the same fixture measured 16,067 bytes versus 16,067 bytes. This is measured
 fixture data, not a provider-token, cache-hit or price guarantee. Runtime source
 snapshots provide the effective visible manifest for the separate #179 instruction
 update lifecycle.

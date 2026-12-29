@@ -245,7 +245,7 @@ fn session_globals_are_callable_from_one_program() {
     for expected in [
         "notes.txt:1:hello parity",
         "Session renamed to",
-        "Widgets displayed",
+        "Typed UI blocks stored",
         "stored as revision 1",
         "Pinned app",
         "Subagent 'child' (plan) finished",

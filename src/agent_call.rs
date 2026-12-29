@@ -227,7 +227,7 @@ impl Agent {
                     Err("document blocks must be delivered by the document tool".to_string())
                 } else {
                     self.emit_ui(&session.id, username, blocks, &mut *emit)?;
-                    Ok("Widgets displayed in all connected clients.".to_string())
+                    Ok("Typed UI blocks stored for supported clients.".to_string())
                 }
             }
         } else if call.name == "app_bundle" || call.name == "document" {
