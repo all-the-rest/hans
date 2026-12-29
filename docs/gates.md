@@ -25,6 +25,63 @@ Beide Tiers sind lokal reproduzierbar. Der Browser-Smoke des Rune-Web-Bundles
 mit WebGPU läuft zusätzlich mit Chromium/Lavapipe; seine Evidenz liegt in
 `docs/evidence/rune-webgpu-smoke.json`. Echte Geräte fehlen (siehe Gate-Liste).
 
+## Privilegierte Linux-Isolationsprüfung (#182)
+
+Ein erfolgreicher Fast-Tier bestätigt die Kernel- und API-Tests des normalen
+Benutzers, aber nicht zwingend die nur als Root ausgeführten UID-, Browser-
+und MCP-Prüfungen. Diese gesonderte Prüfung gehört auf einen frischen,
+isolierten Linux-Test-Runner mit Landlock, **ohne Produktionsdaten, Secrets,
+Deployment-Rechte oder persistente Zugangsdaten**. Kein Shared-/Self-hosted-
+Runner und kein `pull_request_target` mit ungeprüftem Fremdcode.
+
+Zuerst unprivilegiert kompilieren, dann nur die ausgewählten Testbinaries auf
+diesem Runner ausführen. Beispiel für Bash mit `jq` und `sudo` (im
+Repo-Root):
+
+```bash
+set -euo pipefail
+manifest=$(mktemp)
+result=$(mktemp)
+trap 'rm -f -- "$manifest" "$result"' EXIT
+cargo test --locked --test isolation --test mcp_sandbox --no-run \
+  --message-format=json >"$manifest"
+test_binary() {
+  jq -er --arg name "$1" '
+    select(.reason == "compiler-artifact" and .profile.test
+       and .target.name == $name and .executable != null) | .executable
+  ' "$manifest"
+}
+isolation=$(test_binary isolation)
+mcp=$(test_binary mcp_sandbox)
+test -x "$isolation"
+test -x "$mcp"
+test -x "$PWD/target/debug/hans"
+run_case() {
+  local binary=$1 case_name=$2
+  sudo env HANS_REQUIRE_ROOT_ISOLATION=1 \
+    HANS_SANDBOX_HELPER="$PWD/target/debug/hans" \
+    "$binary" --exact "$case_name" | tee "$result"
+  grep -Fxq 'running 1 test' "$result"
+  grep -Fxq "test $case_name ... ok" "$result"
+}
+for case_name in uid_isolation_applies_when_root \
+  concurrent_sandbox_ensure_first_start_is_serialized_per_user \
+  browser_profile_isolation; do
+  run_case "$isolation" "$case_name"
+done
+run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
+```
+
+Die privilegierten Testfälle müssen in diesem Modus fehlschlagen, wenn die
+Root-Voraussetzung nicht erfüllt ist. Die UID-Prüfung verlangt zwei echte
+unterschiedliche Unix-UIDs, positive eigene Lese-/Schreibkontrollen und
+negative Kontrollen in beiden Richtungen. Die übrigen Fälle prüfen
+Erstbereitstellung, Browser-Profil und sandboxed MCP. Die normale Suite bleibt
+für lokale unprivilegierte Entwicklung unverändert. Kein Test berührt echte
+Benutzer-Workspaces. Der dedizierte automatische CI-Job ist separat unter
+#182 zu konfigurieren; bis dahin ist diese manuelle Prüfung kein Bestandteil
+des grünen Fast-Tiers.
+
 ## Ratchet-Regeln (`ratchet.config.jsonc` / `ratchet.baseline.json`)
 
 | Regel | Klasse / Incident | Einheit | Richtung | Baseline |

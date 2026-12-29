@@ -356,10 +356,22 @@ fn cancellation_stops_a_command() {
 }
 
 /// Runs only when the suite is executed as root (the Docker image does this).
+/// Dedicated Linux isolation validation must not report a prerequisite skip as success.
+fn root_isolation_available() -> bool {
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+    assert!(
+        std::env::var_os("HANS_REQUIRE_ROOT_ISOLATION").is_none(),
+        "HANS_REQUIRE_ROOT_ISOLATION requires an ephemeral privileged Linux test runner"
+    );
+    eprintln!("skipping privileged isolation test: not root");
+    false
+}
+
 #[test]
 fn uid_isolation_applies_when_root() {
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipping UID isolation test: not root");
+    if !root_isolation_available() {
         return;
     }
     let dir = temp_dir("uid");
@@ -394,13 +406,43 @@ fn uid_isolation_applies_when_root() {
         &mut |_| {},
     )
     .unwrap();
-    let result = run(&sandbox, "alice", "id -u");
-    assert_eq!(result.code, 0, "{result:?}");
-    let uid: u32 = result.stdout.trim().parse().unwrap();
-    assert_eq!(uid, 20000, "{result:?}");
-    let files = sandbox.ensure("alice").unwrap().workspace;
     use std::os::unix::fs::MetadataExt;
-    assert_eq!(std::fs::metadata(&files).unwrap().uid(), 20000);
+    let mut workspaces = Vec::new();
+    for (user, expected_uid) in [("alice", 20000), ("bob", 20001)] {
+        let result = run(&sandbox, user, "id -u");
+        assert_eq!(result.code, 0, "{result:?}");
+        let uid: u32 = result.stdout.trim().parse().unwrap();
+        assert_eq!(uid, expected_uid, "{result:?}");
+
+        let workspace = sandbox.ensure(user).unwrap().workspace;
+        assert_eq!(std::fs::metadata(&workspace).unwrap().uid(), expected_uid);
+        let write = run(&sandbox, user, &format!("printf {user} > private.txt"));
+        assert_eq!(write.code, 0, "{write:?}");
+        let read = run(&sandbox, user, "cat private.txt");
+        assert_eq!(read.code, 0, "{read:?}");
+        assert_eq!(read.stdout, user);
+        workspaces.push(workspace);
+    }
+    assert_ne!(workspaces[0], workspaces[1]);
+    for (user, foreign_index) in [("alice", 1), ("bob", 0)] {
+        let foreign_file = workspaces[foreign_index].join("private.txt");
+        let read = run(&sandbox, user, &format!("cat '{}'", foreign_file.display()));
+        assert_ne!(read.code, 0, "private file must not be readable");
+        let write = run(
+            &sandbox,
+            user,
+            &format!("printf changed > '{}'", foreign_file.display()),
+        );
+        assert_ne!(write.code, 0, "private file must not be writable");
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspaces[0].join("private.txt")).unwrap(),
+        "alice"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspaces[1].join("private.txt")).unwrap(),
+        "bob"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -643,8 +685,7 @@ fn helper_rejects_shared_data_dir_and_unsafe_paths() {
 /// Runs only as root like `uid_isolation_applies_when_root`.
 #[test]
 fn concurrent_sandbox_ensure_first_start_is_serialized_per_user() {
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipping concurrent sandbox ensure test: not root");
+    if !root_isolation_available() {
         return;
     }
     use std::os::unix::fs::MetadataExt;
@@ -674,8 +715,7 @@ fn concurrent_sandbox_ensure_first_start_is_serialized_per_user() {
 
 #[test]
 fn browser_profile_isolation() {
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipping browser profile isolation test: not root");
+    if !root_isolation_available() {
         return;
     }
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

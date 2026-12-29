@@ -1059,12 +1059,7 @@ cargo fmt --all -- --check
 cargo build --release --locked
 ```
 
-The integration suite expects Landlock (kernel 5.13+) and `sh`, `python3` and `ls`. The UID-isolation test runs only as root; Docker or `sudo` covers it:
-
-```sh
-sudo cargo test --test isolation uid_isolation
-sudo cargo test --test isolation browser_profile_isolation
-```
+The integration suite expects Landlock (kernel 5.13+) and `sh`, `python3` and `ls`. The privileged UID, browser and MCP isolation cases need a separate ephemeral Linux runner. The unprivileged suite alone is not evidence that these cases executed. See [the privileged isolation procedure](docs/gates.md#privilegierte-linux-isolationsprüfung-182) for preconditions, unprivileged compilation and strict test execution.
 
 Build release artifacts (tarball, checksum, Docker image):
 
