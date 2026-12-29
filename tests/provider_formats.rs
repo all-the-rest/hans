@@ -37,12 +37,19 @@ fn stub(status: u16, reply: &str) -> Stub {
 
 /// HTTP stub serving `count` requests; `extra_headers` are added to every
 /// response (for example `Retry-After`).
-#[rustfmt::skip]
 fn stub_many(status: u16, reply: &str, count: usize, extra_headers: &[(&str, &str)]) -> Stub {
+    stub_many_with_stream(status, reply, count, extra_headers, None)
+}
+
+/// When configured, answer a streaming request with genuine SSE rather than
+/// a non-streaming completion. The default continues to serve raw JSON.
+#[rustfmt::skip]
+fn stub_many_with_stream(status: u16, reply: &str, count: usize, extra_headers: &[(&str, &str)], stream_reply: Option<&str>) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (sink, reply) = (seen.clone(), reply.to_string());
+    let stream_reply = stream_reply.map(str::to_string);
     let extra: Vec<(String, String)> = extra_headers.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
     std::thread::spawn(move || {
         for _ in 0..count {
@@ -70,12 +77,16 @@ fn stub_many(status: u16, reply: &str, count: usize, extra_headers: &[(&str, &st
             }
             let end = (header_end + length).min(data.len());
             let body = serde_json::from_slice(&data[header_end..end]).unwrap_or(Value::Null);
+            let (response_type, reply) = match stream_reply.as_deref() {
+                Some(sse) if body["stream"] == true => ("text/event-stream", sse),
+                _ => ("application/json", reply.as_str()),
+            };
             sink.lock().unwrap().push(SeenRequest { method, path, headers, body });
             let reason = if status == 200 { "OK" } else { "ERROR" };
-            let mut response = format!("HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", reply.len());
+            let mut response = format!("HTTP/1.1 {status} {reason}\r\ncontent-type: {response_type}\r\ncontent-length: {}\r\nconnection: close\r\n", reply.len());
             for (name, value) in &extra { response.push_str(&format!("{name}: {value}\r\n")); }
             response.push_str("\r\n");
-            response.push_str(&reply);
+            response.push_str(reply);
             let _ = stream.write_all(response.as_bytes());
         }
     });
@@ -373,16 +384,21 @@ fn case_jev_noul_score_and_box_answers_render_as_json() {
 /// Issue #146: the conversation id travels on chat turns only.
 #[test]
 fn chat_turns_carry_session_header_but_plain_chat_does_not() {
-    let stub = stub_many(
+    let stream_reply = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})
+    );
+    let stub = stub_many_with_stream(
         200,
         &json!({"choices": [{"message": {"content": "ok"}}]}).to_string(),
         5,
         &[],
+        Some(&stream_reply),
     );
     let provider = create_provider(&provider("openai", &stub.url));
     let messages = [json!({"role": "user", "content": "hi"})];
     for key in ["session-a", "session-a", "session-b"] {
-        provider
+        let reply = provider
             .chat_for_session(
                 key,
                 "alice",
@@ -392,13 +408,16 @@ fn chat_turns_carry_session_header_but_plain_chat_does_not() {
                 &mut |_| {},
             )
             .unwrap();
+        assert_eq!(reply.content, "ok");
     }
-    provider
+    let plain = provider
         .chat(&messages, &[], &AtomicBool::new(false))
         .unwrap();
-    provider
+    assert_eq!(plain.content, "ok");
+    let streamed = provider
         .chat_stream(&messages, &[], &AtomicBool::new(false), &mut |_| {})
         .unwrap();
+    assert_eq!(streamed.content, "ok");
     let requests = stub.requests();
     assert_eq!(requests.len(), 5);
     let header = |index: usize| requests[index].headers.get("x-opencode-session").cloned();
@@ -415,9 +434,29 @@ fn chat_turns_carry_session_header_but_plain_chat_does_not() {
         None,
         "chat_stream without a session key stays exempt"
     );
-    for request in &requests {
+    for (index, request) in requests.iter().enumerate() {
         assert_hans_user_agent(request);
+        assert_eq!(request.body["stream"] == true, index != 3);
     }
+}
+
+#[test]
+fn json_completion_without_sse_terminal_is_not_stream_success() {
+    // A provider replying with non-stream JSON despite stream:true is not
+    // supported by the stream adapter. Never treat it as empty success.
+    let stub = stub(
+        200,
+        &json!({"choices":[{"message":{"content":"ok"}}]}).to_string(),
+    );
+    let provider = create_provider(&provider("openai", &stub.url));
+    let result = provider.chat_stream(
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert!(result.unwrap_err().contains("before completion"));
+    assert_eq!(only(&stub).body["stream"], true);
 }
 
 /// Issue #146: the non-streaming decision fallback also carries the header
