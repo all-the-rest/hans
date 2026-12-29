@@ -178,7 +178,12 @@ impl SessionSelection {
         if unique.len() > MAX_SELECTION {
             return Err("too many capability choices".to_string());
         }
-        for id in self.initial_active.iter().chain(self.initial_advertised.iter()).chain(self.overrides.keys()) {
+        for id in self
+            .initial_active
+            .iter()
+            .chain(self.initial_advertised.iter())
+            .chain(self.overrides.keys())
+        {
             CapabilityId::parse(id.as_str())?;
         }
         Ok(())
