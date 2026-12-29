@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "hans"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "base64",
  "chacha20poly1305",
