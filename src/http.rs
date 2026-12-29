@@ -238,7 +238,7 @@ fn route(
                 cookie.as_deref(),
                 path,
                 &request.method,
-                &request.json()?,
+                &request.capability_json(&app.config)?,
                 &username,
                 ip_text.as_deref(),
                 public_allowed,
@@ -257,7 +257,7 @@ fn route(
             request.query_param("archived").map(str::to_string),
         ),
         "/api/sessions" if request.method == "POST" => {
-            let body = request.json()?;
+            let body = request.session_capability_json(&app.config)?;
             crate::session_http::create_session(
                 app,
                 stream,
@@ -832,7 +832,7 @@ fn route(
                     )
                 }
                 (None, "PATCH") => {
-                    let body = request.json()?;
+                    let body = request.session_capability_json(&app.config)?;
                     crate::session_http::patch_session(
                         app,
                         stream,

@@ -8,6 +8,18 @@ provider; a per-turn delegated model override is rejected before a provider call
 
 ## Owner registry and defaults
 
+Capability registry mutations and session create/PATCH requests with a
+`capabilities` field require `Content-Type: application/json` (parameters
+allowed). A browser Origin must be an exact configured `web.corsOrigins`
+entry or same origin: exact request Host, with the browser's same-origin
+Fetch Metadata signal for HTTPS behind TLS termination; direct HTTP also
+accepts exact HTTP origin without Fetch Metadata. Older HTTPS clients lacking
+that signal, or a proxy that rewrites the public Host, must configure the
+exact public origin. Untrusted or opaque origins fail
+before any capability write. Authenticated non-browser clients may omit Origin;
+the same owner authorization still applies. Legacy session requests without
+capabilities retain their existing contract.
+
 `GET /api/capabilities` is authenticated-owner scope. It advertises contract
 `version: 1`, encryption availability and native capability support for each
 visible model (plus the default model), and a metadata-only catalog. It loads no

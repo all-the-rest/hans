@@ -320,3 +320,255 @@ fn runtime_capability_api_rejects_delegated_provider_but_legacy_remains_supporte
         Some("native")
     );
 }
+
+/// The wire-level browser request uses the actual authenticated session cookie
+/// issued by Hans, not a forged authentication header or external credentials.
+fn browser_write(
+    server: &TestServer,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let body = body.to_string();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie}\r\nContent-Length: {}\r\n",body.len());
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(&body);
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, payload) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(payload).unwrap())
+}
+
+#[test]
+fn runtime_capability_cookie_writes_reject_untrusted_browser_requests_without_mutation() {
+    let server = start_with("runtime-cap-browser-origin", |config| {
+        config["web"] = json!({"corsOrigins":["https://client.example.test"]});
+        config["mcp"] = json!({"servers":[{"name":"build","url":"http://127.0.0.1:9/mcp"}],
+            "agents":{"general":["build"]},"timeoutMs":1000});
+    });
+    let auth = basic("alice", "alice-password");
+    let (status, head, _) = fixture::exchange(server.port, "GET", "/api/capabilities", &auth, None);
+    assert_eq!(status, 200);
+    let cookie = head
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.trim().split(';').next().unwrap())
+        })
+        .expect("actual authentication cookie");
+    assert!(cookie.starts_with("hans_session="));
+    let skill_body = json!({"source":source("private-skill"),"exposure":"active"});
+    let defaults = json!({"id":"mcp:operator:build","expectedExposure":null,"exposure":"active"});
+    let selection =
+        json!({"title":"must-not-write","capabilities":{"version":1,"workspaceRoot":"."}});
+    let (status, legacy) = create(&server, &auth, json!({"title":"legacy"}));
+    assert_eq!(status, 201);
+    let id = legacy["id"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}");
+    let patch = json!({"title":"must-not-write","capabilities":{"version":1,"expectedRevision":null,"workspaceRoot":"."}});
+    let media = [
+        ("Content-Type", "text/plain"),
+        ("Origin", "http://localhost"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let foreign = [
+        ("Content-Type", "application/json"),
+        ("Origin", "https://sibling.example.test"),
+        ("Sec-Fetch-Site", "same-site"),
+    ];
+    let original_cross_site = [
+        ("Content-Type", "text/plain"),
+        ("Origin", "http://sibling.example.test"),
+        ("Sec-Fetch-Site", "same-site"),
+    ];
+    let missing_origin_cross_site = [
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-site"),
+    ];
+    let bad_origin = [("Content-Type", "application/json"), ("Origin", "null")];
+    let missing_media = [("Origin", "http://localhost")];
+    let duplicated_origin = [
+        ("Content-Type", "application/json"),
+        ("Origin", "http://localhost"),
+        ("Origin", "https://sibling.example.test"),
+    ];
+    let duplicate_media = [
+        ("Content-Type", "application/json"),
+        ("Content-Type", "text/plain"),
+    ];
+    let scheme_cross = [
+        ("Content-Type", "application/json"),
+        ("Origin", "http://localhost"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ];
+    for (headers, status) in [
+        (&media[..], 415),
+        (&original_cross_site[..], 415),
+        (&foreign[..], 403),
+        (&missing_origin_cross_site[..], 403),
+        (&bad_origin[..], 403),
+        (&missing_media[..], 415),
+        (&duplicated_origin[..], 400),
+        (&duplicate_media[..], 400),
+        (&scheme_cross[..], 403),
+    ] {
+        assert_eq!(
+            browser_write(
+                &server,
+                "POST",
+                "/api/capabilities/skills",
+                cookie,
+                headers,
+                &skill_body
+            )
+            .0,
+            status
+        );
+        assert_eq!(
+            browser_write(
+                &server,
+                "PATCH",
+                "/api/capabilities/mcp-defaults",
+                cookie,
+                headers,
+                &defaults
+            )
+            .0,
+            status
+        );
+        assert_eq!(
+            browser_write(
+                &server,
+                "POST",
+                "/api/sessions",
+                cookie,
+                headers,
+                &selection
+            )
+            .0,
+            status
+        );
+        assert_eq!(
+            browser_write(&server, "PATCH", &path, cookie, headers, &patch).0,
+            status
+        );
+    }
+    assert!(server
+        .app
+        .store
+        .runtime_skill_catalog("alice")
+        .unwrap()
+        .is_empty());
+    assert!(server
+        .app
+        .store
+        .mcp_capability_defaults("alice")
+        .unwrap()
+        .is_empty());
+    assert!(server
+        .app
+        .store
+        .session_capability_state(id, "alice")
+        .unwrap()
+        .is_none());
+    let sessions = server.app.store.list_sessions("alice").unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].title, "legacy");
+    // Same-origin HTTPS proxy (Host preserved) and exact configured origin.
+    let trusted = [
+        ("Content-Type", "Application/JSON; charset=utf-8"),
+        ("Origin", "https://localhost"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let configured = [
+        ("Content-Type", "application/json"),
+        ("Origin", "https://client.example.test"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ];
+    let direct = [
+        ("Content-Type", "application/json"),
+        ("Origin", "http://localhost"),
+    ];
+    let (status, created) = browser_write(
+        &server,
+        "POST",
+        "/api/capabilities/skills",
+        cookie,
+        &trusted,
+        &skill_body,
+    );
+    assert_eq!(status, 201, "{created}");
+    let skill_id = created["id"].as_str().unwrap();
+    let skill_path = format!("/api/capabilities/skills/{skill_id}");
+    assert_eq!(
+        browser_write(
+            &server,
+            "PATCH",
+            &skill_path,
+            cookie,
+            &foreign,
+            &json!({"source":source("changed"),"exposure":"active","expectedRevision":1})
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        browser_write(
+            &server,
+            "DELETE",
+            &skill_path,
+            cookie,
+            &media,
+            &json!({"expectedRevision":1})
+        )
+        .0,
+        415
+    );
+    assert_eq!(
+        server.app.store.runtime_skill_catalog("alice").unwrap()[0].revision,
+        1
+    );
+    assert_eq!(
+        browser_write(
+            &server,
+            "PATCH",
+            "/api/capabilities/mcp-defaults",
+            cookie,
+            &configured,
+            &defaults
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        browser_write(&server, "PATCH", &path, cookie, &direct, &patch).0,
+        200
+    );
+    // Legacy authenticated CLI still uses JSON without a browser Origin.
+    assert_eq!(create(&server, &auth, selection).0, 201);
+    assert_eq!(
+        browser_write(
+            &server,
+            "DELETE",
+            &skill_path,
+            cookie,
+            &trusted,
+            &json!({"expectedRevision":1})
+        )
+        .0,
+        200
+    );
+}
