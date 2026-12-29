@@ -68,19 +68,20 @@ fn post_stream(
     headers: &[(&str, &str)],
     body: &Value,
     cancel: &AtomicBool,
-) -> Result<Box<dyn Read + Send>, String> {
+) -> Result<(Box<dyn Read + Send>, Instant), String> {
+    let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_millis(200))
-        .timeout_connect(Duration::from_millis(config.timeout_ms.min(30_000)))
+        .timeout_connect(Duration::from_millis(config.timeout_ms.clamp(1, 30_000)))
+        .timeout_write(Duration::from_millis(config.timeout_ms.max(1)))
         .user_agent(USER_AGENT)
         .build();
     let mut request = agent.post(url).set("content-type", "application/json");
     for (name, value) in headers {
         request = request.set(name, value);
     }
-    let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
     match request.send_string(&body.to_string()) {
-        Ok(response) => Ok(response.into_reader()),
+        Ok(response) => Ok((response.into_reader(), deadline)),
         Err(ureq::Error::Status(status, response)) => {
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
             let body = read_error_body_until(response.into_reader(), deadline, || {
@@ -98,13 +99,14 @@ fn post_stream(
 
 /// Read SSE frames (`data:` lines, blank-line separated) until EOF,
 /// invoking `on_frame(event_name, data)` for each complete frame.
+/// Return true only if the adapter observed its terminal event.
 fn read_frames(
     mut reader: Box<dyn Read + Send>,
     cancel: &AtomicBool,
+    deadline: Instant,
     timeout_ms: u64,
     mut on_frame: impl FnMut(Option<&str>, &str) -> Result<bool, String>,
-) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+) -> Result<bool, String> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut total: usize = 0;
@@ -112,6 +114,7 @@ fn read_frames(
         if cancel.load(Ordering::Relaxed) {
             return Err("aborted".to_string());
         }
+        check_deadline(deadline, timeout_ms)?;
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => {
@@ -133,11 +136,7 @@ fn read_frames(
                 if error.kind() == std::io::ErrorKind::TimedOut
                     || error.kind() == std::io::ErrorKind::WouldBlock =>
             {
-                if Instant::now() > deadline {
-                    return Err(format!(
-                        "provider request failed: timed out after {timeout_ms} ms"
-                    ));
-                }
+                check_deadline(deadline, timeout_ms)?;
                 continue;
             }
             Err(_error) => return Err("provider request failed".to_string()),
@@ -165,22 +164,25 @@ fn read_frames(
             if data.is_empty() && event.is_none() {
                 continue;
             }
+            check_deadline(deadline, timeout_ms)?;
             if !on_frame(event, &data)? {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
-    if !buffer.is_empty() {
-        let text = String::from_utf8_lossy(&buffer).into_owned();
-        let data = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|v| v.strip_prefix(' ').unwrap_or(v))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !data.is_empty() {
-            on_frame(None, &data)?;
-        }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("aborted".to_string());
+    }
+    check_deadline(deadline, timeout_ms)?;
+    // A trailing unfinished SSE event is not a semantic end marker.
+    Ok(false)
+}
+
+fn check_deadline(deadline: Instant, timeout_ms: u64) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "provider request failed: timed out after {timeout_ms} ms"
+        ));
     }
     Ok(())
 }
@@ -216,99 +218,129 @@ fn stream_openai(
 ) -> Result<ChatResponse, String> {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
-    let reader = post_stream(url, config, headers, &body, cancel)?;
+    let (reader, deadline) = post_stream(url, config, headers, &body, cancel)?;
     let (mut content, mut usage) = (String::new(), Value::Null);
     let (mut text_ord, mut reason_ord) = (0u64, 0u64);
     let mut calls: Vec<ToolAcc> = Vec::new();
     let mut tool_ords: HashMap<String, u64> = HashMap::new();
-    let mut finished = false;
-    read_frames(reader, cancel, config.timeout_ms, |_event, data| {
-        let data = data.trim();
-        if data == "[DONE]" {
-            finished = true;
-            return Ok(false);
-        }
-        let Ok(payload) = serde_json::from_str::<Value>(data) else {
-            return Ok(true);
-        };
-        if let Some(value) = payload.get("usage").filter(|v| !v.is_null()) {
-            usage = value.clone();
-        }
-        let Some(delta) = payload
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|c| c.first())
-            .and_then(|c| c.get("delta"))
-        else {
-            return Ok(true);
-        };
-        if let Some(text) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            content.push_str(text);
-            emit(on_delta, DeltaKind::Text, text, None, None, &mut text_ord);
-        }
-        let reasoning = delta
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .or_else(|| delta.get("reasoning").and_then(Value::as_str));
-        if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
-            emit(
-                on_delta,
-                DeltaKind::Reasoning,
-                text,
-                None,
-                None,
-                &mut reason_ord,
-            );
-        }
-        if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
-            for (pos, entry) in deltas.iter().enumerate() {
-                let index = entry
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
-                if index >= MAX_STREAM_TOOL_CALLS {
-                    return Err("provider request failed: tool call index out of range".to_string());
-                }
-                let index = index as usize;
-                while calls.len() <= index {
-                    calls.push(ToolAcc {
-                        id: None,
-                        name: String::new(),
-                        args: String::new(),
-                    });
-                }
-                let call = &mut calls[index];
-                if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                    if !id.is_empty() {
-                        call.id = Some(id.to_string());
+    let mut finish_reason = false;
+    let finished = read_frames(
+        reader,
+        cancel,
+        deadline,
+        config.timeout_ms,
+        |_event, data| {
+            let data = data.trim();
+            if data == "[DONE]" {
+                return Ok(false);
+            }
+            let payload = serde_json::from_str::<Value>(data)
+                .map_err(|_| "provider returned invalid stream JSON".to_string())?;
+            if payload.get("error").is_some_and(|error| !error.is_null()) {
+                return Err("provider stream error".to_string());
+            }
+            // Some compatible gateways omit [DONE] but explicitly signal a
+            // terminal finish_reason, followed by EOF. An arbitrary EOF is not
+            // a completed model step.
+            if payload
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|choices| choices.first())
+                .and_then(|choice| choice.get("finish_reason"))
+                .and_then(Value::as_str)
+                .is_some_and(|reason| {
+                    matches!(
+                        reason,
+                        "stop" | "length" | "tool_calls" | "function_call" | "content_filter"
+                    )
+                })
+            {
+                finish_reason = true;
+            }
+            if let Some(value) = payload.get("usage").filter(|v| !v.is_null()) {
+                usage = value.clone();
+            }
+            let Some(delta) = payload
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("delta"))
+            else {
+                return Ok(true);
+            };
+            if let Some(text) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                content.push_str(text);
+                emit(on_delta, DeltaKind::Text, text, None, None, &mut text_ord);
+            }
+            let reasoning = delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .or_else(|| delta.get("reasoning").and_then(Value::as_str));
+            if let Some(text) = reasoning.filter(|s| !s.is_empty()) {
+                emit(
+                    on_delta,
+                    DeltaKind::Reasoning,
+                    text,
+                    None,
+                    None,
+                    &mut reason_ord,
+                );
+            }
+            if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
+                for (pos, entry) in deltas.iter().enumerate() {
+                    let index = entry
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(pos as u64);
+                    if index >= MAX_STREAM_TOOL_CALLS {
+                        return Err(
+                            "provider request failed: tool call index out of range".to_string()
+                        );
                     }
-                }
-                let function = entry.get("function");
-                if let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) {
-                    if !name.is_empty() {
-                        call.name = name.to_string();
+                    let index = index as usize;
+                    while calls.len() <= index {
+                        calls.push(ToolAcc {
+                            id: None,
+                            name: String::new(),
+                            args: String::new(),
+                        });
                     }
-                }
-                if let Some(args) = function
-                    .and_then(|f| f.get("arguments"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    call.args.push_str(args);
-                    let id = call.id.clone().unwrap_or_else(|| format!("tc_{index}"));
-                    let name = (!call.name.is_empty()).then(|| call.name.clone());
-                    let ord = tool_ords.entry(id.clone()).or_insert(0);
-                    emit(on_delta, DeltaKind::ToolArgs, args, Some(id), name, ord);
+                    let call = &mut calls[index];
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            call.id = Some(id.to_string());
+                        }
+                    }
+                    let function = entry.get("function");
+                    if let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str)
+                    {
+                        if !name.is_empty() {
+                            call.name = name.to_string();
+                        }
+                    }
+                    if let Some(args) = function
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        call.args.push_str(args);
+                        let id = call.id.clone().unwrap_or_else(|| format!("tc_{index}"));
+                        let name = (!call.name.is_empty()).then(|| call.name.clone());
+                        let ord = tool_ords.entry(id.clone()).or_insert(0);
+                        emit(on_delta, DeltaKind::ToolArgs, args, Some(id), name, ord);
+                    }
                 }
             }
-        }
-        Ok(true)
-    })?;
-    let _ = finished;
+            Ok(true)
+        },
+    )?;
+    if !finished && !finish_reason {
+        return Err("provider stream ended before completion".to_string());
+    }
     let raw_calls: Vec<Value> = calls.iter().filter(|c| !c.name.is_empty()).map(|c| {
         json!({"id": c.id.clone().unwrap_or_default(), "function": {"name": c.name, "arguments": c.args}})
     }).collect();
@@ -328,90 +360,99 @@ fn stream_anthropic(
     on_delta: &mut dyn FnMut(&ProviderDelta),
 ) -> Result<ChatResponse, String> {
     body["stream"] = json!(true);
-    let reader = post_stream(url, config, headers, &body, cancel)?;
+    let (reader, deadline) = post_stream(url, config, headers, &body, cancel)?;
     let (mut content, mut usage) = (String::new(), Map::new());
     let (mut text_ord, mut reason_ord) = (0u64, 0u64);
     let mut calls: HashMap<u64, ToolAcc> = HashMap::new();
     let mut tool_ords: HashMap<String, u64> = HashMap::new();
-    read_frames(reader, cancel, config.timeout_ms, |event, data| {
-        let Ok(payload) = serde_json::from_str::<Value>(data.trim()) else {
-            return Ok(true);
-        };
-        let kind = payload
-            .get("type")
-            .and_then(Value::as_str)
-            .or(event)
-            .unwrap_or("");
-        match kind {
-            "error" => return Err("provider stream error".to_string()),
-            "message_start" => merge_usage(
-                &mut usage,
-                payload.get("message").and_then(|m| m.get("usage")),
-            ),
-            "message_delta" => merge_usage(&mut usage, payload.get("usage")),
-            "content_block_start" => {
-                let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
-                let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
-                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    // The streamed `input` at block start is an empty object;
-                    // the real JSON arrives via input_json_delta fragments.
-                    calls.insert(
-                        index,
-                        ToolAcc {
-                            id: block.get("id").and_then(Value::as_str).map(str::to_string),
-                            name: block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            args: String::new(),
-                        },
-                    );
-                }
-            }
-            "content_block_delta" => {
-                let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
-                let delta = payload.get("delta").cloned().unwrap_or(Value::Null);
-                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text_delta" => {
-                        let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
-                        content.push_str(text);
-                        emit(on_delta, DeltaKind::Text, text, None, None, &mut text_ord);
-                    }
-                    "thinking_delta" => {
-                        let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
-                        emit(
-                            on_delta,
-                            DeltaKind::Reasoning,
-                            text,
-                            None,
-                            None,
-                            &mut reason_ord,
+    let finished = read_frames(
+        reader,
+        cancel,
+        deadline,
+        config.timeout_ms,
+        |event, data| {
+            let payload = serde_json::from_str::<Value>(data.trim())
+                .map_err(|_| "provider returned invalid stream JSON".to_string())?;
+            let kind = payload
+                .get("type")
+                .and_then(Value::as_str)
+                .or(event)
+                .unwrap_or("");
+            match kind {
+                "error" => return Err("provider stream error".to_string()),
+                "message_stop" => return Ok(false),
+                "message_start" => merge_usage(
+                    &mut usage,
+                    payload.get("message").and_then(|m| m.get("usage")),
+                ),
+                "message_delta" => merge_usage(&mut usage, payload.get("usage")),
+                "content_block_start" => {
+                    let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        // The streamed `input` at block start is an empty object;
+                        // the real JSON arrives via input_json_delta fragments.
+                        calls.insert(
+                            index,
+                            ToolAcc {
+                                id: block.get("id").and_then(Value::as_str).map(str::to_string),
+                                name: block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                args: String::new(),
+                            },
                         );
                     }
-                    "input_json_delta" => {
-                        let fragment = delta
-                            .get("partial_json")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let entry = calls.entry(index).or_insert_with(|| ToolAcc {
-                            id: None,
-                            name: String::new(),
-                            args: String::new(),
-                        });
-                        entry.args.push_str(fragment);
-                        let id = entry.id.clone().unwrap_or_else(|| format!("tc_{index}"));
-                        let name = (!entry.name.is_empty()).then(|| entry.name.clone());
-                        let ord = tool_ords.entry(id.clone()).or_insert(0);
-                        emit(on_delta, DeltaKind::ToolArgs, fragment, Some(id), name, ord);
-                    }
-                    _ => {}
                 }
+                "content_block_delta" => {
+                    let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let delta = payload.get("delta").cloned().unwrap_or(Value::Null);
+                    match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text_delta" => {
+                            let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                            content.push_str(text);
+                            emit(on_delta, DeltaKind::Text, text, None, None, &mut text_ord);
+                        }
+                        "thinking_delta" => {
+                            let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                            emit(
+                                on_delta,
+                                DeltaKind::Reasoning,
+                                text,
+                                None,
+                                None,
+                                &mut reason_ord,
+                            );
+                        }
+                        "input_json_delta" => {
+                            let fragment = delta
+                                .get("partial_json")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let entry = calls.entry(index).or_insert_with(|| ToolAcc {
+                                id: None,
+                                name: String::new(),
+                                args: String::new(),
+                            });
+                            entry.args.push_str(fragment);
+                            let id = entry.id.clone().unwrap_or_else(|| format!("tc_{index}"));
+                            let name = (!entry.name.is_empty()).then(|| entry.name.clone());
+                            let ord = tool_ords.entry(id.clone()).or_insert(0);
+                            emit(on_delta, DeltaKind::ToolArgs, fragment, Some(id), name, ord);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        Ok(true)
-    })?;
+            Ok(true)
+        },
+    )?;
+    if !finished {
+        return Err("provider stream ended before completion".to_string());
+    }
     let mut ordered: Vec<(u64, ToolAcc)> = calls.into_iter().collect();
     ordered.sort_by_key(|(index, _)| *index);
     let raw_calls: Vec<Value> = ordered.into_iter()
@@ -500,5 +541,51 @@ impl RemoteProvider {
                 Ok(response)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    /// Reader never returns TimedOut, just periodic SSE heartbeats.
+    struct Heartbeats(u8);
+
+    impl Read for Heartbeats {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Ok(0);
+            }
+            self.0 -= 1;
+            std::thread::sleep(Duration::from_millis(10));
+            let beat = b": keepalive\n\n";
+            buf[..beat.len()].copy_from_slice(beat);
+            Ok(beat.len())
+        }
+    }
+
+    #[test]
+    fn active_heartbeats_do_not_extend_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let result = read_frames(
+            Box::new(Heartbeats(30)),
+            &AtomicBool::new(false),
+            deadline,
+            40,
+            |_, _| Ok(true),
+        );
+        assert!(result.unwrap_err().contains("timed out"));
+    }
+
+    #[test]
+    fn expired_request_budget_is_not_reset_for_body() {
+        let result = read_frames(
+            Box::new(std::io::Cursor::new(b"data: [DONE]\n\n")),
+            &AtomicBool::new(false),
+            Instant::now() - Duration::from_millis(1),
+            100,
+            |_, _| Ok(false),
+        );
+        assert!(result.unwrap_err().contains("timed out"));
     }
 }
