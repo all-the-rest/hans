@@ -32,6 +32,12 @@ impl CapabilityId {
         &self.0
     }
 
+    pub fn mcp_name(&self) -> Option<&str> {
+        self.0
+            .strip_prefix("mcp:operator:")
+            .or_else(|| self.0.strip_prefix("mcp:user:"))
+    }
+
     pub fn kind(&self) -> CapabilityKind {
         if self.0.starts_with("skill:") {
             CapabilityKind::Skill
@@ -212,7 +218,9 @@ impl SessionSelection {
     }
 
     pub fn advertised(&self, id: &CapabilityId) -> bool {
-        !self.active(id) && self.initial_advertised.contains(id)
+        // Explicit suppression removes automatic metadata as well as an
+        // active body/schema; the item remains discoverable under live policy.
+        !self.overrides.contains_key(id) && !self.active(id) && self.initial_advertised.contains(id)
     }
 
     pub fn active(&self, id: &CapabilityId) -> bool {

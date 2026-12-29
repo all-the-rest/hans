@@ -159,6 +159,7 @@ fn test_agent(tag: &str, uid_base: u32) -> (std::path::PathBuf, Arc<crate::db::S
     });
     let config = crate::config::validate_config(&input, "agent-context-test").unwrap();
     let crypto = crate::crypto::Crypto::from_config(None, &config.secret, false).unwrap();
+    assert!(crypto.enabled());
     let store = Arc::new(crate::db::Store::open_with_crypto(&config.db, crypto).unwrap());
     let sandbox = Arc::new(
         crate::sandbox::Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap(),

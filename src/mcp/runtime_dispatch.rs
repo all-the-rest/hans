@@ -1,6 +1,10 @@
 //! A native opt-in dispatch lease binds the actual offered tool to one
 //! registered server instance and exact negotiated schema/classification.
-//! No lease is persisted or shared; it is rechecked immediately before RPC.
+//! A same-instance reconnect with identical schema is permitted: this is
+//! not a physical connection-generation pin. The final callback under the
+//! selected transport mutex is the admission point; revocation before it
+//! prevents RPC, revocation after admission cannot unsend an in-flight call.
+//! No lease is persisted or shared.
 use super::{McpManager, McpPrincipal, McpTool, Server};
 use crate::runtime_capability::CapabilityId;
 use serde_json::Value;
@@ -27,6 +31,16 @@ pub(crate) type RuntimeMcpGuard<'a> = (&'a RuntimeMcpLease, &'a dyn Fn() -> Resu
 impl RuntimeMcpLease {
     pub(crate) fn gate_name(&self) -> &str {
         &self.full_name
+    }
+
+    /// Pinned runs can narrow their previously negotiated offer, never
+    /// replace it with an equivalent-looking new server/schema instance.
+    pub(crate) fn same_offer(&self, old: &Self) -> bool {
+        Arc::ptr_eq(&self.server, &old.server)
+            && self.signature == old.signature
+            && self.full_name == old.full_name
+            && self.owner == old.owner
+            && self.revision == old.revision
     }
 }
 
@@ -118,8 +132,8 @@ impl McpManager {
         revision: i64,
         tool: &McpTool,
     ) -> bool {
-        if target.owner.is_none() {
-            if self
+        if target.owner.is_none()
+            && (self
                 .check_tool_callable(&target.name, &target.tool)
                 .is_err()
                 || !self.tool_offered(&target.name, &target.tool)
@@ -128,10 +142,9 @@ impl McpManager {
                         &target.name,
                         &target.tool,
                         Some(tool.classification()),
-                    ))
-            {
-                return false;
-            }
+                    )))
+        {
+            return false;
         }
         self.runtime_metadata_revision(agent, &target.server, target.owner.is_some())
             == Some(revision)
@@ -245,7 +258,20 @@ impl McpManager {
             {
                 return Err(denied());
             }
-            still_selected()
+            still_selected()?;
+            // Review/registry changes which occurred during the session
+            // admission check must not slip through the earlier policy
+            // read. Later revocations remain allowed to stop future RPCs,
+            // not retroactively unsend an admitted one.
+            let current = self
+                .runtime_target(agent, principal, permissions, names, full_name)
+                .ok_or_else(denied)?;
+            if !Arc::ptr_eq(&current.server, &lease.server)
+                || !self.runtime_policy_matches(agent, &current, lease.revision, live)
+            {
+                return Err(denied());
+            }
+            Ok(())
         };
         let result = target.server.call_selected_checked(
             &target.tool,

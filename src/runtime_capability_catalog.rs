@@ -136,7 +136,9 @@ mod tests {
     fn current_visible_selection_is_bounded_and_revocation_wins() {
         let path = std::env::temp_dir().join(crate::db::random_id("hans-visible-"));
         std::fs::create_dir(&path).unwrap();
-        let store = Store::open(&path.join("state.db")).unwrap();
+        let store =
+            Store::open_with_crypto(&path.join("state.db"), crate::crypto::Crypto::new([7; 32]))
+                .unwrap();
         let manager = McpManager::empty();
         let source = "---\nname: visible\ndescription: Visible skill\n---\nActive body.\n";
         let active = store

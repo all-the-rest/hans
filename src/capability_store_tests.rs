@@ -388,3 +388,439 @@ fn authorized_catalog_resolves_intent_not_grants_and_search_is_bounded() {
     assert!(!initial.active(&changed.id));
     assert!(SessionSelection::from_catalog(&catalog, "/etc").is_err());
 }
+
+#[test]
+fn runtime_capability_encryption_disabled_never_writes_or_partially_commits() {
+    let dir = Fixture::new();
+    let store = dir.store(Crypto::disabled());
+    let legacy = store.create_session("alice", "legacy").unwrap();
+    let chosen = selection(&[]);
+    let mcp = CapabilityId::parse("mcp:operator:build").unwrap();
+    assert!(store
+        .save_runtime_skill("alice", None, SKILL, Exposure::Active)
+        .is_err());
+    assert!(store
+        .set_mcp_capability_default("alice", &mcp, None, Exposure::Active)
+        .is_err());
+    assert!(store
+        .create_agent_session_with_selection(
+            "alice",
+            "new",
+            "general",
+            None,
+            None,
+            None,
+            None,
+            Some(&chosen)
+        )
+        .is_err());
+    assert_eq!(store.list_sessions("alice").unwrap().len(), 1);
+    assert!(store
+        .patch_session_with_selection(
+            &legacy.id,
+            "alice",
+            SessionPatch {
+                title: Some("must roll back"),
+                ..Default::default()
+            },
+            Some((None, &chosen))
+        )
+        .is_err());
+    assert_eq!(
+        store
+            .get_session(&legacy.id, "alice")
+            .unwrap()
+            .unwrap()
+            .title,
+        "legacy"
+    );
+    assert!(
+        store
+            .session_capability_state(&legacy.id, "alice")
+            .unwrap()
+            .is_none(),
+        "legacy absence stays compatible"
+    );
+    for table in [
+        "runtime_skills",
+        "capability_defaults",
+        "session_capabilities",
+    ] {
+        let count: i64 = store
+            .lock()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert_eq!(
+        store
+            .patch_session(
+                &legacy.id,
+                "alice",
+                SessionPatch {
+                    title: Some("still usable"),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        PatchOutcome::Updated
+    );
+}
+
+#[test]
+fn runtime_capability_revision_and_ciphertext_are_bound_and_rekey_cannot_disable() {
+    let dir = Fixture::new();
+    let key = Crypto::new([11; 32]);
+    let store = dir.store(key.clone());
+    let skill = store
+        .save_runtime_skill("alice", None, SKILL, Exposure::Active)
+        .unwrap()
+        .unwrap();
+    let chosen = selection(std::slice::from_ref(&skill.id));
+    let session = store
+        .create_agent_session_with_selection(
+            "alice",
+            "secret source",
+            "general",
+            None,
+            None,
+            None,
+            None,
+            Some(&chosen),
+        )
+        .unwrap();
+    let raw: String = store
+        .lock()
+        .query_row(
+            "SELECT selection FROM session_capabilities WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw.starts_with(crate::crypto::PREFIX));
+    assert!(store.rekey(&key, &Crypto::disabled()).is_err());
+    let unchanged: String = store
+        .lock()
+        .query_row(
+            "SELECT selection FROM session_capabilities WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, unchanged, "failed rekey rolls back");
+    store
+        .lock()
+        .execute(
+            "UPDATE session_capabilities SET revision=2 WHERE session_id=?1",
+            [&session.id],
+        )
+        .unwrap();
+    assert!(
+        store
+            .session_capability_state(&session.id, "alice")
+            .is_err(),
+        "ciphertext cannot move to another revision"
+    );
+    let plain = serde_json::to_string(&chosen).unwrap();
+    store
+        .lock()
+        .execute(
+            "UPDATE session_capabilities SET revision=1,selection=?1 WHERE session_id=?2",
+            params![plain, session.id],
+        )
+        .unwrap();
+    assert!(
+        store
+            .session_capability_state(&session.id, "alice")
+            .is_err(),
+        "no plaintext decrypt fallback for opt-in records"
+    );
+    store
+        .lock()
+        .execute(
+            "UPDATE runtime_skills SET revision=2 WHERE id=?1",
+            [skill.id.as_str()],
+        )
+        .unwrap();
+    assert!(store.runtime_skill_catalog("alice").is_err());
+    assert!(store.runtime_skill_body("alice", &skill.id, 2).is_err());
+    drop(store);
+    let reopened = dir.store(Crypto::disabled());
+    assert!(reopened
+        .session_capability_state(&session.id, "alice")
+        .is_err());
+}
+
+#[test]
+fn runtime_capability_guards_model_cap_and_child_fork_lifecycle() {
+    use crate::db::NewMessage;
+    use crate::session_store::CapabilityPatchGuard;
+    let dir = Fixture::new();
+    let store = dir.store(Crypto::new([12; 32]));
+    let skill = store
+        .save_runtime_skill("alice", None, SKILL, Exposure::Active)
+        .unwrap()
+        .unwrap();
+    let mcp = CapabilityId::parse("mcp:operator:build").unwrap();
+    let chosen = selection(&[skill.id.clone(), mcp.clone()]);
+    let legacy = store.create_session("alice", "legacy model").unwrap();
+    assert_eq!(
+        store
+            .patch_session(
+                &legacy.id,
+                "alice",
+                SessionPatch {
+                    model: Some("delegated"),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        PatchOutcome::Updated
+    );
+    assert_eq!(
+        store
+            .patch_session_guarded(
+                &legacy.id,
+                "alice",
+                SessionPatch {
+                    title: Some("rollback"),
+                    ..Default::default()
+                },
+                Some((None, &chosen)),
+                CapabilityPatchGuard {
+                    expected_model: Some(None),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        PatchOutcome::McpConflict
+    );
+    assert_eq!(
+        store
+            .get_session(&legacy.id, "alice")
+            .unwrap()
+            .unwrap()
+            .title,
+        "legacy model"
+    );
+    assert!(store
+        .session_capability_state(&legacy.id, "alice")
+        .unwrap()
+        .is_none());
+
+    let broad = vec!["build".to_string()];
+    let parent = store
+        .create_agent_session_with_selection(
+            "alice",
+            "parent",
+            "general",
+            None,
+            Some("native"),
+            Some(&broad),
+            None,
+            Some(&chosen),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .patch_session_guarded(
+                &parent.id,
+                "alice",
+                SessionPatch {
+                    model: Some("delegated"),
+                    ..Default::default()
+                },
+                None,
+                CapabilityPatchGuard {
+                    require_legacy: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        PatchOutcome::McpConflict
+    );
+    assert_eq!(
+        store
+            .get_session(&parent.id, "alice")
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("native")
+    );
+    assert!(store
+        .create_agent_session(
+            "alice",
+            "cannot silently create legacy child",
+            "general",
+            Some(&parent.id)
+        )
+        .is_err());
+    let mut wrong_root = chosen.clone();
+    wrong_root.workspace_root = "other".into();
+    assert!(store
+        .create_agent_session_with_selection(
+            "alice",
+            "wrong root",
+            "general",
+            Some(&parent.id),
+            None,
+            Some(&broad),
+            None,
+            Some(&wrong_root)
+        )
+        .is_err());
+    assert_eq!(
+        store
+            .patch_session(
+                &parent.id,
+                "alice",
+                SessionPatch {
+                    mcp_servers: Some((Some(&broad), &[])),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        PatchOutcome::Updated
+    );
+    let parent_state = store
+        .session_capability_state(&parent.id, "alice")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .patch_session_guarded(
+                &parent.id,
+                "alice",
+                SessionPatch {
+                    title: Some("rollback cap"),
+                    ..Default::default()
+                },
+                Some((Some(parent_state.revision), &chosen)),
+                CapabilityPatchGuard {
+                    expected_mcp_servers: Some(Some(&broad)),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        PatchOutcome::McpConflict
+    );
+    assert_eq!(
+        store
+            .get_session(&parent.id, "alice")
+            .unwrap()
+            .unwrap()
+            .title,
+        "parent"
+    );
+    let child = store
+        .create_agent_session_with_selection(
+            "alice",
+            "child",
+            "general",
+            Some(&parent.id),
+            None,
+            Some(&broad),
+            None,
+            Some(&chosen),
+        )
+        .unwrap();
+    assert_eq!(
+        child.mcp_servers,
+        Some(Vec::new()),
+        "transaction intersects narrowed parent cap"
+    );
+    let mut child_selection = store
+        .session_capability_state(&child.id, "alice")
+        .unwrap()
+        .unwrap();
+    child_selection
+        .selection
+        .overrides
+        .insert(skill.id.clone(), false);
+    assert_eq!(
+        store
+            .patch_session_with_selection(
+                &child.id,
+                "alice",
+                SessionPatch::default(),
+                Some((Some(child_selection.revision), &child_selection.selection))
+            )
+            .unwrap(),
+        PatchOutcome::Updated
+    );
+    assert!(
+        store
+            .session_capability_state(&parent.id, "alice")
+            .unwrap()
+            .unwrap()
+            .selection
+            .active(&skill.id),
+        "separate child intent"
+    );
+    let boundary = store
+        .add_message(
+            &parent.id,
+            "alice",
+            NewMessage {
+                role: "user",
+                content: "boundary",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .fork_session("alice", &parent.id, boundary.id)
+            .is_err(),
+        "no stale legacy fallback"
+    );
+    assert!(store
+        .fork_session_with_selection(
+            "bob",
+            &parent.id,
+            boundary.id,
+            Some((parent_state.revision, &chosen))
+        )
+        .unwrap()
+        .is_none());
+    assert!(store
+        .fork_session_with_selection(
+            "alice",
+            &parent.id,
+            boundary.id,
+            Some((parent_state.revision + 1, &chosen))
+        )
+        .is_err());
+    store
+        .remove_runtime_skill("alice", &skill.id, skill.revision)
+        .unwrap();
+    let fork = store
+        .fork_session_with_selection(
+            "alice",
+            &parent.id,
+            boundary.id,
+            Some((parent_state.revision, &chosen)),
+        )
+        .unwrap()
+        .unwrap();
+    let copied = store
+        .session_capability_state(&fork.id, "alice")
+        .unwrap()
+        .unwrap();
+    assert!(
+        copied.selection.initial_active.is_empty(),
+        "concurrently narrowed/deleted refs pruned"
+    );
+    assert_eq!(fork.mcp_servers, Some(Vec::new()));
+    assert_eq!(copied.revision, 1);
+    assert_eq!(
+        store
+            .session_capability_state(&parent.id, "alice")
+            .unwrap()
+            .unwrap(),
+        parent_state
+    );
+}
