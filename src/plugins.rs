@@ -35,6 +35,8 @@ pub const RESERVED_FRAME_TYPES: &[&str] = &[
     "assistant",
     "message",
     "step",
+    "compaction",
+    "context_estimate",
     "tool_call",
     "tool_result",
     "text_delta",

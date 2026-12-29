@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "model": "fixture",
+  "instance": "anthropic",
+  "steps": [
+    {
+      "api": "anthropic",
+      "name": "json",
+      "match": {
+        "/messages/0/content/0/text": "synthetic JSON"
+      },
+      "reply": {
+        "text": [
+          "json ",
+          "answer"
+        ],
+        "usage": {
+          "prompt": 4,
+          "completion": 3
+        }
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "stream-tool",
+      "match": {
+        "/messages/0/content/0/text": "synthetic tool",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "checking"
+        ],
+        "tools": [
+          {
+            "id": "fixture_lookup",
+            "name": "lookup",
+            "args": [
+              "{\"value\":",
+              "7}"
+            ]
+          }
+        ],
+        "usage": {
+          "prompt": 5,
+          "completion": 4
+        }
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "result",
+      "match": {
+        "/messages/1/content/0/tool_use_id": "fixture_lookup"
+      },
+      "reply": {
+        "text": [
+          "synthetic lookup result"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "session-tool",
+      "match": {
+        "/messages/0/content/0/text": "synthetic session loop",
+        "/stream": true
+      },
+      "reply": {
+        "tools": [
+          {
+            "id": "fixture_code",
+            "name": "code",
+            "args": [
+              "{\"source\":",
+              "\"return \\\"fixture-code-result\\\";\"}"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "session-result",
+      "match": {
+        "/messages/2/content/0/tool_use_id": "fixture_code"
+      },
+      "reply": {
+        "text": [
+          "fixture ",
+          "session complete"
+        ],
+        "usage": {
+          "prompt": 8,
+          "completion": 2
+        }
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "incomplete",
+      "match": {
+        "/messages/0/content/0/text": "synthetic truncated",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "partial"
+        ],
+        "tools": [
+          {
+            "id": "never_dispatch",
+            "name": "lookup",
+            "args": [
+              "{\"value\":99}"
+            ]
+          }
+        ],
+        "fault": "eof"
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "error",
+      "match": {
+        "/messages/0/content/0/text": "synthetic throttled"
+      },
+      "reply": {
+        "status": 429,
+        "retryAfter": 2
+      }
+    }
+  ]
+}

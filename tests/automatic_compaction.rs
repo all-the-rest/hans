@@ -52,6 +52,7 @@ impl Fixture {
             tool_first,
             "openai",
             true,
+            false,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -63,6 +64,7 @@ impl Fixture {
         tool_first: bool,
         kind: &'static str,
         has_reserve: bool,
+        automations_enabled: bool,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -192,7 +194,7 @@ impl Fixture {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
         let dir = std::env::temp_dir().join(format!("hans-auto-{:x}", u64::from_ne_bytes(random)));
-        let mut settings = json!({"secret":"0123456789abcdef0123456789abcdef","host":"127.0.0.1","db":dir.join("hans.db"),"users":[{"username":"alice","passwordHash":auth::hash_password("alice-password").unwrap(),"role":"admin"},{"username":"bob","passwordHash":auth::hash_password("bob-password").unwrap(),"role":"user"}],"sandbox":{"runtime":"local","dataDir":dir.join("sandboxes"),"uidBase":29500},"providers":{"main":{"type":kind,"baseUrl":url,"apiKey":"fixture-only","model":"fixture","maxTokens":512,"timeoutMs":3000}},"models":[{"id":"m1","provider":"main","contextLimit":limit,"default":true},{"id":"m2","provider":"main","contextLimit":256000}],"agent":{"historyMessages":2,"maxSteps":4,"autoCompaction":enabled},"limits":{"messagesPerMinute":10000}});
+        let mut settings = json!({"secret":"0123456789abcdef0123456789abcdef","host":"127.0.0.1","db":dir.join("hans.db"),"users":[{"username":"alice","passwordHash":auth::hash_password("alice-password").unwrap(),"role":"admin"},{"username":"bob","passwordHash":auth::hash_password("bob-password").unwrap(),"role":"user"}],"sandbox":{"runtime":"local","dataDir":dir.join("sandboxes"),"uidBase":29500},"providers":{"main":{"type":kind,"baseUrl":url,"apiKey":"fixture-only","model":"fixture","maxTokens":512,"timeoutMs":3000}},"models":[{"id":"m1","provider":"main","contextLimit":limit,"default":true},{"id":"m2","provider":"main","contextLimit":256000}],"agent":{"historyMessages":2,"maxSteps":4,"autoCompaction":enabled},"limits":{"messagesPerMinute":10000},"automations":{"enabled":automations_enabled}});
         if !has_reserve {
             settings["providers"]["main"]
                 .as_object_mut()
@@ -618,7 +620,7 @@ fn malformed_tool_fragment_summary_is_not_checkpointed() {
 }
 #[test]
 fn anthropic_actual_default_reserve_and_reported_usage() {
-    let f = Fixture::scripted_kind(true, 128000, 1, "stop", false, "anthropic", false);
+    let f = Fixture::scripted_kind(true, 128000, 1, "stop", false, "anthropic", false, false);
     let session = f.seed(100);
     let mut events = Vec::new();
     assert_eq!(
@@ -658,7 +660,7 @@ fn anthropic_actual_default_reserve_and_reported_usage() {
 }
 #[test]
 fn unknown_openai_output_reserve_keeps_manual_behavior() {
-    let f = Fixture::scripted_kind(true, 128000, 1, "stop", false, "openai", false);
+    let f = Fixture::scripted_kind(true, 128000, 1, "stop", false, "openai", false, false);
     let session = f.seed(100);
     assert!(f.run(&session).is_err());
     assert_eq!(f.requests().len(), 1);
@@ -766,4 +768,76 @@ fn revision_change_during_summary_prevents_checkpoint_and_retry() {
         .latest_compaction(&session.id, "alice")
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn atomic_automation_delivery_preserves_current_rows_and_frozen_run_pin_during_recovery() {
+    use hans::run_pins::{RunPins, SystemPromptMode};
+    let f = Fixture::scripted_kind(true, 128000, 1, "stop", false, "openai", true, true);
+    let session = f.seed(100);
+    let mut pin = RunPins::new(Vec::new(), SystemPromptMode::Default);
+    let mut metadata = json!({"automation":{"id":"fixture-automation","run":1}});
+    pin.attach(&mut metadata);
+    assert!(f
+        .app
+        .store
+        .enqueue_inbox(
+            "fixture-inbox",
+            "alice",
+            &session.id,
+            "fixture-automation",
+            "AUTOMATION_CURRENT_SENTINEL",
+            &metadata
+        )
+        .unwrap());
+    let expected =
+        f.app
+            .agent
+            .context_for_step_with_pins(&session, "alice", 0, Some("m1"), &mut pin);
+    assert_eq!(f.run(&session).unwrap().content, "fixture final");
+    let requests = f.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(is_summary(&requests[1]));
+    for ordinary in [&requests[0], &requests[2]] {
+        assert_eq!(ordinary["messages"][0], expected.system_message);
+        assert_eq!(ordinary["tools"], json!(expected.tools));
+        let messages = ordinary["messages"].as_array().unwrap();
+        for marker in ["CURRENT_SENTINEL", "AUTOMATION_CURRENT_SENTINEL"] {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|row| row["role"] == "user" && row["content"] == marker)
+                    .count(),
+                1
+            );
+        }
+    }
+    assert!(!requests[1]["messages"]
+        .to_string()
+        .contains("CURRENT_SENTINEL"));
+    assert_eq!(
+        f.app
+            .store
+            .pending_inbox_count(&session.id, "alice")
+            .unwrap(),
+        0
+    );
+    let history = f
+        .app
+        .store
+        .provider_messages_after(&session.id, "alice", 0, 100)
+        .unwrap();
+    let delivered = history
+        .iter()
+        .filter(|row| row.content == "AUTOMATION_CURRENT_SENTINEL")
+        .collect::<Vec<_>>();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].metadata.as_ref(), Some(&metadata));
+    let checkpoint = f
+        .app
+        .store
+        .latest_compaction(&session.id, "alice")
+        .unwrap()
+        .unwrap();
+    assert!(checkpoint.upto_message_id < delivered[0].id);
 }

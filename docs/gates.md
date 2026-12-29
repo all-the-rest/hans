@@ -25,6 +25,82 @@ Beide Tiers sind lokal reproduzierbar. Der Browser-Smoke des Rune-Web-Bundles
 mit WebGPU läuft zusätzlich mit Chromium/Lavapipe; seine Evidenz liegt in
 `docs/evidence/rune-webgpu-smoke.json`. Echte Geräte fehlen (siehe Gate-Liste).
 
+## Privilegierte Linux-Isolationsprüfung (#182)
+
+Ein erfolgreicher Fast-Tier bestätigt die Kernel- und API-Tests des normalen
+Benutzers, aber nicht zwingend die nur als Root ausgeführten UID-, Browser-
+und MCP-Prüfungen. Diese gesonderte Prüfung gehört auf einen frischen,
+isolierten Linux-Test-Runner mit Landlock, **ohne Produktionsdaten, Secrets,
+Deployment-Rechte oder persistente Zugangsdaten**. Kein Shared-/Self-hosted-
+Runner und kein `pull_request_target` mit ungeprüftem Fremdcode.
+
+Zuerst unprivilegiert kompilieren, dann nur die ausgewählten Testbinaries auf
+diesem Runner ausführen. Beispiel für Bash mit `jq` und `sudo` (im
+Repo-Root):
+
+```bash
+set -euo pipefail
+manifest=$(mktemp)
+result=$(mktemp)
+trap 'rm -f -- "$manifest" "$result"' EXIT
+cargo test --locked --test isolation --test mcp_sandbox --no-run \
+  --message-format=json >"$manifest"
+test_binary() {
+  jq -er --arg name "$1" '
+    select(.reason == "compiler-artifact" and .profile.test
+       and .target.name == $name and .executable != null) | .executable
+  ' "$manifest"
+}
+isolation=$(test_binary isolation)
+mcp=$(test_binary mcp_sandbox)
+test -x "$isolation"
+test -x "$mcp"
+test -x "$PWD/target/debug/hans"
+run_case() {
+  local binary=$1 case_name=$2
+  sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    HANS_REQUIRE_ROOT_ISOLATION=1 HANS_SANDBOX_HELPER="$PWD/target/debug/hans" \
+    "$binary" --exact "$case_name" | tee "$result"
+  grep -Fxq 'running 1 test' "$result"
+  grep -Fxq "test $case_name ... ok" "$result"
+}
+for case_name in probe_verifies_landlock_and_seccomp \
+  uid_isolation_applies_when_root \
+  shared_folder_is_readable_and_writable_via_shell \
+  shared_folder_is_explicitly_accessible_to_two_distinct_owners \
+  world_writable_shared_folder_is_refused_when_root \
+  sibling_of_shared_folder_is_denied \
+  symlink_escape_from_shared_is_denied \
+  shared_folder_does_not_expose_private_workspaces \
+  concurrent_sandbox_ensure_first_start_is_serialized_per_user \
+  browser_profile::browser_profile_isolation \
+  browser_profile::browser_profile_isolation_default_pipe; do
+  run_case "$isolation" "$case_name"
+done
+run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
+run_case "$mcp" sandboxed_pool_manual_stop_and_idle_reap_target_one_entry
+```
+
+Die privilegierten Testfälle müssen in diesem Modus fehlschlagen, wenn die
+Root-Voraussetzung nicht erfüllt ist. Die UID-Prüfung verlangt zwei echte
+unterschiedliche Unix-UIDs, positive eigene Lese-/Schreibkontrollen und
+negative Kontrollen in beiden Richtungen. Die übrigen Fälle prüfen Landlock/Seccomp, ausdrücklich freigegebene gemeinsame
+Ordner (mit positiven Kontrollen beider UIDs, verweigerten fremden Schreibzugriffen und world-writable-Verweigerung),
+Erstbereitstellung, Browser-Profil mit Socket- und standardmäßigem Pipe-Transport und sandboxed MCP samt Prozessneustart.
+Die normale Suite bleibt für lokale unprivilegierte Entwicklung unverändert.
+Kein Test berührt echte Benutzer-Workspaces. Der separate Workflow
+`.github/workflows/privileged-isolation.yml` führt diese dreizehn Fälle auf einem
+frischen GitHub-hosted Linux Runner aus. Er benutzt einen read-only Token,
+keine Checkout-Credentials, keine Secrets, keine Release- oder Deployment-
+Rechte und schränkt die erhöhte Ausführung auf die ausgewählten synthetischen
+Testbinaries mit bereinigter Umgebung ein. Fork-PRs erhalten weiterhin normale
+CI; der privilegierte Job ist dort ausdrücklich nicht zulässig und ein Skip
+liefert keinen Isolationsnachweis. Ein manueller Lauf auf einem vertrauenswürdigen
+Repository-Branch ist möglich. Der Workflow protokolliert jeden tatsächlich
+ausgeführten Fall, führt die restlichen Fälle auch nach einem Fehler aus und
+meldet fehlende Voraussetzungen oder Fälle als Fehler. Die abschließende
+Bilanz muss alle dreizehn Fälle als tatsächlich bestanden ausweisen.
+
 ## Ratchet-Regeln (`ratchet.config.jsonc` / `ratchet.baseline.json`)
 
 | Regel | Klasse / Incident | Einheit | Richtung | Baseline |
