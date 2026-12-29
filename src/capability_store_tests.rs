@@ -381,7 +381,10 @@ fn authorized_catalog_resolves_intent_not_grants_and_search_is_bounded() {
     let initial = SessionSelection::from_catalog(std::slice::from_ref(&advertised), ".").unwrap();
     assert!(initial.advertised(&advertised.id));
     assert!(!initial.active(&advertised.id));
-    let changed = CapabilityMetadata { exposure: Exposure::Active, ..advertised };
+    let changed = CapabilityMetadata {
+        exposure: Exposure::Active,
+        ..advertised
+    };
     assert!(!initial.active(&changed.id));
     assert!(SessionSelection::from_catalog(&catalog, "/etc").is_err());
 }

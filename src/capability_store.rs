@@ -149,7 +149,11 @@ fn open_metadata(
 ) -> Result<CapabilityMetadata, String> {
     let metadata: CapabilityMetadata =
         open_json(crypto, owner, &skill_namespace(id, "metadata"), sealed)?;
-    if revision <= 0 || metadata.id != *id || metadata.revision != revision || id.kind() != CapabilityKind::Skill {
+    if revision <= 0
+        || metadata.id != *id
+        || metadata.revision != revision
+        || id.kind() != CapabilityKind::Skill
+    {
         return Err("invalid skill metadata".to_string());
     }
     Ok(metadata)
