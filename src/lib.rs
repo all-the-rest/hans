@@ -73,6 +73,9 @@ pub mod goals;
 pub mod http;
 pub(crate) mod http_io;
 pub mod http_path;
+#[cfg(test)]
+mod instruction_provider_tests;
+pub mod instruction_state;
 pub mod jobs;
 pub mod jobs_http;
 pub(crate) mod json_diff;

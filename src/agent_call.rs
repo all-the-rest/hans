@@ -26,6 +26,7 @@ impl Agent {
         session: &Session,
         username: &str,
         call: ToolCall,
+        assistant_id: i64,
         spec: &'static AgentSpec,
         context: &StepContext,
         depth: u32,
@@ -33,6 +34,7 @@ impl Agent {
         emit: &mut dyn FnMut(&Value) -> bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let result_metadata = super::tool_recovery_impl::tool_result_metadata(assistant_id, false);
         if cancel.load(Ordering::Relaxed) {
             return Err("aborted".to_string());
         }
@@ -66,6 +68,7 @@ impl Agent {
                     tool_call_id: Some(&call.id),
                     name: Some(&call.name),
                     tool_ok: Some(false),
+                    metadata: Some(&result_metadata),
                     ..Default::default()
                 },
             )?;
@@ -90,6 +93,7 @@ impl Agent {
             .err()
             .or_else(|| self.gate_denied_for(session, username, &call, cancel, &mut gate_emit));
         let started = Instant::now();
+        let discovery_error = Arc::new(Mutex::new(None::<String>));
         let result = if let Some(message) = gate_denied {
             Err(message)
         } else if crate::runtime_capability_privacy::private_tool(&call.name) {
@@ -136,16 +140,45 @@ impl Agent {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let events = Arc::new(Mutex::new(Vec::new()));
-                let hooks = self.code_hooks(
-                    session, username, spec, depth, cancel, &events, run_pins, context,
+                let observer = if context.runtime_mode.opted_in() {
+                    let handle = self.clone();
+                    let session_id = session.id.clone();
+                    let owner = username.to_string();
+                    let error = discovery_error.clone();
+                    Some(Arc::new(move |name: &str, args: &Value| {
+                        if let Err(failure) =
+                            handle.observe_instruction_exploration(&session_id, &owner, name, args)
+                        {
+                            *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(failure);
+                        }
+                        // Observation failure must not turn a successfully
+                        // executed write/edit into an apparent tool failure.
+                        // Abort before the next provider step after persisting
+                        // the real tool result instead.
+                        Ok(())
+                    }) as crate::codemode::DiscoveryHook)
+                } else {
+                    None
+                };
+                let hooks = self.code_hooks_with_discovery(
+                    session,
+                    username,
+                    spec,
+                    depth,
+                    cancel,
+                    &events,
+                    run_pins,
+                    context,
+                    observer.clone(),
                 );
-                let result = crate::codemode::run(
+                let result = crate::codemode::run_with_discovery(
                     &self.sandbox,
                     username,
                     source,
                     self.sandbox.config(),
                     cancel,
                     Some(hooks),
+                    observer,
                 );
                 let queued = events
                     .lock()
@@ -354,6 +387,7 @@ impl Agent {
                 tool_call_id: Some(&call.id),
                 name: Some(&call.name),
                 tool_ok: Some(ok),
+                metadata: Some(&result_metadata),
                 ..Default::default()
             },
         )?;
@@ -367,6 +401,21 @@ impl Agent {
             "message": tool_message,
         })) {
             return Err("client disconnected".to_string());
+        }
+        if let Some(error) = discovery_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(error);
+        }
+        if ok && context.runtime_mode.opted_in() {
+            self.observe_instruction_exploration(
+                &session.id,
+                username,
+                &call.name,
+                &call.arguments,
+            )?;
         }
         Ok(())
     }

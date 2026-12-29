@@ -61,11 +61,14 @@ pub struct CodeHooks {
     pub browser: Option<BrowserHook>,
 }
 
+pub type DiscoveryHook = Arc<dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync>;
+
 struct Context {
     sandbox: Arc<Sandbox>,
     username: String,
     cancel: Arc<AtomicBool>,
     hooks: Option<Arc<CodeHooks>>,
+    discovery: Option<DiscoveryHook>,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), HostValue> {
@@ -115,7 +118,13 @@ fn invoke(context: &Context, name: &str, args: Vec<HostValue>) -> HostResult {
         &arguments,
         &context.cancel,
     ) {
-        Ok(value) => Ok(HostValue::from_json(&value)),
+        Ok(value) => {
+            if let Some(observe) = &context.discovery {
+                observe(name, &arguments)
+                    .map_err(|message| HostValue::from(Failure::new("ToolError", message)))?;
+            }
+            Ok(HostValue::from_json(&value))
+        }
         Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
     }
 }
@@ -279,6 +288,18 @@ pub fn run(
     cancel: &Arc<AtomicBool>,
     hooks: Option<CodeHooks>,
 ) -> Result<String, String> {
+    run_with_discovery(sandbox, username, source, config, cancel, hooks, None)
+}
+
+pub fn run_with_discovery(
+    sandbox: &Arc<Sandbox>,
+    username: &str,
+    source: &str,
+    config: &SandboxConfig,
+    cancel: &Arc<AtomicBool>,
+    hooks: Option<CodeHooks>,
+    discovery: Option<DiscoveryHook>,
+) -> Result<String, String> {
     if source.trim().is_empty() {
         return Err("source must not be empty".to_string());
     }
@@ -294,6 +315,7 @@ pub fn run(
         username: username.to_string(),
         cancel: cancel.clone(),
         hooks: hooks.map(Arc::new),
+        discovery,
     });
     let timeout = config.code_timeout_ms;
     let slice = timeout.min(5_000);

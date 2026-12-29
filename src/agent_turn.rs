@@ -33,6 +33,7 @@ impl Agent {
         if content.len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
+        self.recover_interrupted_tool_calls(session, username)?;
         let user_message = self.store.add_message(
             &session.id,
             username,
@@ -93,9 +94,29 @@ impl Agent {
             if context.runtime_mode.opted_in() && !provider.supports_runtime_capabilities() {
                 return Err("runtime capabilities are not supported by this provider".to_string());
             }
-            let mut messages = vec![context.system_message.clone()];
+            let prepared_instructions =
+                self.prepare_instruction_context(session, username, &context, cancel)?;
+            let mut system = context.system_message.clone();
+            if let Some((_, rendered)) = &prepared_instructions {
+                let content = system["content"].as_str().ok_or("invalid system prompt")?;
+                system["content"] = Value::String(format!("{content}{rendered}"));
+            }
+            let mut messages = vec![system];
             messages.extend(self.build_history(session, username)?);
 
+            // Admission recheck immediately before the provider call. The
+            // durable prepared token also binds this selection revision in
+            // its transaction and checks it against the completed response.
+            if let super::runtime_impl::RuntimeMode::Active { revision, .. } = &context.runtime_mode
+            {
+                if self
+                    .store
+                    .session_capability_state(&session.id, username)?
+                    .is_none_or(|current| current.revision != *revision)
+                {
+                    return Err("runtime instruction scope changed; retry with a fresh step".into());
+                }
+            }
             let (assistant, calls) = crate::agent_stream::stream_step(
                 &self.store,
                 &provider,
@@ -108,6 +129,16 @@ impl Agent {
                 emit,
             )?;
             self.publish_message_added(username, &session.id, &assistant);
+            if cancel.load(Ordering::Relaxed) {
+                return Err("aborted".to_string());
+            }
+            if let Some((prepared, _)) = prepared_instructions {
+                if !self.store.commit_instructions(prepared, assistant.id)? {
+                    return Err(
+                        "instruction delivery changed; retry with fresh context".to_string()
+                    );
+                }
+            }
 
             if calls.is_empty() {
                 if !emit(&json!({"type": "assistant", "message": assistant})) {
@@ -129,7 +160,16 @@ impl Agent {
 
             for call in calls {
                 self.handle_tool_call(
-                    session, username, call, spec, &context, depth, &run_pins, emit, cancel,
+                    session,
+                    username,
+                    call,
+                    assistant.id,
+                    spec,
+                    &context,
+                    depth,
+                    &run_pins,
+                    emit,
+                    cancel,
                 )?;
             }
         }

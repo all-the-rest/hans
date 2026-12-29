@@ -27,6 +27,7 @@ impl Agent {
     /// Build the Code Mode callbacks for this turn. Each callback re-enters
     /// the same owner-scoped methods as the chat tools and repeats the
     /// offer-time policy check, so a script cannot widen the agent's tools.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn code_hooks(
         &self,
@@ -38,6 +39,24 @@ impl Agent {
         events: &Arc<Mutex<Vec<Value>>>,
         pins: &crate::run_pins::RunPins,
         context: &super::context_impl::StepContext,
+    ) -> crate::codemode::CodeHooks {
+        self.code_hooks_with_discovery(
+            session, username, spec, depth, cancel, events, pins, context, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code_hooks_with_discovery(
+        &self,
+        session: &Session,
+        username: &str,
+        spec: &'static AgentSpec,
+        depth: u32,
+        cancel: &Arc<AtomicBool>,
+        events: &Arc<Mutex<Vec<Value>>>,
+        pins: &crate::run_pins::RunPins,
+        context: &super::context_impl::StepContext,
+        discovery: Option<crate::codemode::DiscoveryHook>,
     ) -> crate::codemode::CodeHooks {
         let handle = self.clone();
         let session_id = session.id.clone();
@@ -239,6 +258,7 @@ impl Agent {
                     let rate_limit = rate_limit.clone();
                     let (handle, session_id, events) =
                         (handle.clone(), session_id.clone(), events.clone());
+                    let discovery = discovery.clone();
                     Arc::new(move |tool, arguments, cancel| {
                         rate_limit(tool)?;
                         handle.gate_check_queued(
@@ -250,9 +270,13 @@ impl Agent {
                             cancel,
                             &events,
                         )?;
-                        crate::tools::execute_tool_value(
+                        let value = crate::tools::execute_tool_value(
                             &sandbox, &username, tool, arguments, cancel,
-                        )
+                        )?;
+                        if let Some(observe) = &discovery {
+                            observe(tool, arguments)?;
+                        }
+                        Ok(value)
                     })
                 };
                 crate::functions::call_named(
