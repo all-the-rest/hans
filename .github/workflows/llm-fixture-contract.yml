@@ -1,0 +1,42 @@
+name: LLM Fixture consumer contract
+on:
+  pull_request:
+    branches: [main, fix/provider-stream-completion-deadline]
+    paths:
+      - tests/llm_fixture.rs
+      - tests/fixtures/llm-fixture/**
+      - .github/workflows/llm-fixture-contract.yml
+      - scripts/llm-fixture-contract.sh
+      - src/provider*.rs
+  push:
+    branches: [main]
+    paths:
+      - tests/llm_fixture.rs
+      - tests/fixtures/llm-fixture/**
+      - .github/workflows/llm-fixture-contract.yml
+      - scripts/llm-fixture-contract.sh
+      - src/provider*.rs
+permissions:
+  contents: read
+
+jobs:
+  provider-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # verified v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: all-the-rest/llm-fixture
+          ref: 7fd72dedf1d77dccf078c827e3dccdcb3fcf7417
+          path: .llm-fixture-source
+          persist-credentials: false
+      - name: Prepare compiler dependencies (outside isolated runtime)
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y mold
+      - name: Build and verify real Hans adapter and session tool loop
+        run: bash scripts/llm-fixture-contract.sh
