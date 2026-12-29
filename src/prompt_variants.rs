@@ -55,7 +55,7 @@ const GPT_GUIDANCE: &str = "Model guidance (GPT family): keep your final answer 
 
 const CLAUDE_GUIDANCE: &str = "Model guidance (Claude family): match the surrounding comment density; add comments only where behavior is not obvious from the code, and never as a substitute for clear code. Keep edits small and preserve the existing structure and naming of the surrounding code.";
 
-const KIMI_GUIDANCE: &str = "Model guidance (Kimi family): handle known lookups and brief checks yourself unless the user or an AGENTS.md/skill instruction asks for a subagent. Once you start a subagent, wait for its result instead of repeating the work yourself. When unsure whether to delegate, do the work directly.";
+const KIMI_GUIDANCE: &str = "Model guidance (Kimi family): handle known lookups and brief checks yourself. If authorized delegation is available and the user or current scoped guidance requests it, delegate appropriately; once started, wait for its result rather than repeating the work. When unsure whether to delegate, do the work directly.";
 
 // Provider-agnostic family rows only. No provider-specific text is wanted
 // yet: an exact provider/model rule is added here (full model id in

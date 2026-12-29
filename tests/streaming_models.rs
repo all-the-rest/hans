@@ -7,7 +7,7 @@ use hans::config::{validate_config, Config, ProviderConfig};
 use hans::http::{bind, serve_listener, App};
 use hans::provider::{create_provider, ChatResponse, DeltaKind, Provider, ProviderDelta};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,26 @@ fn sse_stub_with(
     delay_after_first: Option<Duration>,
     extra_headers: &[(&str, &str)],
     stall_body: Option<Duration>,
+) -> Stub {
+    sse_stub_with_gate(
+        status,
+        frames,
+        delay_after_first,
+        extra_headers,
+        stall_body,
+        None,
+    )
+}
+
+/// Test-only deterministic barrier: hold the remaining frames after a known
+/// number of emitted SSE frames until the client actually interrupts the turn.
+fn sse_stub_with_gate(
+    status: u16,
+    frames: Vec<String>,
+    delay_after_first: Option<Duration>,
+    extra_headers: &[(&str, &str)],
+    stall_body: Option<Duration>,
+    hold: Option<(usize, std::sync::mpsc::Receiver<()>)>,
 ) -> Stub {
     let extra: Vec<(String, String)> = extra_headers
         .iter()
@@ -117,6 +137,19 @@ fn sse_stub_with(
                 continue;
             }
             if index == 0 {
+                if let Some((before, release)) = &hold {
+                    let headers = response.find("\r\n\r\n").unwrap() + 4;
+                    let split =
+                        headers + frames.iter().take(*before).map(String::len).sum::<usize>();
+                    let _ = stream.write_all(&response.as_bytes()[..split]);
+                    let _ = stream.flush();
+                    // Always bounded; if test/client fails, do not park the
+                    // fixture indefinitely or accidentally deliver [DONE].
+                    if release.recv_timeout(Duration::from_secs(15)).is_ok() {
+                        let _ = stream.write_all(&response.as_bytes()[split..]);
+                    }
+                    continue;
+                }
                 if let Some(delay) = delay_after_first {
                     // Split after the first SSE frame so a test can cancel
                     // while the provider is blocked mid-stream.
@@ -654,32 +687,98 @@ fn usage_absent_stays_absent() {
 
 #[test]
 fn cancel_mid_stream_deletes_draft() {
-    let stub = sse_stub(openai_frames(false), Some(Duration::from_secs(3)));
+    let (release, hold) = std::sync::mpsc::channel();
+    // role, reasoning, and first real text delta are sent; the rest (including
+    // [DONE]) stays blocked until after the interrupt response is observed.
+    let stub = sse_stub_with_gate(200, openai_frames(false), None, &[], None, Some((3, hold)));
     let server = start(fresh_dir("cancel"), &stub.url);
     let session = make_session(&server, json!({}));
     let id = session["id"].as_str().unwrap().to_string();
 
-    let port = server.port;
-    let id_clone = id.clone();
-    let handle = std::thread::spawn(move || {
-        let body = json!({"content": "hi"}).to_string();
-        let text = format!(
-            "POST /api/sessions/{id_clone}/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            basic(), body.len(), body
+    // Authenticate once, before the timed stream. Repeated password hashing
+    // can otherwise make an interrupt race past an arbitrary sleep under
+    // parallel test CPU load. Use the actual issued session cookie.
+    let login = raw_request(server.port, &format!("GET /api/me HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {}\r\n\r\n",basic()));
+    assert!(login.starts_with("HTTP/1.1 200"));
+    let cookie = login
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.trim().split(';').next().unwrap())
+        })
+        .expect("actual authenticated session cookie");
+    assert!(cookie.starts_with("hans_session="));
+    let body = json!({"content":"hi"}).to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream.write_all(format!("POST /api/sessions/{id}/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut first_line = String::new();
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    reader.read_line(&mut first_line).unwrap();
+    assert!(first_line.starts_with("HTTP/1.1 200"));
+    let draft_id = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "no real text delta before deadline");
+        reader.get_ref().set_read_timeout(Some(remaining)).unwrap();
+        let mut line = String::new();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "stream closed before first text delta"
         );
-        raw_request(port, &text)
-    });
-    // Give the turn time to reach the provider, then interrupt.
-    std::thread::sleep(Duration::from_millis(700));
-    let (status, body) = request(
-        server.port,
-        "POST",
-        &format!("/api/sessions/{id}/interrupt"),
-        Some(&json!({})),
+        if let Some(data) = line.strip_prefix("data: ") {
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event["type"] == "text_delta" {
+                assert_eq!(event["delta"], "Hel");
+                break event["messageId"].as_i64().unwrap();
+            }
+        }
+    };
+    assert_eq!(
+        server
+            .store
+            .owned_message(draft_id, "alice")
+            .unwrap()
+            .unwrap()
+            .role,
+        "assistant_draft",
+        "actual durable draft exists while stream is held"
     );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["interrupted"], true);
-    let response = handle.join().unwrap();
+    let interrupt=raw_request(server.port,&format!("POST /api/sessions/{id}/interrupt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
+    assert!(interrupt.starts_with("HTTP/1.1 200"));
+    let (_, payload) = interrupt.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(payload).unwrap()["interrupted"],
+        true
+    );
+    release.send(()).unwrap();
+    let mut tail = String::new();
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    reader.read_to_string(&mut tail).unwrap();
+    assert!(
+        !tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .any(|event| event["type"] == "assistant"),
+        "cancelled turn must not emit a final assistant"
+    );
+    assert!(
+        server
+            .store
+            .owned_message(draft_id, "alice")
+            .unwrap()
+            .is_none(),
+        "cancelled draft must be physically removed, not merely hidden by transcript projection"
+    );
     let (_, detail) = request(server.port, "GET", &format!("/api/sessions/{id}"), None);
     let messages = detail["messages"].as_array().unwrap().clone();
     assert!(
@@ -687,10 +786,6 @@ fn cancel_mid_stream_deletes_draft() {
             .iter()
             .all(|m| m["role"] != "assistant" && m["role"] != "assistant_draft"),
         "{messages:?}"
-    );
-    assert!(
-        response.contains("text_delta") || !response.contains("\"assistant\""),
-        "{response}"
     );
     let _ = std::fs::remove_dir_all(&server.dir);
 }

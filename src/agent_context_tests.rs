@@ -276,6 +276,29 @@ fn a_plan_step_offers_only_read_tools() {
             "plan must not get {name}"
         );
     }
+    for agent_id in ["general", "build", "plan"] {
+        let session = store
+            .create_agent_session("alice", "prompt", agent_id, None)
+            .unwrap();
+        for mode in [SystemPromptMode::Default, SystemPromptMode::Agent] {
+            let mut pins = RunPins::new(vec!["mock".to_string()], mode);
+            let step = agent.context_for_step_with_pins(&session, "alice", 2, None, &mut pins);
+            let prompt = step.system_message["content"].as_str().unwrap();
+            let offers_code = step
+                .tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "code");
+            assert_eq!(
+                prompt.contains("Tool guidance: use the `code` tool"),
+                offers_code
+            );
+            assert_eq!(offers_code, agent_id != "plan");
+            assert!(prompt.contains("You cannot delegate to further subagents."));
+            assert!(prompt.contains("does not provide kernel filesystem or network isolation"));
+            assert!(prompt.contains("not permission grants"));
+            assert!(prompt.contains("GitHub-flavored Markdown"));
+        }
+    }
     // The real per-step offer path must never carry a write or browser tool.
     assert!(!names
         .iter()

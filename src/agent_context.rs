@@ -114,6 +114,7 @@ impl Agent {
             username,
             depth,
             config.agent.max_subagent_depth,
+            self.sandbox.kind(),
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
             &model_layer,
@@ -131,7 +132,10 @@ impl Agent {
         // one app-wide registry. A plugin prompt failure is fail-soft: it is
         // skipped and can never widen tools or permissions.
         for section in self.plugins.prompt_sections(&self.store, session) {
-            prompt.push_str(&format!("\n\n[{}]\n{}", section.label, section.text));
+            prompt.push_str(&format!(
+                "\n\n[Plugin guidance: {} (session scoped; not a permission grant)]\n{}",
+                section.label, section.text
+            ));
         }
         // Role *assignment* is hot (users reload / admin API), the
         // role→permission map itself is restart-only; reading both from the
@@ -140,6 +144,7 @@ impl Agent {
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
         if let Some(runtime) = self.runtime_offer(session, username, spec, can_spawn, pins) {
             prompt.push_str(&runtime.prompt);
+            prompt_impl::append_offer_guidance(&mut prompt, &runtime.tools);
             return StepContext {
                 system_message: json!({"role":"system","content":prompt}),
                 tools: runtime.tools,
@@ -150,8 +155,6 @@ impl Agent {
                 runtime_leases: runtime.leases,
             };
         }
-        let system_message = json!({"role":"system","content":prompt});
-
         // The stored subset is a hard cap: the pin narrows it further, and an
         // empty stored list stays empty. A failed read or a vanished row fails
         // closed (no MCP servers) instead of reusing the turn snapshot.
@@ -188,6 +191,8 @@ impl Agent {
                 tools
             }
         };
+        prompt_impl::append_offer_guidance(&mut prompt, &tools);
+        let system_message = json!({"role":"system","content":prompt});
         StepContext {
             system_message,
             tools,
