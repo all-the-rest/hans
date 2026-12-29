@@ -42,6 +42,16 @@ impl Store {
         source_id: &str,
         before_message_id: i64,
     ) -> Result<Option<Session>, String> {
+        self.fork_session_with_selection(username, source_id, before_message_id, None)
+    }
+
+    pub(crate) fn fork_session_with_selection(
+        &self,
+        username: &str,
+        source_id: &str,
+        before_message_id: i64,
+        validated: Option<(i64, &crate::runtime_capability::SessionSelection)>,
+    ) -> Result<Option<Session>, String> {
         let crypto = self.crypto().clone();
         let new_id = random_id("ses_");
         let now = now_ms();
@@ -79,6 +89,14 @@ impl Store {
             if !boundary_ok {
                 return Ok(None);
             }
+            let selection = crate::runtime_capability_fork::fork_selection_on(
+                &transaction,
+                &crypto,
+                username,
+                source_id,
+                validated,
+                mcp_servers.as_deref(),
+            )?;
             let raw: Vec<RawMessage> = {
                 let mut statement = transaction
                     .prepare(
@@ -142,6 +160,18 @@ impl Store {
                     ],
                 )
                 .map_err(|error| error.to_string())?;
+            if let Some(selection) = selection.as_ref() {
+                if !crate::capability_store::patch_selection_on(
+                    &transaction,
+                    &crypto,
+                    username,
+                    &new_id,
+                    None,
+                    selection,
+                )? {
+                    return Err(crate::runtime_capability_fork::FORK_CONFLICT.to_string());
+                }
+            }
             for (
                 role,
                 content,

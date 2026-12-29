@@ -84,6 +84,7 @@ struct SetArgs {
 /// live catalog is already owner, agent, policy and cap scoped. Recheck
 /// existence and permission again before every provider offer and dispatch;
 /// there is deliberately no authorization stored in the activation row.
+#[allow(clippy::too_many_arguments)]
 pub fn set(
     store: &Store,
     owner: &str,
@@ -92,6 +93,7 @@ pub fn set(
     catalog: &[CapabilityMetadata],
     args: &Value,
     mutable: bool,
+    expected_cap: Option<Option<&[String]>>,
 ) -> Result<Value, String> {
     if !mutable {
         return Err("capability changes are not available in this run".to_string());
@@ -105,18 +107,23 @@ pub fn set(
         return Err("capability is not available".to_string());
     }
     let mut selection = state.selection.clone();
-    if selection.active(&args.id) != args.active {
+    if selection.active(&args.id) != args.active || (!args.active && selection.advertised(&args.id))
+    {
         selection.overrides.insert(args.id.clone(), args.active);
     }
     selection.validate()?;
     // Refuse to persist a selection which currently exceeds the known skill
     // budget. The resolver also applies the same live limit after updates.
     active_skills(store, owner, catalog, &selection)?;
-    match store.patch_session_with_selection(
+    match store.patch_session_guarded(
         session_id,
         owner,
         SessionPatch::default(),
         Some((Some(args.expected_revision), &selection)),
+        crate::session_store::CapabilityPatchGuard {
+            expected_mcp_servers: expected_cap,
+            ..Default::default()
+        },
     )? {
         PatchOutcome::Updated => {}
         PatchOutcome::Missing => return Err("session is not available".to_string()),
@@ -145,7 +152,9 @@ mod tests {
     fn search_is_bounded_and_choices_require_fresh_owner_selection() {
         let path = std::env::temp_dir().join(crate::db::random_id("hans-capcommands-"));
         std::fs::create_dir(&path).unwrap();
-        let store = Store::open(&path.join("state.db")).unwrap();
+        let store =
+            Store::open_with_crypto(&path.join("state.db"), crate::crypto::Crypto::new([7; 32]))
+                .unwrap();
         let manager = crate::mcp::McpManager::empty();
         let source = "---\nname: build\ndescription: Build instructions\n---\nPrivate body.\n";
         let a = store
@@ -193,7 +202,16 @@ mod tests {
         assert_eq!(state(), initial);
         let action = |id: &CapabilityId, active: bool, revision| json!({"id":id,"active":active,"expectedRevision":revision});
         let update = |s: &SessionCapabilityState, args: &Value, mutable| {
-            set(&store, "alice", &session.id, s, &catalog(), args, mutable)
+            set(
+                &store,
+                "alice",
+                &session.id,
+                s,
+                &catalog(),
+                args,
+                mutable,
+                None,
+            )
         };
         assert!(update(&initial, &action(&a.id, true, initial.revision), false).is_err());
         assert!(update(&initial, &action(&b.id, true, initial.revision), true).is_err());

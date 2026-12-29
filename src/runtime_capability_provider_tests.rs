@@ -96,13 +96,7 @@ fn config(dir: &Path) -> Config {
     }),"runtime-payload").unwrap()
 }
 fn open_store(config: &Config) -> Arc<Store> {
-    Arc::new(
-        Store::open_with_crypto(
-            &config.db,
-            Crypto::from_config(None, &config.secret, false).unwrap(),
-        )
-        .unwrap(),
-    )
+    Arc::new(Store::open_with_crypto(&config.db, Crypto::new([9; 32])).unwrap())
 }
 fn fresh_session(store: &Store, selection: &SessionSelection) -> Session {
     store

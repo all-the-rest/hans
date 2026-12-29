@@ -32,12 +32,27 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-fn skill_namespace(id: &CapabilityId, field: &str) -> String {
-    format!("runtime-skill:{}:{field}", id.as_str())
+fn skill_namespace(id: &CapabilityId, field: &str, revision: i64) -> String {
+    format!("runtime-skill:{}:{revision}:{field}", id.as_str())
 }
 
-fn selection_namespace(id: &str) -> String {
-    format!("session-capabilities:{id}")
+fn selection_namespace(id: &str, revision: i64) -> String {
+    format!("session-capabilities:{id}:{revision}")
+}
+
+pub(crate) fn require_capability_crypto(crypto: &Crypto) -> Result<(), String> {
+    if !crypto.enabled() {
+        return Err("runtime capabilities require encryption".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_encrypted_record(crypto: &Crypto, stored: &str) -> Result<(), String> {
+    require_capability_crypto(crypto)?;
+    if !stored.starts_with(crate::crypto::PREFIX) {
+        return Err("invalid encrypted capability record".to_string());
+    }
+    Ok(())
 }
 
 fn sealed_json<T: serde::Serialize>(
@@ -46,6 +61,7 @@ fn sealed_json<T: serde::Serialize>(
     namespace: &str,
     value: &T,
 ) -> Result<String, String> {
+    require_capability_crypto(crypto)?;
     let serialized = serde_json::to_string(value).map_err(|error| error.to_string())?;
     crypto.encrypt_ns(owner, namespace, &serialized)
 }
@@ -56,6 +72,7 @@ fn open_json<T: serde::de::DeserializeOwned>(
     namespace: &str,
     stored: &str,
 ) -> Result<T, String> {
+    require_encrypted_record(crypto, stored)?;
     let decoded = crypto.decrypt_ns(owner, namespace, stored)?;
     serde_json::from_str(&decoded).map_err(|_| "invalid capability record".to_string())
 }
@@ -81,7 +98,7 @@ pub(crate) fn read_selection_on(
             return Err("invalid capability revision".to_string());
         }
         let selection: SessionSelection =
-            open_json(crypto, owner, &selection_namespace(id), &sealed)?;
+            open_json(crypto, owner, &selection_namespace(id, revision), &sealed)?;
         selection.validate()?;
         Ok(SessionCapabilityState {
             revision,
@@ -102,6 +119,7 @@ pub fn patch_selection_on(
     expected: Option<i64>,
     selection: &SessionSelection,
 ) -> Result<bool, String> {
+    require_capability_crypto(crypto)?;
     selection.validate()?;
     let belongs: bool = tx
         .query_row(
@@ -128,7 +146,7 @@ pub fn patch_selection_on(
         .checked_add(1)
         .filter(|value| *value > 0)
         .ok_or_else(|| "capability revision exhausted".to_string())?;
-    let sealed = sealed_json(crypto, owner, &selection_namespace(id), selection)?;
+    let sealed = sealed_json(crypto, owner, &selection_namespace(id, revision), selection)?;
     tx.execute(
         "INSERT INTO session_capabilities(session_id,username,revision,selection)
          VALUES (?1,?2,?3,?4)
@@ -147,8 +165,12 @@ fn open_metadata(
     revision: i64,
     sealed: &str,
 ) -> Result<CapabilityMetadata, String> {
-    let metadata: CapabilityMetadata =
-        open_json(crypto, owner, &skill_namespace(id, "metadata"), sealed)?;
+    let metadata: CapabilityMetadata = open_json(
+        crypto,
+        owner,
+        &skill_namespace(id, "metadata", revision),
+        sealed,
+    )?;
     if revision <= 0
         || metadata.id != *id
         || metadata.revision != revision
@@ -180,6 +202,7 @@ impl Store {
         source: &str,
         exposure: Exposure,
     ) -> Result<Option<CapabilityMetadata>, String> {
+        require_capability_crypto(self.crypto())?;
         let document = SkillDocument::parse(source)?;
         let id = match existing {
             Some((id, _)) if id.kind() == CapabilityKind::Skill => {
@@ -206,9 +229,10 @@ impl Store {
         }
         let revision = if let Some((revision, sealed_metadata, sealed_instructions)) = current {
             let metadata = open_metadata(self.crypto(), owner, &id, revision, &sealed_metadata)?;
+            require_encrypted_record(self.crypto(), &sealed_instructions)?;
             let previous = self.crypto().decrypt_ns(
                 owner,
-                &skill_namespace(&id, "instructions"),
+                &skill_namespace(&id, "instructions", revision),
                 &sealed_instructions,
             )?;
             if metadata.name == document.name
@@ -244,12 +268,12 @@ impl Store {
         let sealed_metadata = sealed_json(
             self.crypto(),
             owner,
-            &skill_namespace(&id, "metadata"),
+            &skill_namespace(&id, "metadata", revision),
             &metadata,
         )?;
         let sealed_instructions = self.crypto().encrypt_ns(
             owner,
-            &skill_namespace(&id, "instructions"),
+            &skill_namespace(&id, "instructions", revision),
             &document.instructions,
         )?;
         tx.execute(
@@ -271,6 +295,7 @@ impl Store {
     }
 
     pub fn runtime_skill_catalog(&self, owner: &str) -> Result<Vec<CapabilityMetadata>, String> {
+        require_capability_crypto(self.crypto())?;
         let conn = self.lock();
         let mut statement = conn
             .prepare(
@@ -307,6 +332,7 @@ impl Store {
         id: &CapabilityId,
         revision: i64,
     ) -> Result<Option<String>, String> {
+        require_capability_crypto(self.crypto())?;
         let conn = self.lock();
         let sealed: Option<String> = conn
             .query_row(
@@ -318,9 +344,10 @@ impl Store {
             .map_err(|error| error.to_string())?;
         sealed
             .map(|value| {
+                require_encrypted_record(self.crypto(), &value)?;
                 let body = self.crypto().decrypt_ns(
                     owner,
-                    &skill_namespace(id, "instructions"),
+                    &skill_namespace(id, "instructions", revision),
                     &value,
                 )?;
                 if body.len() > MAX_SKILL_BYTES {
@@ -337,6 +364,7 @@ impl Store {
         id: &CapabilityId,
         revision: i64,
     ) -> Result<bool, String> {
+        require_capability_crypto(self.crypto())?;
         self.lock()
             .execute(
                 "DELETE FROM runtime_skills WHERE username=?1 AND id=?2 AND revision=?3",
@@ -354,7 +382,7 @@ pub fn rekey(tx: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), Str
         ("session_capabilities", "session_id", &["selection"][..]),
     ] {
         for column in columns {
-            let sql = format!("SELECT username,{id_field},{column} FROM {table}");
+            let sql = format!("SELECT username,{id_field},{column},revision FROM {table}");
             let rows = {
                 let mut statement = tx.prepare(&sql).map_err(|error| error.to_string())?;
                 let rows = statement
@@ -363,18 +391,21 @@ pub fn rekey(tx: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), Str
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
                         ))
                     })
                     .map_err(|error| error.to_string())?;
                 rows.collect::<Result<Vec<_>, _>>()
                     .map_err(|error| error.to_string())?
             };
-            for (owner, id, sealed) in rows {
+            for (owner, id, sealed, revision) in rows {
                 let namespace = if table == "runtime_skills" {
-                    skill_namespace(&CapabilityId::parse(&id)?, column)
+                    skill_namespace(&CapabilityId::parse(&id)?, column, revision)
                 } else {
-                    selection_namespace(&id)
+                    selection_namespace(&id, revision)
                 };
+                require_encrypted_record(old, &sealed)?;
+                require_capability_crypto(new)?;
                 let plaintext = old.decrypt_ns(&owner, &namespace, &sealed)?;
                 let replacement = new.encrypt_ns(&owner, &namespace, &plaintext)?;
                 tx.execute(

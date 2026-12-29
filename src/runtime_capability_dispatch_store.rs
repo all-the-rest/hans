@@ -11,16 +11,17 @@ pub(crate) struct DispatchState {
 }
 
 impl Store {
-    pub(crate) fn runtime_dispatch_state(
+    pub(crate) fn check_runtime_dispatch_state(
         &self,
         id: &str,
         owner: &str,
-    ) -> Result<Option<DispatchState>, String> {
+        check: impl FnOnce(&DispatchState) -> bool,
+    ) -> Result<bool, String> {
         let conn = self.lock();
         let Some(selection) =
             crate::capability_store::read_selection_on(&conn, self.crypto(), owner, id)?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let row: Option<(String, Option<String>)> = conn
             .query_row(
@@ -31,13 +32,15 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())?;
         let Some((agent, stored)) = row else {
-            return Ok(None);
+            return Ok(false);
         };
         let mcp_servers = stored
             .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
             .transpose()
             .map_err(|_| "invalid session MCP cap".to_string())?;
-        Ok(Some(DispatchState {
+        // Keep the session mutex through the cheap role check so a
+        // concurrent selection/cap mutation cannot split that observation.
+        Ok(check(&DispatchState {
             selection,
             agent,
             mcp_servers,

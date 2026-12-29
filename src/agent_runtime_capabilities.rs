@@ -36,6 +36,7 @@ pub(super) struct RuntimeLive {
     pub state: SessionCapabilityState,
     pub catalog: Vec<CapabilityMetadata>,
     pub permissions: Vec<String>,
+    pub stored_cap: Option<Vec<String>>,
 }
 
 impl RuntimeLive {
@@ -111,6 +112,7 @@ impl Agent {
             state,
             catalog,
             permissions,
+            stored_cap: fresh.mcp_servers,
         }))
     }
 
@@ -136,6 +138,7 @@ impl Agent {
         // capability authority; enabling opt-in later cannot expand it.
         if pins.is_pinned() && pins.tools.is_some() && pins.runtime_sources.is_none() {
             pins.runtime_sources = Some(BTreeMap::new());
+            pins.runtime_leases = Some(BTreeMap::new());
         }
         let first_kind = first.eligible_catalog(pins.runtime_sources.as_ref());
         let first_names = active_mcp_names(&first_kind, &first.state.selection);
@@ -200,6 +203,13 @@ impl Agent {
             // Frozen *actual* definitions can only narrow in opt-in mode.
             tools.retain(|definition| frozen.contains(definition));
         }
+        // Duplicate names (including secret-scrubbed MCP aliases) are
+        // ambiguous at dispatch and must never become an actual offer.
+        let mut counts = BTreeMap::new();
+        for definition in &tools {
+            *counts.entry(name(definition).to_string()).or_insert(0usize) += 1;
+        }
+        tools.retain(|definition| counts.get(name(definition)) == Some(&1));
         let principal = crate::mcp::McpPrincipal {
             username: username.to_string(),
             session_id: Some(session.id.clone()),
@@ -232,6 +242,16 @@ impl Agent {
             ) else {
                 return false;
             };
+            if pins.is_pinned()
+                && pins.tools.is_some()
+                && pins
+                    .runtime_leases
+                    .as_ref()
+                    .and_then(|old| old.get(public_name))
+                    .is_none_or(|old| !lease.same_offer(old))
+            {
+                return false;
+            }
             leases.insert(public_name.to_string(), lease);
             true
         });
@@ -258,6 +278,7 @@ impl Agent {
         );
         if pins.is_pinned() && pins.tools.is_none() {
             pins.runtime_sources = Some(pin_visible(&catalog, &sources));
+            pins.runtime_leases = Some(leases.clone());
             pins.tools = Some(tools.clone());
         }
         let prompt = prompt_section(&sources, &skills);

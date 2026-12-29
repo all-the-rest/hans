@@ -120,7 +120,15 @@ impl Agent {
             .runtime_authorization(session, username, context, pins, tool)?
             .ok_or_else(|| "runtime capability is not available in this step".to_string())?;
         let state = &scope.live.state;
-        let catalog = &scope.live.catalog;
+        let pinned_catalog = pins.is_pinned().then(|| {
+            scope
+                .live
+                .eligible_catalog(pins.runtime_sources.as_ref())
+                .into_iter()
+                .filter(|item| context.runtime_registry.get(&item.id) == Some(&item.revision))
+                .collect::<Vec<_>>()
+        });
+        let catalog = pinned_catalog.as_deref().unwrap_or(&scope.live.catalog);
         let result = if tool == crate::runtime_capability_privacy::FIND_TOOL {
             crate::runtime_capability_tools::find(state, catalog, args)?
         } else {
@@ -132,6 +140,7 @@ impl Agent {
                 catalog,
                 args,
                 session.agent != "plan" && !pins.is_pinned(),
+                Some(scope.live.stored_cap.as_deref()),
             )?;
             if result["revision"].as_i64() != Some(state.revision) {
                 self.publish_event(
@@ -180,25 +189,26 @@ impl Agent {
             .iter()
             .find(|item| item.id == lease.id)
             .ok_or_else(denied)?;
-        let state = self
+        let selected = self
             .store
-            .runtime_dispatch_state(&session.id, username)
-            .map_err(|_| denied())?
-            .ok_or_else(denied)?;
-        if state.agent != session.agent
-            || !state.selection.selection.active(&item.id)
-            || state.selection.selection.workspace_root != scope.live.state.selection.workspace_root
-            || state
-                .mcp_servers
-                .as_ref()
-                .is_some_and(|names| !names.contains(&item.name))
-            || pins
-                .mcp_servers
-                .as_ref()
-                .is_some_and(|names| !names.contains(&item.name))
-            || self.app_config.active_user(username).is_none()
-            || self.app_config.permissions_for_user(username) != scope.live.permissions
-        {
+            .check_runtime_dispatch_state(&session.id, username, |state| {
+                state.agent == session.agent
+                    && state.selection.selection.active(&item.id)
+                    && state.selection.selection.workspace_root
+                        == scope.live.state.selection.workspace_root
+                    && state
+                        .mcp_servers
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&item.name))
+                    && pins
+                        .mcp_servers
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&item.name))
+                    && self.app_config.active_user(username).is_some()
+                    && self.app_config.permissions_for_user(username) == scope.live.permissions
+            })
+            .map_err(|_| denied())?;
+        if !selected {
             return Err(denied());
         }
         Ok(())

@@ -1,5 +1,6 @@
 //! Owner defaults for opt-in MCP discovery (#174). These preferences never
 //! modify the existing hard MCP selection, server configuration or grants.
+use crate::capability_store::{require_capability_crypto, require_encrypted_record};
 use crate::crypto::Crypto;
 use crate::db::Store;
 use crate::runtime_capability::{CapabilityId, CapabilityKind, Exposure, MAX_SELECTION};
@@ -27,6 +28,7 @@ impl Store {
         &self,
         owner: &str,
     ) -> Result<BTreeMap<CapabilityId, Exposure>, String> {
+        require_capability_crypto(self.crypto())?;
         let conn = self.lock();
         let mut statement = conn
             .prepare("SELECT id,exposure FROM capability_defaults WHERE username=?1 ORDER BY id")
@@ -42,6 +44,7 @@ impl Store {
             if id.kind() != CapabilityKind::Mcp {
                 return Err("invalid MCP exposure preference".to_string());
             }
+            require_encrypted_record(self.crypto(), &sealed)?;
             let plaintext = self.crypto().decrypt_ns(owner, &namespace(&id), &sealed)?;
             let exposure = serde_json::from_str(&plaintext)
                 .map_err(|_| "invalid MCP exposure preference".to_string())?;
@@ -59,6 +62,7 @@ impl Store {
         expected: Option<Exposure>,
         exposure: Exposure,
     ) -> Result<bool, String> {
+        require_capability_crypto(self.crypto())?;
         if id.kind() != CapabilityKind::Mcp {
             return Err("expected an MCP capability id".to_string());
         }
@@ -76,6 +80,7 @@ impl Store {
             .map_err(|error| error.to_string())?;
         let old = previous
             .map(|value| {
+                require_encrypted_record(self.crypto(), &value)?;
                 let plaintext = self.crypto().decrypt_ns(owner, &namespace(id), &value)?;
                 serde_json::from_str::<Exposure>(&plaintext)
                     .map_err(|_| "invalid MCP exposure preference".to_string())
@@ -133,6 +138,8 @@ pub fn rekey(tx: &Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), Str
     };
     for (owner, id, sealed) in rows {
         let namespace = namespace(&CapabilityId::parse(&id)?);
+        require_encrypted_record(old, &sealed)?;
+        require_capability_crypto(new)?;
         let plaintext = old.decrypt_ns(&owner, &namespace, &sealed)?;
         let replacement = new.encrypt_ns(&owner, &namespace, &plaintext)?;
         tx.execute(
