@@ -92,12 +92,9 @@ fn adapter_roundtrip(kind: &str, provider: &dyn Provider) {
     let mut deltas: Vec<ProviderDelta> = Vec::new();
     let tools = [lookup_tool()];
     let response = provider
-        .chat_stream(
-            &[user("synthetic tool")],
-            &tools,
-            &cancel,
-            &mut |delta| deltas.push(delta.clone()),
-        )
+        .chat_stream(&[user("synthetic tool")], &tools, &cancel, &mut |delta| {
+            deltas.push(delta.clone())
+        })
         .unwrap();
     assert_eq!(response.content, "checking");
     assert_eq!(response.tool_calls.len(), 1);
@@ -218,9 +215,11 @@ fn session_tool_loop(kind: &str) {
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     assert!(events.iter().any(|e| e["type"] == "done"), "{events:?}");
-    assert!(events.iter().any(|e| e["type"] == "text_delta"), "{events:?}");
-    let detail: Value =
-        serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
+    assert!(
+        events.iter().any(|e| e["type"] == "text_delta"),
+        "{events:?}"
+    );
+    let detail: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
     let rows = detail["messages"].as_array().unwrap();
     let tool = rows
         .iter()
@@ -244,21 +243,11 @@ fn adapter_faults(provider: &dyn Provider) {
     let cancel = AtomicBool::new(false);
     let tools = [lookup_tool()];
     let error = provider
-        .chat_stream(
-            &[user("synthetic truncated")],
-            &tools,
-            &cancel,
-            &mut |_| {},
-        )
+        .chat_stream(&[user("synthetic truncated")], &tools, &cancel, &mut |_| {})
         .unwrap_err();
     assert!(error.contains("before completion"), "{error}");
     let error = provider
-        .chat_stream(
-            &[user("synthetic throttled")],
-            &[],
-            &cancel,
-            &mut |_| {},
-        )
+        .chat_stream(&[user("synthetic throttled")], &[], &cancel, &mut |_| {})
         .unwrap_err();
     assert!(error.contains("429"), "{error}");
     assert!(error.contains("retry"), "{error}");
