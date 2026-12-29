@@ -1361,16 +1361,21 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
     // also emits `attachment.detached` promptly when no request arrives.
     let reaper_app = app.clone();
     let reaper_shutdown = shutdown.clone();
-    std::thread::spawn(move || {
+    let reaper = std::thread::spawn(move || {
+        let mut frames = crate::browser::frames::FrameWorkers::new(
+            reaper_app.browser_frames.clone(),
+            reaper_shutdown.clone(),
+        );
         while !reaper_shutdown.load(Ordering::Relaxed) {
             reaper_app.attachments.reap_idle();
             reaper_app.browser.reap_idle(now_ms().max(0) as u64);
             reaper_app.browsers.reap_idle(now_ms().max(0) as u64);
             reaper_app.browser_artifacts.reap_expired();
             let _ = reaper_app.browser_control.reap();
-            reaper_app.browser_frames.pump();
+            frames.tick();
             std::thread::sleep(Duration::from_millis(200));
         }
+        frames.shutdown();
     });
     let active = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::Relaxed) {
@@ -1404,6 +1409,7 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
             }
         }
     }
+    let _ = reaper.join();
     app.browser.stop_all();
     app.browsers.stop_all();
 }

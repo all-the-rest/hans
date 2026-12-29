@@ -396,16 +396,27 @@ profile and #91 engine. It requires an active #89 attachment for surface
 `browser` with the same authenticated `(owner, session)`; nothing is inferred
 from tool arguments or client headers.
 
-- **Frames.** The engine injects a fixed scrub script that masks inputs,
-  textareas, selects and password fields, then captures a JPEG still with a
+- **Frames.** Before each JPEG still, the engine executes a fixed script in a
+  server-selected CDP isolated world. It masks native form controls, editable
+  regions, embedded browsing contexts and controls in open shadow trees.
+  Preparation and post-capture verification must both explicitly succeed;
+  observed DOM changes or verification failure discard the still rather than
+  publishing uncertain bytes. Traversal has fixed limits. This is not a DLP
+  boundary: arbitrary displayed text, canvas contents, images, closed shadow
+  trees and hostile rendering changes outside the observed DOM are not
+  comprehensively redacted. Frames remain private owner/session artifacts.
+  The engine captures a JPEG with a
   clip bounded to `browser.frameMaxWidth` (default/maximum 1280 px) and a
   quality/byte budget (`browser.frameMaxBytes`, default/maximum 256 KiB).
   The delivered JPEG can be smaller than the clip (it is capped by the
   viewport): event and HTTP metadata carry the dimensions parsed from the
   JPEG's own frame header, or an explicit `null` when it cannot be read -
   never the requested maximum (#160).
-  `FramePump` reuses the 200 ms server reaper and enforces `browser.frameFps`
-  (default 5). While the owner holds control, the lease-holder attachment
+  The 200 ms server reaper schedules at most four short-lived frame workers,
+  one in flight per owner, rotating eligible attachments with no queued
+  backlog. Contended owner operations skip their tick; maintenance does not
+  wait on a slow still. Shutdown cancels and drains workers before profile
+  teardown. `FramePump` enforces `browser.frameFps` (default 5). While the owner holds control, the lease-holder attachment
   keeps producing the owner's own live view; every other attachment and
   agent is gated by the owner-wide agent check. `browser_artifacts` stores the base64 JPEG sealed with
   `encrypt_ns(username, "browser.frame", …)` (owner/namespace AEAD binding),

@@ -3,8 +3,8 @@
 //! Frames are produced by the #91 engine inside the #90 profile only while a
 //! session-bound `browser` attachment is active. Before each still, a fixed
 //! server-authored script masks form and password fields; the JPEG is capped
-//! by the engine and again by the artifact store. The pump reuses the server
-//! reaper thread, so no extra long-lived component is introduced.
+//! by the engine and again by the artifact store. The maintenance tick only schedules bounded,
+//! owner-scoped short-lived capture workers; slow CDP never holds the tick.
 
 use super::artifacts::{BrowserArtifacts, FrameMeta};
 use super::control::BrowserControl;
@@ -13,13 +13,11 @@ use super::stream::StreamTickets;
 use crate::attachment::AttachmentRegistry;
 use crate::db::now_ms;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Mask form controls before a still is taken. The script is fixed and never
-/// contains page data or a secret; it is sent by the server alone. Per-element
-/// CSSOM masking (rather than an injected inline `<style>`) is not defeated by
-/// a page's `Content-Security-Policy: style-src 'self'`.
-pub const SCRUB_SCRIPT: &str = "(() => { const root = document.documentElement; if (root && root.hasAttribute('data-hans-scrub')) return true; for (const el of document.querySelectorAll('input,textarea,select,[type=password]')) { el.setAttribute('data-hans-scrub','1'); el.style.setProperty('visibility','hidden','important'); el.style.setProperty('-webkit-text-fill-color','transparent','important'); } if (root) root.setAttribute('data-hans-scrub','1'); return true; })()";
+mod worker;
+pub use worker::FrameWorkers;
 
 type Key = (String, String);
 /// Resolves the real stored agent for `(owner, session)`. Never inferred from
@@ -101,6 +99,24 @@ impl FramePump {
         session_id: &str,
         attachment_id: &str,
     ) -> Result<Option<FrameMeta>, String> {
+        self.capture_once_with_cancel(
+            owner,
+            session_id,
+            attachment_id,
+            &Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn capture_once_with_cancel(
+        &self,
+        owner: &str,
+        session_id: &str,
+        attachment_id: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<FrameMeta>, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         // Resolve the real agent first: a `plan` session (or a session with no
         // stored agent) is skipped entirely, without reserving a rate-limit
         // slot or reaching the engine.
@@ -136,7 +152,18 @@ impl FramePump {
         let generation = self.artifacts.owner_generation(owner);
         let captured = self
             .manager
-            .capture_frame(owner, session_id, &agent, &active.id)?;
+            .capture_frame(owner, session_id, &agent, &active.id, cancel)?;
+        // A scheduled capture can outlive its attachment or shutdown. Do not
+        // publish a late artifact for a disconnected or replaced attachment.
+        if cancel.load(Ordering::Relaxed)
+            || !self
+                .attachments
+                .require_view_attachment(owner, session_id, "browser")
+                .is_ok_and(|current| current.id == active.id)
+            || (self.agent_for)(owner, session_id).as_deref() != Some(agent.as_str())
+        {
+            return Ok(None);
+        }
         let meta = self.artifacts.insert_frame(
             owner,
             session_id,
@@ -150,9 +177,8 @@ impl FramePump {
         Ok(Some(meta))
     }
 
-    /// Lazy capture for every active browser attachment. Called from the
-    /// existing 200 ms server reaper; rate limiting keeps each session at or
-    /// below `browser.frameFps` regardless of the reaper tick rate.
+    /// Synchronous fixture helper. Production uses FrameWorkers::tick.
+    #[doc(hidden)]
     pub fn pump(&self) -> usize {
         let mut captured = 0usize;
         for (owner, session_id, attachment_id) in self.attachments.active_browser() {
@@ -164,6 +190,13 @@ impl FramePump {
             }
         }
         captured
+    }
+
+    fn due(&self, owner: &str, session_id: &str) -> bool {
+        let guard = self.last.lock().unwrap_or_else(|error| error.into_inner());
+        !guard
+            .get(&(owner.to_string(), session_id.to_string()))
+            .is_some_and(|last| self.now().saturating_sub(*last) < self.interval_ms)
     }
 
     /// The owning attachment went away: start (do not skip) the documented
