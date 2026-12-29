@@ -43,11 +43,24 @@ pub fn pin_visible(
         .collect()
 }
 
-fn visible_revision(item: &CapabilityMetadata, tools: Option<&[Value]>) -> i64 {
+fn visible_revision(
+    item: &CapabilityMetadata,
+    active: bool,
+    skill: Option<&ActiveSkill>,
+    tools: Option<&[Value]>,
+) -> i64 {
     let mut schemas: Vec<String> = tools.into_iter().flatten().map(Value::to_string).collect();
     schemas.sort();
     let digest = Sha256::digest(
-        serde_json::to_vec(&(item.revision, schemas)).expect("serializing capability revision"),
+        serde_json::to_vec(&(
+            &item.id,
+            &item.name,
+            &item.description,
+            active,
+            skill.filter(|_| active).map(|s| &s.instructions),
+            (active && item.id.kind() == CapabilityKind::Mcp).then_some((item.revision, schemas)),
+        ))
+        .expect("serializing capability revision"),
     );
     let mut bytes = [0; 8];
     bytes[2..].copy_from_slice(&digest[..6]);
@@ -69,11 +82,12 @@ pub fn visible_manifest(
         .filter(|item| eligible(item, pin))
         .filter_map(|item| {
             let active = selection.active(&item.id);
+            let skill = skills
+                .iter()
+                .find(|skill| skill.id == item.id && skill.revision == item.revision);
             let visible = if active {
                 match item.id.kind() {
-                    CapabilityKind::Skill => skills
-                        .iter()
-                        .any(|skill| skill.id == item.id && skill.revision == item.revision),
+                    CapabilityKind::Skill => skill.is_some(),
                     CapabilityKind::Mcp => mcp_offers
                         .get(&item.id)
                         .is_some_and(|tools| !tools.is_empty()),
@@ -84,7 +98,12 @@ pub fn visible_manifest(
             visible.then(|| VisibleCapabilitySource {
                 id: item.id.clone(),
                 kind: item.id.kind(),
-                revision: visible_revision(item, mcp_offers.get(&item.id).map(Vec::as_slice)),
+                revision: visible_revision(
+                    item,
+                    active,
+                    skill,
+                    mcp_offers.get(&item.id).map(Vec::as_slice),
+                ),
                 name: item.name.clone(),
                 description: item.description.clone(),
                 active,
@@ -102,17 +121,15 @@ pub fn prompt_section(manifest: &[VisibleCapabilitySource], skills: &[ActiveSkil
     let advertised: Vec<_> = manifest.iter().filter(|item| !item.active).collect();
     let active_skills: Vec<_> = skills
         .iter()
-        .filter(|skill| {
-            manifest
+        .filter_map(|skill| {
+            let source = manifest
                 .iter()
-                .any(|source| source.active && source.id == skill.id)
-        })
-        .map(|skill| {
-            json!({
+                .find(|source| source.active && source.id == skill.id)?;
+            Some(json!({
                 "id": skill.id,
-                "revision": skill.revision,
+                "revision": source.revision,
                 "instructions": skill.instructions,
-            })
+            }))
         })
         .collect();
     format!(
@@ -200,5 +217,44 @@ mod tests {
             "pin never upgrades a skill revision"
         );
         assert!(!prompt_section(&pinned, &[]).contains("hidden"));
+    }
+
+    #[test]
+    fn revisions_change_only_when_current_visible_skill_content_changes() {
+        let active = item("skill:release", 1, Exposure::Active);
+        let advertised = item("skill:docs", 1, Exposure::Advertised);
+        let mut catalog = vec![active.clone(), advertised];
+        let selection = SessionSelection::from_catalog(&catalog, ".").unwrap();
+        let mut body = ActiveSkill {
+            id: active.id,
+            revision: 1,
+            instructions: "Release guidance".into(),
+        };
+        let before = visible_manifest(
+            &catalog,
+            &selection,
+            std::slice::from_ref(&body),
+            &BTreeMap::new(),
+            None,
+        );
+        let prompt = prompt_section(&before, std::slice::from_ref(&body));
+        // New session defaults and a change to an advertised-only skill's
+        // unseen instructions are not changes to this session's visible state.
+        catalog[0].revision = 2;
+        catalog[0].exposure = Exposure::OnDemand;
+        catalog[1].revision = 2;
+        body.revision = 2;
+        let after = visible_manifest(
+            &catalog,
+            &selection,
+            std::slice::from_ref(&body),
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(before, after);
+        assert_eq!(prompt, prompt_section(&after, std::slice::from_ref(&body)));
+        body.instructions.push_str(" updated");
+        let changed = visible_manifest(&catalog, &selection, &[body], &BTreeMap::new(), None);
+        assert_ne!(before, changed);
     }
 }

@@ -61,8 +61,14 @@ fn config_value(dir: &Path) -> Value {
 }
 
 pub fn start(name: &str) -> TestServer {
+    start_with(name, |_| {})
+}
+
+pub fn start_with(name: &str, edit: impl FnOnce(&mut Value)) -> TestServer {
     let dir = temp_dir(name);
-    let config = validate_config(&config_value(&dir), "session-prompt-test").unwrap();
+    let mut value = config_value(&dir);
+    edit(&mut value);
+    let config = validate_config(&value, "session-prompt-test").unwrap();
     let app = App::create(config, &mut |_| {}).unwrap();
     let (listener, port) = bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));

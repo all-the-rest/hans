@@ -324,16 +324,25 @@ impl Agent {
             rate_limit.clone(),
         ));
 
-        let browser = crate::browser::agent_code_hook(
-            self,
-            session,
-            &username,
-            spec,
-            cancel,
-            rate_limit.clone(),
-            context.mcp_servers.as_deref(),
-        )
-        .map(|legacy| {
+        let offered_browser = if !context.runtime_mode.opted_in()
+            || context.tools.iter().any(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .is_some_and(crate::browser::is_browser_call_name)
+            }) {
+            crate::browser::agent_code_hook(
+                self,
+                session,
+                &username,
+                spec,
+                cancel,
+                rate_limit.clone(),
+                context.mcp_servers.as_deref(),
+            )
+        } else {
+            None
+        };
+        let browser = offered_browser.map(|legacy| {
             let handle = self.clone();
             let session = session.clone();
             let username = username.clone();
