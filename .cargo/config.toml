@@ -1,0 +1,5 @@
+# Use mold for faster host-target links (#172). wasm32 and other targets
+# are unaffected. Host linking fails unless both clang and mold are installed.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

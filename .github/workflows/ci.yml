@@ -26,6 +26,7 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mold
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
@@ -88,8 +89,8 @@ jobs:
           workspaces: |
             clients/desktop-rune
             clients/web-rune
-      - name: Install Rune's Linux input dependency
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - name: Install mold and Rune's Linux input dependency
+        run: sudo apt-get update && sudo apt-get install -y mold libxkbcommon-dev
       - name: Test the shared Rune UI and desktop client
         run: cargo test --locked
         working-directory: clients/desktop-rune
@@ -107,6 +108,7 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mold
       - uses: pnpm/action-setup@v4
         with:
           version: 12
