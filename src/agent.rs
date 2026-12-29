@@ -32,7 +32,9 @@ mod turn_impl;
 #[path = "agent_ui.rs"]
 mod ui_impl;
 
-use tool_recovery_impl::to_provider_messages;
+use tool_recovery_impl::{
+    complete_history_window, older_interrupted_outcomes, to_provider_messages,
+};
 
 type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -367,11 +369,17 @@ impl Agent {
                     "compaction required: uncompacted history exceeds the row limit".to_string(),
                 );
             }
+            let older_unknowns = older_interrupted_outcomes(&history, compaction.upto_message_id);
+            let recovery_note = if older_unknowns > 0 {
+                format!("\n[Recovery metadata: {older_unknowns} earlier tool outcome(s) were unknown and have not been retried automatically.]" )
+            } else {
+                String::new()
+            };
             let mut messages = vec![json!({
                 "role": "user",
                 "content": format!(
-                    "[Compacted conversation summary (messages up to #{})]\n{}",
-                    compaction.upto_message_id, compaction.summary
+                    "[Compacted conversation summary (messages up to #{})]\n{}{}",
+                    compaction.upto_message_id, compaction.summary, recovery_note
                 ),
             })];
             messages.extend(to_provider_messages(&history)?);
@@ -384,10 +392,18 @@ impl Agent {
             }
             return Ok(messages);
         }
-        let history =
-            self.store
-                .recent_messages(&session.id, username, self.config.history_messages)?;
-        to_provider_messages(&history)
+        let limit = self.config.history_messages.max(256);
+        let history = self.store.recent_messages(&session.id, username, limit)?;
+        let complete = complete_history_window(&history, self.config.history_messages as usize)?;
+        let messages = to_provider_messages(complete)?;
+        if serde_json::to_vec(&messages)
+            .map_err(|error| error.to_string())?
+            .len()
+            > compaction_impl::MAX_COMPACTED_HISTORY_BYTES
+        {
+            return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
+        }
+        Ok(messages)
     }
 }
 

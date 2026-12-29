@@ -192,6 +192,9 @@ pub struct AuditEntry {
     pub created_at: i64,
 }
 
+/// Internal encrypted tool-result metadata linking to the declaring assistant row.
+pub(crate) const TOOL_BATCH_ID_METADATA: &str = "hansToolBatchId";
+
 #[derive(Default)]
 pub struct NewMessage<'a> {
     pub role: &'a str,
@@ -341,6 +344,10 @@ impl Store {
                created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS messages_session_idx ON messages(session_id, id);
+             CREATE TABLE IF NOT EXISTS tool_recovery_checkpoints (
+               session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+               upto_message_id INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS sandbox_uids (
                username TEXT PRIMARY KEY,
                uid INTEGER NOT NULL UNIQUE,
