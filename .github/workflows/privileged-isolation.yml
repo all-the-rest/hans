@@ -53,16 +53,24 @@ jobs:
           test -x "$mcp"
           test -x "$helper"
           echo "## Strict isolation evidence" >> "$GITHUB_STEP_SUMMARY"
+          passed=0
+          failed=0
           run_case() {
             local binary=$1 case_name=$2
             # Deliberately clear the runner environment before elevated execution.
             # Only synthetic fixtures and the locally compiled helper are used.
-            sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin \
+            if sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin \
               HANS_REQUIRE_ROOT_ISOLATION=1 HANS_SANDBOX_HELPER="$helper" \
-              "$binary" --exact "$case_name" | tee "$result"
-            grep -Fxq 'running 1 test' "$result"
-            grep -Fxq "test $case_name ... ok" "$result"
-            printf -- '- `%s`: executed and passed\n' "$case_name" >> "$GITHUB_STEP_SUMMARY"
+              timeout --signal=TERM --kill-after=10s 120s "$binary" --exact "$case_name" | tee "$result" \
+              && grep -Fxq 'running 1 test' "$result" \
+              && grep -Fxq "test $case_name ... ok" "$result"
+            then
+              passed=$((passed + 1))
+              printf -- '- `%s`: executed and passed\n' "$case_name" >> "$GITHUB_STEP_SUMMARY"
+            else
+              failed=$((failed + 1))
+              printf -- '- `%s`: failed or missing execution evidence\n' "$case_name" >> "$GITHUB_STEP_SUMMARY"
+            fi
           }
           for case_name in \
             probe_verifies_landlock_and_seccomp \
@@ -81,4 +89,6 @@ jobs:
           done
           run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
           run_case "$mcp" sandboxed_pool_manual_stop_and_idle_reap_target_one_entry
-          echo "**13 required cases executed and passed.**" >> "$GITHUB_STEP_SUMMARY"
+          echo "**$passed/13 passed; $failed failed or missing.**" >> "$GITHUB_STEP_SUMMARY"
+          test "$passed" -eq 13
+          test "$failed" -eq 0

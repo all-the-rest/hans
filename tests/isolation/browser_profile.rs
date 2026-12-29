@@ -20,7 +20,11 @@ fn browser_profile_isolation_for_transport(use_socket: bool) {
 
     const SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, pathlib, socket, stat, sys, time
-workspace, shared, config, db, secret, other = sys.argv[1:7]
+assert sys.argv.count("--hans-fixture-probe") == 1, "fixture probe sentinel must occur exactly once"
+probe_index = sys.argv.index("--hans-fixture-probe")
+probe_args = sys.argv[probe_index+1:]
+assert len(probe_args) == 6 and all(os.path.isabs(path) for path in probe_args), "fixture paths must be explicit, not Chromium flags"
+workspace, shared, config, db, secret, other = probe_args
 def readable(path):
     try:
         with open(path, "rb") as handle:
@@ -254,7 +258,22 @@ time.sleep(60)
     let bob_profile = profiles.profile_dir("bob").unwrap();
     let alice_profile = profiles.profile_dir("alice").unwrap();
     let base_args = |workspace: &Path, other: &Path| {
+        for path in [
+            workspace,
+            shared_marker.as_path(),
+            config_file.as_path(),
+            config.db.as_path(),
+            secret_file.as_path(),
+            other,
+        ] {
+            assert!(
+                path.exists(),
+                "host-side fixture must exist: {}",
+                path.display()
+            );
+        }
         vec![
+            "--hans-fixture-probe".to_string(),
             workspace.to_string_lossy().into_owned(),
             shared_marker.to_string_lossy().into_owned(),
             config_file.to_string_lossy().into_owned(),
@@ -300,6 +319,10 @@ time.sleep(60)
         .unwrap();
     let bob_report = wait_report(&bob_profile.join("browser-probe.json"));
     assert!(alice_target.exists(), "cross-user target must exist");
+    assert!(
+        bob_profile.join("browser-probe.json").exists(),
+        "bob cross-user target must exist before alice starts"
+    );
     let started_alice = profiles
         .start_with_args(
             "alice",

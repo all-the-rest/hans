@@ -97,7 +97,9 @@ Testbinaries mit bereinigter Umgebung ein. Fork-PRs erhalten weiterhin normale
 CI; der privilegierte Job ist dort ausdrücklich nicht zulässig und ein Skip
 liefert keinen Isolationsnachweis. Ein manueller Lauf auf einem vertrauenswürdigen
 Repository-Branch ist möglich. Der Workflow protokolliert jeden tatsächlich
-ausgeführten Fall und meldet fehlende Voraussetzungen oder Fälle als Fehler.
+ausgeführten Fall, führt die restlichen Fälle auch nach einem Fehler aus und
+meldet fehlende Voraussetzungen oder Fälle als Fehler. Die abschließende
+Bilanz muss alle dreizehn Fälle als tatsächlich bestanden ausweisen.
 
 ## Ratchet-Regeln (`ratchet.config.jsonc` / `ratchet.baseline.json`)
 
