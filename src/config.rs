@@ -88,6 +88,8 @@ pub use crate::provider_config::ProviderConfig;
 pub struct AgentConfig {
     pub max_steps: u32,
     pub history_messages: u32,
+    pub auto_compaction: bool,
+    pub auto_compaction_soft_percent: u32,
     /// How deep `task` may nest. 0 disables subagents, 1 allows one level.
     pub max_subagent_depth: u32,
     /// Mirror of `web.appBundles` for the tool dispatcher: `Agent::new`
@@ -1051,6 +1053,21 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     if history_messages < 2 {
         return fail("agent.historyMessages must be >= 2");
     }
+    let auto_compaction = match agent_input.and_then(|a| a.get("autoCompaction")) {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or("agent.autoCompaction must be boolean")?,
+    };
+    let auto_compaction_soft_percent =
+        match agent_input.and_then(|a| a.get("autoCompactionSoftPercent")) {
+            None => 85,
+            Some(value) => value
+                .as_u64()
+                .filter(|v| (50..=95).contains(v))
+                .ok_or("agent.autoCompactionSoftPercent must be an integer between 50 and 95")?
+                as u32,
+        };
     let max_subagent_depth =
         integer(agent_input.and_then(|a| a.get("maxSubagentDepth"))).unwrap_or(2);
     if !(0..=8).contains(&max_subagent_depth) {
@@ -1288,6 +1305,8 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         agent: AgentConfig {
             max_steps: max_steps as u32,
             history_messages: history_messages as u32,
+            auto_compaction,
+            auto_compaction_soft_percent,
             max_subagent_depth: max_subagent_depth as u32,
             app_bundles,
         },

@@ -956,3 +956,71 @@ fn openai_tool_call_huge_index_is_rejected_without_allocation() {
         "provider request failed: tool call index out of range"
     );
 }
+
+#[test]
+fn premature_eof_without_terminal_marker_does_not_dispatch() {
+    // Even completely parsed tool arguments may belong to a truncated step.
+    let openai = vec![format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tool_1",
+            "function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}}]}}]})
+    )];
+    let anthropic = vec![
+        format!(
+            "data: {}\n\n",
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":"tool_1","name":"read_file","input":{}}})
+        ),
+        format!(
+            "data: {}\n\n",
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"input_json_delta","partial_json":"{\"path\":\"fixture.txt\"}"}})
+        ),
+    ];
+    for (kind, frames) in [("openai", openai.clone()), ("anthropic", anthropic)] {
+        let stub = sse_stub(frames, None);
+        let provider = create_provider(&provider_config(kind, &stub.url));
+        let (_, result) = collect(provider.as_ref(), &[], &[]);
+        assert!(result.unwrap_err().contains("before completion"), "{kind}");
+    }
+    let stub = sse_stub(openai, None);
+    let server = start(fresh_dir("truncated"), &stub.url);
+    let session = make_session(&server, json!({}));
+    let id = session["id"].as_str().unwrap();
+    let events = sse_events(server.port, id, &json!({"content":"hi"}));
+    assert!(events.iter().any(|e| e["type"] == "error"), "{events:?}");
+    assert!(events.iter().all(|e| e["type"] != "tool_call"));
+    let (_, detail) = request(server.port, "GET", &format!("/api/sessions/{id}"), None);
+    assert!(detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["role"] == "user"));
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[test]
+fn compatible_openai_terminal_finish_reason_at_eof() {
+    let frames = vec![format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]})
+    )];
+    let stub = sse_stub(frames, None);
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let (_, result) = collect(provider.as_ref(), &[], &[]);
+    assert_eq!(result.unwrap().content, "Hello");
+}
+
+#[test]
+fn openai_semantic_error_frame_is_not_success() {
+    let frames = vec![
+        "data: {\"error\":{\"message\":\"fixture-private-provider-error\"}}\n\n".to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let stub = sse_stub(frames, None);
+    let provider = create_provider(&provider_config("openai", &stub.url));
+    let (_, result) = collect(provider.as_ref(), &[], &[]);
+    let error = result.unwrap_err();
+    assert!(error.contains("provider stream error"));
+    assert!(!error.contains("fixture-private-provider-error"));
+}

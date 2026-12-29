@@ -996,3 +996,30 @@ fn overlarge_summary_does_not_replace_verified_checkpoint() {
 
 #[path = "compact_context/recovery.rs"]
 mod recovery;
+
+#[test]
+fn automatic_compaction_preference_is_owner_only_and_strict() {
+    let f = http_fixture(json!([]), 2);
+    let alice = basic("alice");
+    let bob = basic("bob");
+    let id = create_session(&f, &alice);
+    let route = format!("/api/sessions/{id}/auto-compaction");
+    let (status, body) = rj(&f, "GET", &route, &alice, "");
+    assert_eq!(status, 200);
+    assert_eq!(body["enabled"], false);
+    assert!(body["ownerOverride"].is_null());
+    for invalid in ["{}", "{\"enabled\":1}", "{\"enabled\":true,\"extra\":1}"] {
+        assert_eq!(rj(&f, "PATCH", &route, &alice, invalid).0, 400);
+    }
+    assert_eq!(rj(&f, "PATCH", &route, &bob, "{\"enabled\":true}").0, 404);
+    assert_eq!(rj(&f, "GET", &route, &bob, "").0, 404);
+    let (status, body) = rj(&f, "PATCH", &route, &alice, "{\"enabled\":true}");
+    assert_eq!(status, 200);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["ownerOverride"], true);
+    assert_eq!(rj(&f, "GET", &route, &alice, "").1["enabled"], true);
+    let (status, body) = rj(&f, "PATCH", &route, &alice, "{\"enabled\":null}");
+    assert_eq!(status, 200);
+    assert_eq!(body["enabled"], false);
+    assert!(body["ownerOverride"].is_null());
+}

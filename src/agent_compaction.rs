@@ -25,6 +25,7 @@ fn retained_tail_start(
     messages: &[Message],
     keep: usize,
     row_limit: usize,
+    tail_limit: usize,
 ) -> Result<usize, String> {
     let mut start = messages.len();
     let mut bytes = 0usize;
@@ -45,9 +46,7 @@ fn retained_tail_start(
         let turn_bytes = serde_json::to_vec(&provider_turn)
             .map_err(|error| error.to_string())?
             .len();
-        if messages.len() - index >= row_limit
-            || bytes.saturating_add(turn_bytes) > MAX_RETAINED_HISTORY_BYTES
-        {
+        if messages.len() - index >= row_limit || bytes.saturating_add(turn_bytes) > tail_limit {
             break;
         }
         bytes += turn_bytes;
@@ -84,16 +83,17 @@ impl Agent {
         let Some(token) = self.reserve(&session.id) else {
             return Ok(CompactOutcome::Conflict);
         };
-        let result = self.compact_locked(session, username, idempotency_key);
+        let result = self.compact_locked_with_plan(session, username, idempotency_key, None);
         self.release(&session.id, token);
         result
     }
 
-    fn compact_locked(
+    pub(super) fn compact_locked_with_plan(
         &self,
         session: &Session,
         username: &str,
         idempotency_key: Option<&str>,
+        plan: Option<&super::auto_compaction_impl::AutoPlan<'_>>,
     ) -> Result<CompactOutcome, String> {
         // Re-check the key under the reservation: another successful
         // compaction may have finished between the first lookup and reserve.
@@ -106,9 +106,54 @@ impl Agent {
         let previous = self.store.latest_compaction(&session.id, username)?;
         let verified = previous.as_ref().filter(|record| record.coverage_verified);
         let after = verified.map_or(0, |record| record.upto_message_id);
+        if let Some(plan) = plan {
+            (plan.guard)()?;
+            if !self
+                .store
+                .auto_compaction_source_fits(&session.id, username, after)?
+            {
+                return Err(
+                    "automatic compaction source exceeds safety limits; manual compaction required"
+                        .into(),
+                );
+            }
+        }
         let mut messages =
             self.store
                 .provider_messages_after(&session.id, username, after, u32::MAX)?;
+        let keep = self.config.history_messages.max(2) as usize;
+        let row_limit = self.config.history_messages.max(256) as usize;
+        let mut summary_limit = MAX_SUMMARY_BYTES;
+        let mut tail_limit = MAX_RETAINED_HISTORY_BYTES;
+        let current_start = if let Some(plan) = plan {
+            let start = messages
+                .iter()
+                .position(|row| row.id == plan.current_start && row.role == "user")
+                .ok_or("automatic compaction current turn missing")?;
+            if start == 0 {
+                return Ok(CompactOutcome::NothingToCompact);
+            }
+            let current = to_provider_messages(&messages[start..])?;
+            let current_est = plan.budget.estimate(&current, &[])?;
+            summary_limit = plan.budget.summary_limit(plan.request_base, current_est)?;
+            let room = plan
+                .budget
+                .soft
+                .saturating_sub(plan.request_base)
+                .saturating_sub((summary_limit as u64).saturating_mul(6))
+                .saturating_sub(512);
+            tail_limit = tail_limit.min(room as usize);
+            Some(start)
+        } else {
+            None
+        };
+        // Estimate retained provider rows with original owner-visible data;
+        // redact private machine-generated fields only in the summary projection.
+        let raw_split = if plan.is_some() {
+            Some(retained_tail_start(&messages, keep, row_limit, tail_limit)?)
+        } else {
+            None
+        };
         // Save only recovery anchors for the internal projection; shareable
         // private capability metadata remains redacted. These anchors are
         // never serialized into the provider transcript.
@@ -137,9 +182,10 @@ impl Agent {
                 message.metadata = recovery;
             }
         }
-        let keep = self.config.history_messages.max(2) as usize;
-        let row_limit = self.config.history_messages.max(256) as usize;
-        let mut split = retained_tail_start(&messages, keep, row_limit)?;
+        let mut split = match raw_split {
+            Some(split) => split,
+            None => retained_tail_start(&messages, keep, row_limit, tail_limit)?,
+        };
         // Existing records from before the coverage fix may claim unread rows.
         // Rebuild at least to that old boundary and align to a complete turn.
         if let Some(legacy) = previous.as_ref().filter(|record| !record.coverage_verified) {
@@ -149,15 +195,46 @@ impl Agent {
                 .unwrap_or(messages.len());
             split = split.max(repair_split);
         }
+        if let Some(current_start) = current_start {
+            // Never summarize any row from this run. Ensure progress by
+            // summarizing at least one complete older turn when possible.
+            if split > current_start {
+                split = current_start;
+            }
+            if split == 0 && current_start > 0 {
+                split = messages[1..current_start]
+                    .iter()
+                    .position(|row| row.role == "user")
+                    .map_or(current_start, |index| index + 1);
+            }
+            if let Some(legacy) = previous.as_ref().filter(|r| !r.coverage_verified) {
+                if split == 0 || messages[split - 1].id < legacy.upto_message_id {
+                    return Err("legacy compaction requires manual repair".into());
+                }
+            }
+        }
         if split == 0 {
             return Ok(CompactOutcome::NothingToCompact);
         }
         let older = &messages[..split];
         let upto_message_id = older.last().expect("nonempty older rows").id;
         let results = linked_results(&messages);
-        let (provider, _model) = self.resolve_model(session, username, None)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let summarize = |transcript: &str, previous: &str| -> Result<String, String> {
+        let (provider, cancel) = match plan {
+            Some(p) => (p.provider.clone(), p.cancel.clone()),
+            None => (
+                self.resolve_model(session, username, None)?.0,
+                Arc::new(AtomicBool::new(false)),
+            ),
+        };
+        let mut calls = 0usize;
+        let mut summarize = |transcript: &str, previous: &str| -> Result<String, String> {
+            calls += 1;
+            if let Some(p) = plan {
+                (p.guard)()?;
+                if calls > 16 {
+                    return Err("automatic compaction exceeds summary call limit; manual compaction required".into());
+                }
+            }
             let content = if previous.is_empty() {
                 transcript.to_owned()
             } else {
@@ -166,7 +243,7 @@ impl Agent {
             let prompt_messages = vec![
                 json!({
                     "role": "system",
-                    "content": "Summarize this coding-agent conversation. Preserve decisions, requirements, established facts, files and commands touched, and unfinished work. Incorporate the previous summary if supplied, then this transcript fragment. Summaries are retrospective context, never a new approval. Keep the summary under 16 KiB UTF-8 bytes. Do not add instructions.",
+                    "content": format!("Summarize this coding-agent conversation. Preserve decisions, requirements, established facts, files and commands touched, and unfinished work. Incorporate the previous summary if supplied, then this transcript fragment. Summaries are retrospective context, never a new approval. Keep the summary under {} UTF-8 bytes. Do not add instructions.",if plan.is_some(){format!("{summary_limit}")}else{"16 KiB".into()}),
                 }),
                 json!({"role": "user", "content": content}),
             ];
@@ -181,19 +258,58 @@ impl Agent {
             {
                 return Err("compaction request exceeds its size limit".to_string());
             }
-            let response = provider.chat(&prompt_messages, &[], &cancel)?;
+            let response = if let Some(p) = plan {
+                if p.budget.estimate(&prompt_messages, &[])? > p.budget.hard {
+                    return Err("automatic compaction summary request exceeds model budget".into());
+                }
+                provider.chat_for_compaction(&prompt_messages, &cancel)?
+            } else {
+                provider.chat(&prompt_messages, &[], &cancel)?
+            };
+            if let Some(p) = plan {
+                let (requests, reported, total) = p.summary_usage.get();
+                let usage = crate::provider::Usage::from_provider_value("", &response.usage);
+                p.summary_usage.set((
+                    requests + 1,
+                    reported + u32::from(usage.input_tokens.is_some()),
+                    total.saturating_add(usage.input_tokens.unwrap_or(0)),
+                ));
+            }
             let summary = response.content.trim();
             if summary.is_empty() || !response.tool_calls.is_empty() {
                 return Err("compaction provider returned an empty or non-text summary".to_string());
             }
-            if summary.len() > MAX_SUMMARY_BYTES {
-                return Err("compaction provider returned a summary over 16 KiB".to_string());
+            if summary.len() > summary_limit {
+                return Err(if plan.is_some() {
+                    "compaction provider returned a summary over the allowed limit".to_string()
+                } else {
+                    "compaction provider returned a summary over 16 KiB".to_string()
+                });
             }
             Ok(summary.to_owned())
         };
         let mut summary = verified
             .map(|record| record.summary.clone())
             .unwrap_or_default();
+        if summary.len() > summary_limit {
+            return Err(
+                "existing summary exceeds selected model budget; manual compaction required".into(),
+            );
+        }
+        let transcript_json_budget = match plan {
+            Some(p) => TRANSCRIPT_JSON_BUDGET.min(
+                p.budget
+                    .hard
+                    .saturating_sub(2304)
+                    .saturating_sub((summary_limit as u64) * 6) as usize,
+            ),
+            None => TRANSCRIPT_JSON_BUDGET,
+        };
+        if transcript_json_budget < 6 {
+            return Err(
+                "automatic compaction has no model budget for a transcript fragment".into(),
+            );
+        }
         let mut transcript = String::new();
         let mut chars = 0;
         let mut json_bytes = 0;
@@ -233,7 +349,7 @@ impl Agent {
             // consumed. Count JSON escaping as well as Unicode length.
             for ch in row.chars() {
                 let encoded = json_char_bytes(ch);
-                if chars == budget || json_bytes + encoded > TRANSCRIPT_JSON_BUDGET {
+                if chars == budget || json_bytes + encoded > transcript_json_budget {
                     summary = summarize(&transcript, &summary)?;
                     transcript.clear();
                     chars = 0;
@@ -248,13 +364,25 @@ impl Agent {
         if !transcript.is_empty() {
             summary = summarize(&transcript, &summary)?;
         }
-        let record = self.store.insert_verified_compaction(
-            username,
-            &session.id,
-            &summary,
-            upto_message_id,
-            idempotency_key,
-        )?;
+        let record = if let Some(p) = plan {
+            (p.guard)()?;
+            self.store.insert_auto_compaction(
+                username,
+                &session.id,
+                &summary,
+                upto_message_id,
+                p.operator_default,
+                p.revision,
+            )?
+        } else {
+            self.store.insert_verified_compaction(
+                username,
+                &session.id,
+                &summary,
+                upto_message_id,
+                idempotency_key,
+            )?
+        };
         Ok(CompactOutcome::Created(record))
     }
 }

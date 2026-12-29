@@ -324,6 +324,39 @@ impl ModelRegistry {
             .and_then(|entry| entry.context_limit)
     }
 
+    /// Return limits only for the actual native provider handle selected for
+    /// this owner. An absent configured output reserve is not guessed.
+    pub(crate) fn native_compaction_limits(
+        &self,
+        id: &str,
+        user: &str,
+        provider: &Arc<dyn Provider>,
+    ) -> Option<(u64, u64, usize)> {
+        let inner = self.read();
+        let entry = inner.entries.iter().find(|e| {
+            e.id == id && Self::allowed(e, Some(user)) && Arc::ptr_eq(&e.provider, provider)
+        })?;
+        // Multiple aliases may share the decision provider while overriding
+        // their catalogue model. Its exact wire identity is not guaranteed.
+        if entry.provider_name == "decision" {
+            return None;
+        }
+        let context = entry.context_limit?;
+        let output = match entry.kind.as_str() {
+            "openai" => entry.config.max_tokens?,
+            "anthropic" => entry.config.max_tokens.unwrap_or(4096),
+            _ => return None,
+        };
+        if output == 0 || output >= context {
+            return None;
+        }
+        Some((
+            context,
+            output,
+            entry.config.model.as_ref().map_or(0, String::len),
+        ))
+    }
+
     pub fn decision_provider(&self) -> Option<Arc<dyn Provider>> {
         self.read().decision.clone()
     }

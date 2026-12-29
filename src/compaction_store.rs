@@ -20,6 +20,10 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
            created_at INTEGER NOT NULL,
            coverage_verified INTEGER NOT NULL DEFAULT 0,
            UNIQUE(session_id, username, idempotency_key)
+         );
+         CREATE TABLE IF NOT EXISTS session_auto_compaction (
+           session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+           username TEXT NOT NULL, enabled INTEGER NOT NULL
          );",
     )
     .map_err(|error| format!("cannot initialise compaction schema: {error}"))?;
@@ -100,6 +104,91 @@ const COLUMNS: &str =
     "id, session_id, summary, upto_message_id, idempotency_key, created_at, coverage_verified";
 
 impl Store {
+    pub fn auto_compaction_override(
+        &self,
+        session_id: &str,
+        owner: &str,
+    ) -> Result<Option<bool>, String> {
+        self.lock().query_row("SELECT c.enabled FROM session_auto_compaction c JOIN sessions s ON s.id=c.session_id AND s.username=c.username WHERE s.id=?1 AND s.username=?2", params![session_id,owner], |r| r.get(0)).optional().map_err(|e| e.to_string())
+    }
+    pub fn set_auto_compaction_override(
+        &self,
+        session_id: &str,
+        owner: &str,
+        enabled: Option<bool>,
+    ) -> Result<bool, String> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND username=?2)",
+                params![session_id, owner],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Ok(false);
+        }
+        match enabled {
+            Some(value) => {
+                tx.execute("INSERT INTO session_auto_compaction(session_id,username,enabled) VALUES(?1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET enabled=excluded.enabled WHERE username=excluded.username",params![session_id,owner,value]).map_err(|e|e.to_string())?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM session_auto_compaction WHERE session_id=?1 AND username=?2",
+                    params![session_id, owner],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    pub(crate) fn auto_compaction_source_fits(
+        &self,
+        session_id: &str,
+        owner: &str,
+        after: i64,
+    ) -> Result<bool, String> {
+        let (count,bytes):(i64,i64)=self.lock().query_row("SELECT COUNT(*),COALESCE(SUM(LENGTH(CAST(m.content AS BLOB))+LENGTH(CAST(COALESCE(m.tool_calls,'') AS BLOB))+LENGTH(CAST(COALESCE(m.metadata,'') AS BLOB))+LENGTH(CAST(COALESCE(m.tool_call_id,'') AS BLOB))+LENGTH(CAST(COALESCE(m.name,'') AS BLOB))+LENGTH(CAST(COALESCE(m.model,'') AS BLOB))+LENGTH(CAST(COALESCE(m.usage,'') AS BLOB))),0) FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.id=?1 AND s.username=?2 AND m.id>?3 AND m.role NOT IN ('command','note','assistant_draft')",params![session_id,owner,after],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+        Ok(count <= 1024 && bytes <= 16 * 1024 * 1024)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_auto_compaction(
+        &self,
+        owner: &str,
+        session: &str,
+        summary: &str,
+        upto: i64,
+        operator_default: bool,
+        revision: Option<i64>,
+    ) -> Result<Compaction, String> {
+        let sealed = self.crypto().encrypt(owner, summary)?;
+        let id = random_id("cmp_");
+        let now = now_ms();
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let (override_value, current_revision):(Option<bool>,Option<i64>)=tx.query_row("SELECT c.enabled,r.revision FROM sessions s LEFT JOIN session_auto_compaction c ON c.session_id=s.id AND c.username=s.username LEFT JOIN session_capabilities r ON r.session_id=s.id AND r.username=s.username WHERE s.id=?1 AND s.username=?2",params![session,owner],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+        if !override_value.unwrap_or(operator_default) || current_revision != revision {
+            return Err("automatic compaction scope changed; original history retained".into());
+        }
+        tx.execute("INSERT INTO session_compactions(id,session_id,username,summary,upto_message_id,created_at,coverage_verified) VALUES(?1,?2,?3,?4,?5,?6,1)",params![id,session,owner,sealed,upto,now]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Compaction {
+            id,
+            session_id: session.into(),
+            summary: summary.into(),
+            upto_message_id: upto,
+            idempotency_key: None,
+            created_at: now,
+            coverage_verified: true,
+        })
+    }
+
     fn decode(&self, row: CompactionRow, owner: &str) -> Result<Compaction, String> {
         let (id, session_id, sealed, upto, key, created_at, coverage_verified) = row;
         Ok(Compaction {
