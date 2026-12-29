@@ -841,6 +841,10 @@ impl OpenCodeProvider {
 }
 
 impl Provider for OpenCodeProvider {
+    fn supports_runtime_capabilities(&self) -> bool {
+        false
+    }
+
     fn chat(
         &self,
         messages: &[Value],

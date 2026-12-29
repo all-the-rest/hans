@@ -43,7 +43,62 @@ fn metadata(
     })
 }
 
+fn approved_revisions(store: &crate::db::Store, name: &str, agent: &str) -> Option<Vec<String>> {
+    let rows = crate::mcp_policy_store::list_tools(store, name).ok()?;
+    let mut approved: Vec<String> = rows
+        .into_iter()
+        .filter(|tool| tool.approved && !tool.pending && tool.enabled && tool.mode != "block")
+        .filter(|tool| agent != "plan" || tool.approved_classification.as_deref() == Some("read"))
+        .filter_map(|tool| serde_json::to_string(&(tool.tool, tool.mode, tool.fingerprint?)).ok())
+        .collect();
+    approved.sort();
+    (!approved.is_empty()).then_some(approved)
+}
+
 impl McpManager {
+    /// The current sanitized registry revision, independent of global
+    /// exposure defaults. Used for final negotiated lease authorization.
+    pub(super) fn runtime_metadata_revision(
+        &self,
+        agent: &str,
+        server: &Server,
+        own: bool,
+    ) -> Option<i64> {
+        // The negotiated lease caller already checks the specific tool's
+        // live classification. Do not query Server::info/live_tools here:
+        // the connection may be locked by the final lease guard.
+        let revisions = if own {
+            Vec::new()
+        } else if let Some(attach) = self.tool_policy_attach_get() {
+            if crate::mcp_policy_store::server_initialized(&attach.store, &server.config.name)
+                .ok()?
+            {
+                approved_revisions(&attach.store, &server.config.name, agent)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        metadata(server, own, &BTreeMap::new(), &revisions)
+            .ok()
+            .map(|item| item.revision)
+    }
+
+    /// Resolve a model-facing MCP name to the typed owner-scoped capability
+    /// identity without contacting any server.
+    pub fn capability_id_for_tool(owner: &str, full_name: &str) -> Option<CapabilityId> {
+        let (server, _) = super::parse_full_name(full_name)?;
+        if let Some((tool_owner, name)) = super::user_servers::parse_tool_id(&server) {
+            if tool_owner != owner {
+                return None;
+            }
+            CapabilityId::parse(&format!("mcp:user:{name}")).ok()
+        } else {
+            CapabilityId::parse(&format!("mcp:operator:{server}")).ok()
+        }
+    }
+
     /// None means no known authorized read/approved tool for this server.
     /// An as-yet uninitialized general server may be discovered from its
     /// configured metadata, but all schemas still go through normal review.
@@ -53,25 +108,7 @@ impl McpManager {
             let initialized =
                 crate::mcp_policy_store::server_initialized(&attach.store, name).ok()?;
             if initialized {
-                let rows = crate::mcp_policy_store::list_tools(&attach.store, name).ok()?;
-                let mut approved: Vec<String> = rows
-                    .into_iter()
-                    .filter(|tool| {
-                        tool.approved && !tool.pending && tool.enabled && tool.mode != "block"
-                    })
-                    .filter(|tool| {
-                        agent != "plan" || tool.approved_classification.as_deref() == Some("read")
-                    })
-                    .filter_map(|tool| {
-                        let fingerprint = tool.fingerprint?;
-                        serde_json::to_string(&(tool.tool, tool.mode, fingerprint)).ok()
-                    })
-                    .collect();
-                approved.sort();
-                if approved.is_empty() {
-                    return None;
-                }
-                return Some(approved);
+                return approved_revisions(&attach.store, name, agent);
             }
         }
         // A plan agent must not discover an unknown server's write capability.

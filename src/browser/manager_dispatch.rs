@@ -203,6 +203,7 @@ impl BrowserManager {
         permissions: &[String],
         session_servers: Option<&[String]>,
         cancel: &Arc<AtomicBool>,
+        runtime: Option<crate::mcp::RuntimeMcpGuard<'_>>,
     ) -> Result<String, String> {
         let server = self
             .config
@@ -211,17 +212,34 @@ impl BrowserManager {
             .as_deref()
             .ok_or(BROWSER_GATE_ERROR)?;
         let full_name = format!("mcp__{server}__{tool}");
-        self.mcp.call_internal(
-            agent,
-            &full_name,
-            &call.arguments(),
-            cancel,
-            permissions,
-            Some(&McpPrincipal {
-                username: username.to_string(),
-                session_id: Some(session_id.to_string()),
-            }),
-            session_servers,
-        )
+        let principal = McpPrincipal {
+            username: username.to_string(),
+            session_id: Some(session_id.to_string()),
+        };
+        if let Some((lease, check)) = runtime {
+            let names = session_servers.ok_or(BROWSER_GATE_ERROR)?;
+            self.mcp.call_runtime(
+                agent,
+                &full_name,
+                &call.arguments(),
+                cancel,
+                permissions,
+                &principal,
+                names,
+                lease,
+                true,
+                check,
+            )
+        } else {
+            self.mcp.call_internal(
+                agent,
+                &full_name,
+                &call.arguments(),
+                cancel,
+                permissions,
+                Some(&principal),
+                session_servers,
+            )
+        }
     }
 }

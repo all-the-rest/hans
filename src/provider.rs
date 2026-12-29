@@ -113,6 +113,12 @@ impl Usage {
 }
 
 pub trait Provider: Send + Sync {
+    /// Native providers accept Hans's actual tool manifest; externally
+    /// managed loops must explicitly reject the opt-in runtime contract.
+    fn supports_runtime_capabilities(&self) -> bool {
+        true
+    }
+
     fn chat(
         &self,
         messages: &[Value],
