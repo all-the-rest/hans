@@ -338,14 +338,25 @@ impl Agent {
     /// Provider history for a session: recent transcript rows converted to
     /// provider messages (system prompt is prepended by the caller).
     fn build_history(&self, session: &Session, username: &str) -> Result<Vec<Value>, String> {
-        let mut history =
-            self.store
-                .recent_messages(&session.id, username, self.config.history_messages)?;
         // Latest compaction (#54): rows up to its boundary stay in the DB
         // but leave the provider window; the sealed summary is injected
         // once per history build, before the recent rows.
         if let Some(compaction) = self.store.latest_compaction(&session.id, username)? {
-            history.retain(|message| message.id > compaction.upto_message_id);
+            // Do not silently drop unconsumed rows, but do not ship an
+            // unbounded transcript either: request a new explicit compaction
+            // if the retained tail grows beyond these generous safety caps.
+            let limit = self.config.history_messages.max(256);
+            let history = self.store.provider_messages_after(
+                &session.id,
+                username,
+                compaction.upto_message_id,
+                limit.saturating_add(1),
+            )?;
+            if history.len() > limit as usize {
+                return Err(
+                    "compaction required: uncompacted history exceeds the row limit".to_string(),
+                );
+            }
             let mut messages = vec![json!({
                 "role": "user",
                 "content": format!(
@@ -354,8 +365,18 @@ impl Agent {
                 ),
             })];
             messages.extend(to_provider_messages(&history));
+            if serde_json::to_vec(&messages)
+                .map_err(|error| error.to_string())?
+                .len()
+                > 512 * 1024
+            {
+                return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
+            }
             return Ok(messages);
         }
+        let history =
+            self.store
+                .recent_messages(&session.id, username, self.config.history_messages)?;
         Ok(to_provider_messages(&history))
     }
 }

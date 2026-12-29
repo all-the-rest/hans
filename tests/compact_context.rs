@@ -594,3 +594,175 @@ fn compact_agent_history_goals_automation_subagent_and_rekey() {
     assert!(reopened.latest_compaction(&child.id, "alice").unwrap().unwrap().summary.contains("CHILD_SUMMARY_MARKER"));
     assert_eq!(reopened.list_messages(&child.id, "alice", 10).unwrap()[0].content, "child question 0");
 }
+
+#[test]
+fn compact_consumes_oversized_rows_and_later_decisions_before_advancing() {
+    use hans::compaction_store::CompactOutcome;
+
+    let fixture = direct_fixture();
+    let session = fixture
+        .store
+        .create_session("alice", "long history")
+        .unwrap();
+    let giant = format!("{}ROW_END", "ä".repeat(110_000));
+    let add = |content: &str| {
+        fixture
+            .store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "user",
+                    content,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    add(&giant);
+    let decision = add("DECISION_MARKER");
+    add("TAIL_ONE");
+    add("TAIL_TWO");
+
+    fixture.provider.push_reply("FIRST_SUMMARY");
+    fixture
+        .provider
+        .push_reply("DECISION_MARKER merged summary");
+    let CompactOutcome::Created(record) = fixture
+        .agent
+        .compact_session(&session, "alice", Some("oversized"))
+        .unwrap()
+    else {
+        panic!("compaction should succeed")
+    };
+    assert_eq!(record.upto_message_id, decision.id);
+    let captured = fixture.provider.captured();
+    assert_eq!(captured.len(), 2);
+    assert!(!captured[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("ROW_END"));
+    let second = captured[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(second.contains("FIRST_SUMMARY"));
+    assert!(second.contains("ROW_END"));
+    assert!(second.contains("DECISION_MARKER"));
+    for call in &captured {
+        assert!(
+            call["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 100_000
+        );
+        assert_eq!(call["tools"], json!([]));
+    }
+    let outcome = fixture
+        .agent
+        .compact_session(&session, "alice", Some("oversized"))
+        .unwrap();
+    assert!(matches!(outcome, CompactOutcome::Existing(existing) if existing.id == record.id));
+    assert_eq!(fixture.provider.call_count(), 2);
+
+    fixture.provider.push_reply("answer");
+    run_turn(&fixture, &session, "new turn");
+    let last = fixture.provider.captured().last().unwrap()["messages"].to_string();
+    assert!(last.contains("DECISION_MARKER"));
+    assert!(last.contains("TAIL_ONE"));
+    assert!(last.contains("TAIL_TWO"));
+    assert!(!last.contains("ROW_END"));
+}
+
+#[test]
+fn failed_later_fragment_does_not_store_a_boundary_and_retry_is_possible() {
+    use hans::compaction_store::CompactOutcome;
+
+    let fixture = direct_fixture();
+    let session = fixture
+        .store
+        .create_session("alice", "partial failure")
+        .unwrap();
+    let large = format!("{}LAST_FRAGMENT", "x".repeat(120_000));
+    for content in [large.as_str(), "tail one", "tail two"] {
+        fixture
+            .store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "user",
+                    content,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    fixture.provider.push_reply("first chunk");
+    fixture.provider.push_reply("");
+    assert!(fixture
+        .agent
+        .compact_session(&session, "alice", Some("retry"))
+        .is_err());
+    assert!(fixture
+        .store
+        .latest_compaction(&session.id, "alice")
+        .unwrap()
+        .is_none());
+
+    fixture.provider.push_reply("first chunk retried");
+    fixture.provider.push_reply("complete");
+    let CompactOutcome::Created(record) = fixture
+        .agent
+        .compact_session(&session, "alice", Some("retry"))
+        .unwrap()
+    else {
+        panic!("failed idempotency key should be retryable")
+    };
+    assert_eq!(record.summary, "complete");
+    assert!(fixture.provider.captured()[3]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("LAST_FRAGMENT"));
+    assert_eq!(fixture.provider.call_count(), 4);
+}
+
+#[test]
+fn compacted_history_over_safety_limit_fails_before_a_provider_call() {
+    let fixture = direct_fixture();
+    let session = fixture
+        .store
+        .create_session("alice", "bounded tail")
+        .unwrap();
+    let add = |content: &str| {
+        fixture
+            .store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "user",
+                    content,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    add("old");
+    add("tail one");
+    add("tail two");
+    fixture.provider.push_reply("summary");
+    fixture
+        .agent
+        .compact_session(&session, "alice", None)
+        .unwrap();
+    for _ in 0..256 {
+        add("still unsummarized");
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = fixture
+        .agent
+        .run(&session, "alice", "new", &mut |_| true, &cancel, None)
+        .unwrap_err();
+    assert!(err.contains("compaction required"), "{err}");
+    assert_eq!(fixture.provider.call_count(), 1);
+}

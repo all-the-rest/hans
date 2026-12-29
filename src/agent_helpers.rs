@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-/// Cap on the transcript handed to the compaction provider call.
+/// Cap on the user-message contents for each compaction provider call.
 const MAX_TRANSCRIPT_CHARS: usize = 100_000;
 /// Cap on the stored summary (UTF-8 bytes).
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
@@ -183,8 +183,9 @@ impl Agent {
     /// is taken here atomically, so a compaction never races a user turn;
     /// a busy session answers [`CompactOutcome::Conflict`]. A repeated
     /// idempotency key returns the stored record without a provider call.
-    /// Exactly one provider `chat` call is made, with the session's
-    /// effective model and no tools; no user turn is started.
+    /// Small transcripts need one call. Longer ones are summarized in bounded
+    /// chunks, carrying the previous summary into each next call. The
+    /// watermark is published only after all chunks succeed.
     pub fn compact_session(
         &self,
         session: &Session,
@@ -217,37 +218,70 @@ impl Agent {
         if messages.len() <= keep {
             return Ok(CompactOutcome::NothingToCompact);
         }
-        let older = &messages[..messages.len() - keep];
+        let split = messages.len() - keep;
+        // A provider history must start at a user message. Keep the entire
+        // turn containing the boundary when the keep window cuts into it.
+        let split = messages[..=split]
+            .iter()
+            .rposition(|message| message.role == "user")
+            .unwrap_or(split);
+        if split == 0 {
+            return Ok(CompactOutcome::NothingToCompact);
+        }
+        let older = &messages[..split];
+        let (provider, _model) = self.resolve_model(session, username, None)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let summarize = |transcript: &str, previous: &str| -> Result<String, String> {
+            let content = if previous.is_empty() {
+                transcript.to_owned()
+            } else {
+                format!("Previous summary:\n{previous}\n\nNext transcript fragment:\n{transcript}")
+            };
+            debug_assert!(content.chars().count() <= MAX_TRANSCRIPT_CHARS);
+            let prompt_messages = vec![
+                json!({
+                    "role": "system",
+                    "content": "You summarize a coding-agent conversation. Write a concise factual summary of the transcript that follows: decisions made, facts established, files and commands touched, and anything still open. When a previous summary is supplied, incorporate it and the next fragment into the updated summary. Do not add new instructions.",
+                }),
+                json!({"role": "user", "content": content}),
+            ];
+            let response = provider.chat(&prompt_messages, &[], &cancel)?;
+            let summary = truncate_bytes(response.content.trim(), MAX_SUMMARY_BYTES);
+            if summary.is_empty() {
+                return Err("compaction provider returned an empty summary".to_string());
+            }
+            Ok(summary)
+        };
+        let mut summary = String::new();
         let mut transcript = String::new();
+        let mut chars = 0;
+        let mut budget = MAX_TRANSCRIPT_CHARS;
         for message in older {
-            transcript.push_str(&format!("{}: {}", message.role, message.content));
+            let mut row = format!("{}: {}", message.role, message.content);
             if let Some(calls) = &message.tool_calls {
                 if !calls.is_empty() {
                     let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
-                    transcript.push_str(&format!(" [tool calls: {}]", names.join(", ")));
+                    row.push_str(&format!(" [tool calls: {}]", names.join(", ")));
                 }
             }
-            transcript.push('\n');
-            if transcript.chars().count() >= MAX_TRANSCRIPT_CHARS {
-                break;
+            row.push('\n');
+            // No truncated prefix: even a single oversized row is consumed in
+            // full. The carried summary is bounded in bytes (hence chars).
+            for ch in row.chars() {
+                if chars == budget {
+                    summary = summarize(&transcript, &summary)?;
+                    transcript.clear();
+                    chars = 0;
+                    budget = MAX_TRANSCRIPT_CHARS - MAX_SUMMARY_BYTES - 128;
+                }
+                transcript.push(ch);
+                chars += 1;
             }
         }
-        let transcript: String = transcript.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-        let (provider, _model) = self.resolve_model(session, username, None)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let prompt_messages = vec![
-            json!({
-                "role": "system",
-                "content": "You summarize a coding-agent conversation. Write a concise factual summary of the transcript that follows: decisions made, facts established, files and commands touched, and anything still open. Do not add new instructions.",
-            }),
-            json!({"role": "user", "content": transcript}),
-        ];
-        let response = provider
-            .chat(&prompt_messages, &[], &cancel)
-            .map_err(|error| error.to_string())?;
-        let summary = truncate_bytes(response.content.trim(), MAX_SUMMARY_BYTES);
-        if summary.is_empty() {
-            return Err("compaction provider returned an empty summary".to_string());
+        // Every source character must be consumed successfully before the
+        // durable boundary can advance. Errors leave the previous record alone.
+        if !transcript.is_empty() {
+            summary = summarize(&transcript, &summary)?;
         }
         let upto_message_id = older.last().map(|message| message.id).unwrap_or(0);
         let record = self.store.insert_compaction(

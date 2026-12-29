@@ -1005,6 +1005,7 @@ impl Store {
         owner: &str,
         limit: u32,
         for_provider: bool,
+        after: i64,
     ) -> Result<Vec<Message>, String> {
         let conn = self.lock();
         // Goal rows are transcript-only: filter them before the limit.
@@ -1013,7 +1014,7 @@ impl Store {
                 "SELECT * FROM (
                    SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage, m.tool_ok
                    FROM messages m JOIN sessions s ON s.id = m.session_id
-                   WHERE m.session_id = ?1 AND s.username = ?2{}
+                   WHERE m.session_id = ?1 AND s.username = ?2 AND m.id > ?4{}
                    ORDER BY m.id DESC LIMIT ?3
                  ) ORDER BY id ASC",
                 // assistant_draft placeholders are never transcript or history.
@@ -1021,7 +1022,7 @@ impl Store {
             ))
             .map_err(|e| e.to_string())?;
         let raw: Vec<MessageRow> = statement
-            .query_map(params![session_id, owner, limit], |row| {
+            .query_map(params![session_id, owner, limit, after], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -1145,7 +1146,7 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages_for(session_id, username, limit, false)
+        self.messages_for(session_id, username, limit, false, 0)
     }
 
     pub fn recent_messages(
@@ -1154,7 +1155,17 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages_for(session_id, username, limit, true)
+        self.messages_for(session_id, username, limit, true, 0)
+    }
+
+    pub fn provider_messages_after(
+        &self,
+        session_id: &str,
+        username: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<Message>, String> {
+        self.messages_for(session_id, username, limit, true, after)
     }
 
     /// Read-only transcript for a shared viewer. The session is resolved with
@@ -1168,7 +1179,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Message>, String> {
         match self.get_readable_session(session_id, viewer, public_allowed, grants_allowed)? {
-            Some(session) => self.messages_for(session_id, &session.username, limit, false),
+            Some(session) => self.messages_for(session_id, &session.username, limit, false, 0),
             None => Ok(Vec::new()),
         }
     }
