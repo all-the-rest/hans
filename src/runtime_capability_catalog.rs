@@ -19,7 +19,7 @@ pub fn validate_workspace_root(
 ) -> Result<(), String> {
     selection.validate()?;
     let dirs = sandbox
-        .ensure(owner)
+        .prepare_instruction_workspace(owner)
         .map_err(|_| "owner workspace unavailable".to_string())?;
     let candidate = sandbox
         .host_path(owner, &selection.workspace_root)

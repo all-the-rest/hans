@@ -11,12 +11,16 @@ use std::sync::{Arc, Mutex};
 
 #[path = "agent_call.rs"]
 mod call_impl;
+#[path = "agent_compaction.rs"]
+mod compaction_impl;
 #[path = "agent_context.rs"]
 mod context_impl;
 #[path = "agent_helpers.rs"]
 mod helpers_impl;
 #[path = "agent_hooks.rs"]
 mod hooks_impl;
+#[path = "agent_instructions.rs"]
+mod instructions_impl;
 #[path = "agent_prompt.rs"]
 mod prompt_impl;
 #[path = "mcp_proposal_tool.rs"]
@@ -27,12 +31,16 @@ mod runtime_dispatch_impl;
 mod runtime_impl;
 #[path = "agent_subagent.rs"]
 mod subagent_impl;
+#[path = "agent_tool_recovery.rs"]
+mod tool_recovery_impl;
 #[path = "agent_turn.rs"]
 mod turn_impl;
 #[path = "agent_ui.rs"]
 mod ui_impl;
 
-use helpers_impl::to_provider_messages;
+use tool_recovery_impl::{
+    complete_history_window, older_interrupted_outcomes, to_provider_messages,
+};
 
 type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -342,25 +350,66 @@ impl Agent {
     /// Provider history for a session: recent transcript rows converted to
     /// provider messages (system prompt is prepended by the caller).
     fn build_history(&self, session: &Session, username: &str) -> Result<Vec<Value>, String> {
-        let mut history =
-            self.store
-                .recent_messages(&session.id, username, self.config.history_messages)?;
         // Latest compaction (#54): rows up to its boundary stay in the DB
         // but leave the provider window; the sealed summary is injected
         // once per history build, before the recent rows.
         if let Some(compaction) = self.store.latest_compaction(&session.id, username)? {
-            history.retain(|message| message.id > compaction.upto_message_id);
+            if !compaction.coverage_verified {
+                return Err(
+                    "compaction required: rebuild legacy summary coverage from original history with a fresh idempotency key"
+                        .to_string(),
+                );
+            }
+            // Do not silently drop unconsumed rows, but do not ship an
+            // unbounded transcript either: request a new explicit compaction
+            // if the retained tail grows beyond these generous safety caps.
+            let limit = self.config.history_messages.max(256);
+            let history = self.store.provider_messages_after(
+                &session.id,
+                username,
+                compaction.upto_message_id,
+                limit.saturating_add(1),
+            )?;
+            if history.len() > limit as usize {
+                return Err(
+                    "compaction required: uncompacted history exceeds the row limit".to_string(),
+                );
+            }
+            let older_unknowns = older_interrupted_outcomes(&history, compaction.upto_message_id);
+            let recovery_note = if older_unknowns > 0 {
+                format!("\n[Recovery metadata: {older_unknowns} earlier tool outcome(s) were unknown and have not been retried automatically.]" )
+            } else {
+                String::new()
+            };
             let mut messages = vec![json!({
                 "role": "user",
                 "content": format!(
-                    "[Compacted conversation summary (messages up to #{})]\n{}",
-                    compaction.upto_message_id, compaction.summary
+                    "[Compacted conversation summary (messages up to #{})]\n{}{}",
+                    compaction.upto_message_id, compaction.summary, recovery_note
                 ),
             })];
-            messages.extend(to_provider_messages(&history));
+            messages.extend(to_provider_messages(&history)?);
+            if serde_json::to_vec(&messages)
+                .map_err(|error| error.to_string())?
+                .len()
+                > compaction_impl::MAX_COMPACTED_HISTORY_BYTES
+            {
+                return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
+            }
             return Ok(messages);
         }
-        Ok(to_provider_messages(&history))
+        let limit = self.config.history_messages.max(256);
+        let history = self.store.recent_messages(&session.id, username, limit)?;
+        let complete = complete_history_window(&history, self.config.history_messages as usize)?;
+        let messages = to_provider_messages(complete)?;
+        if serde_json::to_vec(&messages)
+            .map_err(|error| error.to_string())?
+            .len()
+            > compaction_impl::MAX_COMPACTED_HISTORY_BYTES
+        {
+            return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
+        }
+        Ok(messages)
     }
 }
 

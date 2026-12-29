@@ -1,3 +1,5 @@
+#[path = "db_readable_messages.rs"]
+mod readable_messages;
 use crate::crypto::Crypto;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -192,6 +194,9 @@ pub struct AuditEntry {
     pub created_at: i64,
 }
 
+/// Internal encrypted tool-result metadata linking to the declaring assistant row.
+pub(crate) const TOOL_BATCH_ID_METADATA: &str = "hansToolBatchId";
+
 #[derive(Default)]
 pub struct NewMessage<'a> {
     pub role: &'a str,
@@ -341,6 +346,10 @@ impl Store {
                created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS messages_session_idx ON messages(session_id, id);
+             CREATE TABLE IF NOT EXISTS tool_recovery_checkpoints (
+               session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+               upto_message_id INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS sandbox_uids (
                username TEXT PRIMARY KEY,
                uid INTEGER NOT NULL UNIQUE,
@@ -393,6 +402,7 @@ impl Store {
         crate::mcp_event_store::ensure_schema(&conn)?;
         crate::function_store::ensure_schema(&conn)?;
         crate::compaction_store::ensure_schema(&conn)?;
+        crate::instruction_state::ensure_schema(&conn)?;
         crate::queue_store::ensure_schema(&conn)?;
         crate::gate_store::ensure_schema(&conn)?;
         crate::policy_store::ensure_schema(&conn)?;
@@ -1007,6 +1017,7 @@ impl Store {
         owner: &str,
         limit: u32,
         for_provider: bool,
+        after: i64,
     ) -> Result<Vec<Message>, String> {
         let conn = self.lock();
         // Goal rows are transcript-only: filter them before the limit.
@@ -1015,7 +1026,7 @@ impl Store {
                 "SELECT * FROM (
                    SELECT m.id, m.role, m.content, m.tool_calls, m.tool_call_id, m.name, m.metadata, m.created_at, m.model, m.usage, m.tool_ok
                    FROM messages m JOIN sessions s ON s.id = m.session_id
-                   WHERE m.session_id = ?1 AND s.username = ?2{}
+                   WHERE m.session_id = ?1 AND s.username = ?2 AND m.id > ?4{}
                    ORDER BY m.id DESC LIMIT ?3
                  ) ORDER BY id ASC",
                 // assistant_draft placeholders are never transcript or history.
@@ -1023,7 +1034,7 @@ impl Store {
             ))
             .map_err(|e| e.to_string())?;
         let raw: Vec<MessageRow> = statement
-            .query_map(params![session_id, owner, limit], |row| {
+            .query_map(params![session_id, owner, limit, after], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -1147,7 +1158,7 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages_for(session_id, username, limit, false)
+        self.messages_for(session_id, username, limit, false, 0)
     }
 
     pub fn recent_messages(
@@ -1156,32 +1167,17 @@ impl Store {
         username: &str,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        self.messages_for(session_id, username, limit, true)
+        self.messages_for(session_id, username, limit, true, 0)
     }
 
-    /// Read-only transcript for a shared viewer. The session is resolved with
-    /// the readable predicate first; decryption always uses the owner key.
-    pub fn list_readable_messages(
+    pub fn provider_messages_after(
         &self,
         session_id: &str,
-        viewer: &str,
-        public_allowed: bool,
-        grants_allowed: bool,
+        username: &str,
+        after: i64,
         limit: u32,
     ) -> Result<Vec<Message>, String> {
-        match self.get_readable_session(session_id, viewer, public_allowed, grants_allowed)? {
-            Some(session) => {
-                let mut messages =
-                    self.messages_for(session_id, &session.username, limit, false)?;
-                if session.username != viewer {
-                    crate::runtime_capability_privacy::redact_private_capability_messages(
-                        &mut messages,
-                    );
-                }
-                Ok(messages)
-            }
-            None => Ok(Vec::new()),
-        }
+        self.messages_for(session_id, username, limit, true, after)
     }
 
     /// Append an audit record. The detail must never contain message content;
@@ -1399,6 +1395,7 @@ impl Store {
         crate::mcp_event_store::rekey(&transaction, old, new)?;
         crate::function_store::rekey(&transaction, old, new)?;
         crate::compaction_store::rekey(&transaction, old, new)?;
+        crate::instruction_state::rekey(&transaction, old, new)?;
         crate::queue_store::rekey(&transaction, old, new)?;
         crate::gate_store::rekey(&transaction, old, new)?;
         crate::policy_store::rekey(&transaction, old, new)?;
