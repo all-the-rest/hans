@@ -767,29 +767,20 @@ fn route(
                         false,
                     )
                 }
-                (Some("context"), "GET") => crate::compact_http::handle_context(
+                (Some(action @ "auto-compaction"), "GET" | "PATCH")
+                | (Some(action @ "context"), "GET")
+                | (Some(action @ "compact"), "POST") => crate::compact_http::handle_action(
                     app,
                     stream,
                     cookie.as_deref(),
                     &session_id,
                     &username,
+                    ip_text.as_deref(),
                     public_allowed,
                     grants_allowed,
+                    action,
+                    request,
                 ),
-                (Some("compact"), "POST") => {
-                    let body = request.json()?;
-                    crate::compact_http::handle_compact(
-                        app,
-                        stream,
-                        cookie.as_deref(),
-                        &session_id,
-                        &username,
-                        ip_text.as_deref(),
-                        public_allowed,
-                        grants_allowed,
-                        &body,
-                    )
-                }
                 (Some("fork"), "POST") => {
                     let body = request.json()?;
                     crate::session_http::fork_session(
