@@ -111,6 +111,7 @@ impl Agent {
             username,
             depth,
             config.agent.max_subagent_depth,
+            self.sandbox.kind(),
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
             &model_layer,
@@ -130,10 +131,6 @@ impl Agent {
         for section in self.plugins.prompt_sections(&self.store, session) {
             prompt.push_str(&format!("\n\n[{}]\n{}", section.label, section.text));
         }
-        let system_message = json!({
-            "role": "system",
-            "content": prompt,
-        });
         // Role *assignment* is hot (users reload / admin API), the
         // role→permission map itself is restart-only; reading both from the
         // live directory keeps one source of truth per step.
@@ -175,6 +172,8 @@ impl Agent {
                 tools
             }
         };
+        prompt_impl::append_offer_guidance(&mut prompt, &tools);
+        let system_message = json!({"role": "system", "content": prompt});
         StepContext {
             system_message,
             tools,
