@@ -358,7 +358,7 @@ impl Store {
         id: &str,
         username: &str,
         patch: SessionPatch<'_>,
-        capabilities: Option<(Option<u64>, &crate::runtime_capability::SessionSelection)>,
+        capabilities: Option<(Option<i64>, &crate::runtime_capability::SessionSelection)>,
     ) -> Result<PatchOutcome, String> {
         // Seal and serialize before taking the lock: these can fail, and a
         // failure must not leave a partially written row.

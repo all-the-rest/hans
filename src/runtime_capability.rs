@@ -79,7 +79,7 @@ pub struct CapabilityMetadata {
     pub name: String,
     pub description: String,
     pub exposure: Exposure,
-    pub revision: u64,
+    pub revision: i64,
 }
 
 /// Owner-approved declarative source. No shell, external files, config, or
@@ -150,6 +150,8 @@ impl SkillDocument {
 pub struct SessionSelection {
     pub workspace_root: String,
     pub initial_active: BTreeSet<CapabilityId>,
+    #[serde(default)]
+    pub initial_advertised: BTreeSet<CapabilityId>,
     pub overrides: BTreeMap<CapabilityId, bool>,
 }
 
@@ -170,12 +172,13 @@ impl SessionSelection {
         let unique: BTreeSet<_> = self
             .initial_active
             .iter()
+            .chain(self.initial_advertised.iter())
             .chain(self.overrides.keys())
             .collect();
         if unique.len() > MAX_SELECTION {
             return Err("too many capability choices".to_string());
         }
-        for id in self.initial_active.iter().chain(self.overrides.keys()) {
+        for id in self.initial_active.iter().chain(self.initial_advertised.iter()).chain(self.overrides.keys()) {
             CapabilityId::parse(id.as_str())?;
         }
         Ok(())
@@ -192,10 +195,19 @@ impl SessionSelection {
                 .filter(|item| item.exposure == Exposure::Active)
                 .map(|item| item.id.clone())
                 .collect(),
+            initial_advertised: catalog
+                .iter()
+                .filter(|item| item.exposure == Exposure::Advertised)
+                .map(|item| item.id.clone())
+                .collect(),
             overrides: BTreeMap::new(),
         };
         selection.validate()?;
         Ok(selection)
+    }
+
+    pub fn advertised(&self, id: &CapabilityId) -> bool {
+        !self.active(id) && self.initial_advertised.contains(id)
     }
 
     pub fn active(&self, id: &CapabilityId) -> bool {
@@ -209,7 +221,7 @@ impl SessionSelection {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCapabilityState {
-    pub revision: u64,
+    pub revision: i64,
     pub selection: SessionSelection,
 }
 

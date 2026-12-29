@@ -29,6 +29,7 @@ fn selection(ids: &[CapabilityId]) -> SessionSelection {
     SessionSelection {
         workspace_root: ".".to_string(),
         initial_active: ids.iter().cloned().collect::<BTreeSet<_>>(),
+        initial_advertised: BTreeSet::new(),
         overrides: BTreeMap::new(),
     }
 }
@@ -259,7 +260,7 @@ fn legacy_selection_atomic_create_cas_restart_and_delete() {
         .session_capability_state(&owned.id, "alice")
         .unwrap()
         .is_none());
-    let count: u64 = store
+    let count: i64 = store
         .lock()
         .query_row("SELECT count(*) FROM session_capabilities", [], |row| {
             row.get(0)
@@ -373,5 +374,14 @@ fn authorized_catalog_resolves_intent_not_grants_and_search_is_bounded() {
         SkillDocument::parse("---\nname: demo\ndescription: a\ncommand: shell\n---\nbody").is_err()
     );
     assert!(SkillDocument::parse("---\nname: demo\ndescription: x\n---\n").is_err());
+    let advertised = CapabilityMetadata {
+        exposure: Exposure::Advertised,
+        ..skill.clone()
+    };
+    let initial = SessionSelection::from_catalog(std::slice::from_ref(&advertised), ".").unwrap();
+    assert!(initial.advertised(&advertised.id));
+    assert!(!initial.active(&advertised.id));
+    let changed = CapabilityMetadata { exposure: Exposure::Active, ..advertised };
+    assert!(!initial.active(&changed.id));
     assert!(SessionSelection::from_catalog(&catalog, "/etc").is_err());
 }
