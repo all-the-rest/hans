@@ -572,3 +572,95 @@ fn runtime_capability_cookie_writes_reject_untrusted_browser_requests_without_mu
         200
     );
 }
+
+#[test]
+fn automatic_compaction_cost_preference_requires_trusted_origin_and_json() {
+    let server = start_with("auto-compaction-browser-origin", |config| {
+        config["web"] = json!({"corsOrigins":["https://client.example.test"]});
+    });
+    let auth = basic("alice", "alice-password");
+    let (status, head, _) = fixture::exchange(server.port, "GET", "/api/capabilities", &auth, None);
+    assert_eq!(status, 200);
+    let cookie = head
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.trim().split(';').next().unwrap())
+        })
+        .expect("actual authentication cookie");
+    let (status, session) = create(&server, &auth, json!({"title":"cost preference"}));
+    assert_eq!(status, 201);
+    let id = session["id"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}/auto-compaction");
+    let change = json!({"enabled":true});
+    let bad: &[(&[(&str, &str)], u16)] = &[
+        (
+            &[
+                ("Content-Type", "text/plain"),
+                ("Origin", "http://localhost"),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            415,
+        ),
+        (
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "https://sibling.example.test"),
+                ("Sec-Fetch-Site", "same-site"),
+            ],
+            403,
+        ),
+        (
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "null"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+            403,
+        ),
+        (
+            &[
+                ("Content-Type", "application/json"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+            403,
+        ),
+        (
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "http://localhost"),
+                ("Origin", "https://client.example.test"),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            400,
+        ),
+    ];
+    for (headers, expected) in bad {
+        assert_eq!(
+            browser_write(&server, "PATCH", &path, cookie, headers, &change).0,
+            *expected,
+            "{headers:?}"
+        );
+        assert_eq!(
+            server
+                .app
+                .store
+                .auto_compaction_override(id, "alice")
+                .unwrap(),
+            None
+        );
+    }
+    let trusted = [
+        ("Content-Type", "application/json"),
+        ("Origin", "https://client.example.test"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ];
+    let (status, body) = browser_write(&server, "PATCH", &path, cookie, &trusted, &change);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ownerOverride"], true);
+    // Authenticated non-browser client retains the existing no-Origin contract.
+    let (status, body) = call(&server, "PATCH", &path, &auth, json!({"enabled":null}));
+    assert_eq!(status, 200, "{body}");
+    assert!(body["ownerOverride"].is_null());
+}

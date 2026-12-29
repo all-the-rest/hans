@@ -98,26 +98,17 @@ impl Agent {
             }
             match item {
                 DrainItem::Automation(peeked) => {
-                    let Some(claimed) =
-                        self.store.claim_inbox(&peeked.id, &session.id, username)?
+                    let Some(message) =
+                        self.store
+                            .deliver_inbox_entry(&peeked.id, &session.id, username)?
                     else {
                         continue;
                     };
                     if let Some(drained) =
-                        crate::run_pins::RunPins::from_metadata(claimed.metadata.as_ref())
+                        crate::run_pins::RunPins::from_metadata(message.metadata.as_ref())
                     {
                         pins.absorb(drained);
                     }
-                    let message = self.store.add_message(
-                        &session.id,
-                        username,
-                        crate::db::NewMessage {
-                            role: "user",
-                            content: &claimed.text,
-                            metadata: claimed.metadata.as_ref(),
-                            ..Default::default()
-                        },
-                    )?;
                     self.publish_message_added(username, &session.id, &message);
                     if !emit(&json!({"type": "user", "message": message, "automation": true})) {
                         return Err("client disconnected".to_string());

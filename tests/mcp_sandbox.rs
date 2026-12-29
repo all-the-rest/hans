@@ -833,6 +833,10 @@ fn admin_stop_route_targets_one_sandboxed_entry_by_username_and_session() {
 #[test]
 fn uid_isolation_for_sandboxed_mcp_when_root() {
     if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            std::env::var_os("HANS_REQUIRE_ROOT_ISOLATION").is_none(),
+            "HANS_REQUIRE_ROOT_ISOLATION requires an ephemeral privileged Linux test runner"
+        );
         eprintln!("skipping sandboxed MCP UID isolation test: not root");
         return;
     }

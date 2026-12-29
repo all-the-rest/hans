@@ -91,9 +91,14 @@ pub(crate) fn handle_action(
         ("auto-compaction", "GET") => {
             handle_auto_preference(app, stream, cookie, session, owner, None)
         }
-        ("auto-compaction", "PATCH") => {
-            handle_auto_preference(app, stream, cookie, session, owner, Some(&request.json()?))
-        }
+        ("auto-compaction", "PATCH") => handle_auto_preference(
+            app,
+            stream,
+            cookie,
+            session,
+            owner,
+            Some(&request.capability_json(&app.config)?),
+        ),
         ("context", "GET") => handle_context(
             app,
             stream,
