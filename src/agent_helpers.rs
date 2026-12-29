@@ -210,9 +210,10 @@ impl Agent {
         username: &str,
         idempotency_key: Option<&str>,
     ) -> Result<CompactOutcome, String> {
-        let messages = self
+        let mut messages = self
             .store
             .recent_messages(&session.id, username, u32::MAX)?;
+        crate::runtime_capability_privacy::redact_private_capability_messages(&mut messages);
         let keep = usize::try_from(self.config.history_messages.max(2)).unwrap_or(2);
         if messages.len() <= keep {
             return Ok(CompactOutcome::NothingToCompact);

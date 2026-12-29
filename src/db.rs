@@ -71,7 +71,7 @@ pub struct Message {
     pub created_at: i64,
 }
 
-fn derive_blocks(
+pub(crate) fn derive_blocks(
     role: &str,
     content: &str,
     calls: Option<&[ToolCall]>,
@@ -1170,7 +1170,16 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Message>, String> {
         match self.get_readable_session(session_id, viewer, public_allowed, grants_allowed)? {
-            Some(session) => self.messages_for(session_id, &session.username, limit, false),
+            Some(session) => {
+                let mut messages =
+                    self.messages_for(session_id, &session.username, limit, false)?;
+                if session.username != viewer {
+                    crate::runtime_capability_privacy::redact_private_capability_messages(
+                        &mut messages,
+                    );
+                }
+                Ok(messages)
+            }
             None => Ok(Vec::new()),
         }
     }

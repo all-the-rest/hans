@@ -129,6 +129,8 @@ pub mod retention_sessions;
 pub mod run_pins;
 pub mod runtime_capability;
 pub mod runtime_capability_catalog;
+pub mod runtime_capability_privacy;
+pub mod runtime_capability_tools;
 pub mod sandbox;
 mod sandbox_uid;
 pub mod search_http;
