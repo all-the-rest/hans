@@ -2,12 +2,12 @@
 //! permanent thread. Dropped ticks are intentional: previews are best-effort.
 
 use super::FramePump;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 const MAX_FRAME_WORKERS: usize = 4;
-type Candidate = (String, String, String);
 
 struct ActiveCapture {
     owner: String,
@@ -20,7 +20,8 @@ pub struct FrameWorkers {
     pump: Arc<FramePump>,
     shutdown: Arc<AtomicBool>,
     active: Vec<ActiveCapture>,
-    cursor: Option<Candidate>,
+    owner_cursor: Option<String>,
+    session_cursors: BTreeMap<String, String>,
 }
 
 impl FrameWorkers {
@@ -29,7 +30,8 @@ impl FrameWorkers {
             pump,
             shutdown,
             active: Vec::new(),
-            cursor: None,
+            owner_cursor: None,
+            session_cursors: BTreeMap::new(),
         }
     }
 
@@ -52,30 +54,55 @@ impl FrameWorkers {
         if self.shutdown.load(Ordering::Relaxed) {
             return 0;
         }
-        let mut candidates = self.pump.attachments.active_browser();
-        candidates.sort_unstable();
-        if let Some(cursor) = &self.cursor {
-            let rotate = candidates.partition_point(|entry| entry <= cursor);
-            let len = candidates.len();
+        let mut sessions_by_owner: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (owner, session, attachment) in self.pump.attachments.active_browser() {
+            sessions_by_owner
+                .entry(owner)
+                .or_default()
+                .push((session, attachment));
+        }
+        // Keep only cursors for currently active owners. A reconnect starts
+        // afresh, and a long-running process does not accumulate old owners.
+        self.session_cursors
+            .retain(|owner, _| sessions_by_owner.contains_key(owner));
+        let mut owners: Vec<String> = sessions_by_owner.keys().cloned().collect();
+        if let Some(cursor) = &self.owner_cursor {
+            let rotate = owners.partition_point(|owner| owner <= cursor);
+            let len = owners.len();
             if len > 0 {
-                candidates.rotate_left(rotate % len);
+                owners.rotate_left(rotate % len);
             }
         }
         let mut started = 0;
-        for candidate in candidates {
+        for owner in owners {
             if self.active.len() >= MAX_FRAME_WORKERS || self.shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            let (owner, session, attachment) = &candidate;
-            if self.active.iter().any(|capture| capture.owner == *owner)
-                || !self.pump.due(owner, session)
-            {
+            if self.active.iter().any(|capture| capture.owner == owner) {
                 continue;
             }
+            let mut sessions = sessions_by_owner.remove(&owner).unwrap_or_default();
+            sessions.sort_unstable();
+            if let Some(cursor) = self.session_cursors.get(&owner) {
+                let rotate = sessions.partition_point(|(session, _)| session <= cursor);
+                let len = sessions.len();
+                if len > 0 {
+                    sessions.rotate_left(rotate % len);
+                }
+            }
+            // Advance each owner's independent cursor even if a scheduled
+            // worker finds a plan/deleted session or a contended drive lock.
+            // Global rotation alone starves later sessions of fast owners.
+            let Some((session, attachment)) = sessions
+                .into_iter()
+                .find(|(session, _)| self.pump.due(&owner, session))
+            else {
+                continue;
+            };
             let pump = self.pump.clone();
             let cancel = self.shutdown.clone();
-            let (owner, session, attachment) = (owner.clone(), session.clone(), attachment.clone());
             let active_owner = owner.clone();
+            let active_session = session.clone();
             let Ok(handle) = std::thread::Builder::new()
                 .name("hans-frame-capture".into())
                 .spawn(move || {
@@ -84,11 +111,13 @@ impl FrameWorkers {
             else {
                 break;
             };
+            self.session_cursors
+                .insert(active_owner.clone(), active_session);
+            self.owner_cursor = Some(active_owner.clone());
             self.active.push(ActiveCapture {
                 owner: active_owner,
                 handle,
             });
-            self.cursor = Some(candidate);
             started += 1;
         }
         started

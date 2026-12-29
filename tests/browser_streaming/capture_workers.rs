@@ -83,3 +83,32 @@ fn cancellation_drains_without_publishing_a_late_frame() {
     assert_eq!(workers.tick(), 0);
     assert_eq!(fx.artifacts.count_for_session("alice", "ses_1"), 0);
 }
+
+#[test]
+fn fast_captures_rotate_all_sessions_across_ticks() {
+    let fx = engine_fixture();
+    for (owner, session) in [("alice", "ses_1"), ("alice", "ses_3"), ("bob", "ses_2")] {
+        open_owner(&fx, owner, session);
+        fx.attachments
+            .attach(owner, session, "browser", 4, json!({}))
+            .unwrap();
+    }
+    let mut workers = FrameWorkers::new(fx.pump.clone(), Arc::new(AtomicBool::new(false)));
+    for index in 1..=6 {
+        fx.clock.fetch_add(200, Ordering::Relaxed);
+        assert_eq!(workers.tick(), 2);
+        wait_until(|| {
+            fx.artifacts.count_for_session("alice", "ses_1")
+                + fx.artifacts.count_for_session("alice", "ses_3")
+                == index
+                && fx.artifacts.count_for_session("bob", "ses_2") == index
+        });
+        // A regular production reaper tick waits 200ms; allow the worker
+        // that just inserted its frame to exit before the next tick.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(fx.artifacts.count_for_session("alice", "ses_1"), 3);
+    assert_eq!(fx.artifacts.count_for_session("alice", "ses_3"), 3);
+    assert_eq!(fx.artifacts.count_for_session("bob", "ses_2"), 6);
+    workers.shutdown();
+}
