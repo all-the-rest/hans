@@ -73,7 +73,8 @@ for case_name in probe_verifies_landlock_and_seccomp \
   symlink_escape_from_shared_is_denied \
   shared_folder_does_not_expose_private_workspaces \
   concurrent_sandbox_ensure_first_start_is_serialized_per_user \
-  browser_profile_isolation; do
+  browser_profile::browser_profile_isolation \
+  browser_profile::browser_profile_isolation_default_pipe; do
   run_case "$isolation" "$case_name"
 done
 run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
@@ -85,10 +86,10 @@ Root-Voraussetzung nicht erfüllt ist. Die UID-Prüfung verlangt zwei echte
 unterschiedliche Unix-UIDs, positive eigene Lese-/Schreibkontrollen und
 negative Kontrollen in beiden Richtungen. Die übrigen Fälle prüfen Landlock/Seccomp, ausdrücklich freigegebene gemeinsame
 Ordner (mit positiven Kontrollen beider UIDs, verweigerten fremden Schreibzugriffen und world-writable-Verweigerung),
-Erstbereitstellung, Browser-Profil und sandboxed MCP samt Prozessneustart.
+Erstbereitstellung, Browser-Profil mit Socket- und standardmäßigem Pipe-Transport und sandboxed MCP samt Prozessneustart.
 Die normale Suite bleibt für lokale unprivilegierte Entwicklung unverändert.
 Kein Test berührt echte Benutzer-Workspaces. Der separate Workflow
-`.github/workflows/privileged-isolation.yml` führt diese zwölf Fälle auf einem
+`.github/workflows/privileged-isolation.yml` führt diese dreizehn Fälle auf einem
 frischen GitHub-hosted Linux Runner aus. Er benutzt einen read-only Token,
 keine Checkout-Credentials, keine Secrets, keine Release- oder Deployment-
 Rechte und schränkt die erhöhte Ausführung auf die ausgewählten synthetischen
