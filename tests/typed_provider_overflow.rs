@@ -29,6 +29,27 @@ fn rejected(
     body: String,
     extra_headers: &str,
 ) -> (ProviderFailure, usize) {
+    let length = body.len();
+    rejected_framed(
+        kind,
+        status,
+        body,
+        extra_headers,
+        Some(length),
+        Duration::ZERO,
+        2000,
+    )
+}
+
+fn rejected_framed(
+    kind: &str,
+    status: u16,
+    body: String,
+    extra_headers: &str,
+    declared_length: Option<usize>,
+    linger: Duration,
+    timeout_ms: u64,
+) -> (ProviderFailure, usize) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -80,10 +101,17 @@ fn rejected(
         } else {
             "application/json"
         };
-        let response = format!("HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len());
-        stream.write_all(response.as_bytes()).unwrap();
+        let length_header = declared_length
+            .map(|length| format!("Content-Length: {length}\r\n"))
+            .unwrap_or_default();
+        let response = format!("HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\n{length_header}Connection: close\r\n{headers}\r\n{body}");
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        std::thread::sleep(linger);
     });
-    let provider = create_provider(&configuration(kind, url));
+    let mut config = configuration(kind, url);
+    config.timeout_ms = timeout_ms;
+    let provider = create_provider(&config);
     let mut deltas = 0;
     let error = provider
         .chat_for_session_classified(
@@ -224,4 +252,205 @@ fn native_connection_failure_is_terminal() {
         .chat_for_session_classified("s", "alice", &[], &[], &AtomicBool::new(false), &mut |_| {})
         .unwrap_err();
     assert!(!error.is_native_context_rejection());
+}
+
+#[test]
+fn incomplete_http_error_framing_is_never_a_native_candidate() {
+    let json = rejection("context_length_exceeded");
+    let length = json.len();
+    // Complete-looking JSON prefix followed by premature TCP EOF, despite a
+    // larger declared body. Public diagnostic text remains sanitized.
+    let (error, deltas) = rejected_framed(
+        "openai",
+        400,
+        json.clone(),
+        "",
+        Some(length + 100),
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
+    assert_eq!(deltas, 0);
+    assert!(error.to_string().contains("HTTP 400"));
+    assert!(!error.to_string().contains("fixture-private-body-marker"));
+    // A clean close with invalid/truncated JSON also fails closed.
+    let truncated = json[..json.len() - 2].to_string();
+    let (error, _) = rejected("openai", 400, truncated, "");
+    assert!(!error.is_native_context_rejection());
+    // Full JSON bytes but no completion before the read deadline.
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        json.clone(),
+        "",
+        Some(length + 100),
+        Duration::from_millis(650),
+        250,
+    );
+    assert!(!error.is_native_context_rejection());
+    // Valid JSON + whitespace at and beyond the diagnostic cap. A parsed
+    // prefix does not prove complete, bounded transport framing.
+    for cap_size in [64 * 1024, 65 * 1024] {
+        let padded = format!("{json}{}", " ".repeat(cap_size - length));
+        let (error, _) = rejected("openai", 400, padded, "");
+        assert!(!error.is_native_context_rejection());
+    }
+}
+
+#[test]
+fn clean_close_and_valid_chunked_framing_can_classify_but_truncated_chunks_cannot() {
+    let json = rejection("context_length_exceeded");
+    let (error, _) = rejected_framed(
+        "anthropic",
+        400,
+        json.clone(),
+        "",
+        None,
+        Duration::ZERO,
+        2000,
+    );
+    assert!(error.is_native_context_rejection());
+    let valid = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        valid,
+        "Transfer-Encoding: chunked\r\n",
+        None,
+        Duration::ZERO,
+        2000,
+    );
+    assert!(error.is_native_context_rejection(), "{error}");
+    let incomplete = format!("{:x}\r\n{json}\r\n", json.len());
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        incomplete,
+        "Transfer-Encoding: chunked\r\n",
+        None,
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
+    // Conflicting Content-Length and Transfer-Encoding is not trustworthy.
+    let valid = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
+    let len = valid.len();
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        valid,
+        "Transfer-Encoding: chunked\r\n",
+        Some(len),
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
+}
+
+fn redirect_probe(status: u16, classified: bool) -> (Vec<String>, bool, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let target = format!("{url}/fixture-private-redirect");
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut methods = Vec::new();
+        for attempt in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(if attempt == 0 { 3 } else { 1 });
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return methods;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("synthetic redirect listener: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0; 4096];
+            let end = loop {
+                let size = stream.read(&mut buf).unwrap();
+                assert_ne!(size, 0);
+                data.extend_from_slice(&buf[..size]);
+                if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let header = String::from_utf8_lossy(&data[..end]);
+            methods.push(header.split_whitespace().next().unwrap().to_string());
+            let len = header
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while data.len() < end + len {
+                let size = stream.read(&mut buf).unwrap();
+                assert_ne!(size, 0);
+                data.extend_from_slice(&buf[..size]);
+            }
+            let response = if attempt == 0 {
+                format!("HTTP/1.1 {status} redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                let body = rejection("context_length_exceeded");
+                format!("HTTP/1.1 400 bad request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+        methods
+    });
+    let provider = create_provider(&configuration("openai", url));
+    let messages = [json!({"role":"user","content":"synthetic redirect"})];
+    let (typed, display) = if classified {
+        let error = provider
+            .chat_for_session_classified(
+                "s",
+                "alice",
+                &messages,
+                &[],
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        (error.is_native_context_rejection(), error.to_string())
+    } else {
+        let error = provider
+            .chat_for_session(
+                "s",
+                "alice",
+                &messages,
+                &[],
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        (false, error)
+    };
+    (server.join().unwrap(), typed, display)
+}
+
+#[test]
+fn classified_native_redirects_are_terminal_without_following_location() {
+    for status in [302, 307] {
+        let (methods, typed, display) = redirect_probe(status, true);
+        assert_eq!(methods, vec!["POST"], "{status}");
+        assert!(!typed, "{status}: {display}");
+        assert!(!display.contains("fixture-private-redirect"));
+    }
+    let (methods, _, display) = redirect_probe(302, false);
+    assert_eq!(
+        methods,
+        vec!["POST", "GET"],
+        "legacy opaque behavior remains unchanged"
+    );
+    assert!(display.contains("HTTP 400"));
+    assert!(!display.contains("fixture-private-body-marker"));
 }

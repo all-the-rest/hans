@@ -19,7 +19,7 @@ use crate::provider::{
     DeltaKind, ProviderDelta, RemoteProvider, SESSION_HEADER,
 };
 use crate::provider_error::{
-    read_error_body_until, retry_after_seconds, ProviderFailure, UpstreamError,
+    read_error_body_with_completion, retry_after_seconds, ProviderFailure, UpstreamError,
 };
 use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
@@ -70,33 +70,66 @@ fn post_stream(
     headers: &[(&str, &str)],
     body: &Value,
     cancel: &AtomicBool,
+    classify_native: bool,
 ) -> Result<(Box<dyn Read + Send>, Instant), ProviderFailure> {
     let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
-    let agent = ureq::AgentBuilder::new()
+    let builder = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_millis(200))
         .timeout_connect(Duration::from_millis(config.timeout_ms.clamp(1, 30_000)))
         .timeout_write(Duration::from_millis(config.timeout_ms.max(1)))
-        .user_agent(USER_AGENT)
-        .build();
+        .user_agent(USER_AGENT);
+    // The classified channel describes the initial native POST only. Redirects
+    // can change the method or target; never follow them and infer recovery.
+    // Existing opaque callers retain their established redirect behavior.
+    let agent = if classify_native {
+        builder.redirects(0).build()
+    } else {
+        builder.build()
+    };
     let mut request = agent.post(url).set("content-type", "application/json");
     for (name, value) in headers {
         request = request.set(name, value);
     }
     match request.send_string(&body.to_string()) {
+        Ok(response) if classify_native && !(200..300).contains(&response.status()) => {
+            let upstream = UpstreamError::from_code(response.status(), None, None);
+            Err(format!("provider request failed ({})", upstream.detail()).into())
+        }
         Ok(response) => Ok((response.into_reader(), deadline)),
         Err(ureq::Error::Status(status, response)) => {
             let retry_hint_present = response.header("retry-after").is_some();
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
-            let body = read_error_body_until(response.into_reader(), deadline, || {
+            // The decoder can return partial bytes with a valid-looking JSON
+            // prefix. Require unambiguous declared framing and observed clean
+            // completion for typed recovery, not for legacy diagnostics.
+            let lengths = response.all("content-length");
+            let transfers = response.all("transfer-encoding");
+            let encodings = response.all("content-encoding");
+            let declared_length = match lengths.as_slice() {
+                [length] => length.parse::<u64>().ok(),
+                _ => None,
+            };
+            let framing_valid = (lengths.is_empty()
+                || lengths.len() == 1 && declared_length.is_some())
+                && (transfers.is_empty()
+                    || lengths.is_empty()
+                        && matches!(transfers.as_slice(), [encoding] if encoding.eq_ignore_ascii_case("chunked")))
+                && (encodings.is_empty()
+                    || matches!(encodings.as_slice(), [encoding] if encoding.eq_ignore_ascii_case("identity")));
+            let body = read_error_body_with_completion(response.into_reader(), deadline, || {
                 cancel.load(Ordering::Relaxed)
             });
+            let body_complete = body.complete
+                && framing_valid
+                && declared_length.is_none_or(|length| length == body.bytes.len() as u64);
             if cancel.load(Ordering::Relaxed) {
                 return Err("aborted".to_string().into());
             }
-            let upstream = UpstreamError::from_body(status, &body, retry_after);
+            let upstream = UpstreamError::from_body(status, &body.bytes, retry_after);
             Err(ProviderFailure::from_native_http_rejection(
                 upstream,
                 retry_hint_present,
+                classify_native && body_complete,
             ))
         }
         Err(_error) => Err("provider request failed".to_string().into()),
@@ -221,10 +254,11 @@ fn stream_openai(
     mut body: Value,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&ProviderDelta),
+    classify_native: bool,
 ) -> Result<ChatResponse, ProviderFailure> {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
-    let (reader, deadline) = post_stream(url, config, headers, &body, cancel)?;
+    let (reader, deadline) = post_stream(url, config, headers, &body, cancel, classify_native)?;
     let (mut content, mut usage) = (String::new(), Value::Null);
     let (mut text_ord, mut reason_ord) = (0u64, 0u64);
     let mut calls: Vec<ToolAcc> = Vec::new();
@@ -364,9 +398,10 @@ fn stream_anthropic(
     mut body: Value,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&ProviderDelta),
+    classify_native: bool,
 ) -> Result<ChatResponse, ProviderFailure> {
     body["stream"] = json!(true);
-    let (reader, deadline) = post_stream(url, config, headers, &body, cancel)?;
+    let (reader, deadline) = post_stream(url, config, headers, &body, cancel, classify_native)?;
     let (mut content, mut usage) = (String::new(), Map::new());
     let (mut text_ord, mut reason_ord) = (0u64, 0u64);
     let mut calls: HashMap<u64, ToolAcc> = HashMap::new();
@@ -495,7 +530,7 @@ impl RemoteProvider {
         cancel: &AtomicBool,
         on_delta: &mut dyn FnMut(&ProviderDelta),
     ) -> Result<ChatResponse, String> {
-        self.chat_stream_impl_classified(session_key, messages, tools, cancel, on_delta)
+        self.chat_stream_impl_classified(session_key, messages, tools, cancel, on_delta, false)
             .map_err(|error| error.to_string())
     }
 
@@ -506,6 +541,7 @@ impl RemoteProvider {
         tools: &[Value],
         cancel: &AtomicBool,
         on_delta: &mut dyn FnMut(&ProviderDelta),
+        classify_native: bool,
     ) -> Result<ChatResponse, ProviderFailure> {
         let config = self.config();
         if cancel.load(Ordering::Relaxed) {
@@ -537,7 +573,15 @@ impl RemoteProvider {
                     ("anthropic-version", "2023-06-01"),
                 ];
                 headers.extend(session_header);
-                stream_anthropic(config, &url, &headers, body, cancel, on_delta)
+                stream_anthropic(
+                    config,
+                    &url,
+                    &headers,
+                    body,
+                    cancel,
+                    on_delta,
+                    classify_native,
+                )
             }
             "openai" => {
                 let mut body = json!({"model": config.model, "messages": messages, "temperature": config.temperature});
@@ -551,7 +595,15 @@ impl RemoteProvider {
                 let url = format!("{}/chat/completions", base.trim_end_matches('/'));
                 let mut headers = vec![("authorization", auth.as_str())];
                 headers.extend(session_header);
-                stream_openai(config, &url, &headers, body, cancel, on_delta)
+                stream_openai(
+                    config,
+                    &url,
+                    &headers,
+                    body,
+                    cancel,
+                    on_delta,
+                    classify_native,
+                )
             }
             _ => {
                 let response = self.chat_with(session_key, messages, tools, cancel)?;

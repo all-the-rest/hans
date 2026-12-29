@@ -428,7 +428,7 @@ impl Provider for RemoteProvider {
     }
 
     fn chat_for_session_classified(&self, session_key: &str, _user: &str, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, ProviderFailure> {
-        self.chat_stream_impl_classified(Some(session_key), messages, tools, cancel, on_delta)
+        self.chat_stream_impl_classified(Some(session_key), messages, tools, cancel, on_delta, true)
     }
 }
 
