@@ -18,7 +18,9 @@ use crate::provider::{
     anthropic_messages, anthropic_tools, emit_full_response, normalize_tool_calls, ChatResponse,
     DeltaKind, ProviderDelta, RemoteProvider, SESSION_HEADER,
 };
-use crate::provider_error::{read_error_body_until, retry_after_seconds, UpstreamError};
+use crate::provider_error::{
+    read_error_body_until, retry_after_seconds, ProviderFailure, UpstreamError,
+};
 use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -68,7 +70,7 @@ fn post_stream(
     headers: &[(&str, &str)],
     body: &Value,
     cancel: &AtomicBool,
-) -> Result<(Box<dyn Read + Send>, Instant), String> {
+) -> Result<(Box<dyn Read + Send>, Instant), ProviderFailure> {
     let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_millis(200))
@@ -83,17 +85,21 @@ fn post_stream(
     match request.send_string(&body.to_string()) {
         Ok(response) => Ok((response.into_reader(), deadline)),
         Err(ureq::Error::Status(status, response)) => {
+            let retry_hint_present = response.header("retry-after").is_some();
             let retry_after = response.header("retry-after").and_then(retry_after_seconds);
             let body = read_error_body_until(response.into_reader(), deadline, || {
                 cancel.load(Ordering::Relaxed)
             });
             if cancel.load(Ordering::Relaxed) {
-                return Err("aborted".to_string());
+                return Err("aborted".to_string().into());
             }
             let upstream = UpstreamError::from_body(status, &body, retry_after);
-            Err(format!("provider request failed ({})", upstream.detail()))
+            Err(ProviderFailure::from_native_http_rejection(
+                upstream,
+                retry_hint_present,
+            ))
         }
-        Err(_error) => Err("provider request failed".to_string()),
+        Err(_error) => Err("provider request failed".to_string().into()),
     }
 }
 
@@ -215,7 +221,7 @@ fn stream_openai(
     mut body: Value,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&ProviderDelta),
-) -> Result<ChatResponse, String> {
+) -> Result<ChatResponse, ProviderFailure> {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
     let (reader, deadline) = post_stream(url, config, headers, &body, cancel)?;
@@ -339,7 +345,7 @@ fn stream_openai(
         },
     )?;
     if !finished && !finish_reason {
-        return Err("provider stream ended before completion".to_string());
+        return Err("provider stream ended before completion".to_string().into());
     }
     let raw_calls: Vec<Value> = calls.iter().filter(|c| !c.name.is_empty()).map(|c| {
         json!({"id": c.id.clone().unwrap_or_default(), "function": {"name": c.name, "arguments": c.args}})
@@ -358,7 +364,7 @@ fn stream_anthropic(
     mut body: Value,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&ProviderDelta),
-) -> Result<ChatResponse, String> {
+) -> Result<ChatResponse, ProviderFailure> {
     body["stream"] = json!(true);
     let (reader, deadline) = post_stream(url, config, headers, &body, cancel)?;
     let (mut content, mut usage) = (String::new(), Map::new());
@@ -451,7 +457,7 @@ fn stream_anthropic(
         },
     )?;
     if !finished {
-        return Err("provider stream ended before completion".to_string());
+        return Err("provider stream ended before completion".to_string().into());
     }
     let mut ordered: Vec<(u64, ToolAcc)> = calls.into_iter().collect();
     ordered.sort_by_key(|(index, _)| *index);
@@ -489,9 +495,21 @@ impl RemoteProvider {
         cancel: &AtomicBool,
         on_delta: &mut dyn FnMut(&ProviderDelta),
     ) -> Result<ChatResponse, String> {
+        self.chat_stream_impl_classified(session_key, messages, tools, cancel, on_delta)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn chat_stream_impl_classified(
+        &self,
+        session_key: Option<&str>,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+    ) -> Result<ChatResponse, ProviderFailure> {
         let config = self.config();
         if cancel.load(Ordering::Relaxed) {
-            return Err("aborted".to_string());
+            return Err("aborted".to_string().into());
         }
         let base = config.base_url.as_deref().unwrap_or("");
         let key = config.api_key.clone().unwrap_or_default();

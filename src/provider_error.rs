@@ -23,6 +23,7 @@ pub struct UpstreamError {
     status: u16,
     code: Option<String>,
     retry_after: Option<u64>,
+    native_context_rejection: bool,
 }
 
 impl UpstreamError {
@@ -31,6 +32,19 @@ impl UpstreamError {
             status,
             code: code.and_then(classify_code).map(str::to_string),
             retry_after,
+            // Exact machine-readable codes only. In particular a generic
+            // 413, quota/rate-limit response, Retry-After, or free-form body
+            // text must not become an automatic recovery candidate.
+            native_context_rejection: matches!(status, 400 | 413)
+                && retry_after.is_none()
+                && matches!(
+                    code,
+                    Some(
+                        "context_length_exceeded"
+                            | "context_limit_exceeded"
+                            | "context_window_exceeded"
+                    )
+                ),
         }
     }
 
@@ -59,6 +73,53 @@ impl fmt::Display for UpstreamError {
 }
 
 impl std::error::Error for UpstreamError {}
+
+/// Typed classification for a provider request failure. The error display is
+/// still the existing sanitized message. Only a native initial HTTP rejection
+/// can set the context-candidate bit. This is classification, not authorization
+/// to retry, auto-compact, or execute any tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderFailure {
+    message: String,
+    native_context_rejection: bool,
+}
+
+impl ProviderFailure {
+    pub(crate) fn from_native_http_rejection(
+        upstream: UpstreamError,
+        retry_hint_present: bool,
+    ) -> Self {
+        Self {
+            message: format!("provider request failed ({})", upstream.detail()),
+            native_context_rejection: upstream.native_context_rejection && !retry_hint_present,
+        }
+    }
+
+    /// True only for an allowlisted context code on the initial native HTTP
+    /// status rejection, before a response body was accepted for streaming.
+    /// Callers must still enforce user opt-in, cancellation, no deltas/side
+    /// effects, model budget, and the one-retry boundary independently.
+    pub fn is_native_context_rejection(&self) -> bool {
+        self.native_context_rejection
+    }
+}
+
+impl From<String> for ProviderFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            native_context_rejection: false,
+        }
+    }
+}
+
+impl fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderFailure {}
 
 /// Fallback classification when the upstream body carries no recognized code.
 pub fn default_code(status: u16) -> &'static str {

@@ -1,5 +1,6 @@
 use crate::config::ProviderConfig;
 use crate::db::ToolCall;
+pub use crate::provider_error::ProviderFailure;
 use crate::provider_error::{read_error_body_until, retry_after_seconds, UpstreamError};
 use crate::USER_AGENT;
 use serde_json::{json, Map, Value};
@@ -140,6 +141,22 @@ pub trait Provider: Send + Sync {
         on_delta: &mut dyn FnMut(&ProviderDelta),
     ) -> Result<ChatResponse, String> {
         self.chat_stream(messages, tools, cancel, on_delta)
+    }
+
+    /// Typed transport failure classification for callers that need it.
+    /// The default is deliberately terminal: opaque/custom/remote-agent
+    /// errors are never inferred from strings to be retry-safe.
+    fn chat_for_session_classified(
+        &self,
+        session_key: &str,
+        user: &str,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+    ) -> Result<ChatResponse, ProviderFailure> {
+        self.chat_for_session(session_key, user, messages, tools, cancel, on_delta)
+            .map_err(ProviderFailure::from)
     }
 }
 
@@ -408,6 +425,10 @@ impl Provider for RemoteProvider {
 
     fn chat_stream(&self, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, String> {
         self.chat_stream_impl(None, messages, tools, cancel, on_delta)
+    }
+
+    fn chat_for_session_classified(&self, session_key: &str, _user: &str, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, ProviderFailure> {
+        self.chat_stream_impl_classified(Some(session_key), messages, tools, cancel, on_delta)
     }
 }
 
