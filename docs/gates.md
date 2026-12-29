@@ -58,29 +58,44 @@ test -x "$mcp"
 test -x "$PWD/target/debug/hans"
 run_case() {
   local binary=$1 case_name=$2
-  sudo env HANS_REQUIRE_ROOT_ISOLATION=1 \
-    HANS_SANDBOX_HELPER="$PWD/target/debug/hans" \
+  sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    HANS_REQUIRE_ROOT_ISOLATION=1 HANS_SANDBOX_HELPER="$PWD/target/debug/hans" \
     "$binary" --exact "$case_name" | tee "$result"
   grep -Fxq 'running 1 test' "$result"
   grep -Fxq "test $case_name ... ok" "$result"
 }
-for case_name in uid_isolation_applies_when_root \
+for case_name in probe_verifies_landlock_and_seccomp \
+  uid_isolation_applies_when_root \
+  shared_folder_is_readable_and_writable_via_shell \
+  shared_folder_is_explicitly_accessible_to_two_distinct_owners \
+  sibling_of_shared_folder_is_denied \
+  symlink_escape_from_shared_is_denied \
+  shared_folder_does_not_expose_private_workspaces \
   concurrent_sandbox_ensure_first_start_is_serialized_per_user \
   browser_profile_isolation; do
   run_case "$isolation" "$case_name"
 done
 run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
+run_case "$mcp" sandboxed_pool_manual_stop_and_idle_reap_target_one_entry
 ```
 
 Die privilegierten Testfälle müssen in diesem Modus fehlschlagen, wenn die
 Root-Voraussetzung nicht erfüllt ist. Die UID-Prüfung verlangt zwei echte
 unterschiedliche Unix-UIDs, positive eigene Lese-/Schreibkontrollen und
-negative Kontrollen in beiden Richtungen. Die übrigen Fälle prüfen
-Erstbereitstellung, Browser-Profil und sandboxed MCP. Die normale Suite bleibt
-für lokale unprivilegierte Entwicklung unverändert. Kein Test berührt echte
-Benutzer-Workspaces. Der dedizierte automatische CI-Job ist separat unter
-#182 zu konfigurieren; bis dahin ist diese manuelle Prüfung kein Bestandteil
-des grünen Fast-Tiers.
+negative Kontrollen in beiden Richtungen. Die übrigen Fälle prüfen Landlock/Seccomp, ausdrücklich freigegebene gemeinsame
+Ordner (mit positiven Kontrollen beider UIDs und negativen Kontrollen),
+Erstbereitstellung, Browser-Profil und sandboxed MCP samt Prozessneustart.
+Die normale Suite bleibt für lokale unprivilegierte Entwicklung unverändert.
+Kein Test berührt echte Benutzer-Workspaces. Der separate Workflow
+`.github/workflows/privileged-isolation.yml` führt diese elf Fälle auf einem
+frischen GitHub-hosted Linux Runner aus. Er benutzt einen read-only Token,
+keine Checkout-Credentials, keine Secrets, keine Release- oder Deployment-
+Rechte und schränkt die erhöhte Ausführung auf die ausgewählten synthetischen
+Testbinaries mit bereinigter Umgebung ein. Fork-PRs erhalten weiterhin normale
+CI; der privilegierte Job ist dort ausdrücklich nicht zulässig und ein Skip
+liefert keinen Isolationsnachweis. Ein manueller Lauf auf einem vertrauenswürdigen
+Repository-Branch ist möglich. Der Workflow protokolliert jeden tatsächlich
+ausgeführten Fall und meldet fehlende Voraussetzungen oder Fälle als Fehler.
 
 ## Ratchet-Regeln (`ratchet.config.jsonc` / `ratchet.baseline.json`)
 

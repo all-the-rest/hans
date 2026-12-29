@@ -1,0 +1,82 @@
+name: Privileged Linux isolation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strict-isolation:
+    # Elevated test binaries must only come from repository-owned branches.
+    # Fork PRs still run ordinary CI; a skipped job is not isolation evidence.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y mold
+      - name: Compile synthetic test harness as unprivileged runner user
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          uname -r
+          sudo -n true
+          cargo test --locked --test isolation --test mcp_sandbox --no-run \
+            --message-format=json > "$RUNNER_TEMP/hans-strict-harness.json"
+      - name: Run and positively verify each required privileged case
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/hans-strict-harness.json"
+          result="$RUNNER_TEMP/hans-strict-case.txt"
+          test_binary() {
+            jq -er --arg name "$1" '
+              select(.reason == "compiler-artifact" and .profile.test
+                 and .target.name == $name and .executable != null) | .executable
+            ' "$manifest"
+          }
+          isolation=$(test_binary isolation)
+          mcp=$(test_binary mcp_sandbox)
+          helper="$PWD/target/debug/hans"
+          test -x "$isolation"
+          test -x "$mcp"
+          test -x "$helper"
+          echo "## Strict isolation evidence" >> "$GITHUB_STEP_SUMMARY"
+          run_case() {
+            local binary=$1 case_name=$2
+            # Deliberately clear the runner environment before elevated execution.
+            # Only synthetic fixtures and the locally compiled helper are used.
+            sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin \
+              HANS_REQUIRE_ROOT_ISOLATION=1 HANS_SANDBOX_HELPER="$helper" \
+              "$binary" --exact "$case_name" | tee "$result"
+            grep -Fxq 'running 1 test' "$result"
+            grep -Fxq "test $case_name ... ok" "$result"
+            printf -- '- `%s`: executed and passed\n' "$case_name" >> "$GITHUB_STEP_SUMMARY"
+          }
+          for case_name in \
+            probe_verifies_landlock_and_seccomp \
+            uid_isolation_applies_when_root \
+            shared_folder_is_readable_and_writable_via_shell \
+            shared_folder_is_explicitly_accessible_to_two_distinct_owners \
+            sibling_of_shared_folder_is_denied \
+            symlink_escape_from_shared_is_denied \
+            shared_folder_does_not_expose_private_workspaces \
+            concurrent_sandbox_ensure_first_start_is_serialized_per_user \
+            browser_profile_isolation
+          do
+            run_case "$isolation" "$case_name"
+          done
+          run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
+          run_case "$mcp" sandboxed_pool_manual_stop_and_idle_reap_target_one_entry
+          echo "**11 required cases executed and passed.**" >> "$GITHUB_STEP_SUMMARY"

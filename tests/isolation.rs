@@ -556,6 +556,45 @@ fn shared_folder_is_readable_and_writable_via_shell() {
 }
 
 #[test]
+fn shared_folder_is_explicitly_accessible_to_two_distinct_owners() {
+    if !root_isolation_available() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("shared-two-owners");
+    let shared = make_shared("shared-two-owners");
+    // Synthetic explicitly configured share; both distinct UIDs are meant to
+    // have access. The ordinary private workspace permissions remain intact.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let seed = shared.join("seed.txt");
+    std::fs::write(&seed, "shared fixture").unwrap();
+    let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
+    for (user, expected_uid) in [("alice", 20000), ("bob", 20001)] {
+        let own = sandbox.ensure(user).unwrap();
+        assert_eq!(own.uid, expected_uid);
+        let read = run(&sandbox, user, &format!("cat '{}'", seed.display()));
+        assert_eq!(read.code, 0, "{read:?}");
+        assert_eq!(read.stdout, "shared fixture");
+        let target = shared.join(format!("{user}.txt"));
+        let write = run(
+            &sandbox,
+            user,
+            &format!("printf {user} > '{}'", target.display()),
+        );
+        assert_eq!(write.code, 0, "{write:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), user);
+    }
+    for (user, other) in [("alice", "bob"), ("bob", "alice")] {
+        let target = shared.join(format!("{other}.txt"));
+        let read = run(&sandbox, user, &format!("cat '{}'", target.display()));
+        assert_eq!(read.code, 0, "{read:?}");
+        assert_eq!(read.stdout, other);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
+}
+
+#[test]
 fn sibling_of_shared_folder_is_denied() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("shared-sibling");
