@@ -7,10 +7,9 @@
 //! username (`src/crypto.rs`), so a row copied to another user fails to open.
 
 use crate::crypto::{Crypto, PREFIX};
-use crate::db::{now_ms, Store};
+use crate::db::{now_ms, Message, Store};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
-use std::sync::MutexGuard;
 
 /// Open a ciphertext with the owner key. Ordinary rows stay readable.
 fn open(crypto: &Crypto, owner: &str, stored: &str) -> Result<String, String> {
@@ -934,63 +933,23 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
-    /// Claim every pending delivery in one immediate transaction, then open it
-    /// with the owner key. A second drain cannot see the same row.
+    /// Deliver every pending entry, preserving the original inbox view for
+    /// callers. Each delivery uses the same atomic path as the turn drain.
     pub fn drain_inbox(
         &self,
         session_id: &str,
         username: &str,
     ) -> Result<Vec<InboxMessage>, String> {
-        let rows: Vec<(String, String, Option<String>, i64)> = {
-            let mut conn: MutexGuard<'_, Connection> = self.lock();
-            let transaction = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            let mut statement = transaction
-                .prepare(
-                    "SELECT id, text, metadata, created_at FROM session_inbox
-                      WHERE session_id=?1 AND username=?2 AND status='pending'
-                      ORDER BY created_at, id",
-                )
-                .map_err(|error| error.to_string())?;
-            let rows: Vec<(String, String, Option<String>, i64)> = statement
-                .query_map(params![session_id, username], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            drop(statement);
-            for (id, _, _, _) in &rows {
-                transaction
-                    .execute(
-                        "UPDATE session_inbox SET status='delivered' WHERE id=?1 AND status='pending'",
-                        params![id],
-                    )
-                    .map_err(|error| error.to_string())?;
+        let mut delivered = Vec::new();
+        for entry in self.pending_inbox(session_id, username)? {
+            if self
+                .deliver_inbox_entry(&entry.id, session_id, username)?
+                .is_some()
+            {
+                delivered.push(entry);
             }
-            transaction.commit().map_err(|error| error.to_string())?;
-            rows
-        };
-        let crypto = self.crypto();
-        let mut out = Vec::with_capacity(rows.len());
-        for (id, text, metadata, created_at) in rows {
-            let text = open(crypto, username, &text)?;
-            let metadata = match metadata {
-                Some(value) => Some(parse_json(
-                    Some(open(crypto, username, &value)?),
-                    Value::Null,
-                )?),
-                None => None,
-            };
-            out.push(InboxMessage {
-                id,
-                text,
-                metadata,
-                created_at,
-            });
         }
-        Ok(out)
+        Ok(delivered)
     }
 
     /// Pending deliveries without claiming them, oldest first. Used by the
@@ -1040,71 +999,84 @@ impl Store {
         Ok(out)
     }
 
-    /// Claim exactly one pending delivery (CAS on `status`). Returns the
-    /// opened entry, or `None` when another drain already claimed it.
-    pub fn claim_inbox(
+    /// Persist the chat message and mark its source delivered in the same
+    /// transaction. Failure leaves the entry pending; another drain can
+    /// retry it without duplicating a committed transcript row.
+    pub fn deliver_inbox_entry(
         &self,
         id: &str,
         session_id: &str,
         username: &str,
-    ) -> Result<Option<InboxMessage>, String> {
-        let raw: Option<(String, Option<String>, i64)> = {
-            let mut conn: MutexGuard<'_, Connection> = self.lock();
+    ) -> Result<Option<Message>, String> {
+        let message_id = {
+            let mut conn = self.lock();
             let transaction = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            // Gate the claim itself on the pause state, read under the
-            // same lock/transaction hold: a pause landing between the
-            // drain's per-item recheck and this claim must not deliver.
-            let paused: bool = transaction
+            // Check ownership and pause under the write lock.
+            let unpaused: bool = transaction
                 .query_row(
-                    "SELECT paused_at IS NOT NULL FROM sessions WHERE id = ?1 AND username = ?2",
+                    "SELECT paused_at IS NULL FROM sessions WHERE id = ?1 AND username = ?2",
                     params![session_id, username],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(|error| error.to_string())?
                 .unwrap_or(false);
-            if paused {
+            if !unpaused {
                 return Ok(None);
             }
-            let raw: Option<(String, Option<String>, i64)> = transaction
+            let raw: Option<(String, Option<String>)> = transaction
                 .query_row(
-                    "SELECT text, metadata, created_at FROM session_inbox
+                    "SELECT text, metadata FROM session_inbox
                       WHERE id=?1 AND session_id=?2 AND username=?3 AND status='pending'",
                     params![id, session_id, username],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(|error| error.to_string())?;
-            if raw.is_none() {
+            let Some((text, metadata)) = raw else {
                 return Ok(None);
-            }
+            };
+            let crypto = self.crypto();
+            // Decode and validate before committing the state transition;
+            // encrypt the normal transcript fields under the same owner.
+            let content = seal(crypto, username, &open(crypto, username, &text)?)?;
+            let metadata = match metadata {
+                Some(value) => {
+                    let parsed = parse_json(Some(open(crypto, username, &value)?), Value::Null)?;
+                    Some(seal(crypto, username, &json_text(&parsed)?)?)
+                }
+                None => None,
+            };
+            let now = now_ms();
+            transaction
+                .execute(
+                    "INSERT INTO messages (session_id, role, content, created_at, metadata)
+                       VALUES (?1, 'user', ?2, ?3, ?4)",
+                    params![session_id, content, now, metadata],
+                )
+                .map_err(|error| error.to_string())?;
+            let message_id = transaction.last_insert_rowid();
             let changes = transaction
                 .execute(
-                    "UPDATE session_inbox SET status='delivered' WHERE id=?1 AND status='pending'",
-                    params![id],
+                    "UPDATE session_inbox SET status='delivered'
+                       WHERE id=?1 AND session_id=?2 AND username=?3 AND status='pending'",
+                    params![id, session_id, username],
                 )
                 .map_err(|error| error.to_string())?;
             if changes != 1 {
                 return Ok(None);
             }
+            transaction
+                .execute(
+                    "UPDATE sessions SET updated_at=?1 WHERE id=?2 AND username=?3",
+                    params![now, session_id, username],
+                )
+                .map_err(|error| error.to_string())?;
             transaction.commit().map_err(|error| error.to_string())?;
-            raw
+            message_id
         };
-        let (text, metadata, created_at) = raw.unwrap();
-        let crypto = self.crypto();
-        Ok(Some(InboxMessage {
-            id: id.to_string(),
-            text: open(crypto, username, &text)?,
-            metadata: match metadata {
-                Some(value) => Some(parse_json(
-                    Some(open(crypto, username, &value)?),
-                    Value::Null,
-                )?),
-                None => None,
-            },
-            created_at,
-        }))
+        self.owned_message(message_id, username)
     }
 }
