@@ -95,7 +95,13 @@ fn apply(
     }
     selection.validate().map_err(SelectionError::Bad)?;
     validate_workspace_root(sandbox, owner, &selection).map_err(SelectionError::Bad)?;
-    active_skills(store, owner, catalog, &selection).map_err(SelectionError::Bad)?;
+    active_skills(store, owner, catalog, &selection).map_err(|error| {
+        if error == "active skill instruction budget exceeded" {
+            SelectionError::Bad(error)
+        } else {
+            SelectionError::Internal
+        }
+    })?;
     Ok(selection)
 }
 

@@ -219,9 +219,17 @@ pub(crate) fn create_session(
             return bad_request(stream, cookie, &message);
         }
     }
+    let capabilities = crate::runtime_capability_http::create_selection(
+        app,
+        username,
+        agent,
+        model_id.as_deref(),
+        mcp_servers.as_deref(),
+        body.get("capabilities"),
+    )?;
     let session = app
         .store
-        .create_agent_session_full(
+        .create_agent_session_with_selection(
             username,
             title,
             agent,
@@ -229,6 +237,7 @@ pub(crate) fn create_session(
             model_id.as_deref(),
             mcp_servers.as_deref(),
             system_prompt.as_deref(),
+            capabilities.as_ref().map(|prepared| &prepared.selection),
         )
         .map_err(|e| HttpError::new(500, e))?;
     app.store
@@ -243,7 +252,11 @@ pub(crate) fn create_session(
     json_response(
         stream,
         201,
-        &crate::models_http::session_value(app, &session),
+        &crate::runtime_capability_http::owner_response(
+            app,
+            &session,
+            capabilities.is_some().then_some(1),
+        ),
         cookie,
     )
 }
@@ -380,7 +393,13 @@ pub(crate) fn patch_session(
         .filter(|key| {
             !matches!(
                 key.as_str(),
-                "title" | "model" | "pinned" | "archived" | "mcpServers" | "systemPrompt"
+                "title"
+                    | "model"
+                    | "pinned"
+                    | "archived"
+                    | "mcpServers"
+                    | "systemPrompt"
+                    | "capabilities"
             )
         })
         .map(String::as_str)
@@ -450,6 +469,29 @@ pub(crate) fn patch_session(
             return crate::models_http::unknown_model(stream, app, cookie, message, username);
         }
     };
+    if let Some(id) = &requested {
+        if !app.models.contains_for_user(id, username) {
+            return crate::models_http::unknown_model(
+                stream,
+                app,
+                cookie,
+                format!("unknown model: {id}"),
+                username,
+            );
+        }
+    }
+    let runtime = crate::runtime_capability_http::patch_plan(
+        app,
+        &session,
+        username,
+        requested.as_deref(),
+        mcp_requested.as_deref().or(session.mcp_servers.as_deref()),
+        object.get("capabilities"),
+    )?;
+    let capability_revision = runtime
+        .selection
+        .as_ref()
+        .map(|prepared| prepared.expected.unwrap_or(0) + if prepared.changed { 1 } else { 0 });
     // Never rewrite (or announce) an unchanged subset: a repeated value is a
     // valid no-op, not a `session.updated` event. Comparison is by set, so a
     // permutation of the same names is no change either; `None` (no cap)
@@ -477,7 +519,14 @@ pub(crate) fn patch_session(
     if system_prompt_changed {
         fields.push("systemPrompt");
     }
-    if fields.is_empty() {
+    if runtime
+        .selection
+        .as_ref()
+        .is_some_and(|prepared| prepared.changed)
+    {
+        fields.push("capabilities");
+    }
+    if fields.is_empty() && runtime.selection.is_none() {
         if mcp_requested.is_some() || !matches!(system_prompt, crate::session_prompt::Patch::Absent)
         {
             // The only requested change was the value already stored: answer
@@ -491,17 +540,6 @@ pub(crate) fn patch_session(
         }
         return bad_request(stream, cookie, "title is required");
     }
-    if let Some(id) = &requested {
-        if !app.models.contains_for_user(id, username) {
-            return crate::models_http::unknown_model(
-                stream,
-                app,
-                cookie,
-                format!("unknown model: {id}"),
-                username,
-            );
-        }
-    }
     // Validate every other write before the CAS: a rejected request must
     // not leave the subset written while it answers 400.
     if let Some(title) = &title {
@@ -514,7 +552,7 @@ pub(crate) fn patch_session(
     // subset already committed.
     let outcome = app
         .store
-        .patch_session(
+        .patch_session_guarded(
             session_id,
             username,
             crate::session_store::SessionPatch {
@@ -537,6 +575,21 @@ pub(crate) fn patch_session(
                     crate::session_prompt::Patch::Absent => unreachable!("changed implies present"),
                 }),
             },
+            runtime
+                .selection
+                .as_ref()
+                .map(|prepared| (prepared.expected, &prepared.selection)),
+            crate::session_store::CapabilityPatchGuard {
+                expected_model: runtime
+                    .expected_model
+                    .as_ref()
+                    .map(|model| model.as_deref()),
+                expected_mcp_servers: runtime
+                    .selection
+                    .as_ref()
+                    .map(|_| session.mcp_servers.as_deref()),
+                require_legacy: runtime.require_legacy,
+            },
         )
         .map_err(|e| HttpError::new(500, e))?;
     match outcome {
@@ -553,6 +606,15 @@ pub(crate) fn patch_session(
                 "SessionConflict",
             ));
         }
+    }
+    if fields.is_empty() {
+        // No-op capability PATCH still passed the revision guard above.
+        return json_response(
+            stream,
+            200,
+            &crate::runtime_capability_http::owner_response(app, &session, capability_revision),
+            cookie,
+        );
     }
     app.store
         .audit_best_effort(username, "session.update", session_id, ip);
@@ -578,6 +640,13 @@ pub(crate) fn patch_session(
             updated_data["mcpServers"] = json!(names);
         }
     }
+    if runtime
+        .selection
+        .as_ref()
+        .is_some_and(|prepared| prepared.changed)
+    {
+        updated_data["capabilityRevision"] = json!(capability_revision);
+    }
     // #108: the session prompt is already named by `fields`; its content is
     // never echoed on the bus or into an audit row.
     app.events
@@ -590,7 +659,7 @@ pub(crate) fn patch_session(
         Some(session) => json_response(
             stream,
             200,
-            &crate::models_http::session_value(app, &session),
+            &crate::runtime_capability_http::owner_response(app, &session, capability_revision),
             cookie,
         ),
         None => Err(HttpError::new(404, "Not found")),

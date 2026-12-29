@@ -231,6 +231,20 @@ fn route(
             }),
             cookie.as_deref(),
         ),
+        _ if crate::runtime_capability_http::matches(path) => {
+            crate::runtime_capability_http::handle_http(
+                app,
+                stream,
+                cookie.as_deref(),
+                path,
+                &request.method,
+                &request.json()?,
+                &username,
+                ip_text.as_deref(),
+                public_allowed,
+                grants_allowed,
+            )
+        }
         "/api/sessions" if request.method == "GET" => crate::session_http::list_sessions(
             app,
             stream,

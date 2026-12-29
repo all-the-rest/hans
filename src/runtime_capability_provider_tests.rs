@@ -214,3 +214,147 @@ fn runtime_capability_payload_is_constant_for_hidden_catalog_and_activation_surv
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn runtime_capability_child_actual_payload_uses_child_defaults_and_plan_gates() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-cap-child-{}-{}",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let config = config(&dir);
+    let store = open_store(&config);
+    let skill = store
+        .save_runtime_skill(
+            "alice",
+            None,
+            "---\nname: child\ndescription: Child default\n---\nIndependent child body.\n",
+            Exposure::Active,
+        )
+        .unwrap()
+        .unwrap();
+    let manager = Arc::new(McpManager::empty());
+    let capture = Arc::new(Capture::default());
+    let agent = make_agent(&config, store.clone(), manager.clone(), capture.clone());
+    let catalog = authorized_catalog(&store, &manager, "general", "alice", &[], None).unwrap();
+    let mut selection = SessionSelection::from_catalog(&catalog, ".").unwrap();
+    selection.overrides.insert(skill.id.clone(), false);
+    let parent = store
+        .create_agent_session_with_selection(
+            "alice",
+            "parent",
+            "general",
+            None,
+            None,
+            Some(&[]),
+            None,
+            Some(&selection),
+        )
+        .unwrap();
+    capture.tool(
+        "child-task",
+        "task",
+        json!({"description":"child","prompt":"review files","agent":"plan"}),
+    );
+    run(&agent, &parent, "delegate to plan");
+    let requests = capture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Independent child body."));
+    assert!(requests[1]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Independent child body."));
+    assert!(!requests[2]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Independent child body."));
+    let child_tools = requests[1]["tools"].as_array().unwrap();
+    assert!(child_tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "find_capabilities"));
+    assert!(!child_tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "set_capability_active"));
+    drop(requests);
+    let children = store.list_sessions("alice").unwrap();
+    let child = children
+        .iter()
+        .find(|session| session.parent_id.as_deref() == Some(parent.id.as_str()))
+        .unwrap();
+    assert_eq!(child.mcp_servers, Some(Vec::new()));
+    assert!(store
+        .session_capability_state(&child.id, "alice")
+        .unwrap()
+        .unwrap()
+        .selection
+        .active(&skill.id));
+    assert!(!store
+        .session_capability_state(&parent.id, "alice")
+        .unwrap()
+        .unwrap()
+        .selection
+        .active(&skill.id));
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct DelegatedCapture(std::sync::atomic::AtomicUsize);
+impl Provider for DelegatedCapture {
+    fn supports_runtime_capabilities(&self) -> bool {
+        false
+    }
+    fn chat(
+        &self,
+        _messages: &[Value],
+        _tools: &[Value],
+        _cancel: &AtomicBool,
+    ) -> Result<ChatResponse, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err("provider should not be called".into())
+    }
+}
+#[test]
+fn runtime_capability_actual_delegated_provider_is_rejected_before_chat() {
+    let dir = std::env::temp_dir().join(format!(
+        "hans-cap-delegated-{}-{}",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let config = config(&dir);
+    let store = open_store(&config);
+    let provider = Arc::new(DelegatedCapture(std::sync::atomic::AtomicUsize::new(0)));
+    let sandbox = Arc::new(Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap());
+    let agent = Agent::new(
+        store.clone(),
+        sandbox,
+        provider.clone(),
+        config.agent.clone(),
+        Arc::new(config.clone()),
+        config.limits.clone(),
+        Arc::new(RateLimiter::new()),
+        Arc::new(McpManager::empty()),
+    );
+    let selection = SessionSelection::from_catalog(&[], ".").unwrap();
+    let session = fresh_session(&store, &selection);
+    let error = agent
+        .run(
+            &session,
+            "alice",
+            "unsupported",
+            &mut |_| true,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.contains("runtime capabilities are not supported"));
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    drop(agent);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}

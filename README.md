@@ -443,6 +443,8 @@ contract.
 
 ## MCP servers
 
+For the native opt-in runtime capability contract, see [Runtime capabilities (v1)](docs/runtime-capabilities.md).
+
 Hans can attach [Model Context Protocol](https://modelcontextprotocol.io) tools
 to agents. Operator servers are configured by the operator; their tools appear
 to the model as `mcp__<server>__<tool>`. Only the agents listed in `mcp.agents`

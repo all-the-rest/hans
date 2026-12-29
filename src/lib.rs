@@ -131,6 +131,7 @@ pub mod runtime_capability;
 pub mod runtime_capability_catalog;
 mod runtime_capability_dispatch_store;
 mod runtime_capability_fork;
+mod runtime_capability_http;
 pub mod runtime_capability_privacy;
 #[cfg(test)]
 mod runtime_capability_provider_tests;

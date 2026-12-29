@@ -92,15 +92,14 @@ fn spawn_mock_mcp_tool(
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "mock", "version": "1"}
                 }),
-                "tools/list" => serde_json::json!({
-                    "tools": [{
-                        "name": tool_name,
-                        "description": "Add two numbers (mock MCP server)",
-                        "inputSchema": {"type": "object",
-                            "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
-                            "required": ["a", "b"]}
-                    }]
-                }),
+                "tools/list" => {
+                    let schema = if tool_name == "browser_tabs" {
+                        serde_json::json!({"type":"object","properties":{},"additionalProperties":false})
+                    } else {
+                        serde_json::json!({"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]})
+                    };
+                    serde_json::json!({"tools":[{"name":tool_name,"description":"Mock MCP tool","inputSchema":schema}]})
+                }
                 "tools/call" => {
                     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     serde_json::json!({"content":[{"type":"text","text":"42"}]})
@@ -493,6 +492,21 @@ fn runtime_capability_opt_in_offer_tracks_selection_pins_and_same_step_revocatio
     assert!(!names(&first).contains(&"set_capability_active".to_string()));
     assert!(!names(&first).contains(&"mcp__mock__add".to_string()));
     patch(true);
+    let discovered = agent
+        .runtime_command(
+            &session,
+            "alice",
+            &first,
+            &pins,
+            "find_capabilities",
+            &serde_json::json!({"query":"mock"}),
+        )
+        .unwrap();
+    let discovered: serde_json::Value = serde_json::from_str(&discovered).unwrap();
+    assert!(
+        discovered["matches"].as_array().unwrap().is_empty(),
+        "pinned discovery cannot introduce previously hidden metadata"
+    );
     let frozen = agent.context_for_step_with_pins(&session, "alice", 0, Some("m1"), &mut pins);
     assert!(
         !names(&frozen).contains(&"mcp__mock__add".to_string()),
@@ -651,7 +665,7 @@ fn runtime_capability_browser_facade_uses_underlying_gate_and_nested_revocation(
         .session_capability_state(&session.id, "alice")
         .unwrap()
         .unwrap();
-    state.selection.overrides.insert(id, false);
+    state.selection.overrides.insert(id.clone(), false);
     assert_eq!(
         store
             .patch_session_with_selection(
@@ -669,6 +683,131 @@ fn runtime_capability_browser_facade_uses_underlying_gate_and_nested_revocation(
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     drop(hooks);
+    // Re-enable and capture an actual pinned browser facade offer.
+    let mut state = store
+        .session_capability_state(&session.id, "alice")
+        .unwrap()
+        .unwrap();
+    state.selection.overrides.insert(id.clone(), true);
+    assert_eq!(
+        store
+            .patch_session_with_selection(
+                &session.id,
+                "alice",
+                SessionPatch::default(),
+                Some((Some(state.revision), &state.selection))
+            )
+            .unwrap(),
+        PatchOutcome::Updated
+    );
+    let mut pinned = RunPins::new(vec!["browser-mcp".to_string()], SystemPromptMode::Agent);
+    let offered = agent.context_for_step_with_pins(&session, "alice", 0, None, &mut pinned);
+    assert!(offered
+        .tools
+        .iter()
+        .any(|def| def["function"]["name"] == "browser_tabs"));
+    let cached = agent.code_hooks(
+        &session, "alice", spec, 0, &cancel, &events, &pinned, &offered,
+    );
+    // Remove and re-add the identical configuration at the same endpoint.
+    // Reconcile must create a new registered Arc while the reviewed schema,
+    // config signature and policy mode are restored to exactly their old values.
+    let original_policy = crate::mcp_policy_store::get_tool(&store, "browser-mcp", "browser_tabs")
+        .unwrap()
+        .unwrap();
+    let mut removed = config.mcp.clone();
+    removed.servers.clear();
+    manager.reconcile(&removed);
+    manager.reconcile(&config.mcp);
+    let principal = crate::mcp::McpPrincipal {
+        username: "alice".into(),
+        session_id: Some(session.id.clone()),
+    };
+    manager
+        .refresh_server_with_principal("browser-mcp", Some(&principal))
+        .unwrap();
+    let pending = agent.context_for_step(&session, "alice", 0, None);
+    assert!(
+        !pending
+            .tools
+            .iter()
+            .any(|def| def["function"]["name"] == "browser_tabs"),
+        "replacement pending review is not offered"
+    );
+    crate::mcp_policy_store::approve_tools(&store, "browser-mcp", &["browser_tabs".to_string()])
+        .unwrap();
+    crate::mcp_policy_store::patch_tool(
+        &store,
+        "browser-mcp",
+        "browser_tabs",
+        Some(true),
+        Some(original_policy.mode),
+    )
+    .unwrap();
+    let fresh = agent.context_for_step(&session, "alice", 0, None);
+    assert!(fresh
+        .tools
+        .iter()
+        .any(|def| def["function"]["name"] == "browser_tabs"));
+    assert_eq!(
+        offered.runtime_registry.get(&id),
+        fresh.runtime_registry.get(&id),
+        "same schema/review metadata"
+    );
+    let still_pinned = agent.context_for_step_with_pins(&session, "alice", 0, None, &mut pinned);
+    assert!(
+        !still_pinned
+            .tools
+            .iter()
+            .any(|def| def["function"]["name"] == "browser_tabs"),
+        "replacement registered Arc cannot expand pinned offer despite same facade/schema/review"
+    );
+    let hidden_hooks = agent.code_hooks(
+        &session,
+        "alice",
+        spec,
+        0,
+        &cancel,
+        &events,
+        &pinned,
+        &still_pinned,
+    );
+    assert!(
+        hidden_hooks.browser.is_none(),
+        "no browser globals without a prior actual alias offer"
+    );
+    assert!(cached.browser.as_ref().unwrap()("browser_tabs", &serde_json::json!({})).is_err());
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "old cached hook never dispatches to replacement server"
+    );
+    let fresh_scope = agent
+        .runtime_authorization(
+            &session,
+            "alice",
+            &fresh,
+            &RunPins::default(),
+            "browser_tabs",
+        )
+        .unwrap()
+        .unwrap();
+    agent
+        .runtime_browser_call(
+            &session,
+            "alice",
+            spec,
+            &RunPins::default(),
+            &fresh_scope,
+            "browser_tabs",
+            &serde_json::json!({}),
+            &cancel,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    drop(hidden_hooks);
+    drop(cached);
     drop(agent);
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
