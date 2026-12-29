@@ -31,7 +31,8 @@ pub enum PatchOutcome {
     Updated,
     /// The session does not exist for this owner (or vanished concurrently).
     Missing,
-    /// The MCP compare-and-swap lost: the stored value changed since the read.
+    /// The MCP/capability compare-and-swap lost: the stored value changed
+    /// since the read. Keep the existing enum name for API compatibility.
     McpConflict,
 }
 
@@ -112,6 +113,32 @@ impl Store {
         mcp_servers: Option<&[String]>,
         system_prompt: Option<&str>,
     ) -> Result<crate::db::Session, String> {
+        self.create_agent_session_with_selection(
+            username,
+            title,
+            agent,
+            parent_id,
+            model,
+            mcp_servers,
+            system_prompt,
+            None,
+        )
+    }
+
+    /// The selection is owner intent, not authorization. Insert it with
+    /// the session row, in the same IMMEDIATE transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent_session_with_selection(
+        &self,
+        username: &str,
+        title: &str,
+        agent: &str,
+        parent_id: Option<&str>,
+        model: Option<&str>,
+        mcp_servers: Option<&[String]>,
+        system_prompt: Option<&str>,
+        selection: Option<&crate::runtime_capability::SessionSelection>,
+    ) -> Result<crate::db::Session, String> {
         let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
         let id = random_id("ses_");
         let now = now_ms();
@@ -162,6 +189,18 @@ impl Store {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if let Some(selection) = selection {
+            if !crate::capability_store::patch_selection_on(
+                &tx,
+                self.crypto(),
+                username,
+                &id,
+                None,
+                selection,
+            )? {
+                return Err("cannot initialize session capability selection".to_string());
+            }
+        }
         tx.commit().map_err(|e| e.to_string())?;
         drop(conn);
         self.get_session(&id, username)?
@@ -308,6 +347,19 @@ impl Store {
         username: &str,
         patch: SessionPatch<'_>,
     ) -> Result<PatchOutcome, String> {
+        self.patch_session_with_selection(id, username, patch, None)
+    }
+
+    /// Extend the existing PATCH transaction; an optional observed
+    /// revision and new selection travel together. None leaves the
+    /// capability row untouched, preserving the old API behaviour.
+    pub fn patch_session_with_selection(
+        &self,
+        id: &str,
+        username: &str,
+        patch: SessionPatch<'_>,
+        capabilities: Option<(Option<u64>, &crate::runtime_capability::SessionSelection)>,
+    ) -> Result<PatchOutcome, String> {
         // Seal and serialize before taking the lock: these can fail, and a
         // failure must not leave a partially written row.
         let title = match patch.title {
@@ -352,6 +404,18 @@ impl Store {
             .map_err(|e| e.to_string())?;
         if !exists {
             return Ok(PatchOutcome::Missing);
+        }
+        if let Some((expected, selection)) = capabilities {
+            if !crate::capability_store::patch_selection_on(
+                &tx,
+                self.crypto(),
+                username,
+                id,
+                expected,
+                selection,
+            )? {
+                return Ok(PatchOutcome::McpConflict);
+            }
         }
         if let Some(text) = &mcp_text {
             let changes = tx
