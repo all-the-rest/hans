@@ -392,6 +392,7 @@ fn compact_happy_idempotent_restart_and_originals_intact() {
     assert_eq!(status, 201, "{body}");
     let created = body;
     assert_eq!(created["uptoMessageId"], upto);
+    assert_eq!(created["coverageVerified"], true);
     assert_eq!(created["sessionId"], id);
     assert_eq!(created["status"], "compacted");
     assert!(created["summary"].as_str().unwrap().contains("SUMMARY_MARKER"), "{created}");
@@ -433,6 +434,7 @@ fn compact_happy_idempotent_restart_and_originals_intact() {
     let context = body;
     assert_eq!(context["compaction"]["id"], compaction_id);
     assert_eq!(context["compaction"]["uptoMessageId"], upto);
+    assert_eq!(context["compaction"]["coverageVerified"], true);
     assert!(!context.to_string().contains("SUMMARY_MARKER"), "summary text stays sealed");
 
     // Persisted across a reopen with the same key material.
@@ -563,21 +565,30 @@ fn compact_agent_history_goals_automation_subagent_and_rekey() {
         other => panic!("expected Existing, got {other:?}"),
     }
     assert_eq!(fixture.provider.call_count(), 4);
-    fixture.provider.push_reply("SUMMARY2_MARKER");
     let outcome = fixture.agent.compact_session(&session, "alice", Some("k2")).unwrap();
-    let hans::compaction_store::CompactOutcome::Created(second) = outcome else { panic!("expected Created for new key, got {outcome:?}") };
-    assert_ne!(second.id, record.id);
-    assert_eq!(fixture.provider.call_count(), 5);
+    assert!(matches!(outcome, hans::compaction_store::CompactOutcome::NothingToCompact));
+    assert_eq!(fixture.provider.call_count(), 4, "no provider call without new coverage");
     fixture.provider.push_reply("answer four");
     run_turn(&fixture, &session, "fourth question");
     let last_messages = fixture.provider.captured().last().unwrap()["messages"].to_string();
     assert!(last_messages.contains("[Compacted conversation summary (messages up to #"), "summary block: {last_messages}");
-    assert!(last_messages.contains("SUMMARY2_MARKER"));
+    assert!(last_messages.contains("SUMMARY_MARKER"));
     assert!(last_messages.contains("AUTOMATION_MARKER"));
     assert!(last_messages.contains("fourth question"));
     assert!(!last_messages.contains("first question"), "compacted rows leave window: {last_messages}");
     assert!(last_messages.contains("ship the widget"), "goal prompt still appended");
     assert_eq!(fixture.store.pending_inbox_count(&session.id, "alice").unwrap(), 0);
+    fixture.provider.push_reply("SUMMARY2_MARKER");
+    let outcome = fixture.agent.compact_session(&session, "alice", Some("k2")).unwrap();
+    let hans::compaction_store::CompactOutcome::Created(second) = outcome else { panic!("expected incremental compaction, got {outcome:?}") };
+    assert_ne!(second.id, record.id);
+    assert!(second.upto_message_id > record.upto_message_id);
+    assert_eq!(fixture.provider.call_count(), 6);
+    let captures = fixture.provider.captured();
+    let incremental = captures[5]["messages"][1]["content"].as_str().unwrap();
+    assert!(incremental.contains("SUMMARY_MARKER"));
+    assert!(incremental.contains("third question"));
+    assert!(!incremental.contains("first question"));
     let child = fixture.store.create_agent_session("alice", "kid", "general", Some(&session.id)).unwrap();
     for index in 0..3 {
         fixture.store.add_message(&child.id, "alice", NewMessage { role: "user", content: &format!("child question {index}"), ..Default::default() }).unwrap();
@@ -765,4 +776,206 @@ fn compacted_history_over_safety_limit_fails_before_a_provider_call() {
         .unwrap_err();
     assert!(err.contains("compaction required"), "{err}");
     assert_eq!(fixture.provider.call_count(), 1);
+}
+
+#[test]
+fn compact_recovers_from_a_single_oversized_recent_turn_without_dropping_fragments() {
+    use hans::compaction_store::CompactOutcome;
+
+    let fixture = direct_fixture();
+    let session = fixture.store.create_session("alice", "giant tail").unwrap();
+    let add = |role: &str, content: &str| {
+        fixture
+            .store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role,
+                    content,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    add("user", "OLD_DECISION");
+    add("user", "small tail");
+    add("assistant", "small response");
+    fixture.provider.push_reply("OLD_SUMMARY");
+    let CompactOutcome::Created(old) = fixture
+        .agent
+        .compact_session(&session, "alice", Some("initial"))
+        .unwrap()
+    else {
+        panic!("expected initial compact")
+    };
+    assert!(old.coverage_verified);
+    // Escaping alone makes this turn exceed the hard 512 KiB history limit.
+    // It is the newest turn and must not be pinned forever by historyMessages.
+    let giant = format!("{}GIANT_TAIL_END", "\u{0001}".repeat(100_000));
+    add("user", &giant);
+    let last = add("assistant", "GIANT_RESPONSE_END");
+    fixture.provider.push_reply("partial carry");
+    fixture
+        .provider
+        .push_reply("GIANT_TAIL_END and response summarized");
+    let CompactOutcome::Created(new) = fixture
+        .agent
+        .compact_session(&session, "alice", Some("giant"))
+        .unwrap()
+    else {
+        panic!("oversized final turn must be compactable")
+    };
+    assert_eq!(new.upto_message_id, last.id);
+    assert!(new.coverage_verified);
+    let calls = fixture.provider.captured();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("OLD_SUMMARY"));
+    assert!(!calls[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("OLD_DECISION"));
+    let last_fragment = calls[2]["messages"][1]["content"].as_str().unwrap();
+    assert!(last_fragment.contains("GIANT_TAIL_END"));
+    assert!(last_fragment.contains("GIANT_RESPONSE_END"));
+    for call in &calls[1..] {
+        assert!(serde_json::to_vec(&call["messages"]).unwrap().len() <= 512 * 1024);
+    }
+    fixture.provider.push_reply("resumed");
+    run_turn(&fixture, &session, "new ordinary question");
+    let history = fixture.provider.captured().last().unwrap()["messages"].to_string();
+    assert!(history.contains("GIANT_TAIL_END and response summarized"));
+    assert!(history.contains("new ordinary question"));
+    assert!(history.len() < 512 * 1024);
+    assert!(fixture
+        .store
+        .list_messages(&session.id, "alice", 100)
+        .unwrap()
+        .iter()
+        .any(|message| message.content == giant));
+}
+
+#[test]
+fn legacy_watermark_is_rebuilt_from_originals_before_being_trusted() {
+    use hans::compaction_store::CompactOutcome;
+    let fixture = direct_fixture();
+    let session = fixture
+        .store
+        .create_session("alice", "legacy coverage")
+        .unwrap();
+    let add = |content: &str| {
+        fixture
+            .store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "user",
+                    content,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let omitted = add("LEGACY_OMITTED_DECISION");
+    add("tail one");
+    add("tail two");
+    let legacy = fixture
+        .store
+        .insert_compaction(
+            "alice",
+            &session.id,
+            "LEGACY_MISLEADING_SUMMARY",
+            omitted.id,
+            Some("old"),
+        )
+        .unwrap();
+    assert!(!legacy.coverage_verified);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = fixture
+        .agent
+        .run(&session, "alice", "attempt", &mut |_| true, &cancel, None)
+        .unwrap_err();
+    assert!(err.contains("legacy summary coverage"));
+    assert_eq!(fixture.provider.call_count(), 0);
+    fixture
+        .provider
+        .push_reply("LEGACY_OMITTED_DECISION recovered");
+    let CompactOutcome::Created(verified) = fixture
+        .agent
+        .compact_session(&session, "alice", Some("repair"))
+        .unwrap()
+    else {
+        panic!("legacy compaction repair should succeed")
+    };
+    assert!(verified.coverage_verified);
+    assert!(verified.upto_message_id >= omitted.id);
+    let captures = fixture.provider.captured();
+    let transcript = captures[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(transcript.contains("LEGACY_OMITTED_DECISION"));
+    assert!(!transcript.contains("LEGACY_MISLEADING_SUMMARY"));
+    fixture.provider.push_reply("recovered turn");
+    run_turn(&fixture, &session, "follow up");
+    assert!(fixture.provider.captured().last().unwrap()["messages"]
+        .to_string()
+        .contains("LEGACY_OMITTED_DECISION recovered"));
+}
+
+#[test]
+fn overlarge_summary_does_not_replace_verified_checkpoint() {
+    use hans::compaction_store::CompactOutcome;
+    let fixture = direct_fixture();
+    let session = fixture
+        .store
+        .create_session("alice", "overlarge summary")
+        .unwrap();
+    let add = |content: &str| {
+        fixture
+            .store
+            .add_message(
+                &session.id,
+                "alice",
+                NewMessage {
+                    role: "user",
+                    content,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    for content in ["old", "tail one", "tail two"] {
+        add(content);
+    }
+    fixture.provider.push_reply("verified summary");
+    let CompactOutcome::Created(verified) = fixture
+        .agent
+        .compact_session(&session, "alice", Some("valid"))
+        .unwrap()
+    else {
+        panic!("initial compact")
+    };
+    add("another");
+    fixture.provider.push_reply(&"x".repeat(16 * 1024 + 1));
+    let error = fixture
+        .agent
+        .compact_session(&session, "alice", Some("invalid"))
+        .unwrap_err();
+    assert!(error.contains("summary over 16 KiB"));
+    assert_eq!(
+        fixture
+            .store
+            .latest_compaction(&session.id, "alice")
+            .unwrap()
+            .unwrap()
+            .id,
+        verified.id
+    );
+    assert!(fixture
+        .store
+        .compaction_by_key(&session.id, "alice", "invalid")
+        .unwrap()
+        .is_none());
 }

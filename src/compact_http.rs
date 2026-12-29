@@ -20,6 +20,7 @@ fn meta(session_id: &str, record: &Compaction) -> Value {
         "sessionId": session_id,
         "uptoMessageId": record.upto_message_id,
         "createdAt": record.created_at,
+        "coverageVerified": record.coverage_verified,
     })
 }
 

@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "agent_call.rs"]
 mod call_impl;
+#[path = "agent_compaction.rs"]
+mod compaction_impl;
 #[path = "agent_context.rs"]
 mod context_impl;
 #[path = "agent_helpers.rs"]
@@ -342,6 +344,12 @@ impl Agent {
         // but leave the provider window; the sealed summary is injected
         // once per history build, before the recent rows.
         if let Some(compaction) = self.store.latest_compaction(&session.id, username)? {
+            if !compaction.coverage_verified {
+                return Err(
+                    "compaction required: rebuild legacy summary coverage from original history with a fresh idempotency key"
+                        .to_string(),
+                );
+            }
             // Do not silently drop unconsumed rows, but do not ship an
             // unbounded transcript either: request a new explicit compaction
             // if the retained tail grows beyond these generous safety caps.
@@ -368,7 +376,7 @@ impl Agent {
             if serde_json::to_vec(&messages)
                 .map_err(|error| error.to_string())?
                 .len()
-                > 512 * 1024
+                > compaction_impl::MAX_COMPACTED_HISTORY_BYTES
             {
                 return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
             }

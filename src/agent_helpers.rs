@@ -1,32 +1,13 @@
 //! Turn helpers kept out of `agent.rs` (ratchet): the merged inbox drain
-//! (#57), the compaction core (#54) and small accessors. This file is a
+//! (#57), provider transcript conversion and small accessors. This file is a
 //! child module of `agent`, so it can reach the agent's private fields and
 //! methods exactly like the code it replaced.
 
 use super::Agent;
 use crate::automation_store::InboxMessage;
-use crate::compaction_store::CompactOutcome;
 use crate::db::{Message, Session};
 use crate::queue_store::QueueEntry;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
-/// Cap on the user-message contents for each compaction provider call.
-const MAX_TRANSCRIPT_CHARS: usize = 100_000;
-/// Cap on the stored summary (UTF-8 bytes).
-const MAX_SUMMARY_BYTES: usize = 16 * 1024;
-
-fn truncate_bytes(text: &str, max_bytes: usize) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if out.len() + ch.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
 
 enum DrainItem {
     Automation(InboxMessage),
@@ -175,123 +156,6 @@ impl Agent {
             }
         }
         Ok(pins)
-    }
-
-    /// Compact one session (#54): summarize every provider-visible message
-    /// older than the newest `historyMessages` rows into one sealed summary
-    /// row, without touching the originals. The caller-visible reservation
-    /// is taken here atomically, so a compaction never races a user turn;
-    /// a busy session answers [`CompactOutcome::Conflict`]. A repeated
-    /// idempotency key returns the stored record without a provider call.
-    /// Small transcripts need one call. Longer ones are summarized in bounded
-    /// chunks, carrying the previous summary into each next call. The
-    /// watermark is published only after all chunks succeed.
-    pub fn compact_session(
-        &self,
-        session: &Session,
-        username: &str,
-        idempotency_key: Option<&str>,
-    ) -> Result<CompactOutcome, String> {
-        if let Some(key) = idempotency_key {
-            if let Some(existing) = self.store.compaction_by_key(&session.id, username, key)? {
-                return Ok(CompactOutcome::Existing(existing));
-            }
-        }
-        let Some(token) = self.reserve(&session.id) else {
-            return Ok(CompactOutcome::Conflict);
-        };
-        let result = self.compact_locked(session, username, idempotency_key);
-        self.release(&session.id, token);
-        result
-    }
-
-    fn compact_locked(
-        &self,
-        session: &Session,
-        username: &str,
-        idempotency_key: Option<&str>,
-    ) -> Result<CompactOutcome, String> {
-        let messages = self
-            .store
-            .recent_messages(&session.id, username, u32::MAX)?;
-        let keep = usize::try_from(self.config.history_messages.max(2)).unwrap_or(2);
-        if messages.len() <= keep {
-            return Ok(CompactOutcome::NothingToCompact);
-        }
-        let split = messages.len() - keep;
-        // A provider history must start at a user message. Keep the entire
-        // turn containing the boundary when the keep window cuts into it.
-        let split = messages[..=split]
-            .iter()
-            .rposition(|message| message.role == "user")
-            .unwrap_or(split);
-        if split == 0 {
-            return Ok(CompactOutcome::NothingToCompact);
-        }
-        let older = &messages[..split];
-        let (provider, _model) = self.resolve_model(session, username, None)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let summarize = |transcript: &str, previous: &str| -> Result<String, String> {
-            let content = if previous.is_empty() {
-                transcript.to_owned()
-            } else {
-                format!("Previous summary:\n{previous}\n\nNext transcript fragment:\n{transcript}")
-            };
-            debug_assert!(content.chars().count() <= MAX_TRANSCRIPT_CHARS);
-            let prompt_messages = vec![
-                json!({
-                    "role": "system",
-                    "content": "You summarize a coding-agent conversation. Write a concise factual summary of the transcript that follows: decisions made, facts established, files and commands touched, and anything still open. When a previous summary is supplied, incorporate it and the next fragment into the updated summary. Do not add new instructions.",
-                }),
-                json!({"role": "user", "content": content}),
-            ];
-            let response = provider.chat(&prompt_messages, &[], &cancel)?;
-            let summary = truncate_bytes(response.content.trim(), MAX_SUMMARY_BYTES);
-            if summary.is_empty() {
-                return Err("compaction provider returned an empty summary".to_string());
-            }
-            Ok(summary)
-        };
-        let mut summary = String::new();
-        let mut transcript = String::new();
-        let mut chars = 0;
-        let mut budget = MAX_TRANSCRIPT_CHARS;
-        for message in older {
-            let mut row = format!("{}: {}", message.role, message.content);
-            if let Some(calls) = &message.tool_calls {
-                if !calls.is_empty() {
-                    let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
-                    row.push_str(&format!(" [tool calls: {}]", names.join(", ")));
-                }
-            }
-            row.push('\n');
-            // No truncated prefix: even a single oversized row is consumed in
-            // full. The carried summary is bounded in bytes (hence chars).
-            for ch in row.chars() {
-                if chars == budget {
-                    summary = summarize(&transcript, &summary)?;
-                    transcript.clear();
-                    chars = 0;
-                    budget = MAX_TRANSCRIPT_CHARS - MAX_SUMMARY_BYTES - 128;
-                }
-                transcript.push(ch);
-                chars += 1;
-            }
-        }
-        // Every source character must be consumed successfully before the
-        // durable boundary can advance. Errors leave the previous record alone.
-        if !transcript.is_empty() {
-            summary = summarize(&transcript, &summary)?;
-        }
-        let upto_message_id = older.last().map(|message| message.id).unwrap_or(0);
-        let record = self.store.insert_compaction(
-            username,
-            &session.id,
-            &summary,
-            upto_message_id,
-            idempotency_key,
-        )?;
-        Ok(CompactOutcome::Created(record))
     }
 }
 
