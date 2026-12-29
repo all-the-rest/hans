@@ -66,7 +66,7 @@ fn read_selection_on(
     owner: &str,
     id: &str,
 ) -> Result<Option<SessionCapabilityState>, String> {
-    let row: Option<(u64, String)> = conn
+    let row: Option<(i64, String)> = conn
         .query_row(
             "SELECT c.revision,c.selection FROM session_capabilities c
              JOIN sessions s ON s.id=c.session_id AND s.username=c.username
@@ -77,6 +77,9 @@ fn read_selection_on(
         .optional()
         .map_err(|error| error.to_string())?;
     row.map(|(revision, sealed)| {
+        if revision <= 0 {
+            return Err("invalid capability revision".to_string());
+        }
         let selection: SessionSelection =
             open_json(crypto, owner, &selection_namespace(id), &sealed)?;
         selection.validate()?;
@@ -96,7 +99,7 @@ pub fn patch_selection_on(
     crypto: &Crypto,
     owner: &str,
     id: &str,
-    expected: Option<u64>,
+    expected: Option<i64>,
     selection: &SessionSelection,
 ) -> Result<bool, String> {
     selection.validate()?;
@@ -123,7 +126,7 @@ pub fn patch_selection_on(
     let revision = expected
         .unwrap_or(0)
         .checked_add(1)
-        .filter(|value| *value <= i64::MAX as u64)
+        .filter(|value| *value > 0)
         .ok_or_else(|| "capability revision exhausted".to_string())?;
     let sealed = sealed_json(crypto, owner, &selection_namespace(id), selection)?;
     tx.execute(
@@ -141,12 +144,12 @@ fn open_metadata(
     crypto: &Crypto,
     owner: &str,
     id: &CapabilityId,
-    revision: u64,
+    revision: i64,
     sealed: &str,
 ) -> Result<CapabilityMetadata, String> {
     let metadata: CapabilityMetadata =
         open_json(crypto, owner, &skill_namespace(id, "metadata"), sealed)?;
-    if metadata.id != *id || metadata.revision != revision || id.kind() != CapabilityKind::Skill {
+    if revision <= 0 || metadata.id != *id || metadata.revision != revision || id.kind() != CapabilityKind::Skill {
         return Err("invalid skill metadata".to_string());
     }
     Ok(metadata)
@@ -169,7 +172,7 @@ impl Store {
     pub fn save_runtime_skill(
         &self,
         owner: &str,
-        existing: Option<(&CapabilityId, u64)>,
+        existing: Option<(&CapabilityId, i64)>,
         source: &str,
         exposure: Exposure,
     ) -> Result<Option<CapabilityMetadata>, String> {
@@ -185,7 +188,7 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let current: Option<(u64, String, String)> = tx
+        let current: Option<(i64, String, String)> = tx
             .query_row(
                 "SELECT revision,metadata,instructions FROM runtime_skills
                  WHERE username=?1 AND id=?2",
@@ -213,17 +216,16 @@ impl Store {
             }
             revision
                 .checked_add(1)
-                .filter(|value| *value <= i64::MAX as u64)
                 .ok_or_else(|| "skill revision exhausted".to_string())?
         } else {
-            let count: usize = tx
+            let count: i64 = tx
                 .query_row(
                     "SELECT count(*) FROM runtime_skills WHERE username=?1",
                     params![owner],
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
-            if count >= MAX_SKILLS {
+            if count >= MAX_SKILLS as i64 {
                 return Err("too many runtime skills".to_string());
             }
             1
@@ -275,7 +277,7 @@ impl Store {
             .query_map(params![owner], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, u64>(1)?,
+                    row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
                 ))
             })
@@ -299,7 +301,7 @@ impl Store {
         &self,
         owner: &str,
         id: &CapabilityId,
-        revision: u64,
+        revision: i64,
     ) -> Result<Option<String>, String> {
         let conn = self.lock();
         let sealed: Option<String> = conn
@@ -329,7 +331,7 @@ impl Store {
         &self,
         owner: &str,
         id: &CapabilityId,
-        revision: u64,
+        revision: i64,
     ) -> Result<bool, String> {
         self.lock()
             .execute(
