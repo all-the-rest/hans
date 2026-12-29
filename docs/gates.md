@@ -68,6 +68,7 @@ for case_name in probe_verifies_landlock_and_seccomp \
   uid_isolation_applies_when_root \
   shared_folder_is_readable_and_writable_via_shell \
   shared_folder_is_explicitly_accessible_to_two_distinct_owners \
+  world_writable_shared_folder_is_refused_when_root \
   sibling_of_shared_folder_is_denied \
   symlink_escape_from_shared_is_denied \
   shared_folder_does_not_expose_private_workspaces \
@@ -83,11 +84,11 @@ Die privilegierten Testfälle müssen in diesem Modus fehlschlagen, wenn die
 Root-Voraussetzung nicht erfüllt ist. Die UID-Prüfung verlangt zwei echte
 unterschiedliche Unix-UIDs, positive eigene Lese-/Schreibkontrollen und
 negative Kontrollen in beiden Richtungen. Die übrigen Fälle prüfen Landlock/Seccomp, ausdrücklich freigegebene gemeinsame
-Ordner (mit positiven Kontrollen beider UIDs und negativen Kontrollen),
+Ordner (mit positiven Kontrollen beider UIDs, verweigerten fremden Schreibzugriffen und world-writable-Verweigerung),
 Erstbereitstellung, Browser-Profil und sandboxed MCP samt Prozessneustart.
 Die normale Suite bleibt für lokale unprivilegierte Entwicklung unverändert.
 Kein Test berührt echte Benutzer-Workspaces. Der separate Workflow
-`.github/workflows/privileged-isolation.yml` führt diese elf Fälle auf einem
+`.github/workflows/privileged-isolation.yml` führt diese zwölf Fälle auf einem
 frischen GitHub-hosted Linux Runner aus. Er benutzt einen read-only Token,
 keine Checkout-Credentials, keine Secrets, keine Release- oder Deployment-
 Rechte und schränkt die erhöhte Ausführung auf die ausgewählten synthetischen

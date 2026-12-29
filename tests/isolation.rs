@@ -563,11 +563,19 @@ fn shared_folder_is_explicitly_accessible_to_two_distinct_owners() {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir("shared-two-owners");
     let shared = make_shared("shared-two-owners");
-    // Synthetic explicitly configured share; both distinct UIDs are meant to
-    // have access. The ordinary private workspace permissions remain intact.
-    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    // Respect the non-world-writable shared-folder contract. Root provisions
+    // two readable files, each writable only by its respective synthetic UID.
+    // The test proves the explicit shared folder grants Landlock access without
+    // bypassing Unix permissions or exposing a private workspace.
     let seed = shared.join("seed.txt");
     std::fs::write(&seed, "shared fixture").unwrap();
+    std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for (user, uid) in [("alice", 20000), ("bob", 20001)] {
+        let target = shared.join(format!("{user}.txt"));
+        std::fs::write(&target, "initial").unwrap();
+        chown_nofollow(&target, uid, uid);
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
     for (user, expected_uid) in [("alice", 20000), ("bob", 20001)] {
         let own = sandbox.ensure(user).unwrap();
@@ -589,7 +597,37 @@ fn shared_folder_is_explicitly_accessible_to_two_distinct_owners() {
         let read = run(&sandbox, user, &format!("cat '{}'", target.display()));
         assert_eq!(read.code, 0, "{read:?}");
         assert_eq!(read.stdout, other);
+        let write = run(
+            &sandbox,
+            user,
+            &format!("printf denied > '{}'", target.display()),
+        );
+        assert_ne!(
+            write.code, 0,
+            "shared folder must not bypass file ownership"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), other);
     }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(shared);
+}
+
+#[test]
+fn world_writable_shared_folder_is_refused_when_root() {
+    if !root_isolation_available() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("unsafe-shared");
+    let shared = make_shared("unsafe-shared");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let sandbox = shared_sandbox(dir.clone(), vec![shared.clone()]);
+    let result = run(&sandbox, "alice", "printf never");
+    assert_ne!(result.code, 0, "{result:?}");
+    assert!(
+        result.stderr.contains("must not be world-writable"),
+        "{result:?}"
+    );
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(shared);
 }

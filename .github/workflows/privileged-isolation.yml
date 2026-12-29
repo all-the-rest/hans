@@ -69,6 +69,7 @@ jobs:
             uid_isolation_applies_when_root \
             shared_folder_is_readable_and_writable_via_shell \
             shared_folder_is_explicitly_accessible_to_two_distinct_owners \
+            world_writable_shared_folder_is_refused_when_root \
             sibling_of_shared_folder_is_denied \
             symlink_escape_from_shared_is_denied \
             shared_folder_does_not_expose_private_workspaces \
@@ -79,4 +80,4 @@ jobs:
           done
           run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
           run_case "$mcp" sandboxed_pool_manual_stop_and_idle_reap_target_one_entry
-          echo "**11 required cases executed and passed.**" >> "$GITHUB_STEP_SUMMARY"
+          echo "**12 required cases executed and passed.**" >> "$GITHUB_STEP_SUMMARY"
