@@ -273,6 +273,40 @@ fn incomplete_http_error_framing_is_never_a_native_candidate() {
     assert_eq!(deltas, 0);
     assert!(error.to_string().contains("HTTP 400"));
     assert!(!error.to_string().contains("fixture-private-body-marker"));
+    // Content-Length is 1*DIGIT. A permissive integer parser may accept a
+    // leading plus, but that is not valid HTTP framing and must not qualify.
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        json.clone(),
+        &format!("Content-Length: +{length}\r\n"),
+        None,
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
+    // Duplicate even identical lengths, and content-encoded bodies, are not
+    // trustworthy for this narrow classification contract.
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        json.clone(),
+        &format!("Content-Length: {length}\r\n"),
+        Some(length),
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        json.clone(),
+        "Content-Encoding: gzip\r\n",
+        Some(length),
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
     // A clean close with invalid/truncated JSON also fails closed.
     let truncated = json[..json.len() - 2].to_string();
     let (error, _) = rejected("openai", 400, truncated, "");
@@ -298,7 +332,7 @@ fn incomplete_http_error_framing_is_never_a_native_candidate() {
 }
 
 #[test]
-fn clean_close_and_valid_chunked_framing_can_classify_but_truncated_chunks_cannot() {
+fn close_delimited_and_chunked_framing_are_terminal_without_exact_content_length() {
     let json = rejection("context_length_exceeded");
     let (error, _) = rejected_framed(
         "anthropic",
@@ -309,7 +343,7 @@ fn clean_close_and_valid_chunked_framing_can_classify_but_truncated_chunks_canno
         Duration::ZERO,
         2000,
     );
-    assert!(error.is_native_context_rejection());
+    assert!(!error.is_native_context_rejection());
     let valid = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
     let (error, _) = rejected_framed(
         "openai",
@@ -320,7 +354,7 @@ fn clean_close_and_valid_chunked_framing_can_classify_but_truncated_chunks_canno
         Duration::ZERO,
         2000,
     );
-    assert!(error.is_native_context_rejection(), "{error}");
+    assert!(!error.is_native_context_rejection(), "{error}");
     let incomplete = format!("{:x}\r\n{json}\r\n", json.len());
     let (error, _) = rejected_framed(
         "openai",
@@ -332,6 +366,36 @@ fn clean_close_and_valid_chunked_framing_can_classify_but_truncated_chunks_canno
         2000,
     );
     assert!(!error.is_native_context_rejection());
+    // The decoder may tolerate EOF part-way through an oversized declared
+    // chunk. Even a complete-looking JSON prefix cannot qualify.
+    let incomplete = format!("{:x}\r\n{json}\r\n", json.len() + 100);
+    let (error, _) = rejected_framed(
+        "openai",
+        400,
+        incomplete,
+        "Transfer-Encoding: chunked\r\n",
+        None,
+        Duration::ZERO,
+        2000,
+    );
+    assert!(!error.is_native_context_rejection());
+    // Decoders can also normalize a plus-prefixed chunk size or accept a
+    // terminating chunk without its final CRLF. Neither is proof of framing.
+    for malformed in [
+        format!("{:x}\r\n{json}\r\n0\r\n", json.len()),
+        format!("+{:x}\r\n{json}\r\n0\r\n\r\n", json.len()),
+    ] {
+        let (error, _) = rejected_framed(
+            "openai",
+            400,
+            malformed,
+            "Transfer-Encoding: chunked\r\n",
+            None,
+            Duration::ZERO,
+            2000,
+        );
+        assert!(!error.is_native_context_rejection());
+    }
     // Conflicting Content-Length and Transfer-Encoding is not trustworthy.
     let valid = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
     let len = valid.len();

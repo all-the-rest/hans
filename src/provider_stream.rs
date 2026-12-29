@@ -106,14 +106,21 @@ fn post_stream(
             let transfers = response.all("transfer-encoding");
             let encodings = response.all("content-encoding");
             let declared_length = match lengths.as_slice() {
-                [length] => length.parse::<u64>().ok(),
+                [length]
+                    if !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    length.parse::<u64>().ok()
+                }
                 _ => None,
             };
-            let framing_valid = (lengths.is_empty()
-                || lengths.len() == 1 && declared_length.is_some())
-                && (transfers.is_empty()
-                    || lengths.is_empty()
-                        && matches!(transfers.as_slice(), [encoding] if encoding.eq_ignore_ascii_case("chunked")))
+            // Be deliberately conservative: only one exact Content-Length
+            // is suitable evidence here. The underlying HTTP decoder may
+            // expose a clean EOF for incomplete chunk framing; close-delimited
+            // bodies have no declared length to validate. Both remain ordinary
+            // terminal diagnostics rather than typed recovery candidates.
+            let framing_valid = lengths.len() == 1
+                && declared_length.is_some()
+                && transfers.is_empty()
                 && (encodings.is_empty()
                     || matches!(encodings.as_slice(), [encoding] if encoding.eq_ignore_ascii_case("identity")));
             let body = read_error_body_with_completion(response.into_reader(), deadline, || {
@@ -121,7 +128,7 @@ fn post_stream(
             });
             let body_complete = body.complete
                 && framing_valid
-                && declared_length.is_none_or(|length| length == body.bytes.len() as u64);
+                && declared_length.is_some_and(|length| length == body.bytes.len() as u64);
             if cancel.load(Ordering::Relaxed) {
                 return Err("aborted".to_string().into());
             }
