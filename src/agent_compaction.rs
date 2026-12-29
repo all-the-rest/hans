@@ -1,7 +1,10 @@
 //! Bounded incremental compaction. Only a summary which consumed every
 //! selected transcript fragment successfully may advance the durable watermark.
 
-use super::{helpers_impl::to_provider_messages, Agent};
+use super::{
+    tool_recovery_impl::{linked_results, to_provider_messages},
+    Agent,
+};
 use crate::compaction_store::CompactOutcome;
 use crate::db::{Message, Session};
 use serde_json::json;
@@ -34,7 +37,12 @@ fn retained_tail_start(
         }
         // Never split a user turn or its assistant/tool call pairs. Serialize
         // just this candidate turn to account for escaped text and metadata.
-        let turn_bytes = serde_json::to_vec(&to_provider_messages(&messages[index..start]))
+        let Ok(provider_turn) = to_provider_messages(&messages[index..start]) else {
+            // A malformed/incomplete historical batch cannot be retained.
+            // Its durable source rows and recovered outcomes are summarized.
+            break;
+        };
+        let turn_bytes = serde_json::to_vec(&provider_turn)
             .map_err(|error| error.to_string())?
             .len();
         if messages.len() - index >= row_limit
@@ -94,6 +102,7 @@ impl Agent {
                 return Ok(CompactOutcome::Existing(existing));
             }
         }
+        self.recover_interrupted_tool_calls(session, username)?;
         let previous = self.store.latest_compaction(&session.id, username)?;
         let verified = previous.as_ref().filter(|record| record.coverage_verified);
         let after = verified.map_or(0, |record| record.upto_message_id);
@@ -116,6 +125,8 @@ impl Agent {
             return Ok(CompactOutcome::NothingToCompact);
         }
         let older = &messages[..split];
+        let upto_message_id = older.last().expect("nonempty older rows").id;
+        let results = linked_results(&messages);
         let (provider, _model) = self.resolve_model(session, username, None)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let summarize = |transcript: &str, previous: &str| -> Result<String, String> {
@@ -177,6 +188,18 @@ impl Agent {
             if let Some(id) = &message.tool_call_id {
                 row.push_str(&format!(" [tool result for {id}]"));
             }
+            // A repaired result may have been appended after later user
+            // messages that we keep in the tail. Include it with its older
+            // declaration so compaction never hides its known/unknown outcome.
+            if let Some(linked) = results.get(&message.id) {
+                for result in linked.iter().filter(|result| result.id > upto_message_id) {
+                    row.push_str(&format!(
+                        " [linked tool result {}: {}]",
+                        result.tool_call_id.as_deref().unwrap_or("?"),
+                        result.content
+                    ));
+                }
+            }
             row.push('\n');
             // Every character, including a partial oversized row, must be
             // consumed. Count JSON escaping as well as Unicode length.
@@ -197,7 +220,6 @@ impl Agent {
         if !transcript.is_empty() {
             summary = summarize(&transcript, &summary)?;
         }
-        let upto_message_id = older.last().expect("nonempty older rows").id;
         let record = self.store.insert_verified_compaction(
             username,
             &session.id,

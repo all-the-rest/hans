@@ -51,7 +51,7 @@ fn provider_messages_keep_tool_pairs() {
             created_at: 0,
         },
     ];
-    let messages = to_provider_messages(&history);
+    let messages = to_provider_messages(&history).unwrap();
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[1]["tool_calls"][0]["function"]["name"], "shell");
     assert_eq!(messages[2]["tool_call_id"], "call_1");

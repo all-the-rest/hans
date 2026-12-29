@@ -26,6 +26,7 @@ impl Agent {
         session: &Session,
         username: &str,
         call: ToolCall,
+        assistant_id: i64,
         spec: &'static AgentSpec,
         context: &StepContext,
         depth: u32,
@@ -33,6 +34,7 @@ impl Agent {
         emit: &mut dyn FnMut(&Value) -> bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let result_metadata = super::tool_recovery_impl::tool_result_metadata(assistant_id, false);
         if cancel.load(Ordering::Relaxed) {
             return Err("aborted".to_string());
         }
@@ -66,6 +68,7 @@ impl Agent {
                     tool_call_id: Some(&call.id),
                     name: Some(&call.name),
                     tool_ok: Some(false),
+                    metadata: Some(&result_metadata),
                     ..Default::default()
                 },
             )?;
@@ -299,6 +302,7 @@ impl Agent {
                 tool_call_id: Some(&call.id),
                 name: Some(&call.name),
                 tool_ok: Some(ok),
+                metadata: Some(&result_metadata),
                 ..Default::default()
             },
         )?;

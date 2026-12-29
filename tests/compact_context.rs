@@ -6,7 +6,7 @@ use base64::Engine;
 use hans::agent::Agent;
 use hans::config::{validate_config, Config};
 use hans::crypto::Crypto;
-use hans::db::{now_ms, NewMessage, Store};
+use hans::db::{now_ms, NewMessage, Store, ToolCall};
 use hans::models::ModelRegistry;
 use hans::provider::{ChatResponse, Provider};
 use hans::ratelimit::RateLimiter;
@@ -26,7 +26,7 @@ use std::time::Duration;
 struct ScriptedProvider {
     calls: Arc<AtomicUsize>,
     captured: Arc<Mutex<Vec<Value>>>,
-    replies: Arc<Mutex<VecDeque<String>>>,
+    replies: Arc<Mutex<VecDeque<ChatResponse>>>,
 }
 
 impl ScriptedProvider {
@@ -41,7 +41,18 @@ impl ScriptedProvider {
         Arc::new(self.clone())
     }
     fn push_reply(&self, reply: &str) {
-        self.replies.lock().unwrap().push_back(reply.to_string());
+        self.replies.lock().unwrap().push_back(ChatResponse {
+            content: reply.to_string(),
+            tool_calls: Vec::new(),
+            usage: json!({}),
+        });
+    }
+    fn push_calls(&self, calls: Vec<ToolCall>) {
+        self.replies.lock().unwrap().push_back(ChatResponse {
+            content: String::new(),
+            tool_calls: calls,
+            usage: json!({}),
+        });
     }
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::Relaxed)
@@ -63,17 +74,16 @@ impl Provider for ScriptedProvider {
             .lock()
             .unwrap()
             .push(json!({"messages": messages, "tools": tools}));
-        let content = self
+        Ok(self
             .replies
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| "done".to_string());
-        Ok(ChatResponse {
-            content,
-            tool_calls: Vec::new(),
-            usage: json!({}),
-        })
+            .unwrap_or_else(|| ChatResponse {
+                content: "done".to_string(),
+                tool_calls: Vec::new(),
+                usage: json!({}),
+            }))
     }
 }
 
@@ -95,6 +105,10 @@ impl Drop for DirectFixture {
 }
 
 fn direct_fixture() -> DirectFixture {
+    direct_fixture_with_history(2)
+}
+
+fn direct_fixture_with_history(history: u32) -> DirectFixture {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).expect("random source");
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -102,7 +116,7 @@ fn direct_fixture() -> DirectFixture {
         "hans-compact-direct-{}-{suffix}",
         std::process::id()
     ));
-    let config = http_config(&dir, json!([]), 2);
+    let config = http_config(&dir, json!([]), history);
     let crypto = Crypto::from_config(None, &config.secret, false).unwrap();
     let store = Arc::new(Store::open_with_crypto(&config.db, crypto).unwrap());
     let sandbox = Arc::new(Sandbox::create(config.sandbox.clone(), None, &mut |_| {}).unwrap());
@@ -979,3 +993,6 @@ fn overlarge_summary_does_not_replace_verified_checkpoint() {
         .unwrap()
         .is_none());
 }
+
+#[path = "compact_context/recovery.rs"]
+mod recovery;

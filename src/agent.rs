@@ -25,12 +25,14 @@ mod prompt_impl;
 mod proposal_impl;
 #[path = "agent_subagent.rs"]
 mod subagent_impl;
+#[path = "agent_tool_recovery.rs"]
+mod tool_recovery_impl;
 #[path = "agent_turn.rs"]
 mod turn_impl;
 #[path = "agent_ui.rs"]
 mod ui_impl;
 
-use helpers_impl::to_provider_messages;
+use tool_recovery_impl::to_provider_messages;
 
 type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -372,7 +374,7 @@ impl Agent {
                     compaction.upto_message_id, compaction.summary
                 ),
             })];
-            messages.extend(to_provider_messages(&history));
+            messages.extend(to_provider_messages(&history)?);
             if serde_json::to_vec(&messages)
                 .map_err(|error| error.to_string())?
                 .len()
@@ -385,7 +387,7 @@ impl Agent {
         let history =
             self.store
                 .recent_messages(&session.id, username, self.config.history_messages)?;
-        Ok(to_provider_messages(&history))
+        to_provider_messages(&history)
     }
 }
 

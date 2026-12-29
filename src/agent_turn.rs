@@ -33,6 +33,7 @@ impl Agent {
         if content.len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
+        self.recover_interrupted_tool_calls(session, username)?;
         let user_message = self.store.add_message(
             &session.id,
             username,
@@ -112,7 +113,16 @@ impl Agent {
 
             for call in calls {
                 self.handle_tool_call(
-                    session, username, call, spec, &context, depth, &run_pins, emit, cancel,
+                    session,
+                    username,
+                    call,
+                    assistant.id,
+                    spec,
+                    &context,
+                    depth,
+                    &run_pins,
+                    emit,
+                    cancel,
                 )?;
             }
         }
