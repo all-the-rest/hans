@@ -37,7 +37,7 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
         events: &Arc<Mutex<Vec<Value>>>,
         pins: &crate::run_pins::RunPins,
-        mcp_servers: Option<&[String]>,
+        context: &super::context_impl::StepContext,
     ) -> crate::codemode::CodeHooks {
         let handle = self.clone();
         let session_id = session.id.clone();
@@ -324,6 +324,54 @@ impl Agent {
             rate_limit.clone(),
         ));
 
+        let browser = crate::browser::agent_code_hook(
+            self,
+            session,
+            &username,
+            spec,
+            cancel,
+            rate_limit.clone(),
+            context.mcp_servers.as_deref(),
+        )
+        .map(|legacy| {
+            let handle = self.clone();
+            let session = session.clone();
+            let username = username.clone();
+            let context = context.clone();
+            let pins = pins.clone();
+            let cancel = cancel.clone();
+            let rate_limit = rate_limit.clone();
+            let events = events.clone();
+            Arc::new(move |tool: &str, args: &Value| {
+                match handle.runtime_authorization(&session, &username, &context, &pins, tool)? {
+                    None => legacy(tool, args),
+                    Some(scope) => {
+                        rate_limit(tool)?;
+                        handle.runtime_browser_call(
+                            &session,
+                            &username,
+                            spec,
+                            &pins,
+                            &scope,
+                            tool,
+                            args,
+                            &cancel,
+                            &mut |name, args| {
+                                handle.gate_check_queued(
+                                    &username,
+                                    &session.id,
+                                    spec.id,
+                                    name,
+                                    args,
+                                    &cancel,
+                                    &events,
+                                )
+                            },
+                        )
+                    }
+                }
+            }) as crate::codemode::BrowserHook
+        });
         crate::codemode::CodeHooks {
             rename_session,
             ui,
@@ -334,15 +382,7 @@ impl Agent {
             save_function,
             storage,
             gate: Some(gate_hook),
-            browser: crate::browser::agent_code_hook(
-                self,
-                session,
-                &username,
-                spec,
-                cancel,
-                rate_limit,
-                mcp_servers,
-            ),
+            browser,
         }
     }
 }

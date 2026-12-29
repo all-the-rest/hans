@@ -129,7 +129,11 @@ pub mod retention_sessions;
 pub mod run_pins;
 pub mod runtime_capability;
 pub mod runtime_capability_catalog;
+mod runtime_capability_dispatch_store;
 pub mod runtime_capability_privacy;
+#[cfg(test)]
+mod runtime_capability_provider_tests;
+pub mod runtime_capability_snapshot;
 pub mod runtime_capability_tools;
 pub mod sandbox;
 mod sandbox_uid;

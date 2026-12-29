@@ -17,6 +17,8 @@ pub use crate::mcp_errors::{
 };
 
 mod capabilities;
+mod runtime_dispatch;
+pub(crate) use runtime_dispatch::{RuntimeMcpGuard, RuntimeMcpLease};
 mod connection;
 mod reconcile;
 mod server;

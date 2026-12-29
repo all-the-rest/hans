@@ -21,6 +21,10 @@ mod hooks_impl;
 mod prompt_impl;
 #[path = "mcp_proposal_tool.rs"]
 mod proposal_impl;
+#[path = "agent_runtime_dispatch.rs"]
+mod runtime_dispatch_impl;
+#[path = "agent_runtime_capabilities.rs"]
+mod runtime_impl;
 #[path = "agent_subagent.rs"]
 mod subagent_impl;
 #[path = "agent_turn.rs"]

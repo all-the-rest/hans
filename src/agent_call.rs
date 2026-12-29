@@ -85,10 +85,22 @@ impl Agent {
         // Turn gate after the rate limit, before dispatch (`question`
         // exempt); an approval never widens the allowlist below.
         let mut gate_emit = |event: &Value| emit(event);
-        let gate_denied = self.gate_denied_for(session, username, &call, cancel, &mut gate_emit);
+        let gate_denied = self
+            .runtime_authorization(session, username, context, run_pins, &call.name)
+            .err()
+            .or_else(|| self.gate_denied_for(session, username, &call, cancel, &mut gate_emit));
         let started = Instant::now();
         let result = if let Some(message) = gate_denied {
             Err(message)
+        } else if crate::runtime_capability_privacy::private_tool(&call.name) {
+            self.runtime_command(
+                session,
+                username,
+                context,
+                run_pins,
+                &call.name,
+                &call.arguments,
+            )
         } else if call.name == "task" {
             if !spec.can_spawn {
                 Err(format!("the {} agent cannot spawn subagents", spec.id))
@@ -125,14 +137,7 @@ impl Agent {
                     .unwrap_or("");
                 let events = Arc::new(Mutex::new(Vec::new()));
                 let hooks = self.code_hooks(
-                    session,
-                    username,
-                    spec,
-                    depth,
-                    cancel,
-                    &events,
-                    run_pins,
-                    context.mcp_servers.as_deref(),
+                    session, username, spec, depth, cancel, &events, run_pins, context,
                 );
                 let result = crate::codemode::run(
                     &self.sandbox,
@@ -229,35 +234,85 @@ impl Agent {
                 }
             }
         } else if crate::browser::is_browser_call_name(&call.name) {
-            crate::browser::agent_call(
-                self,
-                &call.name,
-                &call.arguments,
-                username,
-                &session.id,
-                spec.id,
-                &context.permissions,
-                // Same effective subset that offered the tools: the
-                // session subset caps the run pin, never the reverse.
-                context.mcp_servers.as_deref(),
-                cancel,
-            )
+            (|| -> Result<String, String> {
+                let scope =
+                    self.runtime_authorization(session, username, context, run_pins, &call.name)?;
+                if let Some(scope) = scope.as_ref() {
+                    return self.runtime_browser_call(
+                        session,
+                        username,
+                        spec,
+                        run_pins,
+                        scope,
+                        &call.name,
+                        &call.arguments,
+                        cancel,
+                        &mut |tool, args| {
+                            let underlying = ToolCall {
+                                id: call.id.clone(),
+                                name: tool.to_string(),
+                                arguments: args.clone(),
+                            };
+                            let mut gate_emit = |event: &Value| emit(event);
+                            self.gate_denied_for(
+                                session,
+                                username,
+                                &underlying,
+                                cancel,
+                                &mut gate_emit,
+                            )
+                            .map_or(Ok(()), Err)
+                        },
+                    );
+                }
+                let permissions = context.permissions.as_slice();
+                let mcp = context.mcp_servers.as_deref();
+                crate::browser::agent_call(
+                    self,
+                    &call.name,
+                    &call.arguments,
+                    username,
+                    &session.id,
+                    spec.id,
+                    permissions,
+                    mcp,
+                    cancel,
+                )
+            })()
         } else if call.name.starts_with(crate::mcp::PREFIX) {
             // MCP tools are admin-configured helpers outside the sandbox.
             // The manager enforces the per-agent allowlist and the
             // session owner's role permission derived above.
-            self.mcp.call(
-                spec.id,
-                &call.name,
-                &call.arguments,
-                cancel,
-                &context.permissions,
-                Some(&crate::mcp::McpPrincipal {
-                    username: username.to_string(),
-                    session_id: Some(session.id.clone()),
-                }),
-                context.mcp_servers.as_deref(),
-            )
+            (|| -> Result<String, String> {
+                let scope =
+                    self.runtime_mcp_scope(session, username, context, run_pins, &call.name)?;
+                if let Some(scope) = scope.as_ref() {
+                    return self.runtime_mcp_call(
+                        session,
+                        username,
+                        spec,
+                        run_pins,
+                        scope,
+                        &call.name,
+                        &call.arguments,
+                        cancel,
+                    );
+                }
+                let permissions = context.permissions.as_slice();
+                let mcp = context.mcp_servers.as_deref();
+                self.mcp.call(
+                    spec.id,
+                    &call.name,
+                    &call.arguments,
+                    cancel,
+                    permissions,
+                    Some(&crate::mcp::McpPrincipal {
+                        username: username.to_string(),
+                        session_id: Some(session.id.clone()),
+                    }),
+                    mcp,
+                )
+            })()
         } else if !spec.tools.contains(&call.name.as_str()) {
             // The model can hallucinate a tool that was not offered.
             // Enforce the agent policy here as well, otherwise `plan`

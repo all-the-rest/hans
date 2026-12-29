@@ -60,7 +60,7 @@ fn open_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&decoded).map_err(|_| "invalid capability record".to_string())
 }
 
-fn read_selection_on(
+pub(crate) fn read_selection_on(
     conn: &Connection,
     crypto: &Crypto,
     owner: &str,

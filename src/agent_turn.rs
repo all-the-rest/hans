@@ -69,6 +69,14 @@ impl Agent {
             // #97: a reload between steps is visible on this step. Hans has
             // no in-turn retry path; every new step resolves again from the
             // same snapshot+manager policy.
+            if !provider.supports_runtime_capabilities()
+                && self
+                    .store
+                    .session_capability_state(&session.id, username)?
+                    .is_some()
+            {
+                return Err("runtime capabilities are not supported by this provider".to_string());
+            }
             let context = self.context_for_step_with_pins(
                 session,
                 username,
@@ -76,6 +84,15 @@ impl Agent {
                 effective_model.as_deref(),
                 &mut run_pins,
             );
+            if matches!(
+                context.runtime_mode,
+                super::runtime_impl::RuntimeMode::Blocked
+            ) {
+                return Err("runtime capability state unavailable".to_string());
+            }
+            if context.runtime_mode.opted_in() && !provider.supports_runtime_capabilities() {
+                return Err("runtime capabilities are not supported by this provider".to_string());
+            }
             let mut messages = vec![context.system_message.clone()];
             messages.extend(self.build_history(session, username)?);
 

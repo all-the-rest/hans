@@ -603,6 +603,32 @@ impl BrowserManager {
         session_servers: Option<&[String]>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<String, String> {
+        self.call_runtime(
+            tool,
+            args,
+            username,
+            session_id,
+            agent,
+            permissions,
+            session_servers,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_runtime(
+        &self,
+        tool: &str,
+        args: &Value,
+        username: &str,
+        session_id: &str,
+        agent: &str,
+        permissions: &[String],
+        session_servers: Option<&[String]>,
+        cancel: &Arc<AtomicBool>,
+        runtime: Option<crate::mcp::RuntimeMcpGuard<'_>>,
+    ) -> Result<String, String> {
         if !self.available(username, agent) || !is_browser_tool(tool) {
             return Err(self.gate_error());
         }
@@ -663,6 +689,7 @@ impl BrowserManager {
                 permissions,
                 session_servers,
                 cancel,
+                runtime,
             ),
         };
         {
