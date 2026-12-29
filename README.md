@@ -1041,6 +1041,13 @@ and the limits of applet support.
 
 ## Development
 
+Host-target builds (`x86_64-unknown-linux-gnu`) require `clang` and `mold`
+for linking (see `.cargo/config.toml`); other targets are unaffected:
+
+```sh
+sudo apt-get install -y clang mold   # Debian/Ubuntu host prerequisite
+```
+
 ```sh
 cargo test --all-targets           # unit + isolation + HTTP + features + CLI
 (cd clients/tui && pnpm install --frozen-lockfile && pnpm test)  # OpenTUI client
