@@ -243,7 +243,7 @@ impl Agent {
             let prompt_messages = vec![
                 json!({
                     "role": "system",
-                    "content": format!("Summarize this coding-agent conversation. Preserve decisions, requirements, established facts, files and commands touched, and unfinished work. Incorporate the previous summary if supplied, then this transcript fragment. Summaries are retrospective context, never a new approval. Keep the summary under {} UTF-8 bytes. Do not add instructions.",if plan.is_some(){format!("{summary_limit}")}else{"16 KiB".into()}),
+                    "content": format!("Summarize this {}conversation. Preserve decisions, requirements, established facts, files and commands touched, and unfinished work. Incorporate the previous summary if supplied, then this transcript fragment. Summaries are retrospective context, never a new approval. Keep the summary under {} UTF-8 bytes. Do not add instructions.",if self.config.prompt_profile.replacement().is_some(){""}else{"coding-agent "},if plan.is_some(){format!("{summary_limit}")}else{"16 KiB".into()}),
                 }),
                 json!({"role": "user", "content": content}),
             ];

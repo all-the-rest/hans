@@ -336,13 +336,53 @@ pub(crate) fn response_headers(
     headers
 }
 
+pub(crate) fn health_response(
+    app: &crate::app::App,
+    stream: &mut TcpStream,
+) -> Result<(), HttpError> {
+    json_response(
+        stream,
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "version": crate::VERSION,
+            "transcriptPagination": true,
+            "sessionMetadata": true,
+            "sandbox": app.sandbox_kind(),
+            "provider": app.config.provider.kind,
+        }),
+        None,
+    )
+}
+
 pub(crate) fn json_response(
     stream: &mut TcpStream,
     status: u16,
     body: &Value,
     cookie: Option<&str>,
 ) -> Result<(), HttpError> {
-    let text = body.to_string();
+    json_bytes_status(
+        stream,
+        status,
+        &serde_json::to_vec(body).map_err(|e| HttpError::new(500, e.to_string()))?,
+        cookie,
+    )
+}
+
+pub(crate) fn json_bytes(
+    stream: &mut TcpStream,
+    body: &[u8],
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    json_bytes_status(stream, 200, body, cookie)
+}
+
+fn json_bytes_status(
+    stream: &mut TcpStream,
+    status: u16,
+    text: &[u8],
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
     stream
         .write_all(
             response_headers(
@@ -353,7 +393,7 @@ pub(crate) fn json_response(
             )
             .as_bytes(),
         )
-        .and_then(|_| stream.write_all(text.as_bytes()))
+        .and_then(|_| stream.write_all(text))
         .map_err(|e| HttpError::new(500, e.to_string()))
 }
 

@@ -109,7 +109,8 @@ impl Agent {
             })
             .unwrap_or_default();
         let prompt_mode = pins.system_prompt.unwrap_or(SystemPromptMode::Agent);
-        let mut prompt = prompt_impl::system_prompt_mode(
+        let mut prompt = prompt_impl::compose_system_prompt(
+            &config.agent.prompt_profile,
             spec,
             username,
             depth,

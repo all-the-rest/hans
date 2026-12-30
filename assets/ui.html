@@ -195,6 +195,12 @@
   #scrim { display: none; }
   #messages { flex: 1; overflow-y: auto; padding: 24px 22px; min-height: 0; }
   .wrap { max-width: 860px; margin: 0 auto; display: grid; gap: 14px; }
+  .wrap[hidden] { display: none; }
+  #history-controls { display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  #history-controls[hidden], #history-load[hidden] { display: none; }
+  #history-load, .app-placeholder button { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+  #history-load:disabled { opacity: .6; cursor: default; }
+  .app-placeholder { display: grid; place-items: center; background: var(--panel-2); }
   .msg { display: grid; gap: 4px; }
   .msg .who { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
   .bubble { padding: 11px 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -434,6 +440,10 @@
         </div>
       </div>
     </section>
+    <div id="history-controls" hidden>
+      <button id="history-load" type="button">Load older messages</button>
+      <span id="history-status" role="status" aria-live="polite"></span>
+    </div>
     <section id="messages"></section>
     <form id="composer" aria-busy="false">
       <textarea id="input" placeholder="Ask Hans to inspect, build or change something in your workspace…"></textarea>
@@ -447,11 +457,21 @@
 <script>
 (function () {
   "use strict";
-  var state = { me: null, sessions: [], session: null, goal: null, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0, browser: { sessionID: null, attachmentID: null, role: null, tabID: null, frameID: null, width: 0, height: 0, control: "agent", leaseExpiresAt: null } };
+  var state = { me: null, sessions: [], session: null, goal: null, pagedHistory: false, opening: false, busy: false, stopping: false, stopStatus: "", toolEls: {}, agents: [], subagents: [], subagentStatus: {}, apps: {}, documents: {}, blocks: {}, uiSeq: 0, browser: { sessionID: null, attachmentID: null, role: null, tabID: null, frameID: null, width: 0, height: 0, control: "agent", leaseExpiresAt: null } };
   // Only the most recently requested open may apply its response. The initial
   // auto-open and a user click can overlap, and the older response would
   // otherwise replace the transcript (or the subagent bar) of the newer one.
   var openSeq = 0;
+  // A terminal stream event unlocks before the reader necessarily reaches EOF.
+  // A subsequent turn in the same session must not inherit that old reader.
+  var streamSeq = 0;
+  var sessionAbort = null;
+  var history = null;
+  var renderTarget = null;
+  var prependProtected = null;
+  var suppressScroll = false;
+  var followTail = true;
+  var appObserver = null;
   // The initial auto-open waits on `/api/agents`; a user click on a session
   // row can land first. Once the user has chosen a session, do not auto-open
   // a different one when that slower request finally resolves.
@@ -461,6 +481,12 @@
   var goalEventSeq = 0;
   var $ = function (id) { return document.getElementById(id); };
   var messagesEl = $("messages");
+  var historyControls = $("history-controls");
+  var historyLoad = $("history-load");
+  var historyStatus = $("history-status");
+  messagesEl.addEventListener("scroll", function () {
+    followTail = messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 48;
+  });
   var inputEl = $("input");
   var sendEl = $("send");
   var stopEl = $("stop");
@@ -524,7 +550,9 @@
         var data = null;
         try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
         if (!response.ok) {
-          throw new Error((data && data.message) || ("HTTP " + response.status));
+          var error = new Error((data && data.message) || ("HTTP " + response.status));
+          error.status = response.status;
+          throw error;
         }
         return data;
       });
@@ -549,7 +577,7 @@
   function syncComposer() {
     sendEl.hidden = state.busy;
     stopEl.hidden = !state.busy;
-    sendEl.disabled = state.busy;
+    sendEl.disabled = state.busy || state.opening;
     stopEl.disabled = !state.busy || state.stopping;
     composerEl.setAttribute("aria-busy", String(state.busy));
     ["goal-pause", "goal-resume", "goal-verify", "goal-clear"].forEach(function (id) {
@@ -572,37 +600,46 @@
   function stopTurn() {
     if (!state.busy || state.stopping || !state.session) return;
     var sessionID = state.session.id;
+    var seq = openSeq;
+    var turn = streamSeq;
     state.stopping = true;
     setStopStatus("stopping…");
     syncComposer();
     api("/api/sessions/" + encodeURIComponent(sessionID) + "/interrupt", { method: "POST" })
       .then(function (result) {
-        setStopStatus(result && result.interrupted ? "stopped" : "no running turn");
+        if (streamCurrent(sessionID, seq, turn)) setStopStatus(result && result.interrupted ? "stopped" : "no running turn");
       })
       .catch(function (error) {
+        if (!streamCurrent(sessionID, seq, turn)) return;
         setStopStatus("stop failed · " + (error && error.message ? error.message : String(error)));
         showError(error);
         setStatus(state.stopStatus);
       })
       .then(function () {
+        if (!streamCurrent(sessionID, seq, turn)) return;
         state.stopping = false;
         syncComposer();
       });
   }
 
-  function scrollDown() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+  function scrollDown(force) {
+    if (force) followTail = true;
+    if (!suppressScroll && followTail) messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
 
   function clearMessages() {
+    clearApps();
     messagesEl.textContent = "";
-    state.toolEls = {};
-    state.documents = {};
-    state.blocks = {};
+    state.toolEls = Object.create(null);
+    state.documents = Object.create(null);
+    state.blocks = Object.create(null);
+    followTail = true;
     var wrap = el("div", "wrap");
     wrap.id = "wrap";
     messagesEl.appendChild(wrap);
   }
 
-  function wrapEl() { return $("wrap"); }
+  function wrapEl() { return renderTarget || $("wrap"); }
 
   function addMessage(role, text) {
     var node = el("div", "msg " + role);
@@ -653,20 +690,76 @@
     if (node) node.textContent = text || "";
   }
 
-  function showAppFallback(card, url, reason) {
-    var fallback = card.querySelector(".app-fallback");
+  function clearApps() {
+    if (appObserver) appObserver.disconnect();
+    appObserver = null;
+    Object.keys(state.apps).forEach(function (id) {
+      clearTimeout(state.apps[id].timer);
+    });
+    state.apps = Object.create(null);
+  }
+
+  function currentApp(entry) { return state.apps[entry.id] === entry && entry.card.isConnected; }
+
+  function showAppFallback(entry, url, reason) {
+    if (state.apps[entry.id] !== entry) return;
+    if (appObserver) appObserver.unobserve(entry.card);
+    clearTimeout(entry.timer);
+    entry.timer = null;
+    if (entry.placeholder) entry.placeholder.remove();
+    entry.placeholder = null;
+    if (entry.frame) entry.frame.remove();
+    entry.frame = null;
+    entry.finished = true;
+    var fallback = entry.card.querySelector(".app-fallback");
     if (!fallback) {
       fallback = el("div", "app-fallback");
-      card.appendChild(fallback);
+      entry.card.appendChild(fallback);
     }
     fallback.textContent = "";
     fallback.appendChild(el("span", "", reason ? reason + " — URL: " : "URL: "));
     fallback.appendChild(el("code", "", url));
-    var frame = card.querySelector("iframe");
-    if (frame) {
-      frame.remove();
-      if (state.apps[card.dataset.appId]) state.apps[card.dataset.appId].frame = null;
+  }
+
+  function activateApp(entry) {
+    if (!currentApp(entry) || entry.frame || entry.finished) return;
+    if (appObserver) appObserver.unobserve(entry.card);
+    var frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("allow", "clipboard-write; fullscreen; autoplay");
+    frame.title = entry.title;
+    frame.style.height = entry.height + "px";
+    entry.frame = frame;
+    frame.addEventListener("load", function () {
+      if (currentApp(entry) && entry.frame === frame) clearTimeout(entry.timer);
+    });
+    frame.addEventListener("error", function () {
+      if (currentApp(entry) && entry.frame === frame) showAppFallback(entry, entry.url, "app failed to load");
+    });
+    // Start the fallback clock only on actual network activation, never on a
+    // placeholder which may remain offscreen for the entire session.
+    frame.src = entry.url;
+    entry.placeholder.replaceWith(frame);
+    entry.placeholder = null;
+    entry.timer = setTimeout(function () {
+      if (currentApp(entry) && entry.frame === frame) showAppFallback(entry, entry.url, "app did not load");
+    }, 10000);
+  }
+
+  function observeApp(entry) {
+    // When IntersectionObserver is unavailable, the explicit button is the
+    // fallback, not eager loading of every embedded URL.
+    if (!("IntersectionObserver" in window)) return;
+    if (!appObserver) {
+      appObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (intersection) {
+          var app = state.apps[intersection.target.dataset.appId];
+          if (intersection.isIntersecting && app && app.card === intersection.target) activateApp(app);
+        });
+      }, { root: messagesEl });
     }
+    appObserver.observe(entry.card);
   }
 
   function addAppCard(block) {
@@ -684,32 +777,28 @@
     if (badge) head.appendChild(el("span", "app-badge", badge));
     head.appendChild(el("span", "", "sandbox"));
     card.appendChild(head);
-    var entry = { id: id, card: card, frame: null };
+    var height = Number(block.height);
+    var entry = { id: id, card: card, frame: null, timer: null, placeholder: null, finished: false,
+      title: title, url: url && url.href, height: height >= 120 && height <= 640 ? Math.round(height) : 320 };
     state.apps[id] = entry;
     state.blocks["applet:" + id] = { node: card, kind: "applet", id: id };
     wrapEl().appendChild(card);
-    scrollDown();
     if (!url || url.protocol !== "https:") {
-      showAppFallback(card, raw, "only https URLs can be embedded");
+      showAppFallback(entry, raw, "only https URLs can be embedded");
+      scrollDown();
       return card;
     }
-    var frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
-    frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.setAttribute("allow", "clipboard-write; fullscreen; autoplay");
-    frame.title = title;
-    frame.src = url.href;
-    var height = Number(block.height);
-    frame.style.height = (height >= 120 && height <= 640 ? Math.round(height) : 320) + "px";
-    var loaded = false;
-    frame.addEventListener("load", function () { loaded = true; });
-    frame.addEventListener("error", function () { showAppFallback(card, url.href, "app failed to load"); });
-    setTimeout(function () {
-      if (!loaded && card.isConnected) showAppFallback(card, url.href, "app did not load");
-    }, 10000);
-    card.appendChild(frame);
+    var placeholder = el("div", "app-placeholder");
+    placeholder.style.height = entry.height + "px";
+    var activate = el("button", "", "Load app");
+    activate.type = "button";
+    activate.addEventListener("click", function () { activateApp(entry); });
+    placeholder.appendChild(activate);
+    entry.placeholder = placeholder;
+    card.appendChild(placeholder);
     card.appendChild(el("div", "app-status"));
-    entry.frame = frame;
+    observeApp(entry);
+    scrollDown();
     return card;
   }
 
@@ -1221,7 +1310,16 @@
         if (block.kind === "subagent" && !id && typeof block.session_id === "string") id = block.session_id;
         key = id ? block.kind + ":" + id : (scope ? scope + ":" : "") + block.kind + "#" + index;
       }
-      if (key && state.blocks[key]) { updateBlock(state.blocks[key], block); return; }
+      if (key && state.blocks[key]) {
+        if (!prependProtected || !prependProtected.blocks.has(key)) updateBlock(state.blocks[key], block);
+        // Historical document revisions remain available for diffing without
+        // replacing an already known revision or downgrading the latest card.
+        else if (block.kind === "document") {
+          var doc = state.documents[block.id];
+          if (doc && !doc.revisions[Number(block.revision)]) addDocumentCard(block);
+        }
+        return;
+      }
       var node = null;
       if (block.kind === "text") node = renderTextBlock(block, context);
       else if (block.kind === "tool") node = renderToolBlock(block);
@@ -1248,33 +1346,10 @@
   }
 
   function postAppMessage(content, entry) {
-    if (!state.session) {
-      showError(new Error("No session is open — retry after a session is loaded"));
-      return;
-    }
-    var sessionID = state.session.id;
-    addMessage("user", content);
-    fetch("/api/sessions/" + encodeURIComponent(sessionID) + "/messages", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content: content })
-    }).then(function (response) {
-      if (response.status === 409) {
-        throw new Error("HTTP 409 — the run is still active; retry after it completes");
-      }
-      if (!response.ok) {
-        return response.text().then(function (body) {
-          var message = "HTTP " + response.status;
-          try { message = JSON.parse(body).message || message; } catch (e) {}
-          throw new Error(message);
-        });
-      }
-      return consumeEvents(response.body);
-    }).catch(function (error) {
-      var text = error && error.message ? error.message : String(error);
-      appStatus(entry && entry.card, text);
-      showError(error);
+    if (!isOwner() || state.opening) return;
+    if (state.busy) { appStatus(entry.card, "Wait for the current turn to finish"); return; }
+    postStream("/messages", { content: content }, content, function (text) {
+      if (currentApp(entry)) appStatus(entry.card, text);
     });
   }
 
@@ -1371,21 +1446,25 @@
       option.value = name;
       targets.appendChild(option);
     });
-    return api("/api/sessions/" + encodeURIComponent(state.session.id) + "/shares")
-      .then(renderShareState)
-      .catch(function (error) { shareStatus(error.message); });
+    var id = state.session.id;
+    var seq = openSeq;
+    return api("/api/sessions/" + encodeURIComponent(id) + "/shares")
+      .then(function (result) { if (sessionCurrent(id, seq)) renderShareState(result); })
+      .catch(function (error) { if (sessionCurrent(id, seq)) shareStatus(error.message); });
   }
 
   function shareChange(path, options, message) {
     var sessionID = state.session && state.session.id;
     if (!sessionID) return;
+    var seq = openSeq;
     api("/api/sessions/" + encodeURIComponent(sessionID) + path, options)
-      .then(function () { return loadShares(); })
+      .then(function () { if (sessionCurrent(sessionID, seq)) return loadShares(); })
       .then(function () {
+        if (!sessionCurrent(sessionID, seq)) return;
         shareStatus(message);
         return loadSessions();
       })
-      .catch(function (error) { shareStatus(error.message); });
+      .catch(function (error) { if (sessionCurrent(sessionID, seq)) shareStatus(error.message); });
   }
 
   function grantShare() {
@@ -1425,8 +1504,11 @@
           if (!confirm("Delete this session and its messages?")) return;
           api("/api/sessions/" + encodeURIComponent(session.id), { method: "DELETE" }).then(function () {
             if (state.session && state.session.id === session.id) {
-              state.session = null;
+              openSeq += 1;
+              cancelHistory();
+              clearVisibleSession();
               $("title").textContent = "Hans";
+              composerEl.hidden = false;
               showEmpty();
             }
             return loadSessions();
@@ -1458,10 +1540,11 @@
   }
 
   function loadSessions() {
+    var seq = openSeq;
     return api("/api/sessions").then(function (result) {
       state.sessions = result.data || [];
       renderSessions();
-    }).catch(showError);
+    }).catch(function (error) { if (seq === openSeq) showError(error); });
   }
 
   function loadAgents() {
@@ -1496,8 +1579,9 @@
 
   function loadSubagents(id) {
     if (!id) { state.subagents = []; renderSubagents(); return Promise.resolve(); }
+    var seq = openSeq;
     return api("/api/sessions/" + encodeURIComponent(id) + "/children").then(function (result) {
-      if (!state.session || state.session.id !== id) return;
+      if (!sessionCurrent(id, seq)) return;
       state.subagents = result.data || [];
       renderSubagents();
     }).catch(function () {});
@@ -1515,6 +1599,8 @@
   }
 
   function showError(error) {
+    if (!wrapEl()) clearMessages();
+    wrapEl().hidden = false;
     addMessage("error", error && error.message ? error.message : String(error));
     setStatus("");
   }
@@ -1549,8 +1635,7 @@
     wrap.appendChild(box);
   }
 
-  function renderStored(messages) {
-    clearMessages();
+  function renderStoredRows(messages) {
     messages.forEach(function (message, index) {
       if (!plainObject(message)) return;
       var blocks = Array.isArray(message.blocks) ? message.blocks : null;
@@ -1571,7 +1656,8 @@
         // derived blocks no longer contain the tool card created by the
         // assistant's call. Close that paired card here, otherwise a stored
         // transcript shows it as "running…" forever next to the subagent.
-        if (message.role === "tool" && typeof message.tool_call_id === "string" && message.tool_call_id) {
+        if (message.role === "tool" && typeof message.tool_call_id === "string" && message.tool_call_id
+            && (!prependProtected || !prependProtected.tools.has(message.tool_call_id))) {
           var output = typeof message.content === "string" ? message.content : "";
           finishToolCall(message.tool_call_id, !/^Error:/.test(output), output);
         }
@@ -1582,16 +1668,48 @@
         if (message.content) addMessage(message.role === "command" ? "user" : message.role, message.content);
         if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
           message.tool_calls.forEach(function (call) {
-            addToolCall(call.id, call.name, call.arguments || {});
+            if (!prependProtected || !prependProtected.tools.has(call.id)) addToolCall(call.id, call.name, call.arguments || {});
           });
         }
       } else if (message.role === "note") {
         if (message.content) addMessage("note", message.content);
       } else if (message.role === "tool") {
-        finishToolCall(message.tool_call_id, !/^Error:/.test(message.content), message.content);
+        if (!prependProtected || !prependProtected.tools.has(message.tool_call_id)) {
+          finishToolCall(message.tool_call_id, !/^Error:/.test(message.content), message.content);
+        }
       }
     });
-    scrollDown();
+  }
+
+  function renderStored(messages) {
+    clearMessages();
+    suppressScroll = true;
+    try { renderStoredRows(messages); }
+    finally { suppressScroll = false; }
+    scrollDown(true);
+  }
+
+  function prependStored(messages) {
+    var wrap = wrapEl();
+    var viewport = messagesEl.getBoundingClientRect();
+    var anchor = Array.from(wrap.children).find(function (node) {
+      var rect = node.getBoundingClientRect();
+      return rect.bottom > viewport.top && rect.top < viewport.bottom;
+    });
+    var anchorTop = anchor && anchor.getBoundingClientRect().top;
+    var oldHeight = messagesEl.scrollHeight;
+    var oldTop = messagesEl.scrollTop;
+    var staging = document.createElement("div");
+    renderTarget = staging;
+    prependProtected = { blocks: new Set(Object.keys(state.blocks)), tools: new Set(Object.keys(state.toolEls)) };
+    suppressScroll = true;
+    try { renderStoredRows(messages); }
+    finally { renderTarget = null; prependProtected = null; suppressScroll = false; }
+    var fragment = document.createDocumentFragment();
+    while (staging.firstChild) fragment.appendChild(staging.firstChild);
+    wrap.insertBefore(fragment, wrap.firstChild);
+    if (anchor && anchor.isConnected) messagesEl.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    else messagesEl.scrollTop = oldTop + messagesEl.scrollHeight - oldHeight;
   }
 
   // ── Owner browser pane (#148) ──────────────────────────────────────────
@@ -1657,8 +1775,11 @@
 
   function loadBrowserControl() {
     if (!state.session) return Promise.resolve();
-    return api("/api/sessions/" + encodeURIComponent(state.session.id) + "/browser/control")
+    var id = state.session.id;
+    var seq = openSeq;
+    return api("/api/sessions/" + encodeURIComponent(id) + "/browser/control")
       .then(function (view) {
+        if (!sessionCurrent(id, seq)) return;
         if (plainObject(view)) {
           state.browser.control = view.control === "owner" ? "owner" : "agent";
           state.browser.leaseExpiresAt = view.leaseExpiresAt || null;
@@ -1835,53 +1956,216 @@
     browserAction("click", { x: Math.round(x), y: Math.round(y), button: "left" });
   });
 
-  function openSession(id) {
-    if (state.busy) return;
-    setDrawer(false);
-    var seq = ++openSeq;
-    return api("/api/sessions/" + encodeURIComponent(id)).then(function (session) {
-      if (seq !== openSeq) return;
-      state.session = session;
-      $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
-      composerEl.hidden = !isOwner();
-      sharingEl.hidden = true;
-      shareStatus("");
-      syncShareButton();
-      renderGoal(session.goal || null);
-      renderSessions();
-      renderStored(session.messages || []);
-      loadSubagents(session.id);
-      loadShares();
-      browserOnSession();
-      inputEl.focus();
-    }).catch(showError);
+  function sessionCurrent(id, seq) {
+    return seq === openSeq && !!state.session && state.session.id === id;
   }
+
+  function streamCurrent(id, seq, turn) {
+    return streamSeq === turn && sessionCurrent(id, seq);
+  }
+
+  function cancelHistory() {
+    if (sessionAbort) sessionAbort.abort();
+    sessionAbort = null;
+    history = null;
+    updateHistoryControls();
+  }
+
+  function clearVisibleSession() {
+    state.session = null;
+    state.subagents = [];
+    state.subagentStatus = {};
+    renderSubagents();
+    renderGoal(null);
+    composerEl.hidden = true;
+    sharingEl.hidden = true;
+    shareStatus("");
+    syncShareButton();
+    browserOnSession();
+    clearMessages();
+    renderSessions();
+  }
+
+  function beginSessionChange() {
+    openSeq += 1;
+    cancelHistory();
+    sessionAbort = new AbortController();
+    state.opening = true;
+    clearVisibleSession();
+    wrapEl().hidden = true;
+    syncComposer();
+    return openSeq;
+  }
+
+  function updateHistoryControls() {
+    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited);
+    historyLoad.hidden = !history || !(history.error || history.nextBefore);
+    historyLoad.disabled = !!(history && history.pending);
+    historyLoad.textContent = history && history.error
+      ? (history.failedInitial ? "Retry transcript" : "Retry older messages") : "Load older messages";
+    historyStatus.textContent = !history ? "" : history.pending === "initial" ? "Loading recent transcript…"
+      : history.pending === "older" ? "Loading older messages…" : history.error || (history.legacyLimited
+        ? "Server does not support history paging; at most 1,000 messages are shown." : "");
+  }
+
+  function historyError(error) {
+    if (error && error.status === 413) return "A complete transcript turn exceeds the server's page limit; no messages were silently skipped.";
+    return "Could not load transcript: " + (error && error.message ? error.message : String(error));
+  }
+
+  function accessLost(error) {
+    return error && (error.status === 401 || error.status === 403 || error.status === 404);
+  }
+
+  function requireSessionMetadata(session, id) {
+    if (!plainObject(session) || session.id !== id || typeof session.username !== "string") {
+      throw new Error("Invalid session metadata");
+    }
+    return session;
+  }
+
+  function fetchMetadata(id, signal) {
+    var path = "/api/sessions/" + encodeURIComponent(id) + (state.pagedHistory ? "/metadata" : "");
+    return api(path, { signal: signal }).then(function (session) { return requireSessionMetadata(session, id); });
+  }
+
+  function fetchTranscriptPage(id, before, signal) {
+    var path = "/api/sessions/" + encodeURIComponent(id) + "/messages?limit=20";
+    if (before !== null) path += "&before=" + encodeURIComponent(before);
+    return api(path, { signal: signal }).then(function (page) {
+      if (!plainObject(page) || !Array.isArray(page.messages) || page.messages.length > 1024
+          || !(page.nextBefore === null || (typeof page.nextBefore === "string" && /^[1-9][0-9]{0,18}$/.test(page.nextBefore)))) {
+        throw new Error("Invalid transcript page");
+      }
+      var previous = 0;
+      page.messages.forEach(function (message) {
+        if (!plainObject(message) || !Number.isSafeInteger(message.id) || message.id <= previous
+            || (before !== null && BigInt(message.id) >= BigInt(before))) throw new Error("Invalid transcript order");
+        previous = message.id;
+      });
+      if (page.nextBefore !== null && (!page.messages.length || String(page.messages[0].id) !== page.nextBefore
+          || (before !== null && BigInt(page.nextBefore) >= BigInt(before)))) throw new Error("Invalid transcript cursor");
+      return page;
+    });
+  }
+
+  function finishOpen(session, page) {
+    state.session = session;
+    state.opening = false;
+    $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
+    composerEl.hidden = !isOwner();
+    syncComposer();
+    sharingEl.hidden = true;
+    shareStatus("");
+    syncShareButton();
+    renderGoal(session.goal || null);
+    renderSessions();
+    renderStored(page.messages);
+    history.pending = null;
+    history.nextBefore = page.nextBefore;
+    history.legacyLimited = !state.pagedHistory && page.messages.length >= 1000;
+    updateHistoryControls();
+    loadSubagents(session.id);
+    loadShares();
+    browserOnSession();
+    if (!panelEl.classList.contains("open") && isOwner()) inputEl.focus();
+  }
+
+  function openSession(id, preserveDrawer) {
+    if (state.busy) return;
+    if (!preserveDrawer) setDrawer(false);
+    var seq = beginSessionChange();
+    $("title").textContent = "Hans";
+    history = { id: id, seq: seq, pending: "initial", nextBefore: null, error: "", failedInitial: false, legacyLimited: false };
+    updateHistoryControls();
+    var signal = sessionAbort.signal;
+    var request = state.pagedHistory
+      ? Promise.all([fetchMetadata(id, signal), fetchTranscriptPage(id, null, signal)])
+      : fetchMetadata(id, signal).then(function (session) {
+          if (!Array.isArray(session.messages)) throw new Error("Invalid legacy transcript");
+          return [session, { messages: session.messages, nextBefore: null }];
+        });
+    return request.then(function (result) {
+      if (seq !== openSeq) return;
+      finishOpen(result[0], result[1]);
+    }).catch(function (error) {
+      if (seq !== openSeq) return;
+      sessionAbort.abort();
+      state.opening = false;
+      clearVisibleSession();
+      syncComposer();
+      $("title").textContent = "Transcript unavailable";
+      history.pending = null;
+      history.error = historyError(error);
+      history.failedInitial = true;
+      updateHistoryControls();
+    });
+  }
+
+  function loadOlder() {
+    var current = history;
+    if (!current || current.pending) return;
+    if (current.failedInitial) { openSession(current.id, true); return; }
+    if (current.nextBefore === null || !sessionCurrent(current.id, current.seq)) return;
+    var before = current.nextBefore;
+    current.pending = "older";
+    current.error = "";
+    updateHistoryControls();
+    fetchTranscriptPage(current.id, before, sessionAbort.signal).then(function (page) {
+      if (history !== current || !sessionCurrent(current.id, current.seq)) return;
+      prependStored(page.messages);
+      current.nextBefore = page.nextBefore;
+      current.pending = null;
+      updateHistoryControls();
+    }).catch(function (error) {
+      if (history !== current || !sessionCurrent(current.id, current.seq)) return;
+      current.pending = null;
+      current.error = historyError(error);
+      if (accessLost(error)) {
+        sessionAbort.abort();
+        setBusy(false);
+        clearVisibleSession();
+        current.nextBefore = null;
+        current.failedInitial = true;
+        $("title").textContent = "Transcript unavailable";
+      }
+      updateHistoryControls();
+    });
+  }
+  historyLoad.addEventListener("click", loadOlder);
 
   function newSession() {
     if (state.busy) return;
-    // Supersede any open still in flight so it cannot restore the old session.
     userOpened = true;
-    openSeq += 1;
+    var seq = beginSessionChange();
     var agent = agentEl.value || "general";
     api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
+      if (seq !== openSeq) return;
       state.session = session;
+      state.opening = false;
       composerEl.hidden = false;
+      syncComposer();
       sharingEl.hidden = true;
       shareStatus("");
       syncShareButton();
       browserOnSession();
       renderGoal(null);
-      // On narrow viewports the list is an off-canvas drawer; leaving it open
-      // would hide the new (empty) transcript and composer (#15).
       setDrawer(false);
       $("title").textContent = (session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "New session");
       state.subagents = [];
       renderSubagents();
       return loadSessions().then(function () {
+        if (!sessionCurrent(session.id, seq)) return;
         showEmpty();
         inputEl.focus();
       });
-    }).catch(showError);
+    }).catch(function (error) {
+      if (seq !== openSeq) return;
+      state.opening = false;
+      composerEl.hidden = false;
+      syncComposer();
+      showError(error);
+    });
   }
 
   function handleUiEvent(event) {
@@ -1897,7 +2181,7 @@
   window.hansRenderBlocks = renderBlocks;
   window.hansRenderStored = renderStored;
 
-  function handleEvent(event) {
+  function handleEvent(event, turn) {
     if (!event || typeof event !== "object") return;
     if (event.type === "ui") { handleUiEvent(event); return; }
     if (event.type === "goal") { goalEventSeq += 1; renderGoal(event.goal); return; }
@@ -1931,17 +2215,32 @@
       // Auto-verification emits `goal` after this `done`; if that live event
       // arrived first, an older session snapshot must not repaint the bar.
       var goalSeq = goalEventSeq;
-      loadSessions().then(function () {
-        if (state.session) {
-          return api("/api/sessions/" + encodeURIComponent(state.session.id)).then(function (session) {
-            state.session = session;
-            $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
-            if (goalSeq === goalEventSeq) renderGoal(session.goal || null);
-            renderSessions();
-            loadSubagents(session.id);
-          });
+      var sessionID = state.session && state.session.id;
+      var seq = openSeq;
+      if (sessionID) loadSessions().then(function () {
+        if (!streamCurrent(sessionID, seq, turn)) return;
+        return fetchMetadata(sessionID, sessionAbort && sessionAbort.signal).then(function (session) {
+          if (!streamCurrent(sessionID, seq, turn)) return;
+          state.session = session;
+          $("title").textContent = (session.agent && session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "Untitled session");
+          if (goalSeq === goalEventSeq) renderGoal(session.goal || null);
+          renderSessions();
+          loadSubagents(session.id);
+        });
+      }).catch(function (error) {
+        if (!streamCurrent(sessionID, seq, turn) || !accessLost(error)) return;
+        if (sessionAbort) sessionAbort.abort();
+        setBusy(false);
+        clearVisibleSession();
+        if (history) {
+          history.pending = null;
+          history.nextBefore = null;
+          history.error = historyError(error);
+          history.failedInitial = true;
+          updateHistoryControls();
         }
-      }).catch(function () {});
+        $("title").textContent = "Transcript unavailable";
+      });
     } else if (event.type === "error") {
       addMessage("error", event.message || "unknown error");
       setStatus(state.stopStatus || "");
@@ -1954,22 +2253,38 @@
 
   function send(event) {
     event.preventDefault();
-    if (state.busy) return;
+    if (state.busy || state.opening) return;
     var text = inputEl.value.trim();
     if (!text) return;
     if (!state.session) {
+      userOpened = true;
+      var seq = beginSessionChange();
       var agent = agentEl.value || "general";
       api("/api/sessions", { method: "POST", body: { agent: agent } }).then(function (session) {
+        if (seq !== openSeq) return;
         state.session = session;
+        state.opening = false;
+        composerEl.hidden = false;
+        syncComposer();
         $("title").textContent = (session.agent !== "general" ? "[" + session.agent + "] " : "") + (session.title || "New session");
-        return loadSessions();
-      }).then(function () { submitText(text); }).catch(showError);
+        browserOnSession();
+        clearMessages();
+        return loadSessions().then(function () {
+          if (sessionCurrent(session.id, seq)) submitText(text);
+        });
+      }).catch(function (error) {
+        if (seq !== openSeq) return;
+        state.opening = false;
+        composerEl.hidden = false;
+        syncComposer();
+        showError(error);
+      });
       return;
     }
     submitText(text);
   }
 
-  function consumeEvents(body) {
+  function consumeEvents(body, sessionID, seq, turn) {
     var reader = body.getReader();
     var decoder = new TextDecoder();
     var buffer = "";
@@ -1977,6 +2292,7 @@
       return reader.read().then(function (result) {
         // Stream end without a done event is a disconnect: never leave the
         // composer disabled with no running turn to stop.
+        if (!streamCurrent(sessionID, seq, turn)) { reader.cancel().catch(function () {}); return; }
         if (result.done) { setBusy(false); return; }
         buffer += decoder.decode(result.value, { stream: true });
         var blocks = buffer.split("\n\n");
@@ -1984,7 +2300,8 @@
         blocks.forEach(function (block) {
           block.split("\n").forEach(function (line) {
             if (line.indexOf("data:") !== 0) return;
-            try { handleEvent(JSON.parse(line.slice(5).trim())); } catch (e) {}
+            if (!streamCurrent(sessionID, seq, turn)) return;
+            try { handleEvent(JSON.parse(line.slice(5).trim()), turn); } catch (e) {}
           });
         });
         return pump();
@@ -1996,13 +2313,23 @@
   // One POST + SSE path for messages and commands: same auth, ownership, rate
   // limit and audit. Widget buttons (document accept/reject) call it too.
   function postStream(path, body, displayText, onError) {
-    if (!state.session) {
-      var error = new Error("No session is open — retry after a session is loaded");
+    if (!isOwner() || state.opening) {
+      var error = new Error("No writable session is open — retry after a session is loaded");
       if (onError) onError(error.message);
       showError(error);
       return;
     }
+    if (state.busy) {
+      if (onError) onError("Wait for the current turn to finish");
+      setStatus("Wait for the current turn to finish");
+      return;
+    }
     var sessionID = state.session.id;
+    var seq = openSeq;
+    var turn = ++streamSeq;
+    // Explicit submissions return to the newest edge; incoming events do not
+    // pull a reader away from the older transcript they chose to inspect.
+    followTail = true;
     addMessage("user", displayText);
     setStopStatus("");
     setBusy(true);
@@ -2024,8 +2351,13 @@
           throw new Error(message);
         });
       }
-      return consumeEvents(response.body);
+      if (!streamCurrent(sessionID, seq, turn)) {
+        if (response.body) response.body.cancel().catch(function () {});
+        return;
+      }
+      return consumeEvents(response.body, sessionID, seq, turn);
     }).catch(function (error) {
+      if (!streamCurrent(sessionID, seq, turn)) return;
       if (onError) onError(error && error.message ? error.message : String(error));
       showError(error);
       setBusy(false);
@@ -2096,7 +2428,13 @@
       event.target.checked ? "Public access enabled." : "Public access disabled.");
   });
 
-  api("/api/me").then(function (me) {
+  state.opening = true;
+  syncComposer();
+  Promise.all([api("/api/me"), api("/api/health")]).then(function (result) {
+    var me = result[0];
+    var health = result[1];
+    if (!plainObject(health) || health.ok !== true) throw new Error("Could not negotiate transcript capabilities");
+    state.pagedHistory = health.transcriptPagination === true && health.sessionMetadata === true;
     state.me = me;
     syncShareButton();
     $("user").textContent = me.username;
@@ -2114,14 +2452,16 @@
     $("sandbox").title = me.sandbox === "landlock"
       ? "Every command runs with a private UID, Landlock filesystem rules and a seccomp filter. No access to other users' workspaces. " + networkText
       : "Filesystem-only fallback: separate directories per user, but no kernel isolation; network restrictions apply only with Landlock.";
-    return loadSessions();
-  }).then(function () {
-    return loadAgents();
+    return Promise.all([loadSessions(), loadAgents()]);
   }).then(function () {
     if (userOpened) return;
-    if (state.sessions.length > 0) return openSession(state.sessions[0].id);
+    if (state.sessions.length > 0) return openSession(state.sessions[0].id, true);
+    state.opening = false;
+    syncComposer();
     showEmpty();
   }).catch(function (error) {
+    state.opening = false;
+    syncComposer();
     showError(error);
   });
 })();

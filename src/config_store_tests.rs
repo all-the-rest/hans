@@ -215,3 +215,40 @@ fn summary_carries_only_generation_keys_and_outcome() {
     assert!(keys.is_empty());
     assert!(!format!("{:?}", invalid.detail()).contains(MARKER));
 }
+
+#[test]
+fn operator_prompt_profile_only_changes_on_restart_and_removal_restores_default() {
+    let f = fixture();
+    let initial = f.store.config().agent.prompt_profile.fingerprint();
+    let mut changed = f.value.clone();
+    changed["agent"] = json!({"promptProfile":{"productName":"OpenChat","append":[{"id":"app","text":"Use concise answers."}]}});
+    write_private(&f.path, &changed);
+    assert_eq!(
+        f.store.reload(),
+        ReloadOutcome::RestartRequired {
+            keys: vec!["agent".into()]
+        }
+    );
+    assert_eq!(f.store.config().agent.prompt_profile.fingerprint(), initial);
+    let restarted = load_config(&f.path).unwrap();
+    assert_eq!(restarted.agent.prompt_profile.product_name(), "OpenChat");
+    assert_ne!(restarted.agent.prompt_profile.fingerprint(), initial);
+    changed["agent"]["promptProfile"]["append"][0]["id"] = json!("invalid id");
+    write_private(&f.path, &changed);
+    assert!(load_config(&f.path).is_err());
+    assert_eq!(
+        f.store.reload(),
+        ReloadOutcome::Invalid {
+            reason: InvalidReason::Invalid
+        }
+    );
+    write_private(&f.path, &f.value);
+    assert_eq!(
+        load_config(&f.path)
+            .unwrap()
+            .agent
+            .prompt_profile
+            .fingerprint(),
+        initial
+    );
+}

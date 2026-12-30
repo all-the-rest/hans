@@ -270,6 +270,7 @@ pub(crate) fn get_session(
     username: &str,
     public_allowed: bool,
     grants_allowed: bool,
+    include_messages: bool,
 ) -> HandlerResult {
     let Some(session) = app
         .store
@@ -278,21 +279,28 @@ pub(crate) fn get_session(
     else {
         return Err(HttpError::new(404, "Not found"));
     };
-    let mut messages = app
-        .store
-        .list_readable_messages(session_id, username, public_allowed, grants_allowed, 1000)
-        .map_err(|e| HttpError::new(500, e))?;
-    if session.username != username {
-        // Share grantees and public viewers may read the transcript but not
-        // the owner's automation run options.
-        for message in &mut messages {
-            if let Some(metadata) = message.metadata.as_mut() {
-                crate::run_pins::strip_metadata(metadata);
+    let mut body = crate::models_http::session_value(app, &session);
+    // Keep the core messages key reserved during plugin projection even for
+    // metadata-only callers; remove it only at the end. Never read history
+    // merely to discard it on the lightweight route.
+    body["messages"] = if include_messages {
+        let mut messages = app
+            .store
+            .list_readable_messages(session_id, username, public_allowed, grants_allowed, 1000)
+            .map_err(|e| HttpError::new(500, e))?;
+        if session.username != username {
+            // Share grantees and public viewers may read the transcript but not
+            // the owner's automation run options.
+            for message in &mut messages {
+                if let Some(metadata) = message.metadata.as_mut() {
+                    crate::run_pins::strip_metadata(metadata);
+                }
             }
         }
-    }
-    let mut body = crate::models_http::session_value(app, &session);
-    body["messages"] = serde_json::to_value(messages).unwrap_or(Value::Null);
+        serde_json::to_value(messages).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     if session.username == username {
         // Core owner-only fields first, then plugin fields: a plugin can add
         // fields but never replace one the core already set.
@@ -349,6 +357,11 @@ pub(crate) fn get_session(
                     object.insert("goal".to_string(), Value::Null);
                 }
             }
+        }
+    }
+    if !include_messages {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("messages");
         }
     }
     json_response(stream, 200, &body, cookie)

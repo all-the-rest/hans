@@ -156,7 +156,10 @@ fn start_http(kind: &str) -> TestServer {
         "providers":{"fixture":{"type":kind,"baseUrl":base_url(kind),
                         "apiKey":"fixture-only","model":"fixture","timeoutMs":5000}},
         "models":[{"id":"fixture-model","provider":"fixture","label":"Synthetic only"}],
-        "agent":{"maxSteps":3}
+        "agent":{"maxSteps":3,"promptProfile":{
+            "base":{"mode":"replace","text":"You are FixtureChat."},
+            "append":[{"id":"fixture.presentation","text":"Output plain synthetic text."}]
+        }}
     });
     let config = validate_config(&settings, "llm-fixture-test").unwrap();
     let app = App::create(config, &mut |_| {}).unwrap();

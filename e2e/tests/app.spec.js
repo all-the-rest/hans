@@ -101,6 +101,8 @@ test('an applet frame posts normal messages and surfaces 409s', async ({ page, b
   });
   await expect.poll(() => posted.length).toBe(1);
 
+  await expect(page.locator('#send')).toBeEnabled();
+
   // A run that is still active answers 409; the UI shows it and retries are
   // left to the user (no automatic re-send).
   await page.unroute('**/api/sessions/*/messages');
