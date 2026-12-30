@@ -9,6 +9,8 @@ import platform
 import re
 import shutil
 import stat
+import struct
+import tempfile
 import subprocess
 import time
 import zipfile
@@ -20,9 +22,10 @@ ROW = re.compile(r"(.+): (test|benchmark)$")
 PATH = re.compile(r"target/debug/(?:hans|deps/[A-Za-z0-9_.-]+|build/hans/[0-9a-f]{16}/out/[A-Za-z0-9_.-]+)$")
 SHA = re.compile(r"[a-f0-9]{40}$")
 MAX_MEMBER = 512 * 1024 * 1024
-# Previous full Hans targets occupy about 3.8 GiB of executables. Keep finite
-# transfer/extraction budgets rather than silently dropping a Cargo target.
-MAX_ARCHIVE = 6 * 1024 * 1024 * 1024
+# The measured full-profile input was 6.50 GiB. Keep an independent input
+# bound; only transport copies lose non-runtime debugger metadata.
+MAX_INPUT = 8 * 1024 * 1024 * 1024
+MAX_ARCHIVE = 8 * 1024 * 1024 * 1024
 MAX_COMPRESSED = 3 * 1024 * 1024 * 1024
 DISK_RESERVE = 256 * 1024 * 1024
 
@@ -117,16 +120,16 @@ def collect(metadata):
     return dict(identity=identity(), binaries=binaries, files=files)
 
 
-def raw_budget(records):
+def raw_budget(records, bound=MAX_ARCHIVE):
     sizes = {name: data["size"] for name, data in records.items()}
     check(sizes and all(type(size) is int and 0 < size <= MAX_MEMBER for size in sizes.values()),
           "invalid or oversized executable")
     total = sum(sizes.values())
     largest = sorted(sizes, key=lambda n: (-sizes[n], n))[:5]
-    print(f"executable_count={len(sizes)} raw_bytes={total} raw_limit={MAX_ARCHIVE}", flush=True)
+    print(f"executable_count={len(sizes)} raw_bytes={total} raw_limit={bound}", flush=True)
     for name in largest:
         print(f"large_member_bytes={sizes[name]} {name}", flush=True)
-    check(total <= MAX_ARCHIVE, f"archive raw budget exceeded: {total} > {MAX_ARCHIVE}")
+    check(total <= bound, f"archive raw budget exceeded: {total} > {bound}")
     return total
 
 
@@ -141,21 +144,118 @@ def check_compressed(path):
     check(0 < size <= MAX_COMPRESSED, f"archive compressed budget exceeded: {size} > {MAX_COMPRESSED}")
 
 
+def elf_runtime(path):
+    """Fingerprint ELF64 x86-64 loader headers and every allocated section.
+    Debug and section-table metadata are deliberately excluded; loaded code,
+    dynamic symbols, relocations, unwind tables and virtual layout are not.
+    """
+    header = struct.Struct("<16sHHIQQQIHHHHHH")
+    section = struct.Struct("<IIQQQQIIQQ")
+    with path.open("rb") as binary:
+        values = header.unpack(binary.read(header.size))
+        ident, kind, machine, version, entry, phoff, shoff, flags, ehsize, phentsize, phnum, shentsize, shnum, names_index = values
+        check(ident[:6] == b"\x7fELF\x02\x01" and machine == 62 and kind in (2, 3)
+              and ehsize == header.size and phentsize == 56 and 0 < phnum <= 256
+              and shentsize == section.size and 0 < shnum <= 4096 and names_index < shnum,
+              "unknown ELF format")
+        binary.seek(phoff)
+        program = binary.read(phentsize * phnum)
+        check(len(program) == phentsize * phnum, "truncated ELF loader headers")
+        binary.seek(shoff)
+        rows = [section.unpack(binary.read(shentsize)) for _ in range(shnum)]
+        names_row = rows[names_index]
+        check(names_row[5] <= 1024 * 1024, "ELF section names too large")
+        binary.seek(names_row[4])
+        names = binary.read(names_row[5])
+        allocated = []
+        for name, section_kind, section_flags, address, offset, size, _link, _info, align, entsize in rows:
+            if not section_flags & 2:
+                continue
+            end = names.find(b"\0", name)
+            check(end >= name and size <= MAX_MEMBER, "invalid ELF allocated section")
+            # SHT_NOBITS has no file payload; its virtual size still matters.
+            checksum = hashlib.sha256()
+            if section_kind != 8:
+                binary.seek(offset)
+                remaining = size
+                while remaining:
+                    data = binary.read(min(remaining, 1024 * 1024))
+                    check(data, "truncated ELF allocated section")
+                    checksum.update(data)
+                    remaining -= len(data)
+            allocated.append((names[name:end], section_kind, section_flags, address,
+                              size, align, checksum.digest()))
+    return (ident, kind, machine, version, entry, flags, program, tuple(allocated))
+
+
+def linkage(path):
+    output = command("ldd", str(path), env=test_env())
+    check("not found" not in output and str(TARGET) not in output,
+          "unexpected dynamic target dependency")
+    # ASLR changes mapping addresses, not dependency identities.
+    return sorted(re.sub(r"\s*\(0x[0-9a-fA-F]+\)\s*$", "", line.strip())
+                  for line in output.splitlines())
+
+
+def strip_debug(source, destination, objcopy, listing, original):
+    check(digest(source) == original["sha256"], "source executable changed before packing")
+    require_disk(destination.parent, original["size"] + 1024 * 1024)
+    subprocess.run([str(objcopy), "--strip-debug", str(source), str(destination)], check=True)
+    check(destination.is_file() and not destination.is_symlink() and os.access(destination, os.X_OK),
+          "transport copy is not executable")
+    check(digest(source) == original["sha256"], "objcopy changed original executable")
+    check(destination.stat().st_size <= original["size"],
+          "transport copy grew unexpectedly")
+    check(elf_runtime(source) == elf_runtime(destination),
+          "objcopy changed ELF runtime sections or loader headers")
+    check(linkage(source) == linkage(destination), "objcopy changed dynamic dependencies")
+    if listing is not None:
+        check(inventory(destination) == listing["tests"] and inventory(destination, True) == listing["ignored"],
+              "objcopy changed libtest discovery")
+    return dict(sha256=digest(destination), size=destination.stat().st_size)
+
+
 def pack(metadata, output):
     start = time.monotonic()
     manifest = collect(metadata)
-    raw_bytes = raw_budget(manifest["files"])
-    print(f"pack_free_bytes={shutil.disk_usage(output.parent).free} compressed_limit={MAX_COMPRESSED}", flush=True)
+    original = manifest["files"]
+    raw_input = raw_budget(original, MAX_INPUT)
+    objcopy = Path("/usr/bin/objcopy").resolve()
+    check(objcopy.is_file() and objcopy.is_relative_to(Path("/usr/bin"))
+          and "GNU objcopy" in command(str(objcopy), "--version").splitlines()[0],
+          "expected runner-provided GNU objcopy")
+    manifest["source_files"] = original
+    manifest["files"] = {}
+    manifest["transport"] = dict(tool=command(str(objcopy), "--version").splitlines()[0],
+                                 tool_sha256=digest(objcopy), flags=["--strip-debug"])
+    print(f"pack_free_bytes={shutil.disk_usage(output.parent).free} compressed_limit={MAX_COMPRESSED}",
+          flush=True)
+    strip_seconds = 0.0
+    stripped_total = 0
     with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+        # Keep at most one temporary transport copy; the full Cargo target
+        # and original executables stay intact on the build runner.
+        with tempfile.TemporaryDirectory(prefix="hans-transport-", dir=output.parent) as temp:
+            for path, data in original.items():
+                dest = Path(temp).resolve() / Path(path).name
+                strip_start = time.monotonic()
+                stripped = strip_debug(ROOT / path, dest, objcopy, manifest["binaries"].get(path), data)
+                strip_seconds += time.monotonic() - strip_start
+                manifest["files"][path] = stripped
+                stripped_total += stripped["size"]
+                print(f"transport_member={path} original_bytes={data['size']} stripped_bytes={stripped['size']}",
+                      flush=True)
+                check(stripped_total <= MAX_ARCHIVE, f"partial stripped raw budget exceeded: {stripped_total}")
+                require_disk(output.parent, stripped["size"] + 1024 * 1024)
+                archive.write(dest, path)
+                check_compressed(output)
+                dest.unlink()
         archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True))
-        for path, data in manifest["files"].items():
-            # Deflate can expand slightly. Reserve the entire next member plus
-            # 1 MiB overhead instead of assuming a compression ratio.
-            require_disk(output.parent, data["size"] + 1024 * 1024)
-            archive.write(ROOT / path, path)
-            check_compressed(output)
+    raw_stripped = raw_budget(manifest["files"])
     check_compressed(output)
-    print(f"archive_bytes={output.stat().st_size} raw_bytes={raw_bytes} pack_seconds={time.monotonic()-start:.3f}", flush=True)
+    print(f"archive_bytes={output.stat().st_size} raw_input_bytes={raw_input} "
+          f"raw_stripped_bytes={raw_stripped} strip_verify_seconds={strip_seconds:.3f} "
+          f"pack_seconds={time.monotonic()-start:.3f}", flush=True)
 
 
 def restore(archive_name):
@@ -167,6 +267,12 @@ def restore(archive_name):
         manifest = json.loads(archive.read("manifest.json"))
         check(manifest["identity"] == identity(), "source/workspace/ABI/run mismatch")
         records = manifest["files"]
+        originals = manifest["source_files"]
+        check(set(originals) == set(records) and manifest["transport"]["flags"] == ["--strip-debug"]
+              and manifest["transport"]["tool"].startswith("GNU objcopy")
+              and all(record["size"] <= originals[path]["size"] for path, record in records.items()),
+              "invalid source/transport provenance")
+        raw_budget(originals, MAX_INPUT)
         check(set(names) == set(records) | {"manifest.json"}, "unexpected archive members")
         check(set(records) == set(manifest["binaries"]) | {"target/debug/hans"}, "missing test/helper member")
         raw_bytes = raw_budget(records)
