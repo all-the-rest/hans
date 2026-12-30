@@ -29,9 +29,11 @@ MAX_COMPRESSED = 3 * 1024 * 1024 * 1024
 DISK_RESERVE = 256 * 1024 * 1024
 TIMINGS_FILE = Path(__file__).with_name("ci-rust-shard-timings.json")
 MAX_TIMINGS_BYTES = 256 * 1024
+MAX_REPORT_BYTES = 2 * 1024 * 1024
 MIN_WEIGHT_MS = 100
 MODES = ("count", "time")
 CONFIGURATIONS = (("count", 1), ("count", 2), ("count", 4), ("time", 2), ("time", 4))
+LOCAL_CONFIGURATIONS = (2, 4)
 
 
 def check(ok, message):
@@ -184,17 +186,38 @@ def validate_timings(timings):
     return timings
 
 
+def unique_keys(items):
+    result = {}
+    for key, value in items:
+        check(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def read_timings(path):
     check(0 < path.stat().st_size <= MAX_TIMINGS_BYTES, "invalid timing file size")
-    # Reject duplicate keys rather than silently accepting the last entry.
-    def unique_keys(items):
-        result = {}
-        for key, value in items:
-            check(key not in result, "duplicate timing key")
-            result[key] = value
-        return result
-
     return validate_timings(json.loads(path.read_text(), object_pairs_hook=unique_keys))
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def fingerprint(value):
+    return hashlib.sha256(canonical_json(value)).hexdigest()
+
+
+def read_small_json(path):
+    check(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_REPORT_BYTES,
+          "invalid or oversized report")
+    return json.loads(path.read_text(), object_pairs_hook=unique_keys)
+
+
+def write_small_json(path, value):
+    data = canonical_json(value)
+    check(0 < len(data) <= MAX_REPORT_BYTES, "report exceeds byte limit")
+    with path.open("xb") as file:
+        file.write(data)
 
 
 def pack(metadata, output, timings_file):
@@ -366,6 +389,78 @@ def aggregate(archive, reports, baseline):
     print("All count 1/2/4 and time 2/4 partitions covered identical libtest inventories, including ignored tests")
 
 
+def inventory_fingerprint(manifest):
+    # Independent clean builds may differ at the byte level. The ordinary
+    # Cargo baseline supplies exact target paths, source paths, test names and
+    # ignored names; compare all these, never just counts or an arbitrary subset.
+    check(set(manifest["files"]) == set(manifest["binaries"]) | {"target/debug/hans"},
+          "missing test/helper member")
+    return fingerprint(dict(binaries=manifest["binaries"], files=sorted(manifest["files"])))
+
+
+def run_local(metadata, total, index, report, timings_file):
+    check(total in LOCAL_CONFIGURATIONS and 1 <= index <= total, "invalid local partition")
+    start = time.monotonic()
+    manifest = collect(metadata)
+    timings = read_timings(timings_file)
+    signature = inventory_fingerprint(manifest)
+    selected = partition(manifest["binaries"], total, "time", timings)[index-1]
+    discovery = time.monotonic()-start
+    result = {name: run_binary(name, manifest["binaries"][name]) for name in selected}
+    write_small_json(report, dict(kind="independent", identity=manifest["identity"],
+                                  inventory=signature, timings=fingerprint(timings),
+                                  total=total, index=index, discovery_seconds=discovery,
+                                  run_seconds=time.monotonic()-start-discovery, binaries=result))
+
+
+def valid_seconds(seconds):
+    return type(seconds) in (float, int) and math.isfinite(seconds) and seconds >= 0
+
+
+def aggregate_local(reports, baseline, timings_file):
+    reference = read_small_json(baseline)
+    check(reference["identity"] == identity(), "Cargo baseline source/workspace/ABI/run mismatch")
+    expected = reference["binaries"]
+    signature = inventory_fingerprint(reference)
+    timings = read_timings(timings_file)
+    timings_sha = fingerprint(timings)
+    estimate, matched = timing_weights(expected, timings)
+    print(f"timing_matches={matched}/{len(expected)} provenance={json.dumps(timings['provenance'], sort_keys=True)}")
+    if estimate is None:
+        print("No matching timings; time mode uses deterministic count fallback")
+    expected_pairs = {(n, i) for n in LOCAL_CONFIGURATIONS for i in range(1, n+1)}
+    seen = set()
+    by_count = {n: [] for n in LOCAL_CONFIGURATIONS}
+    by_binary = {}
+    for path in sorted(reports.glob("**/report.json")):
+        report = read_small_json(path)
+        key = (report["total"], report["index"])
+        check(all(type(k) is int for k in key) and key in expected_pairs and key not in seen,
+              "unknown or duplicate independent shard")
+        seen.add(key)
+        check(report["kind"] == "independent" and report["identity"] == reference["identity"] and
+              report["inventory"] == signature and report["timings"] == timings_sha,
+              "independent shard inventory/timings/identity mismatch")
+        assigned = partition(expected, key[0], "time", timings)[key[1]-1]
+        check(set(report["binaries"]) == set(assigned), "independent shard membership mismatch")
+        for binary, listing in report["binaries"].items():
+            check(all(listing[k] == expected[binary][k] for k in ("tests", "ignored", "source")),
+                  "independent test discovery differs")
+            check(valid_seconds(listing["seconds"]), "invalid binary duration")
+            by_binary.setdefault(binary, []).append(listing["seconds"])
+        check(all(valid_seconds(report[k]) for k in ("discovery_seconds", "run_seconds")),
+              "invalid independent shard durations")
+        by_count[key[0]].append(report["discovery_seconds"] + report["run_seconds"])
+        print(f"shard={key[1]}/{key[0]} discovery_s={report['discovery_seconds']:.3f} run_s={report['run_seconds']:.3f}")
+    check(seen == expected_pairs, "missing independent shard report")
+    for total, times in by_count.items():
+        print(f"runners={total} max_discovery_run_s={max(times):.3f} sum_discovery_run_s={sum(times):.3f}")
+    means = {binary: sum(times)/len(times) for binary, times in by_binary.items()}
+    for binary in sorted(means, key=lambda n: (-means[n], n))[:10]:
+        print(f"{means[binary]:.3f} {binary} ({len(expected[binary]['tests'])} tests)")
+    print("All independent time-based 2/4 partitions covered identical Cargo and libtest inventories, including ignored tests")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -386,6 +481,16 @@ def main():
     p = sub.add_parser("inventory")
     p.add_argument("metadata")
     p.add_argument("output", type=Path)
+    p = sub.add_parser("run-local")
+    p.add_argument("metadata")
+    p.add_argument("total", type=int, choices=LOCAL_CONFIGURATIONS)
+    p.add_argument("index", type=int)
+    p.add_argument("report", type=Path)
+    p.add_argument("--timings", type=Path, default=TIMINGS_FILE)
+    p = sub.add_parser("aggregate-local")
+    p.add_argument("reports", type=Path)
+    p.add_argument("baseline", type=Path)
+    p.add_argument("--timings", type=Path, default=TIMINGS_FILE)
     args = parser.parse_args()
     if args.action == "pack":
         pack(args.metadata, args.output, args.timings)
@@ -393,7 +498,11 @@ def main():
         check(1 <= args.index <= args.total, "invalid partition")
         run(args.archive, args.total, args.index, args.report, args.mode)
     elif args.action == "inventory":
-        args.output.write_text(json.dumps(collect(args.metadata), sort_keys=True))
+        write_small_json(args.output, collect(args.metadata))
+    elif args.action == "run-local":
+        run_local(args.metadata, args.total, args.index, args.report, args.timings)
+    elif args.action == "aggregate-local":
+        aggregate_local(args.reports, args.baseline, args.timings)
     else:
         aggregate(args.archive, args.reports, args.baseline)
 

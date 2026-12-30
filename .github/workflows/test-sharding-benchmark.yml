@@ -1,4 +1,4 @@
-name: Rust compile-once sharding benchmark
+name: Rust independent-build sharding benchmark
 on:
   pull_request:
     paths:
@@ -42,12 +42,20 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
-  compile-once:
+  independent-shards:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    outputs:
-      archive_sha: ${{ steps.bundle.outputs.sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { total: 2, index: 1 }
+          - { total: 2, index: 2 }
+          - { total: 4, index: 1 }
+          - { total: 4, index: 2 }
+          - { total: 4, index: 3 }
+          - { total: 4, index: 4 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -56,89 +64,36 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           sudo apt-get update && sudo apt-get install -y mold
-      - name: Compile exact Cargo test target scope once
+      - name: Compile exact Cargo test target scope independently
         run: |
           set -euo pipefail
           time cargo +1.100.1 test --locked --all-targets --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
-      - name: Measure warm no-run build (same output, no additional compilation expected)
-        run: |
-          time cargo +1.100.1 test --locked --all-targets --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
-      - name: Bundle only validated executables and inventory
-        id: bundle
-        run: |
-          set -euo pipefail
-          python3 scripts/ci-rust-shards.py pack "$RUNNER_TEMP/cargo.json" "$RUNNER_TEMP/hans-tests.zip"
-          echo "sha=$(sha256sum "$RUNNER_TEMP/hans-tests.zip" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: harness-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/hans-tests.zip
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 2
-
-  shards:
-    needs: compile-once
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { mode: count, total: 1, index: 1 }
-          - { mode: count, total: 2, index: 1 }
-          - { mode: count, total: 2, index: 2 }
-          - { mode: count, total: 4, index: 1 }
-          - { mode: count, total: 4, index: 2 }
-          - { mode: count, total: 4, index: 3 }
-          - { mode: count, total: 4, index: 4 }
-          - { mode: time, total: 2, index: 1 }
-          - { mode: time, total: 2, index: 2 }
-          - { mode: time, total: 4, index: 1 }
-          - { mode: time, total: 4, index: 2 }
-          - { mode: time, total: 4, index: 3 }
-          - { mode: time, total: 4, index: 4 }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: harness-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}
-      - name: Verify same-run bundle, execute this partition
+      - name: Execute time-weighted partition from the local build
         env:
-          ARCHIVE_SHA: ${{ needs.compile-once.outputs.archive_sha }}
-          MODE: ${{ matrix.mode }}
           TOTAL: ${{ matrix.total }}
           INDEX: ${{ matrix.index }}
         run: |
           set -euo pipefail
-          [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$ARCHIVE_SHA  $RUNNER_TEMP/hans-tests.zip" | sha256sum --check
-          time python3 scripts/ci-rust-shards.py run "$RUNNER_TEMP/hans-tests.zip" "$TOTAL" "$INDEX" "$RUNNER_TEMP/report.json" --mode "$MODE"
+          time python3 scripts/ci-rust-shards.py run-local "$RUNNER_TEMP/cargo.json" "$TOTAL" "$INDEX" "$RUNNER_TEMP/report.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: shard-${{ matrix.mode }}-${{ matrix.index }}-of-${{ matrix.total }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: independent-${{ matrix.index }}-of-${{ matrix.total }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/report.json
           if-no-files-found: error
           retention-days: 2
 
   benchmark-result:
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    needs: [cargo-baseline, compile-once, shards]
+    needs: [cargo-baseline, independent-shards]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Reject failed, cancelled or skipped required jobs
         env:
           BASELINE: ${{ needs.cargo-baseline.result }}
-          BUILD: ${{ needs.compile-once.result }}
-          SHARDS: ${{ needs.shards.result }}
+          SHARDS: ${{ needs.independent-shards.result }}
         run: |
           test "$BASELINE" = success
-          test "$BUILD" = success
           test "$SHARDS" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -146,21 +101,13 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: harness-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
           name: baseline-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: shard-*-${{ github.sha }}-${{ github.run_attempt }}
+          pattern: independent-*-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reports
-      - name: Check identical baseline and complete partition coverage
-        env:
-          ARCHIVE_SHA: ${{ needs.compile-once.outputs.archive_sha }}
+      - name: Check identical baseline and complete independent partition coverage
         run: |
           set -euo pipefail
-          [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$ARCHIVE_SHA  $RUNNER_TEMP/hans-tests.zip" | sha256sum --check
-          python3 scripts/ci-rust-shards.py aggregate "$RUNNER_TEMP/hans-tests.zip" "$RUNNER_TEMP/reports" "$RUNNER_TEMP/baseline.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci-rust-shards.py aggregate-local "$RUNNER_TEMP/reports" "$RUNNER_TEMP/baseline.json" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,10 +1,11 @@
-# Compile-once test sharding experiment (Refs #203)
+# Rust test sharding experiment (Refs #203)
 
 This **additional benchmark** does not change the required CI jobs, release,
 privileged UID/Landlock/workspace isolation or the pinned fixture workflow.
-It compares the existing root `cargo test --locked --all-targets` on a clean
-runner against whole-libtest-binary partitions (1, 2, 4 runners sharing one
-compile). The existing command excludes doctests; separate UI-schema and Rune
+The current workflow compares the existing root `cargo test --locked --all-targets`
+on a clean runner against time-weighted whole-libtest-binary partitions (2/4
+runners each compiling independently). The earlier compile-once experiment
+(1, 2, 4 runners sharing one compile) and its measured results are preserved below. The existing command excludes doctests; separate UI-schema and Rune
 desktop commands continue including them, unchanged. TUI/tunnel, fmt, Clippy,
 and browser Playwright remain unchanged. No production/provider data.
 
@@ -19,7 +20,43 @@ harness may still justify a separate per-test nextest compatibility review. Play
 15–16 tests took about 40–43 seconds on two workers; first target Rust's
 roughly nine-minute execution, not extra browser runner/setup overhead.
 
-## Benchmark and decision
+## Current independent-build benchmark
+
+The previous compile-once method paid a 1.6 GB archive transfer and packing
+cost despite short cold compilation. The current workflow replaces those
+artifact jobs with six parallel, independently compiling runners (time-weighted
+2 and 4). Each uses exactly `cargo +1.100.1 test --locked --all-targets --no-run
+--message-format=json` on the same runner image and source, then discovers
+and runs only its assigned whole libtest binaries from its local build. The
+ordinary cold/warm Cargo baseline runs in parallel. No executable, Cargo
+cache, or target directory is transferred. Only bounded JSON inventory and
+report files (maximum 2 MiB each) are uploaded; no extra required CI gates.
+
+Every runner discovers the *full* target inventory and checks original test
+binary and helper paths before selection. Its report binds a canonical hash
+of all binary paths, repository-relative source paths, test names and ignored
+names, helper path, timing configuration, exact source/workspace/profile/ABI/
+compiler and run/attempt identity. Independently compiled binary contents need
+not be byte-identical across runners and are not compared. The final job
+compares the inventory fingerprint with the successful ordinary Cargo baseline,
+recomputes time-based assignment, verifies each report's exact membership,
+and requires every 2/4 shard report. A failed, cancelled, skipped, missing,
+duplicate, wrong-inventory or wrong-timing report fails the benchmark. No
+archive transfer means a fresh compile per runner, retaining the normal test
+command's precise target scope and libtest execution behavior.
+
+For each candidate compare the *largest* elapsed job path from first runnable
+job start through the final selected runner finish plus validation overhead;
+include actual toolchain setup, compilation, inventory discovery, execution,
+small artifact upload and queue delays. The benchmark aggregate waits on the
+comparative baseline by design; do not treat that artificially long full run
+as the prospective production critical path. Sum actual runner durations for
+that configuration plus validation cost. Compare against both cold and warm
+Cargo and existing CI costs. If there is no clear meaningful benefit, do not
+adopt sharding. Existing required CI remains unchanged regardless of the
+experimental outcome.
+
+## Historical compile-once benchmark and decision
 
 Open the draft on a repository-owned branch (the workflow triggers only when
 these benchmark files change). Wait for its regular CI gates and benchmark
@@ -96,20 +133,25 @@ provenance and estimated partition load; refresh the checked-in measurements
 from a successful baseline when test execution changes significantly. The
 fresh baseline continues independently and does not delay sharding.
 
-The compile job validates and includes the bounded historical timing config in
-its same-run SHA-verified bundle. Both execution and aggregate membership
+In the earlier compile-once experiment the compile job validates and includes
+the bounded historical timing config in its same-run SHA-verified bundle. Both execution and aggregate membership
 checks use that exact config, and compare the Cargo source path alongside the
 exact test names/ignored names. Count and time modes have distinct mandatory
 reports; failing, missing, duplicate or wrong-membership reports reject the
-benchmark. The workflow retains one compile job and tests count 1/2/4 and
+benchmark. That workflow retained one compile job and tested count 1/2/4 and
 time 2/4 against the same executable archive and cold/warm baseline; no new
-required gate. The estimated load is not an observed speedup; compare actual
+required gate. The weighted run (`52816394718`, head `faf99a8`) completed
+all checks and exact 1,268 passing / two ignored inventories. Cold Cargo
+command was about 9m05s; warm was about 7m30s. Compile-to-last-shard critical
+path was about 9m28s (two weighted shards) and 8m07s (four weighted shards),
+plus about 33s aggregate. Thus transferring the full archive did not justify
+adopting the method. The current independent-build experiment avoids it. The estimated load is not an observed speedup; compare actual
 critical path and runner usage as above before changing default CI.
 
 Do not recommend a new production default until real same-SHA measurements,
 full coverage and cost tradeoff are reviewed.
 
-The archive contains only Cargo-reported regular executable test harnesses
+The historical archive implementation contains only Cargo-reported regular executable test harnesses
 and the matching `target/debug/hans`. The build records source SHA, run and
 attempt, absolute workspace (compile-time Cargo paths are embedded),
 architecture, OS, glibc and exact compiler version. Same-run, checksum-verified
@@ -120,14 +162,17 @@ failed/cancelled/missing/duplicate shard or differing inventory fail closed.
 Non-owner fork PRs cannot transfer benchmark artifacts. Artifact retention is
 two days and actions are SHA-pinned. No elevated test execution.
 
-Each harness is run once per configuration with unchanged default libtest
+In both historical and current modes each harness runs once per configuration with unchanged default libtest
 arguments, reporting successful, failed, ignored, measured and filtered counts.
 The aggregate compares exact test and ignored names against the Cargo
 baseline inventory and verifies every required shard report. A tiny real
 Cargo fixture verifies byte-identical archive members, successful sharding,
 helper path, ignored fixture
 behavior, deliberately failing test (must fail), missing report (must fail) and
-tampered archive member (must fail). To run that locally:
+tampered archive member (must fail). The same fixture now also freshly
+compiles each independent partition, verifies the complete baseline fingerprint,
+and rejects missing/duplicate/invalid reports, timing or inventory mismatches,
+and failing tests without emitting a successful report. To run locally:
 `python3 scripts/test-ci-rust-shards.py` with Rust 1.100.1 installed.
 
-No performance result for time-based sharding is asserted until GitHub executes the benchmark.
+No performance result for independent-build sharding is asserted until GitHub executes the benchmark.

@@ -200,4 +200,76 @@ fn helper_and_workspace() {
             tampered.writestr(record, content)
     runner("run", "tampered.zip", 1, 1, fail_report, expected=1)
     shutil.rmtree(root / "target")
-print("Synthetic real Cargo archive, helper, ignored tests, count/time partitions, timing fallback, failed test, missing/mislabeled shard and tamper checks passed")
+    # Each independent shard rebuilds from scratch. The real executable entry
+    # point discovers every harness but runs only the selected partition;
+    # neither the archive nor a previously built target directory is reused.
+    def fresh_metadata():
+        assert not (root / "target").exists()
+        metadata = subprocess.check_output((*cargo, "--no-run", "--message-format=json"),
+                                           text=True, env=env)
+        (root / "metadata.json").write_text(metadata)
+
+    local_reports = root / "local-reports"
+    for total in module.LOCAL_CONFIGURATIONS:
+        for index in range(1, total+1):
+            fresh_metadata()
+            path = local_reports / f"{total}-{index}" / "report.json"
+            path.parent.mkdir(parents=True)
+            runner("run-local", "metadata.json", total, index, path, "--timings", "timings.json")
+            assert json.loads(path.read_text())["inventory"] == module.inventory_fingerprint(before)
+            shutil.rmtree(root / "target")
+
+    def aggregate_local(expected=0):
+        return runner("aggregate-local", local_reports, "baseline.json", "--timings", "timings.json",
+                      expected=expected)
+
+    result = aggregate_local()
+    assert "timing_matches=3/3" in result and "runners=4 max_discovery_run_s" in result
+    path = local_reports / "4-4/report.json"
+    original = path.read_text()
+    report = json.loads(original)
+    # The result gate checks exact expected partition membership, timing config,
+    # full baseline inventory, source/run identity and finite durations.
+    for changes in [
+        {"inventory": "0"*64},
+        {"timings": "0"*64},
+        {"identity": {**report["identity"], "run_attempt": "wrong"}},
+        {"kind": "archived"},
+        {"index": 0},
+        {"total": True},
+        {"discovery_seconds": -1},
+        {"run_seconds": float("inf")},
+        {"binaries": {"unexpected": {}}},
+    ]:
+        path.write_text(json.dumps({**report, **changes}))
+        aggregate_local(expected=1)
+    path.write_text('{"total": 4, "total": 4}')
+    aggregate_local(expected=1)
+    path.write_bytes(b" "* (module.MAX_REPORT_BYTES + 1))
+    aggregate_local(expected=1)
+    path.write_text(original)
+    duplicate = local_reports / "duplicate/report.json"
+    duplicate.parent.mkdir()
+    duplicate.write_text(original)
+    aggregate_local(expected=1)
+    duplicate.unlink()
+    path.unlink()
+    aggregate_local(expected=1)
+    path.write_text(original)
+    aggregate_local()
+
+    # Real failing test in an independently compiled selected harness must
+    # fail the shard and leave no successful report, not merely fail a parser.
+    fresh_metadata()
+    partitions = module.partition(before["binaries"], 2, "time", fixture_timings)
+    index = next(i+1 for i, binaries in enumerate(partitions) if
+                 any(before["binaries"][name]["source"] == "src/lib.rs" for name in binaries))
+    runner("run-local", "metadata.json", 2, index, fail_report, "--timings", "timings.json",
+           expected=1, env={**env, "FAIL_FIXTURE": "1"})
+    assert not fail_report.exists()
+    # A missing original helper is rejected during discovery before any tests.
+    (root / "target/debug/hans").unlink()
+    runner("run-local", "metadata.json", 2, index, fail_report, "--timings", "timings.json", expected=1)
+    assert not fail_report.exists()
+    shutil.rmtree(root / "target")
+print("Synthetic Cargo archive and six independent clean-build partitions passed; exact inventory/helper/ignored tests, timing fallback, missing/duplicate/oversized/mismatched reports and real failing tests verified")
