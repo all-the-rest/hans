@@ -39,6 +39,10 @@ fn transcript_page_seeks_turns_with_stable_opaque_cursors_and_share_policy() {
         json_body(&request(s.port, "GET", "/api/health", None, None).1)["transcriptPagination"],
         true
     );
+    assert_eq!(
+        json_body(&request(s.port, "GET", "/api/health", None, None).1)["sessionMetadata"],
+        true
+    );
     assert_eq!(request(s.port, "GET", &url, None, None).0, 401);
     assert_eq!(read(&bob, "?before=bad").0, 404);
     for invalid in [
@@ -207,4 +211,44 @@ fn transcript_page_oversized_row_count_is_not_split() {
     assert_eq!(status, 200);
     assert_eq!(json_body(&b)["nextBefore"], newest.to_string());
     assert_eq!(req!(s, "GET", format!("{url}?before={newest}"), a).0, 413);
+}
+
+#[test]
+fn session_metadata_matches_authorized_detail_without_reading_history() {
+    let s = start_with("metadata", on(true, true), json!({"example": {"enabled": true}}));
+    let alice = basic("alice");
+    let bob = basic("bob");
+    let carol = basic("carol");
+    let id = create(s.port, &alice, "metadata title");
+    assert_eq!(say(s.port, &alice, &id, "private history"), 200);
+    assert_eq!(command(s.port, &alice, &id, "goal", "shared objective"), 200);
+    assert_eq!(command(s.port, &alice, &id, "example", "hello"), 200);
+    let path = format!("/api/sessions/{id}");
+    let metadata_path = format!("{path}/metadata");
+    assert_eq!(request(s.port, "GET", &metadata_path, None, None).0, 401);
+    assert_eq!(req!(s, "GET", metadata_path, bob).0, 404);
+    assert_eq!(grant(s.port, &alice, &id, "bob").0, 200);
+    assert_eq!(public_toggle(s.port, &alice, &id, r#"{"public":true}"#).0, 200);
+    for reader in [&alice, &bob, &carol] {
+        let (status, body) = req!(s, "GET", metadata_path, reader);
+        assert_eq!(status, 200);
+        let mut detail = json_body(&req!(s, "GET", path, reader).1);
+        assert!(detail.as_object_mut().unwrap().remove("messages").is_some());
+        assert_eq!(json_body(&body), detail);
+        assert!(!body.contains("private history"));
+        assert_eq!(detail["goal"]["text"], "shared objective");
+        assert_eq!(detail.get("example").is_some(), reader == &alice);
+    }
+    assert_eq!(public_toggle(s.port, &alice, &id, r#"{"public":false}"#).0, 200);
+    s.store.revoke_share(&id, "alice", "bob").unwrap();
+    assert_eq!(req!(s, "GET", metadata_path, bob).0, 404);
+    assert_eq!(req!(s, "GET", metadata_path, carol).0, 404);
+    s.store.add_message(&id, "alice", NewMessage {
+        role: "user", content: &"x".repeat(2200000), ..Default::default()
+    }).unwrap();
+    assert_eq!(req!(s, "GET", format!("{path}/messages"), alice).0, 413);
+    let (status, body) = req!(s, "GET", metadata_path, alice);
+    assert_eq!(status, 200);
+    assert!(json_body(&body).get("messages").is_none());
+    assert!(body.len() < 10000);
 }

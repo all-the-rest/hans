@@ -98,11 +98,14 @@ test('stored and streamed UI blocks share one renderer, render once and stay usa
   expect(posted[0]).toEqual({ content: 'question:blk-question → ["alpha"]' });
   await expect(page.locator('#messages')).toContainText('question:blk-question');
 
+  await expect(page.locator('#send')).toBeEnabled();
+
   // Action buttons use that same path, and a 409 stays visible.
   await page.locator('.actions-card button', { hasText: 'Go now' }).click();
   await expect.poll(() => posted.length).toBe(2);
   expect(posted[1]).toEqual({ content: 'go-now' });
 
+  await expect(page.locator('#send')).toBeEnabled();
   messageStatus = 409;
   await page.locator('.actions-card button', { hasText: 'Go now' }).click();
   await expect(page.locator('#messages')).toContainText('HTTP 409');
