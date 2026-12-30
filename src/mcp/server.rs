@@ -5,6 +5,7 @@
 use super::connection::{flatten_result, Connection, Transport};
 use super::user_slots::{ConnectionSlot, OwnerSlots, CONNECTION_LIMIT_ERROR};
 use super::{McpPrincipal, McpTool, PrincipalHeaders, SandboxUser};
+type RuntimeToolGuard<'a> = &'a dyn Fn(&McpTool) -> Result<(), String>;
 use crate::config::McpServerConfig;
 use crate::sandbox::{is_sandbox_unavailable_error, Sandbox};
 use serde_json::{json, Value};
@@ -340,6 +341,7 @@ impl Entry {
         arguments: &Value,
         cancel: &Arc<AtomicBool>,
         principal: Option<&PrincipalHeaders>,
+        runtime_check: Option<RuntimeToolGuard<'_>>,
     ) -> Result<String, String> {
         self.touch();
         let result = {
@@ -347,6 +349,19 @@ impl Entry {
             let connection = guard
                 .as_mut()
                 .ok_or_else(|| format!("MCP server {} is not running", config.name))?;
+            if let Some(check) = runtime_check {
+                let current = self
+                    .tools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|candidate| candidate.name == tool)
+                    .cloned()
+                    .ok_or_else(|| {
+                        "runtime capability offer changed; wait for the next step".to_string()
+                    })?;
+                check(&current)?;
+            }
             connection.request(
                 "tools/call",
                 json!({"name": tool, "arguments": arguments}),
@@ -972,8 +987,37 @@ impl Server {
         principal: Option<&PrincipalHeaders>,
         mcp_principal: Option<&McpPrincipal>,
     ) -> Result<String, String> {
+        self.call_selected_checked(
+            tool,
+            arguments,
+            cancel,
+            timeout,
+            principal,
+            mcp_principal,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_selected_checked(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        cancel: &Arc<AtomicBool>,
+        timeout: Duration,
+        principal: Option<&PrincipalHeaders>,
+        mcp_principal: Option<&McpPrincipal>,
+        runtime_check: Option<RuntimeToolGuard<'_>>,
+    ) -> Result<String, String> {
         let entry = self.ensure_and_touch_selected(timeout, mcp_principal)?;
-        entry.call_live(&self.config, tool, arguments, cancel, principal)
+        entry.call_live(
+            &self.config,
+            tool,
+            arguments,
+            cancel,
+            principal,
+            runtime_check,
+        )
     }
 
     /// One JSON-RPC request against the live trusted connection. Used for

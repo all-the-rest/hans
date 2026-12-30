@@ -12,7 +12,7 @@ use super::engine::{
     Context, EngineState, EventBuffers, ProfileSource, ResolvedProfile, SandboxProfileSource,
     DEFAULT_ENGINE_WAIT,
 };
-use super::frames::SCRUB_SCRIPT;
+use super::redaction::capture_redacted;
 use super::tools::{
     finalize_browser_error, finalize_browser_output, is_browser_surface_name, is_browser_tool,
     parse_browser_call, validate_result_url, BrowserCall,
@@ -22,7 +22,7 @@ use crate::config::BrowserEngine;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -603,6 +603,32 @@ impl BrowserManager {
         session_servers: Option<&[String]>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<String, String> {
+        self.call_runtime(
+            tool,
+            args,
+            username,
+            session_id,
+            agent,
+            permissions,
+            session_servers,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_runtime(
+        &self,
+        tool: &str,
+        args: &Value,
+        username: &str,
+        session_id: &str,
+        agent: &str,
+        permissions: &[String],
+        session_servers: Option<&[String]>,
+        cancel: &Arc<AtomicBool>,
+        runtime: Option<crate::mcp::RuntimeMcpGuard<'_>>,
+    ) -> Result<String, String> {
         if !self.available(username, agent) || !is_browser_tool(tool) {
             return Err(self.gate_error());
         }
@@ -663,6 +689,7 @@ impl BrowserManager {
                 permissions,
                 session_servers,
                 cancel,
+                runtime,
             ),
         };
         {
@@ -693,6 +720,7 @@ impl BrowserManager {
         session_id: &str,
         agent: &str,
         attachment_id: &str,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<CapturedFrame, String> {
         if !self.available(username, agent) || self.config.browser.engine != BrowserEngine::Cdp {
             return Err(BROWSER_GATE_ERROR.to_string());
@@ -714,74 +742,72 @@ impl BrowserManager {
             self.reserve(&mut inner, username, &key)?
         };
         let drive_lock = self.acquire_drive_lock(username);
-        let _drive = drive_lock.lock().unwrap_or_else(|error| error.into_inner());
-        let outcome = self
-            .ensure_context(username, session_id, reservation)
-            .and_then(|_| {
-                let shared = {
-                    let inner = lock(&self.inner);
-                    inner
-                        .contexts
-                        .get(&key)
-                        .cloned()
-                        .ok_or(BROWSER_START_ERROR)?
-                };
-                let context = lock_context(&shared);
-                let tab_id = context
-                    .tabs
-                    .iter()
-                    .find(|(_, tab)| tab.focused)
-                    .map(|(id, _)| id.clone())
-                    .or_else(|| context.tabs.keys().next().cloned())
-                    .ok_or(BROWSER_TAB_ERROR)?;
-                let tab = context.tabs.get(&tab_id).ok_or(BROWSER_TAB_ERROR)?.clone();
-                let client = context
-                    .client
-                    .clone()
-                    .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
-                let cancel = Arc::new(AtomicBool::new(false));
-                client.request(
-                    "Runtime.evaluate",
-                    json!({"expression": SCRUB_SCRIPT, "returnByValue": true}),
-                    Some(&tab.session_id),
-                    CDP_TIMEOUT,
-                    &cancel,
-                )?;
-                let result = client.request(
-                "Page.captureScreenshot",
-                json!({
-                    "format": "jpeg",
-                    "quality": 70,
-                    "fromSurface": false,
-                    "captureBeyondViewport": false,
-                    "clip": {"x": 0, "y": 0, "width": max_width, "height": max_width, "scale": 1},
-                }),
-                Some(&tab.session_id),
-                CDP_TIMEOUT,
-                &cancel,
-            )?;
-                let encoded = result
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .ok_or("screenshot returned no data")?;
-                let jpeg = base64::engine::general_purpose::STANDARD
-                    .decode(encoded.as_bytes())
-                    .map_err(|_| "malformed screenshot data")?;
-                if jpeg.is_empty() || jpeg.len() > max_frame_bytes {
-                    return Err("frame exceeds the byte cap".to_string());
-                }
-                // `Page.captureScreenshot` returns no dimensions, and the
-                // clip is capped at the viewport: report the size actually
-                // encoded in the JPEG (after caps) or an explicit unknown
-                // (#160), never the requested maximum.
-                let (width, height) = super::jpeg::jpeg_dimension_fields(&jpeg);
-                Ok(CapturedFrame {
-                    jpeg,
-                    width,
-                    height,
-                    tab_id,
-                })
-            });
+        let _drive = match drive_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.release(&mut lock(&self.inner), username);
+                return Err(BROWSER_BUSY_ERROR.to_string());
+            }
+        };
+        let outcome: Result<CapturedFrame, String> = (|| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(BROWSER_BUSY_ERROR.to_string());
+            }
+            if let Some(control) = &self.control {
+                control
+                    .authorize_frame_pump(username, session_id, attachment_id)
+                    .map_err(|error| error.to_string())?;
+            }
+            self.ensure_context(username, session_id, reservation)?;
+            let shared = {
+                let inner = lock(&self.inner);
+                inner
+                    .contexts
+                    .get(&key)
+                    .cloned()
+                    .ok_or(BROWSER_START_ERROR)?
+            };
+            let context = lock_context(&shared);
+            let tab_id = context
+                .tabs
+                .iter()
+                .find(|(_, tab)| tab.focused)
+                .map(|(id, _)| id.clone())
+                .or_else(|| context.tabs.keys().next().cloned())
+                .ok_or(BROWSER_TAB_ERROR)?;
+            let tab = context.tabs.get(&tab_id).ok_or(BROWSER_TAB_ERROR)?.clone();
+            let client = context
+                .client
+                .clone()
+                .ok_or_else(|| BROWSER_START_ERROR.to_string())?;
+            // Do not retain the context mutex while waiting on CDP:
+            // the shared reaper must never wait for a slow preview.
+            drop(context);
+            let result =
+                capture_redacted(&client, &tab.session_id, max_width, CDP_TIMEOUT, cancel)?;
+            let encoded = result
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or("screenshot returned no data")?;
+            let jpeg = base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map_err(|_| "malformed screenshot data")?;
+            if jpeg.is_empty() || jpeg.len() > max_frame_bytes {
+                return Err("frame exceeds the byte cap".to_string());
+            }
+            // `Page.captureScreenshot` returns no dimensions, and the
+            // clip is capped at the viewport: report the size actually
+            // encoded in the JPEG (after caps) or an explicit unknown
+            // (#160), never the requested maximum.
+            let (width, height) = super::jpeg::jpeg_dimension_fields(&jpeg);
+            Ok(CapturedFrame {
+                jpeg,
+                width,
+                height,
+                tab_id,
+            })
+        })();
         {
             let mut inner = lock(&self.inner);
             self.release(&mut inner, username);
@@ -902,8 +928,12 @@ impl BrowserManager {
             let inner = lock(&self.inner);
             let mut owners = std::collections::BTreeSet::new();
             for (key, context) in &inner.contexts {
-                if now_ms.saturating_sub(lock_context(context).last_used_ms) > ttl {
-                    owners.insert(key.0.clone());
+                // A context may be driven by another request. Skipping it
+                // keeps this global maintenance pass non-blocking.
+                if let Ok(context) = context.try_lock() {
+                    if now_ms.saturating_sub(context.last_used_ms) > ttl {
+                        owners.insert(key.0.clone());
+                    }
                 }
             }
             owners.into_iter().collect()

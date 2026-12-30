@@ -1,32 +1,13 @@
 //! Turn helpers kept out of `agent.rs` (ratchet): the merged inbox drain
-//! (#57), the compaction core (#54) and small accessors. This file is a
+//! (#57) and small accessors. This file is a
 //! child module of `agent`, so it can reach the agent's private fields and
 //! methods exactly like the code it replaced.
 
 use super::Agent;
 use crate::automation_store::InboxMessage;
-use crate::compaction_store::CompactOutcome;
-use crate::db::{Message, Session};
+use crate::db::Session;
 use crate::queue_store::QueueEntry;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
-/// Cap on the transcript handed to the compaction provider call.
-const MAX_TRANSCRIPT_CHARS: usize = 100_000;
-/// Cap on the stored summary (UTF-8 bytes).
-const MAX_SUMMARY_BYTES: usize = 16 * 1024;
-
-fn truncate_bytes(text: &str, max_bytes: usize) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if out.len() + ch.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
 
 enum DrainItem {
     Automation(InboxMessage),
@@ -117,26 +98,17 @@ impl Agent {
             }
             match item {
                 DrainItem::Automation(peeked) => {
-                    let Some(claimed) =
-                        self.store.claim_inbox(&peeked.id, &session.id, username)?
+                    let Some(message) =
+                        self.store
+                            .deliver_inbox_entry(&peeked.id, &session.id, username)?
                     else {
                         continue;
                     };
                     if let Some(drained) =
-                        crate::run_pins::RunPins::from_metadata(claimed.metadata.as_ref())
+                        crate::run_pins::RunPins::from_metadata(message.metadata.as_ref())
                     {
                         pins.absorb(drained);
                     }
-                    let message = self.store.add_message(
-                        &session.id,
-                        username,
-                        crate::db::NewMessage {
-                            role: "user",
-                            content: &claimed.text,
-                            metadata: claimed.metadata.as_ref(),
-                            ..Default::default()
-                        },
-                    )?;
                     self.publish_message_added(username, &session.id, &message);
                     if !emit(&json!({"type": "user", "message": message, "automation": true})) {
                         return Err("client disconnected".to_string());
@@ -176,139 +148,4 @@ impl Agent {
         }
         Ok(pins)
     }
-
-    /// Compact one session (#54): summarize every provider-visible message
-    /// older than the newest `historyMessages` rows into one sealed summary
-    /// row, without touching the originals. The caller-visible reservation
-    /// is taken here atomically, so a compaction never races a user turn;
-    /// a busy session answers [`CompactOutcome::Conflict`]. A repeated
-    /// idempotency key returns the stored record without a provider call.
-    /// Exactly one provider `chat` call is made, with the session's
-    /// effective model and no tools; no user turn is started.
-    pub fn compact_session(
-        &self,
-        session: &Session,
-        username: &str,
-        idempotency_key: Option<&str>,
-    ) -> Result<CompactOutcome, String> {
-        if let Some(key) = idempotency_key {
-            if let Some(existing) = self.store.compaction_by_key(&session.id, username, key)? {
-                return Ok(CompactOutcome::Existing(existing));
-            }
-        }
-        let Some(token) = self.reserve(&session.id) else {
-            return Ok(CompactOutcome::Conflict);
-        };
-        let result = self.compact_locked(session, username, idempotency_key);
-        self.release(&session.id, token);
-        result
-    }
-
-    fn compact_locked(
-        &self,
-        session: &Session,
-        username: &str,
-        idempotency_key: Option<&str>,
-    ) -> Result<CompactOutcome, String> {
-        let messages = self
-            .store
-            .recent_messages(&session.id, username, u32::MAX)?;
-        let keep = usize::try_from(self.config.history_messages.max(2)).unwrap_or(2);
-        if messages.len() <= keep {
-            return Ok(CompactOutcome::NothingToCompact);
-        }
-        let older = &messages[..messages.len() - keep];
-        let mut transcript = String::new();
-        for message in older {
-            transcript.push_str(&format!("{}: {}", message.role, message.content));
-            if let Some(calls) = &message.tool_calls {
-                if !calls.is_empty() {
-                    let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
-                    transcript.push_str(&format!(" [tool calls: {}]", names.join(", ")));
-                }
-            }
-            transcript.push('\n');
-            if transcript.chars().count() >= MAX_TRANSCRIPT_CHARS {
-                break;
-            }
-        }
-        let transcript: String = transcript.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-        let (provider, _model) = self.resolve_model(session, username, None)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let prompt_messages = vec![
-            json!({
-                "role": "system",
-                "content": "You summarize a coding-agent conversation. Write a concise factual summary of the transcript that follows: decisions made, facts established, files and commands touched, and anything still open. Do not add new instructions.",
-            }),
-            json!({"role": "user", "content": transcript}),
-        ];
-        let response = provider
-            .chat(&prompt_messages, &[], &cancel)
-            .map_err(|error| error.to_string())?;
-        let summary = truncate_bytes(response.content.trim(), MAX_SUMMARY_BYTES);
-        if summary.is_empty() {
-            return Err("compaction provider returned an empty summary".to_string());
-        }
-        let upto_message_id = older.last().map(|message| message.id).unwrap_or(0);
-        let record = self.store.insert_compaction(
-            username,
-            &session.id,
-            &summary,
-            upto_message_id,
-            idempotency_key,
-        )?;
-        Ok(CompactOutcome::Created(record))
-    }
-}
-
-pub(super) fn to_provider_messages(history: &[Message]) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let start = history
-        .iter()
-        .position(|message| message.role == "user")
-        .unwrap_or(0);
-    for message in &history[start..] {
-        match message.role.as_str() {
-            "user" => messages.push(json!({"role": "user", "content": message.content})),
-            "assistant" => {
-                if let Some(calls) = &message.tool_calls {
-                    if !calls.is_empty() {
-                        let calls: Vec<Value> = calls
-                            .iter()
-                            .map(|call| {
-                                json!({
-                                    "id": call.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": call.arguments.to_string(),
-                                    }
-                                })
-                            })
-                            .collect();
-                        let content = if message.content.is_empty() {
-                            Value::Null
-                        } else {
-                            Value::String(message.content.clone())
-                        };
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": content,
-                            "tool_calls": calls,
-                        }));
-                        continue;
-                    }
-                }
-                messages.push(json!({"role": "assistant", "content": message.content}));
-            }
-            "tool" => messages.push(json!({
-                "role": "tool",
-                "tool_call_id": message.tool_call_id,
-                "name": message.name,
-                "content": message.content,
-            })),
-            _ => {}
-        }
-    }
-    messages
 }

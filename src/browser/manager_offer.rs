@@ -9,6 +9,14 @@ use crate::config::BrowserEngine;
 use serde_json::Value;
 
 impl BrowserManager {
+    pub(crate) fn runtime_backend_name(&self) -> Option<String> {
+        if self.config.browser.engine == BrowserEngine::Mcp {
+            self.config.browser.server.clone()
+        } else {
+            None
+        }
+    }
+
     /// All gates that decide whether any browser tool exists. `plan` is
     /// excluded by classification; identity comes from the authenticated
     /// principal, not from tool arguments.

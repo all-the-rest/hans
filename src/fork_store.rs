@@ -4,8 +4,10 @@
 //! byte-copied. The source session and its rows are never modified; child
 //! (subagent) sessions keep pointing at the source — a fork has no parent.
 
-use crate::db::{now_ms, random_id, Session, Store};
+use crate::db::{now_ms, random_id, Session, Store, TOOL_BATCH_ID_METADATA};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// `(sealed title, agent, model, mcp subset, sealed system prompt)`.
 type ForkSource = (
@@ -17,6 +19,7 @@ type ForkSource = (
 );
 
 type RawMessage = (
+    i64,
     String,
     String,
     Option<String>,
@@ -41,6 +44,16 @@ impl Store {
         username: &str,
         source_id: &str,
         before_message_id: i64,
+    ) -> Result<Option<Session>, String> {
+        self.fork_session_with_selection(username, source_id, before_message_id, None)
+    }
+
+    pub(crate) fn fork_session_with_selection(
+        &self,
+        username: &str,
+        source_id: &str,
+        before_message_id: i64,
+        validated: Option<(i64, &crate::runtime_capability::SessionSelection)>,
     ) -> Result<Option<Session>, String> {
         let crypto = self.crypto().clone();
         let new_id = random_id("ses_");
@@ -79,10 +92,18 @@ impl Store {
             if !boundary_ok {
                 return Ok(None);
             }
+            let selection = crate::runtime_capability_fork::fork_selection_on(
+                &transaction,
+                &crypto,
+                username,
+                source_id,
+                validated,
+                mcp_servers.as_deref(),
+            )?;
             let raw: Vec<RawMessage> = {
                 let mut statement = transaction
                     .prepare(
-                        "SELECT role, content, tool_calls, tool_call_id, name, metadata,
+                        "SELECT id, role, content, tool_calls, tool_call_id, name, metadata,
                                 created_at, model, usage, tool_ok
                            FROM messages WHERE session_id = ?1 AND id < ?2 ORDER BY id ASC",
                     )
@@ -100,6 +121,7 @@ impl Store {
                             row.get(7)?,
                             row.get(8)?,
                             row.get(9)?,
+                            row.get(10)?,
                         ))
                     })
                     .map_err(|error| error.to_string())?
@@ -142,7 +164,21 @@ impl Store {
                     ],
                 )
                 .map_err(|error| error.to_string())?;
+            if let Some(selection) = selection.as_ref() {
+                if !crate::capability_store::patch_selection_on(
+                    &transaction,
+                    &crypto,
+                    username,
+                    &new_id,
+                    None,
+                    selection,
+                )? {
+                    return Err(crate::runtime_capability_fork::FORK_CONFLICT.to_string());
+                }
+            }
+            let mut copied_assistants = BTreeMap::<i64, i64>::new();
             for (
+                source_message_id,
                 role,
                 content,
                 calls,
@@ -164,7 +200,27 @@ impl Store {
                 };
                 let metadata = match metadata {
                     Some(text) => {
-                        Some(crypto.encrypt(username, &crypto.decrypt(username, &text)?)?)
+                        let plain = crypto.decrypt(username, &text)?;
+                        if role == "tool" {
+                            let mut value: Value =
+                                serde_json::from_str(&plain).map_err(|error| error.to_string())?;
+                            if let Some(old_anchor) =
+                                value.get(TOOL_BATCH_ID_METADATA).and_then(Value::as_i64)
+                            {
+                                if let Some(new_anchor) = copied_assistants.get(&old_anchor) {
+                                    value[TOOL_BATCH_ID_METADATA] = Value::from(*new_anchor);
+                                }
+                            }
+                            Some(
+                                crypto.encrypt(
+                                    username,
+                                    &serde_json::to_string(&value)
+                                        .map_err(|error| error.to_string())?,
+                                )?,
+                            )
+                        } else {
+                            Some(crypto.encrypt(username, &plain)?)
+                        }
                     }
                     None => None,
                 };
@@ -194,6 +250,9 @@ impl Store {
                         ],
                     )
                     .map_err(|error| error.to_string())?;
+                if role == "assistant" {
+                    copied_assistants.insert(source_message_id, transaction.last_insert_rowid());
+                }
             }
             transaction.commit().map_err(|error| error.to_string())?;
         }

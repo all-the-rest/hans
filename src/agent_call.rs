@@ -26,6 +26,7 @@ impl Agent {
         session: &Session,
         username: &str,
         call: ToolCall,
+        assistant_id: i64,
         spec: &'static AgentSpec,
         context: &StepContext,
         depth: u32,
@@ -33,6 +34,7 @@ impl Agent {
         emit: &mut dyn FnMut(&Value) -> bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let result_metadata = super::tool_recovery_impl::tool_result_metadata(assistant_id, false);
         if cancel.load(Ordering::Relaxed) {
             return Err("aborted".to_string());
         }
@@ -66,6 +68,7 @@ impl Agent {
                     tool_call_id: Some(&call.id),
                     name: Some(&call.name),
                     tool_ok: Some(false),
+                    metadata: Some(&result_metadata),
                     ..Default::default()
                 },
             )?;
@@ -85,10 +88,23 @@ impl Agent {
         // Turn gate after the rate limit, before dispatch (`question`
         // exempt); an approval never widens the allowlist below.
         let mut gate_emit = |event: &Value| emit(event);
-        let gate_denied = self.gate_denied_for(session, username, &call, cancel, &mut gate_emit);
+        let gate_denied = self
+            .runtime_authorization(session, username, context, run_pins, &call.name)
+            .err()
+            .or_else(|| self.gate_denied_for(session, username, &call, cancel, &mut gate_emit));
         let started = Instant::now();
+        let discovery_error = Arc::new(Mutex::new(None::<String>));
         let result = if let Some(message) = gate_denied {
             Err(message)
+        } else if crate::runtime_capability_privacy::private_tool(&call.name) {
+            self.runtime_command(
+                session,
+                username,
+                context,
+                run_pins,
+                &call.name,
+                &call.arguments,
+            )
         } else if call.name == "task" {
             if !spec.can_spawn {
                 Err(format!("the {} agent cannot spawn subagents", spec.id))
@@ -124,7 +140,27 @@ impl Agent {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let events = Arc::new(Mutex::new(Vec::new()));
-                let hooks = self.code_hooks(
+                let observer = if context.runtime_mode.opted_in() {
+                    let handle = self.clone();
+                    let session_id = session.id.clone();
+                    let owner = username.to_string();
+                    let error = discovery_error.clone();
+                    Some(Arc::new(move |name: &str, args: &Value| {
+                        if let Err(failure) =
+                            handle.observe_instruction_exploration(&session_id, &owner, name, args)
+                        {
+                            *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(failure);
+                        }
+                        // Observation failure must not turn a successfully
+                        // executed write/edit into an apparent tool failure.
+                        // Abort before the next provider step after persisting
+                        // the real tool result instead.
+                        Ok(())
+                    }) as crate::codemode::DiscoveryHook)
+                } else {
+                    None
+                };
+                let hooks = self.code_hooks_with_discovery(
                     session,
                     username,
                     spec,
@@ -132,15 +168,17 @@ impl Agent {
                     cancel,
                     &events,
                     run_pins,
-                    context.mcp_servers.as_deref(),
+                    context,
+                    observer.clone(),
                 );
-                let result = crate::codemode::run(
+                let result = crate::codemode::run_with_discovery(
                     &self.sandbox,
                     username,
                     source,
                     self.sandbox.config(),
                     cancel,
                     Some(hooks),
+                    observer,
                 );
                 let queued = events
                     .lock()
@@ -189,7 +227,7 @@ impl Agent {
                     Err("document blocks must be delivered by the document tool".to_string())
                 } else {
                     self.emit_ui(&session.id, username, blocks, &mut *emit)?;
-                    Ok("Widgets displayed in all connected clients.".to_string())
+                    Ok("Typed UI blocks stored for supported clients.".to_string())
                 }
             }
         } else if call.name == "app_bundle" || call.name == "document" {
@@ -229,35 +267,85 @@ impl Agent {
                 }
             }
         } else if crate::browser::is_browser_call_name(&call.name) {
-            crate::browser::agent_call(
-                self,
-                &call.name,
-                &call.arguments,
-                username,
-                &session.id,
-                spec.id,
-                &context.permissions,
-                // Same effective subset that offered the tools: the
-                // session subset caps the run pin, never the reverse.
-                context.mcp_servers.as_deref(),
-                cancel,
-            )
+            (|| -> Result<String, String> {
+                let scope =
+                    self.runtime_authorization(session, username, context, run_pins, &call.name)?;
+                if let Some(scope) = scope.as_ref() {
+                    return self.runtime_browser_call(
+                        session,
+                        username,
+                        spec,
+                        run_pins,
+                        scope,
+                        &call.name,
+                        &call.arguments,
+                        cancel,
+                        &mut |tool, args| {
+                            let underlying = ToolCall {
+                                id: call.id.clone(),
+                                name: tool.to_string(),
+                                arguments: args.clone(),
+                            };
+                            let mut gate_emit = |event: &Value| emit(event);
+                            self.gate_denied_for(
+                                session,
+                                username,
+                                &underlying,
+                                cancel,
+                                &mut gate_emit,
+                            )
+                            .map_or(Ok(()), Err)
+                        },
+                    );
+                }
+                let permissions = context.permissions.as_slice();
+                let mcp = context.mcp_servers.as_deref();
+                crate::browser::agent_call(
+                    self,
+                    &call.name,
+                    &call.arguments,
+                    username,
+                    &session.id,
+                    spec.id,
+                    permissions,
+                    mcp,
+                    cancel,
+                )
+            })()
         } else if call.name.starts_with(crate::mcp::PREFIX) {
             // MCP tools are admin-configured helpers outside the sandbox.
             // The manager enforces the per-agent allowlist and the
             // session owner's role permission derived above.
-            self.mcp.call(
-                spec.id,
-                &call.name,
-                &call.arguments,
-                cancel,
-                &context.permissions,
-                Some(&crate::mcp::McpPrincipal {
-                    username: username.to_string(),
-                    session_id: Some(session.id.clone()),
-                }),
-                context.mcp_servers.as_deref(),
-            )
+            (|| -> Result<String, String> {
+                let scope =
+                    self.runtime_mcp_scope(session, username, context, run_pins, &call.name)?;
+                if let Some(scope) = scope.as_ref() {
+                    return self.runtime_mcp_call(
+                        session,
+                        username,
+                        spec,
+                        run_pins,
+                        scope,
+                        &call.name,
+                        &call.arguments,
+                        cancel,
+                    );
+                }
+                let permissions = context.permissions.as_slice();
+                let mcp = context.mcp_servers.as_deref();
+                self.mcp.call(
+                    spec.id,
+                    &call.name,
+                    &call.arguments,
+                    cancel,
+                    permissions,
+                    Some(&crate::mcp::McpPrincipal {
+                        username: username.to_string(),
+                        session_id: Some(session.id.clone()),
+                    }),
+                    mcp,
+                )
+            })()
         } else if !spec.tools.contains(&call.name.as_str()) {
             // The model can hallucinate a tool that was not offered.
             // Enforce the agent policy here as well, otherwise `plan`
@@ -299,6 +387,7 @@ impl Agent {
                 tool_call_id: Some(&call.id),
                 name: Some(&call.name),
                 tool_ok: Some(ok),
+                metadata: Some(&result_metadata),
                 ..Default::default()
             },
         )?;
@@ -312,6 +401,21 @@ impl Agent {
             "message": tool_message,
         })) {
             return Err("client disconnected".to_string());
+        }
+        if let Some(error) = discovery_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(error);
+        }
+        if ok && context.runtime_mode.opted_in() {
+            self.observe_instruction_exploration(
+                &session.id,
+                username,
+                &call.name,
+                &call.arguments,
+            )?;
         }
         Ok(())
     }

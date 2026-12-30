@@ -35,6 +35,19 @@ pub(crate) fn stream_tool_args(
     }
 }
 
+pub(crate) struct StreamStepError {
+    pub message: String,
+    pub native_context_rejection: bool,
+}
+impl From<String> for StreamStepError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            native_context_rejection: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_step(
     store: &Store,
@@ -45,8 +58,9 @@ pub(crate) fn stream_step(
     tools: &[Value],
     cancel: &Arc<AtomicBool>,
     effective_model: Option<&str>,
+    classify_native: bool,
     emit: &mut dyn FnMut(&Value) -> bool,
-) -> Result<(Message, Vec<ToolCall>), String> {
+) -> Result<(Message, Vec<ToolCall>), StreamStepError> {
     let draft_meta = json!({"streaming": true, "model": effective_model});
     let draft = store.add_message(
         &session.id,
@@ -61,8 +75,9 @@ pub(crate) fn stream_step(
     )?;
     let draft_id = draft.id.to_string();
     let draft_id_num = draft.id;
-    let (result, disconnected) = {
+    let (result, disconnected, saw_delta) = {
         let mut disconnected = false;
+        let mut saw_delta = false;
         let cancel_flag = cancel.clone();
         let session_id = session.id.clone();
         // Argument deltas are raw provider fragments, so they cannot be
@@ -76,6 +91,7 @@ pub(crate) fn stream_step(
         let mut tool_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut on_delta = |delta: &ProviderDelta| {
+            saw_delta = true;
             if disconnected {
                 return;
             }
@@ -107,33 +123,54 @@ pub(crate) fn stream_step(
                 cancel_flag.store(true, Ordering::Relaxed);
             }
         };
-        let result = provider.chat_for_session(
-            session.id.as_str(),
-            username,
-            messages,
-            tools,
-            cancel,
-            &mut on_delta,
-        );
-        (result, disconnected)
+        let result = if classify_native {
+            provider.chat_for_session_classified(
+                &session.id,
+                username,
+                messages,
+                tools,
+                cancel,
+                &mut on_delta,
+            )
+        } else {
+            provider
+                .chat_for_session(
+                    &session.id,
+                    username,
+                    messages,
+                    tools,
+                    cancel,
+                    &mut on_delta,
+                )
+                .map_err(crate::provider::ProviderFailure::from)
+        };
+        (result, disconnected, saw_delta)
     };
     let response: ChatResponse = match result {
         Ok(response) => response,
         Err(error) => {
-            let _ = store.delete_message(&draft_id, username);
-            return Err(format!(
-                "{}provider:{error}",
-                crate::agent_events::PROVIDER_ERR_PREFIX
-            ));
+            let removed = store.delete_message(&draft_id, username).unwrap_or(false);
+            let native_context_rejection = removed
+                && !saw_delta
+                && !disconnected
+                && !cancel.load(Ordering::Relaxed)
+                && error.is_native_context_rejection();
+            return Err(StreamStepError {
+                message: format!(
+                    "{}provider:{error}",
+                    crate::agent_events::PROVIDER_ERR_PREFIX
+                ),
+                native_context_rejection,
+            });
         }
     };
     if disconnected {
         let _ = store.delete_message(&draft_id, username);
-        return Err("client disconnected".to_string());
+        return Err("client disconnected".to_string().into());
     }
     if cancel.load(Ordering::Relaxed) {
         let _ = store.delete_message(&draft_id, username);
-        return Err("aborted".to_string());
+        return Err("aborted".to_string().into());
     }
     let calls = response.tool_calls;
     let usage = Usage::from_provider_value("", &response.usage);

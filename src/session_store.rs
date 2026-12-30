@@ -25,13 +25,25 @@ pub struct SessionPatch<'a> {
     pub system_prompt: Option<Option<&'a str>>,
 }
 
+/// Optional guard for API validation which depended on a stored model,
+/// hard cap or absence of an opted-in capability row. The same transaction
+/// prevents races switching the session to an unsupported provider or
+/// activating a capability after a concurrent narrowing.
+#[derive(Default)]
+pub(crate) struct CapabilityPatchGuard<'a> {
+    pub expected_model: Option<Option<&'a str>>,
+    pub expected_mcp_servers: Option<Option<&'a [String]>>,
+    pub require_legacy: bool,
+}
+
 /// Result of [`Store::patch_session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchOutcome {
     Updated,
     /// The session does not exist for this owner (or vanished concurrently).
     Missing,
-    /// The MCP compare-and-swap lost: the stored value changed since the read.
+    /// The MCP/capability compare-and-swap lost: the stored value changed
+    /// since the read. Keep the existing enum name for API compatibility.
     McpConflict,
 }
 
@@ -112,6 +124,32 @@ impl Store {
         mcp_servers: Option<&[String]>,
         system_prompt: Option<&str>,
     ) -> Result<crate::db::Session, String> {
+        self.create_agent_session_with_selection(
+            username,
+            title,
+            agent,
+            parent_id,
+            model,
+            mcp_servers,
+            system_prompt,
+            None,
+        )
+    }
+
+    /// The selection is owner intent, not authorization. Insert it with
+    /// the session row, in the same IMMEDIATE transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent_session_with_selection(
+        &self,
+        username: &str,
+        title: &str,
+        agent: &str,
+        parent_id: Option<&str>,
+        model: Option<&str>,
+        mcp_servers: Option<&[String]>,
+        system_prompt: Option<&str>,
+        selection: Option<&crate::runtime_capability::SessionSelection>,
+    ) -> Result<crate::db::Session, String> {
         let spec = crate::agents::find(agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
         let id = random_id("ses_");
         let now = now_ms();
@@ -125,7 +163,7 @@ impl Store {
             .map(|value| self.crypto().encrypt(username, value))
             .transpose()?;
         let model = model.filter(|value| !value.is_empty());
-        let mcp_servers_text = mcp_servers
+        let mut mcp_servers_text = mcp_servers
             .map(|servers| serde_json::to_string(servers).unwrap_or_else(|_| "[]".to_string()));
         let mut conn = self.lock();
         // Parent validation and INSERT must share one IMMEDIATE transaction so
@@ -145,6 +183,37 @@ impl Store {
             if !belongs {
                 return Err("parent session not found".to_string());
             }
+            let parent_state =
+                crate::capability_store::read_selection_on(&tx, self.crypto(), username, parent)?;
+            match (parent_state, selection) {
+                (None, None) => {}
+                (Some(parent_state), Some(child)) => {
+                    if child.workspace_root != parent_state.selection.workspace_root {
+                        return Err("parent runtime scope changed concurrently".to_string());
+                    }
+                    // If the parent's hard cap narrowed after the caller
+                    // resolved defaults, the child stores that latest
+                    // intersection, never the older broader selection.
+                    let parent_cap: Option<String> = tx
+                        .query_row(
+                            "SELECT mcp_servers FROM sessions WHERE id=?1 AND username=?2",
+                            params![parent, username],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let parent_cap = parent_cap
+                        .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
+                        .transpose()
+                        .map_err(|_| "invalid parent MCP cap".to_string())?;
+                    let effective =
+                        crate::mcp_subset::effective(mcp_servers, parent_cap.as_deref());
+                    mcp_servers_text = effective
+                        .map(|names| serde_json::to_string(&names))
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                }
+                _ => return Err("parent runtime scope changed concurrently".to_string()),
+            }
         }
         tx.execute(
             "INSERT INTO sessions (id, username, title, agent, parent_id, model, created_at, updated_at, mcp_servers, system_prompt)
@@ -162,6 +231,18 @@ impl Store {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if let Some(selection) = selection {
+            if !crate::capability_store::patch_selection_on(
+                &tx,
+                self.crypto(),
+                username,
+                &id,
+                None,
+                selection,
+            )? {
+                return Err("cannot initialize session capability selection".to_string());
+            }
+        }
         tx.commit().map_err(|e| e.to_string())?;
         drop(conn);
         self.get_session(&id, username)?
@@ -308,6 +389,36 @@ impl Store {
         username: &str,
         patch: SessionPatch<'_>,
     ) -> Result<PatchOutcome, String> {
+        self.patch_session_with_selection(id, username, patch, None)
+    }
+
+    /// Extend the existing PATCH transaction; an optional observed
+    /// revision and new selection travel together. None leaves the
+    /// capability row untouched, preserving the old API behaviour.
+    pub fn patch_session_with_selection(
+        &self,
+        id: &str,
+        username: &str,
+        patch: SessionPatch<'_>,
+        capabilities: Option<(Option<i64>, &crate::runtime_capability::SessionSelection)>,
+    ) -> Result<PatchOutcome, String> {
+        self.patch_session_guarded(
+            id,
+            username,
+            patch,
+            capabilities,
+            CapabilityPatchGuard::default(),
+        )
+    }
+
+    pub(crate) fn patch_session_guarded(
+        &self,
+        id: &str,
+        username: &str,
+        patch: SessionPatch<'_>,
+        capabilities: Option<(Option<i64>, &crate::runtime_capability::SessionSelection)>,
+        guard: CapabilityPatchGuard<'_>,
+    ) -> Result<PatchOutcome, String> {
         // Seal and serialize before taking the lock: these can fail, and a
         // failure must not leave a partially written row.
         let title = match patch.title {
@@ -352,6 +463,53 @@ impl Store {
             .map_err(|e| e.to_string())?;
         if !exists {
             return Ok(PatchOutcome::Missing);
+        }
+        if let Some(expected) = guard.expected_model {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT model FROM sessions WHERE id=?1 AND username=?2",
+                    params![id, username],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if current.as_deref() != expected {
+                return Ok(PatchOutcome::McpConflict);
+            }
+        }
+        if let Some(expected) = guard.expected_mcp_servers {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT mcp_servers FROM sessions WHERE id=?1 AND username=?2",
+                    params![id, username],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let current = current
+                .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
+                .transpose()
+                .map_err(|_| "invalid session MCP cap".to_string())?;
+            if current.as_deref() != expected {
+                return Ok(PatchOutcome::McpConflict);
+            }
+        }
+        if guard.require_legacy {
+            let initialized:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM session_capabilities WHERE session_id=?1 AND username=?2)",
+                params![id,username],|row|row.get(0)).map_err(|e|e.to_string())?;
+            if initialized {
+                return Ok(PatchOutcome::McpConflict);
+            }
+        }
+        if let Some((expected, selection)) = capabilities {
+            if !crate::capability_store::patch_selection_on(
+                &tx,
+                self.crypto(),
+                username,
+                id,
+                expected,
+                selection,
+            )? {
+                return Ok(PatchOutcome::McpConflict);
+            }
         }
         if let Some(text) = &mcp_text {
             let changes = tx

@@ -1,0 +1,58 @@
+name: LLM Fixture consumer contract
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tests/llm_fixture.rs
+      - tests/fixtures/llm-fixture/**
+      - .github/workflows/llm-fixture-contract.yml
+      - scripts/llm-fixture-contract.sh
+      - src/provider*.rs
+      - src/agent*.rs
+      - src/http.rs
+      - src/tools.rs
+      - src/codemode.rs
+      - src/models.rs
+      - src/config.rs
+      - src/compact_http.rs
+      - src/compaction_store.rs
+      - src/run_pins.rs
+      - src/automation_store.rs
+      - Cargo.lock
+  push:
+    branches: [main]
+    paths:
+      - tests/llm_fixture.rs
+      - tests/fixtures/llm-fixture/**
+      - .github/workflows/llm-fixture-contract.yml
+      - scripts/llm-fixture-contract.sh
+      - src/provider*.rs
+      - src/agent*.rs
+      - src/http.rs
+      - src/tools.rs
+      - src/codemode.rs
+      - src/models.rs
+      - src/config.rs
+      - src/compact_http.rs
+      - src/compaction_store.rs
+      - src/run_pins.rs
+      - src/automation_store.rs
+      - Cargo.lock
+permissions:
+  contents: read
+
+jobs:
+  provider-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # verified v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare compiler dependencies (outside isolated runtime)
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y mold
+      - name: Pull public pinned fixture and verify real Hans adapter and session tool loop
+        run: bash scripts/llm-fixture-contract.sh

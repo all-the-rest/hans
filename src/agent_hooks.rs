@@ -27,6 +27,7 @@ impl Agent {
     /// Build the Code Mode callbacks for this turn. Each callback re-enters
     /// the same owner-scoped methods as the chat tools and repeats the
     /// offer-time policy check, so a script cannot widen the agent's tools.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn code_hooks(
         &self,
@@ -37,7 +38,25 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
         events: &Arc<Mutex<Vec<Value>>>,
         pins: &crate::run_pins::RunPins,
-        mcp_servers: Option<&[String]>,
+        context: &super::context_impl::StepContext,
+    ) -> crate::codemode::CodeHooks {
+        self.code_hooks_with_discovery(
+            session, username, spec, depth, cancel, events, pins, context, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code_hooks_with_discovery(
+        &self,
+        session: &Session,
+        username: &str,
+        spec: &'static AgentSpec,
+        depth: u32,
+        cancel: &Arc<AtomicBool>,
+        events: &Arc<Mutex<Vec<Value>>>,
+        pins: &crate::run_pins::RunPins,
+        context: &super::context_impl::StepContext,
+        discovery: Option<crate::codemode::DiscoveryHook>,
     ) -> crate::codemode::CodeHooks {
         let handle = self.clone();
         let session_id = session.id.clone();
@@ -118,7 +137,7 @@ impl Agent {
                 }
                 let mut emit = queued_emit(events.clone());
                 handle.emit_ui(&session_id, &username, blocks, &mut emit)?;
-                Ok("Widgets displayed in all connected clients.".to_string())
+                Ok("Typed UI blocks stored for supported clients.".to_string())
             })
         };
 
@@ -239,6 +258,7 @@ impl Agent {
                     let rate_limit = rate_limit.clone();
                     let (handle, session_id, events) =
                         (handle.clone(), session_id.clone(), events.clone());
+                    let discovery = discovery.clone();
                     Arc::new(move |tool, arguments, cancel| {
                         rate_limit(tool)?;
                         handle.gate_check_queued(
@@ -250,9 +270,13 @@ impl Agent {
                             cancel,
                             &events,
                         )?;
-                        crate::tools::execute_tool_value(
+                        let value = crate::tools::execute_tool_value(
                             &sandbox, &username, tool, arguments, cancel,
-                        )
+                        )?;
+                        if let Some(observe) = &discovery {
+                            observe(tool, arguments)?;
+                        }
+                        Ok(value)
                     })
                 };
                 crate::functions::call_named(
@@ -324,6 +348,63 @@ impl Agent {
             rate_limit.clone(),
         ));
 
+        let offered_browser = if !context.runtime_mode.opted_in()
+            || context.tools.iter().any(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .is_some_and(crate::browser::is_browser_call_name)
+            }) {
+            crate::browser::agent_code_hook(
+                self,
+                session,
+                &username,
+                spec,
+                cancel,
+                rate_limit.clone(),
+                context.mcp_servers.as_deref(),
+            )
+        } else {
+            None
+        };
+        let browser = offered_browser.map(|legacy| {
+            let handle = self.clone();
+            let session = session.clone();
+            let username = username.clone();
+            let context = context.clone();
+            let pins = pins.clone();
+            let cancel = cancel.clone();
+            let rate_limit = rate_limit.clone();
+            let events = events.clone();
+            Arc::new(move |tool: &str, args: &Value| {
+                match handle.runtime_authorization(&session, &username, &context, &pins, tool)? {
+                    None => legacy(tool, args),
+                    Some(scope) => {
+                        rate_limit(tool)?;
+                        handle.runtime_browser_call(
+                            &session,
+                            &username,
+                            spec,
+                            &pins,
+                            &scope,
+                            tool,
+                            args,
+                            &cancel,
+                            &mut |name, args| {
+                                handle.gate_check_queued(
+                                    &username,
+                                    &session.id,
+                                    spec.id,
+                                    name,
+                                    args,
+                                    &cancel,
+                                    &events,
+                                )
+                            },
+                        )
+                    }
+                }
+            }) as crate::codemode::BrowserHook
+        });
         crate::codemode::CodeHooks {
             rename_session,
             ui,
@@ -334,15 +415,7 @@ impl Agent {
             save_function,
             storage,
             gate: Some(gate_hook),
-            browser: crate::browser::agent_code_hook(
-                self,
-                session,
-                &username,
-                spec,
-                cancel,
-                rate_limit,
-                mcp_servers,
-            ),
+            browser,
         }
     }
 }

@@ -20,6 +20,7 @@ fn meta(session_id: &str, record: &Compaction) -> Value {
         "sessionId": session_id,
         "uptoMessageId": record.upto_message_id,
         "createdAt": record.created_at,
+        "coverageVerified": record.coverage_verified,
     })
 }
 
@@ -67,6 +68,114 @@ fn bad_request(stream: &mut TcpStream, cookie: Option<&str>, message: &str) -> H
         stream,
         400,
         &json!({"_tag": "BadRequest", "message": message, "status": "error", "error": message}),
+        cookie,
+    )
+}
+
+/// Keep the HTTP router within its existing source-file ratchet. Every
+/// operation still uses its existing method and authorization surface.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_action(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session: &str,
+    owner: &str,
+    ip: Option<&str>,
+    public_allowed: bool,
+    grants_allowed: bool,
+    action: &str,
+    request: &crate::http::Request,
+) -> HandlerResult {
+    match (action, request.method.as_str()) {
+        ("auto-compaction", "GET") => {
+            handle_auto_preference(app, stream, cookie, session, owner, None)
+        }
+        ("auto-compaction", "PATCH") => handle_auto_preference(
+            app,
+            stream,
+            cookie,
+            session,
+            owner,
+            Some(&request.capability_json(&app.config)?),
+        ),
+        ("context", "GET") => handle_context(
+            app,
+            stream,
+            cookie,
+            session,
+            owner,
+            public_allowed,
+            grants_allowed,
+        ),
+        ("compact", "POST") => handle_compact(
+            app,
+            stream,
+            cookie,
+            session,
+            owner,
+            ip,
+            public_allowed,
+            grants_allowed,
+            &request.json()?,
+        ),
+        _ => Err(HttpError::new(404, "Not found")),
+    }
+}
+
+pub(crate) fn handle_auto_preference(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session: &str,
+    owner: &str,
+    body: Option<&Value>,
+) -> HandlerResult {
+    if app
+        .store
+        .get_session(session, owner)
+        .map_err(|e| HttpError::new(500, e))?
+        .is_none()
+    {
+        return json_response(
+            stream,
+            404,
+            &json!({"_tag":"NotFoundError","message":"Not found"}),
+            cookie,
+        );
+    }
+    if let Some(body) = body {
+        let Some(object) = body.as_object().filter(|v| v.len() == 1) else {
+            return bad_request(stream, cookie, "expected enabled: boolean or null");
+        };
+        let value = match object.get("enabled") {
+            Some(Value::Null) => None,
+            Some(Value::Bool(v)) => Some(*v),
+            _ => return bad_request(stream, cookie, "expected enabled: boolean or null"),
+        };
+        if !app
+            .store
+            .set_auto_compaction_override(session, owner, value)
+            .map_err(|e| HttpError::new(500, e))?
+        {
+            return json_response(
+                stream,
+                404,
+                &json!({"_tag":"NotFoundError","message":"Not found"}),
+                cookie,
+            );
+        }
+    }
+    let value = app
+        .store
+        .auto_compaction_override(session, owner)
+        .map_err(|e| HttpError::new(500, e))?;
+    let snapshot = app.config_store.current();
+    let config = &snapshot.config.agent;
+    json_response(
+        stream,
+        200,
+        &json!({"sessionId":session,"enabled":value.unwrap_or(config.auto_compaction),"ownerOverride":value,"operatorDefault":config.auto_compaction,"softThresholdPercent":config.auto_compaction_soft_percent}),
         cookie,
     )
 }

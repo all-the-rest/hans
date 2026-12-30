@@ -21,8 +21,13 @@ use std::time::{Duration, Instant};
 mod base;
 mod browser;
 mod ensure;
+mod instructions;
+pub use instructions::{
+    InstructionFile, InstructionFileRead, MAX_INSTRUCTION_FILES, MAX_INSTRUCTION_FILE_BYTES,
+    MAX_INSTRUCTION_TOTAL_BYTES,
+};
 mod spawn;
-use base::{chown_tree, make_secure_base_dir};
+use base::{chown_tree, make_private_dir, make_secure_base_dir};
 pub(crate) use browser::BROWSER_SPAWNER_DEAD;
 pub use browser::{
     browser_exec_main, BrowserLaunch, BROWSER_SOCKET_NAME, BROWSER_TRAVERSAL_GID,
@@ -511,6 +516,9 @@ fn parse_number(text: &str, name: &str) -> Result<u32, String> {
 /// The helper process: apply the sandbox in a fresh address space, then exec.
 /// Returns an exit code only on failure; success replaces the process.
 pub fn sandbox_exec_main(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some(instructions::LOCAL_READER) {
+        return instructions::reader_main(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("--browser") {
         return browser_exec_main(&args[1..]);
     }
@@ -715,6 +723,9 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
         }
     }
 
+    if command.first().map(String::as_str) == Some(instructions::INTERNAL_READER) {
+        return instructions::reader_main(&command[1..]);
+    }
     let error = Command::new(&command[0]).args(&command[1..]).exec();
     eprintln!("hans-sandbox: exec {} failed: {error}", command[0]);
     127
@@ -1375,50 +1386,6 @@ pub fn resolve_in_workspace(input: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(Path::new("/").join(parts.join("/")))
-}
-
-/// Create a real directory (never a symlink) and make it private. Opening with
-/// O_NOFOLLOW closes the window where a planted symlink could redirect a
-/// privileged chmod/chown to another path.
-fn make_private_dir(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<(), String> {
-    std::fs::create_dir_all(path)
-        .map_err(|e| format!("cannot prepare sandbox directory {}: {e}", path.display()))?;
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| format!("path contains a NUL byte: {}", path.display()))?;
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!(
-            "cannot prepare sandbox directory {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    let chmod = unsafe { libc::fchmod(fd, 0o700) };
-    let chown = match (uid, gid) {
-        (Some(uid), Some(gid)) => unsafe { libc::fchown(fd, uid, gid) },
-        _ => 0,
-    };
-    unsafe { libc::close(fd) };
-    if chmod < 0 {
-        return Err(format!(
-            "cannot chmod {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    if chown < 0 {
-        return Err(format!(
-            "cannot chown {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

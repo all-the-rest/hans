@@ -10,6 +10,79 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 impl Agent {
+    /// Opt-in parents give children their own agent-scoped defaults, not
+    /// the parent's mutable selection or dispatch leases. Keep the logical
+    /// project root and inherited hard MCP cap (rechecked transactionally).
+    pub(super) fn create_runtime_child(
+        &self,
+        parent: &Session,
+        username: &str,
+        spec: &'static agents::AgentSpec,
+        title: &str,
+        child_cap: Option<&[String]>,
+    ) -> Result<Session, String> {
+        let Some(state) = self.store.session_capability_state(&parent.id, username)? else {
+            return self.store.create_agent_session_model_mcp(
+                username,
+                title,
+                spec.id,
+                Some(&parent.id),
+                None,
+                child_cap,
+            );
+        };
+        let provider = self
+            .models
+            .as_ref()
+            .and_then(|registry| {
+                registry
+                    .resolve_for_user(None, username)
+                    .map(|(_, provider)| provider)
+            })
+            .unwrap_or_else(|| self.provider.clone());
+        if !provider.supports_runtime_capabilities() {
+            return Err("runtime capabilities are not supported by the child provider".to_string());
+        }
+        let snapshot = self.config_store.current();
+        if snapshot.config.active_user(username).is_none() {
+            return Err("runtime owner unavailable".to_string());
+        }
+        let permissions = snapshot.config.permissions_for_user(username);
+        let catalog = crate::runtime_capability_catalog::authorized_catalog(
+            &self.store,
+            &self.mcp,
+            spec.id,
+            username,
+            &permissions,
+            child_cap,
+        )?;
+        let selection = crate::runtime_capability::SessionSelection::from_catalog(
+            &catalog,
+            &state.selection.workspace_root,
+        )?;
+        crate::runtime_capability_catalog::validate_workspace_root(
+            &self.sandbox,
+            username,
+            &selection,
+        )?;
+        crate::runtime_capability_catalog::active_skills(
+            &self.store,
+            username,
+            &catalog,
+            &selection,
+        )?;
+        self.store.create_agent_session_with_selection(
+            username,
+            title,
+            spec.id,
+            Some(&parent.id),
+            None,
+            child_cap,
+            None,
+            Some(&selection),
+        )
+    }
+
     /// Silent subagent used by an automation's `send.to.subagent`: one child
     /// session per run, no parent-stream events, same owner and depth gates as
     /// the ordinary `task` path. #106: the child starts with the automation
@@ -32,12 +105,11 @@ impl Agent {
             return Err("subagent depth limit reached (agent.maxSubagentDepth = 0)".to_string());
         }
         let child_mcp = self.child_mcp_subset(parent, username, pins);
-        let child = self.store.create_agent_session_model_mcp(
+        let child = self.create_runtime_child(
+            parent,
             username,
+            spec,
             &title_from(prompt),
-            spec.id,
-            Some(&parent.id),
-            None,
             child_mcp.as_deref(),
         )?;
         let Some(lock) = self.reserve(&child.id) else {
@@ -104,14 +176,8 @@ impl Agent {
             description.chars().take(80).collect()
         };
         let child_mcp = self.child_mcp_subset(parent, username, pins);
-        let child = self.store.create_agent_session_model_mcp(
-            username,
-            &title,
-            spec.id,
-            Some(&parent.id),
-            None,
-            child_mcp.as_deref(),
-        )?;
+        let child =
+            self.create_runtime_child(parent, username, spec, &title, child_mcp.as_deref())?;
         if !emit(&json!({
             "type": "subagent",
             "action": "start",
