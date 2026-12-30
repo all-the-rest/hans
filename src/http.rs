@@ -509,7 +509,8 @@ fn route(
             }
             match (action, request.method.as_str()) {
                 (Some("messages"), "GET") => {
-                    let body = app.store.transcript_page(
+                    let body = crate::transcript_http::page_body(
+                        &app.store,
                         &session_id,
                         &username,
                         public_allowed,

@@ -1505,8 +1505,11 @@
           api("/api/sessions/" + encodeURIComponent(session.id), { method: "DELETE" }).then(function () {
             if (state.session && state.session.id === session.id) {
               openSeq += 1;
+              streamSeq += 1;
               cancelHistory();
               clearVisibleSession();
+              setStopStatus("");
+              setBusy(false);
               $("title").textContent = "Hans";
               composerEl.hidden = false;
               showEmpty();
