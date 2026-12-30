@@ -52,10 +52,10 @@ missing, duplicate, wrong-inventory and oversized reports.
 For focused independent parity verification of future changes, run the ordinary
 Cargo test command and then its same-scope no-run JSON form, write a baseline
 inventory using `ci-rust-shards.py inventory`, and pass it to the aggregate
-with `--baseline` (same checkout, profile and run identity). At introduction
-the temporary combined-train CI runs this as a mandatory one-time reference;
-remove that duplicate serial gate after exact parity is established and
-rerun the final tree's CI. No permanent duplicate full serial baseline.
+with `--baseline` (same checkout, profile and run identity). The optional
+serial comparison remains available for targeted verification; the normal
+repository-owned CI gate compares the four complete independent inventories
+without a duplicate serial baseline.
 
 ## Measurement (PR #213)
 

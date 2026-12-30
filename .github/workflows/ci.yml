@@ -98,36 +98,10 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
-  # Temporary one-time parity gate for the introduction of sharding. Remove
-  # this job and its result/artifact checks after the combined tree is verified.
-  test-serial-parity:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - run: sudo apt-get update && sudo apt-get install -y mold
-      - name: One-time complete serial Cargo reference
-        run: |
-          set -euo pipefail
-          time cargo +1.100.1 test --locked --all-targets
-          cargo +1.100.1 test --locked --all-targets --no-run --message-format=json > "$RUNNER_TEMP/cargo.json"
-          python3 scripts/ci-rust-shards.py inventory "$RUNNER_TEMP/cargo.json" "$RUNNER_TEMP/baseline.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: rust-serial-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/baseline.json
-          if-no-files-found: error
-          retention-days: 2
-
   # Preserve the existing required "test" check as a fail-closed result gate.
   test:
     if: always()
-    needs: [test-checks, test-shards, test-serial-fork, test-serial-parity]
+    needs: [test-checks, test-shards, test-serial-fork]
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -138,7 +112,6 @@ jobs:
           CHECKS: ${{ needs.test-checks.result }}
           SHARDS: ${{ needs.test-shards.result }}
           FORK: ${{ needs.test-serial-fork.result }}
-          PARITY: ${{ needs.test-serial-parity.result }}
         run: |
           set -euo pipefail
           case "$IS_FORK" in
@@ -146,13 +119,11 @@ jobs:
               test "$FORK" = success
               test "$CHECKS" = skipped
               test "$SHARDS" = skipped
-              test "$PARITY" = skipped
               ;;
             false)
               test "$CHECKS" = success
               test "$SHARDS" = success
               test "$FORK" = skipped
-              test "$PARITY" = success
               ;;
             *) exit 1 ;;
           esac
@@ -167,16 +138,11 @@ jobs:
         with:
           pattern: rust-shard-*-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reports
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        with:
-          name: rust-serial-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}
       - name: Verify identical complete inventories and all four shard results
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
-          python3 scripts/ci-rust-shards.py aggregate "$RUNNER_TEMP/reports" --baseline "$RUNNER_TEMP/baseline.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci-rust-shards.py aggregate "$RUNNER_TEMP/reports" | tee -a "$GITHUB_STEP_SUMMARY"
 
   tui:
     runs-on: ubuntu-24.04
