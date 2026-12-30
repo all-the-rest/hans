@@ -61,6 +61,18 @@ impl PromptProfile {
         let Some(raw) = raw else {
             return Ok(Self::default());
         };
+        // Serde's derived struct deserializer accepts positional sequences too.
+        // Validate that the profile, base, and each append layer have named
+        // fields before examining whether a role scope was explicitly supplied.
+        if !raw.is_object()
+            || raw.get("base").is_some_and(|base| !base.is_object())
+            || raw
+                .get("append")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|layers| layers.iter().any(|layer| !layer.is_object()))
+        {
+            return Err("agent.promptProfile has invalid shape".into());
+        }
         if raw
             .get("base")
             .and_then(serde_json::Value::as_object)
@@ -200,11 +212,58 @@ impl PromptProfile {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tear_pbt::prelude::*;
+
+    #[tear_pbt::test]
+    fn named_fields_are_required_for_profiles_and_append_layers() {
+        property(
+            (gens::u32_range(0..=9), gens::u32_range(0..=15)),
+            |cx, (shape, suffix)| {
+                cx.collect("prompt-profile-named-fields");
+                let id = format!("layer{suffix}");
+                let value = match shape {
+                    0 => json!([]),
+                    1 => json!({"append":[[id,"guide",null]]}),
+                    2 => json!({"append":[[id,"guide",["plan"]]]}),
+                    3 => json!({"append":[{"id":id,"text":"guide","roles":null}]}),
+                    4 => json!({"append":[{"id":id,"text":"guide"}]}),
+                    5 => json!({"base":[]}),
+                    6 => json!({"base":["inherit"]}),
+                    7 => json!({"base":["replace","guide"]}),
+                    8 => json!({"base":null}),
+                    _ => json!({"base":{"mode":"inherit"},"append":[{"id":id,"text":"guide"}]}),
+                };
+                let parsed = PromptProfile::parse(Some(&value));
+                prop_assert_eq!(parsed.is_ok(), shape == 4 || shape == 9);
+                if let Ok(profile) = parsed {
+                    prop_assert_eq!(
+                        profile.append_for("general").collect::<Vec<_>>(),
+                        vec![(id.as_str(), "guide")]
+                    );
+                    prop_assert_eq!(
+                        profile.append_for("plan").collect::<Vec<_>>(),
+                        vec![(id.as_str(), "guide")]
+                    );
+                }
+            },
+        )
+        .check();
+    }
 
     #[test]
     fn strict_profile_config_and_revision() {
         for invalid in [
             json!(null),
+            json!([]),
+            json!("profile"),
+            json!({"append":[["sample","Example guidance",null]]}),
+            json!({"append":[["sample","Example guidance"]]}),
+            json!({"append":[null]}),
+            json!({"append":[42]}),
+            json!({"base":[]}),
+            json!({"base":["inherit"]}),
+            json!({"base":["replace","guide"]}),
+            json!({"base":null}),
             json!({"base":{"mode":"arbitrary"}}),
             json!({"base":{"mode":"inherit","text":"ignored"}}),
             json!({"base":{"mode":"replace","text":"   "}}),
@@ -234,6 +293,12 @@ mod tests {
             PromptProfile::parse(Some(&json!({})))
                 .unwrap()
                 .fingerprint()
+        );
+        assert_eq!(
+            PromptProfile::parse(Some(&json!({"base":{"mode":"replace","text":"guide"}})))
+                .unwrap()
+                .replacement(),
+            Some("guide")
         );
         let profile = PromptProfile::parse(Some(&json!({"productName":"OpenChat","append":[{"id":"one","text":"One"},{"id":"two","text":"Two","roles":["plan"]}]}))).unwrap();
         assert_ne!(profile.fingerprint(), baseline.fingerprint());

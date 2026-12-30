@@ -1,6 +1,7 @@
 #[path = "db_readable_messages.rs"]
 mod readable_messages;
 use crate::crypto::Crypto;
+pub(crate) use readable_messages::{TranscriptPageError, TranscriptPageRequest};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
