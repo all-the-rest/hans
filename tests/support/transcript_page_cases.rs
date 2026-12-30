@@ -55,6 +55,7 @@ fn transcript_page_seeks_turns_with_stable_opaque_cursors_and_share_policy() {
         "before=99a",
     ] {
         assert_eq!(read(&alice, &format!("?{invalid}")).0, 400);
+        assert_eq!(read(&bob, &format!("?{invalid}")).0, 404);
     }
     for invalid in [foreign, last] {
         assert_eq!(read(&alice, &format!("?before={invalid}")).0, 400);
@@ -68,6 +69,8 @@ fn transcript_page_seeks_turns_with_stable_opaque_cursors_and_share_policy() {
         public_toggle(s.port, &alice, &id, r#"{"public":true}"#).0,
         200
     );
+    assert_eq!(read(&bob, "?before=bad").0, 400);
+    assert_eq!(read(&carol, "?before=bad").0, 400);
     let (status, page) = read(&bob, "?limit=1");
     assert_eq!(status, 200);
     assert_eq!(page["messages"][1]["id"], last);

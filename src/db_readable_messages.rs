@@ -2,6 +2,7 @@
 #[path = "db_transcript_page.rs"]
 mod transcript_page;
 use super::{Message, Store};
+pub(crate) use transcript_page::{TranscriptPageError, TranscriptPageRequest};
 impl Store {
     /// Read-only transcript for a shared viewer. The session is resolved with
     /// the readable predicate first; decryption always uses the owner key.
