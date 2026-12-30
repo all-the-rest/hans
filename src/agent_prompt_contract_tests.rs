@@ -86,69 +86,9 @@ impl Fixture {
         shared: bool,
         mcp: Value,
     ) -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(crate::db::random_id("hans-prompt-contract-"));
-        std::fs::create_dir(&dir).unwrap();
-        let shared_dir = dir.join("shared");
-        if shared {
-            std::fs::create_dir(&shared_dir).unwrap();
-        }
-        let mut cfg = json!({
-            "secret":"0123456789abcdef0123456789abcdef","db":dir.join("state.db"),
-            "users":[{"username":"alice","passwordHash":"scrypt$test","role":"admin"}],
-            "sandbox":{"runtime":runtime,"dataDir":dir.join("sandbox"),"uidBase":33101,"allowNetwork":allow_network},
-            "provider":{"type":"fake","script":[]},
-            "agent":{"maxSteps":5,"historyMessages":2,"maxSubagentDepth":1},
-            "limits":{"messagesPerMinute":1000,"toolCallsPerMinute":1000},"mcp":mcp,
-            "web":{"appBundles":[{"src":"https://fixture.invalid/app.js","version":"v1","sha256":"a".repeat(64)}]}
-        });
-        if shared {
-            cfg["sandbox"]["sharedFolders"] = json!([shared_dir]);
-        }
-        let config = validate_config(&cfg, "prompt-contract").unwrap();
-        let sandbox = match Sandbox::create(config.sandbox.clone(), None, &mut |_| {}) {
-            Ok(sandbox) => Arc::new(sandbox),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(error);
-            }
-        };
-        let store = Arc::new(Store::open_with_crypto(&config.db, Crypto::new([7; 32])).unwrap());
-        let capture = Arc::new(Captured::default());
-        let manager = Arc::new(McpManager::new(&config.mcp));
-        manager.set_tool_policy(store.clone(), "alice".into());
-        let mut agent = Agent::new(
-            store.clone(),
-            sandbox.clone(),
-            capture.clone(),
-            config.agent.clone(),
-            Arc::new(config.clone()),
-            config.limits.clone(),
-            Arc::new(RateLimiter::new()),
-            manager.clone(),
-        );
-        agent.set_models(Some(Arc::new(crate::models::ModelRegistry::from_parts(
-            vec![
-                ("gpt-fixture".into(), capture.clone()),
-                ("claude-fixture".into(), capture.clone()),
-                ("kimi-fixture".into(), capture.clone()),
-                ("unknown-fixture".into(), capture.clone()),
-            ],
-            None,
-        ))));
-        agent.set_plugins(Arc::new(
-            crate::plugins::Plugins::from_config(&crate::config_plugins::PluginsConfig::default())
-                .unwrap(),
-        ));
-        Ok(Self {
-            dir,
-            config,
-            sandbox,
-            store,
-            capture,
-            manager,
-            agent,
-        })
+        Self::create_with_profile(runtime, allow_network, shared, mcp, json!({}))
     }
+
     fn session(&self, role: &str, opted_in: bool, prompt: Option<&str>, activate: bool) -> Session {
         let selection = opted_in.then(|| {
             let permitted = self.config.permissions_for_user("alice");
@@ -658,3 +598,6 @@ fn prompt_contract_actual_model_family_selection_and_truthful_ui_results() {
         .content
         .contains("stored as a typed UI block for supported clients")));
 }
+
+#[path = "agent_prompt_profile_contract_tests.rs"]
+mod profile_tests;
