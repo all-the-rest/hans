@@ -2,6 +2,8 @@ import { expect, test } from '@playwright/test';
 
 const owner = { id: 'lazy-owner', username: 'admin', title: 'Lazy owner', agent: 'general' };
 const shared = { id: 'lazy-shared', username: 'bob', title: 'Lazy shared', agent: 'general' };
+const other = { id: 'lazy-other', username: 'admin', title: 'Lazy other', agent: 'general' };
+const third = { id: 'lazy-third', username: 'admin', title: 'Lazy third', agent: 'general' };
 const message = (id, role, content, extra = {}) => ({ id, role, content, ...extra });
 const turns = (first, last) => {
   const rows = [];
@@ -275,4 +277,61 @@ test('a completed stream cannot unlock or write into the next turn in the same s
   await page.evaluate(() => window.testStreams[2].controller.close());
   await expect(page.locator('#send')).toBeEnabled();
   await expect(page.locator('#messages')).toContainText('turn three response');
+});
+
+
+test('confirmed active deletion releases busy and fences late turn and stop callbacks', async ({ page }) => {
+  const oldPost = gate(); const oldStop = gate(); const nextPost = gate();
+  let sessions = [owner, other, third];
+  const started = [];
+  await fixture(page, () => ({ messages: [], nextBefore: null }));
+  await page.route('**/api/sessions', route => route.fulfill({ json: { data: sessions } }));
+  await page.route('**/api/sessions/*/metadata', route => route.fulfill({ json:
+    sessions.find(s => route.request().url().includes('/' + s.id + '/')) }));
+  await page.route((url) => /^\/api\/sessions\/[^/]+$/.test(url.pathname), route => {
+    expect(route.request().method()).toBe('DELETE');
+    const id = new URL(route.request().url()).pathname.split('/').pop();
+    sessions = sessions.filter(s => s.id !== id);
+    return route.fulfill({ json: {} });
+  });
+  let oldPostFinished = false; let oldStopFinished = false;
+  await page.route('**/api/sessions/*/interrupt', async route => {
+    started.push('stop'); await oldStop.wait;
+    await route.fulfill({ json: { interrupted: true } }); oldStopFinished = true;
+  });
+  await page.route('**/api/sessions/*/messages', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const old = route.request().url().includes('/' + owner.id + '/');
+    started.push(old ? 'old' : 'next');
+    await (old ? oldPost : nextPost).wait;
+    if (old) { await route.fulfill({ status: 404, json: { message: 'Not found' } }); oldPostFinished = true; }
+    else await route.fulfill({ contentType: 'text/event-stream',
+      body: 'data: {"type":"assistant","message":{"content":"next response"}}\n\ndata: {"type":"done"}\n\n' });
+  });
+  const del = async s => {
+    const button = page.locator('#sessions .session', { hasText: s.title });
+    await button.hover(); page.once('dialog', d => d.accept());
+    await button.locator('.del').click(); await expect(button).toHaveCount(0);
+  };
+  try {
+    await page.goto('/'); await expect(page.locator('#title')).toHaveText(owner.title);
+    await page.fill('#input', 'old input'); await page.click('#send');
+    await expect.poll(() => started).toEqual(['old']);
+    await del(third); await expect(page.locator('#composer')).toHaveAttribute('aria-busy', 'true');
+    await page.click('#stop'); await expect.poll(() => started).toEqual(['old', 'stop']);
+    await del(owner); await expect(page.locator('#title')).toHaveText('Hans');
+    await expect(page.locator('#composer')).toHaveAttribute('aria-busy', 'false');
+    await expect(page.locator('#send')).toBeEnabled(); await expect(page.locator('#stop')).toBeHidden();
+    await page.locator('#sessions .session', { hasText: other.title }).click();
+    await expect(page.locator('#title')).toHaveText(other.title);
+    await page.fill('#input', 'next input'); await page.click('#send');
+    await expect.poll(() => started).toEqual(['old', 'stop', 'next']);
+    oldPost.release(); oldStop.release();
+    await expect.poll(() => oldPostFinished && oldStopFinished).toBe(true);
+    await expect(page.locator('#composer')).toHaveAttribute('aria-busy', 'true');
+    await expect(page.locator('#stop')).toBeEnabled();
+    await expect(page.locator('#messages')).not.toContainText('old input');
+    nextPost.release(); await expect(page.locator('#messages')).toContainText('next response');
+    await expect(page.locator('#composer')).toHaveAttribute('aria-busy', 'false');
+  } finally { oldPost.release(); oldStop.release(); nextPost.release(); }
 });
