@@ -28,15 +28,17 @@ The four fresh builds deliberately do not share or concurrently write a Rust
 cache; the preexisting lint/schema cache remains. Rerun **all** CI jobs for a
 retry because report names and identities include the run attempt.
 
-Timing estimates are the two historical libtest runtime samples (integer ms)
-per repository-relative Cargo target source in
+Timing estimates use the median of three measured harness runtimes (integer
+milliseconds, as recorded by `results.seconds` in the CI reports), or the
+integer mean for older two-sample records, per repository-relative Cargo target source in
 `scripts/ci-rust-shard-timings.json`. The timing key distinguishes
 `src/lib.rs` and `src/main.rs`. For a new, renamed, ambiguous or changed-count
 target, use the largest matched estimate; if nothing matches, fall back to
 deterministic count balancing. Rounded zero values have a 100 ms floor.
 Estimates affect only balancing, never test selection or coverage. Refresh
 the timing file after substantial changes by recording exact source paths,
-passed/ignored counts, two actual serial durations and run provenance.
+passed/ignored counts, three actual measured harness runtimes and run/report
+provenance. Do not assign new test counts to old timing measurements.
 
 Run the real local fixture with Rust 1.100.1:
 
@@ -56,6 +58,18 @@ with `--baseline` (same checkout, profile and run identity). The optional
 serial comparison remains available for targeted verification; the normal
 repository-owned CI gate compares the four complete independent inventories
 without a duplicate serial baseline.
+
+## Timing refresh (after PR #216)
+
+The 12 reports from [main 52849281430](https://github.com/all-the-rest/hans/actions/runs/52849281430),
+[#216 52844602405](https://github.com/all-the-rest/hans/actions/runs/52844602405),
+and [#214 52833844178](https://github.com/all-the-rest/hans/actions/runs/52833844178)
+record 67 harness timings per run. The old assignment's execution times on
+main were 125.67s / 128.28s / 124.37s / 216.47s; replaying the measured main
+harness durations with the refreshed weights predicts 150.85s / 145.41s /
+150.06s / 148.46s. These are replay projections, not a new same-SHA benchmark;
+runner variation remains significant. New/changed-count harnesses still use
+conservative fallback weighting. Actual CI reports must confirm balance.
 
 ## Measurement (PR #213)
 
