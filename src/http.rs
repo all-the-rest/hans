@@ -70,17 +70,7 @@ fn route(
     }
 
     if path == "/api/health" && request.method == "GET" {
-        return json_response(
-            stream,
-            200,
-            &json!({
-                "ok": true,
-                "version": VERSION,
-                "sandbox": app.sandbox_kind(),
-                "provider": app.config.provider.kind,
-            }),
-            None,
-        );
+        return crate::http_io::health_response(app, stream);
     }
 
     let ip_text = peer.map(|address| address.to_string());
@@ -518,6 +508,16 @@ fn route(
                 return Err(HttpError::new(404, "Not found"));
             }
             match (action, request.method.as_str()) {
+                (Some("messages"), "GET") => {
+                    let body = app.store.transcript_page(
+                        &session_id,
+                        &username,
+                        public_allowed,
+                        grants_allowed,
+                        &request.query,
+                    )?;
+                    crate::http_io::json_bytes(stream, &body, cookie.as_deref())
+                }
                 (None, "GET") => crate::session_http::get_session(
                     app,
                     stream,

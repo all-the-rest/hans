@@ -421,4 +421,5 @@ fn share_endpoints_are_owner_only_and_strict() {
     let (status, body) = req!(disabled, "GET", "/api/me", alice);
     assert_eq!(json_body(&body)["sharing"]["enabled"], false, "me: {status}");
 }
+include!("support/transcript_page_cases.rs");
 }
