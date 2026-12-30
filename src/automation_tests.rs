@@ -725,6 +725,70 @@ fn inbox_delivery_is_deterministic_owner_scoped_and_drained_once() {
 }
 
 #[test]
+fn inbox_delivery_rolls_back_failed_message_insert_and_is_recoverable() {
+    let path = temp_db("inbox-rollback");
+    let store = Store::open_with_crypto(&path, Crypto::new([7u8; 32])).unwrap();
+    let session = store.create_session("alice", "inbox").unwrap();
+    let metadata = json!({"automation": {"id": "test", "run": 2}, "fixture": "owner-only"});
+    store
+        .enqueue_inbox("entry", "alice", &session.id, "test", "notice", &metadata)
+        .unwrap();
+    // Simulate persistence failure at the exact write which previously
+    // followed the already-committed status change.
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER reject_notice BEFORE INSERT ON messages
+              BEGIN SELECT RAISE(FAIL, 'fixture insert failed'); END;",
+        )
+        .unwrap();
+    assert!(store
+        .deliver_inbox_entry("entry", &session.id, "alice")
+        .is_err());
+    assert_eq!(store.pending_inbox_count(&session.id, "alice").unwrap(), 1);
+    assert!(store
+        .recent_messages(&session.id, "alice", 10)
+        .unwrap()
+        .is_empty());
+    drop(store);
+
+    let store = Store::open_with_crypto(&path, Crypto::new([7u8; 32])).unwrap();
+    store
+        .lock()
+        .execute_batch("DROP TRIGGER reject_notice")
+        .unwrap();
+    assert!(store
+        .deliver_inbox_entry("entry", &session.id, "bob")
+        .unwrap()
+        .is_none());
+    store.set_paused("alice", &session.id, true).unwrap();
+    assert!(store
+        .deliver_inbox_entry("entry", &session.id, "alice")
+        .unwrap()
+        .is_none());
+    assert_eq!(store.pending_inbox_count(&session.id, "alice").unwrap(), 1);
+    store.set_paused("alice", &session.id, false).unwrap();
+    let store = std::sync::Arc::new(store);
+    let id = session.id.clone();
+    let other = store.clone();
+    let thread =
+        std::thread::spawn(move || other.deliver_inbox_entry("entry", &id, "alice").unwrap());
+    let local = store
+        .deliver_inbox_entry("entry", &session.id, "alice")
+        .unwrap();
+    let remote = thread.join().unwrap();
+    let delivered: Vec<_> = [local, remote].into_iter().flatten().collect();
+    assert_eq!(delivered.len(), 1);
+    let message = &delivered[0];
+    assert_eq!(message.content, "notice");
+    assert_eq!(message.metadata.as_ref(), Some(&metadata));
+    assert_eq!(store.pending_inbox_count(&session.id, "alice").unwrap(), 0);
+    let history = store.recent_messages(&session.id, "alice", 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, message.id);
+}
+
+#[test]
 fn automation_secrets_are_bound_to_the_owner_key() {
     let path = temp_db("encrypted");
     let crypto = Crypto::new([7u8; 32]);

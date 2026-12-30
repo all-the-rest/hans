@@ -21,9 +21,10 @@ pub(crate) fn fork_session(
     grants_allowed: bool,
     body: &Value,
 ) -> HandlerResult {
-    if let Err(error) = owned_session(app, session_id, username, public_allowed, grants_allowed) {
-        return send_scope_error(stream, cookie, error);
-    }
+    let session = match owned_session(app, session_id, username, public_allowed, grants_allowed) {
+        Ok(session) => session,
+        Err(error) => return send_scope_error(stream, cookie, error),
+    };
     // Cheapest rejections first: a malformed body is a `400` that must not
     // burn the client's fork quota.
     let Some(object) = body.as_object() else {
@@ -69,10 +70,24 @@ pub(crate) fn fork_session(
         );
         return send_rate_limited(stream, retry_after_ms, cookie);
     }
+    let prepared = crate::runtime_capability_http::prepared_fork(app, &session, username)?;
     let forked = app
         .store
-        .fork_session(username, session_id, boundary)
-        .map_err(|e| HttpError::new(500, e))?;
+        .fork_session_with_selection(
+            username,
+            session_id,
+            boundary,
+            prepared
+                .as_ref()
+                .map(|(revision, selection)| (*revision, selection)),
+        )
+        .map_err(|error| {
+            if error == crate::runtime_capability_fork::FORK_CONFLICT {
+                HttpError::tagged(409, "session changed concurrently", "SessionConflict")
+            } else {
+                HttpError::new(500, error)
+            }
+        })?;
     let Some(forked) = forked else {
         return bad_request(
             stream,
@@ -94,7 +109,11 @@ pub(crate) fn fork_session(
     json_response(
         stream,
         201,
-        &crate::models_http::session_value(app, &forked),
+        &crate::runtime_capability_http::owner_response(
+            app,
+            &forked,
+            prepared.is_some().then_some(1),
+        ),
         cookie,
     )
 }

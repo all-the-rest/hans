@@ -54,6 +54,9 @@ pub struct StepContext {
     /// means no stored restriction. Used both to offer tools and to gate
     /// dispatch in `agent.rs`.
     pub mcp_servers: Option<Vec<String>>,
+    pub(super) runtime_mode: super::runtime_impl::RuntimeMode,
+    pub(super) runtime_registry: crate::runtime_capability_snapshot::CapabilityPin,
+    pub(super) runtime_leases: std::collections::BTreeMap<String, crate::mcp::RuntimeMcpLease>,
 }
 
 impl Agent {
@@ -111,6 +114,7 @@ impl Agent {
             username,
             depth,
             config.agent.max_subagent_depth,
+            self.sandbox.kind(),
             self.sandbox.config().allow_network,
             &self.sandbox.config().shared_folders,
             &model_layer,
@@ -128,17 +132,29 @@ impl Agent {
         // one app-wide registry. A plugin prompt failure is fail-soft: it is
         // skipped and can never widen tools or permissions.
         for section in self.plugins.prompt_sections(&self.store, session) {
-            prompt.push_str(&format!("\n\n[{}]\n{}", section.label, section.text));
+            prompt.push_str(&format!(
+                "\n\n[Plugin guidance: {} (session scoped; not a permission grant)]\n{}",
+                section.label, section.text
+            ));
         }
-        let system_message = json!({
-            "role": "system",
-            "content": prompt,
-        });
         // Role *assignment* is hot (users reload / admin API), the
         // role→permission map itself is restart-only; reading both from the
         // live directory keeps one source of truth per step.
         let permissions = config.permissions_for_user(username);
         let can_spawn = spec.can_spawn && depth < config.agent.max_subagent_depth;
+        if let Some(runtime) = self.runtime_offer(session, username, spec, can_spawn, pins) {
+            prompt.push_str(&runtime.prompt);
+            prompt_impl::append_offer_guidance(&mut prompt, &runtime.tools);
+            return StepContext {
+                system_message: json!({"role":"system","content":prompt}),
+                tools: runtime.tools,
+                permissions: runtime.permissions,
+                mcp_servers: Some(runtime.mcp_servers),
+                runtime_mode: runtime.mode,
+                runtime_registry: runtime.registry,
+                runtime_leases: runtime.leases,
+            };
+        }
         // The stored subset is a hard cap: the pin narrows it further, and an
         // empty stored list stays empty. A failed read or a vanished row fails
         // closed (no MCP servers) instead of reusing the turn snapshot.
@@ -175,11 +191,16 @@ impl Agent {
                 tools
             }
         };
+        prompt_impl::append_offer_guidance(&mut prompt, &tools);
+        let system_message = json!({"role":"system","content":prompt});
         StepContext {
             system_message,
             tools,
             permissions,
             mcp_servers,
+            runtime_mode: super::runtime_impl::RuntimeMode::Legacy,
+            runtime_registry: Default::default(),
+            runtime_leases: Default::default(),
         }
     }
 }

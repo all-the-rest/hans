@@ -17,6 +17,7 @@ pub mod frame_config;
 pub mod frames;
 pub mod jpeg;
 pub mod manager;
+mod redaction;
 pub mod signin;
 pub mod stream;
 pub mod tools;

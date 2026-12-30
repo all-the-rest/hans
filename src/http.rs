@@ -231,6 +231,20 @@ fn route(
             }),
             cookie.as_deref(),
         ),
+        _ if crate::runtime_capability_http::matches(path) => {
+            crate::runtime_capability_http::handle_http(
+                app,
+                stream,
+                cookie.as_deref(),
+                path,
+                &request.method,
+                &request.capability_json(&app.config)?,
+                &username,
+                ip_text.as_deref(),
+                public_allowed,
+                grants_allowed,
+            )
+        }
         "/api/sessions" if request.method == "GET" => crate::session_http::list_sessions(
             app,
             stream,
@@ -243,7 +257,7 @@ fn route(
             request.query_param("archived").map(str::to_string),
         ),
         "/api/sessions" if request.method == "POST" => {
-            let body = request.json()?;
+            let body = request.session_capability_json(&app.config)?;
             crate::session_http::create_session(
                 app,
                 stream,
@@ -753,29 +767,20 @@ fn route(
                         false,
                     )
                 }
-                (Some("context"), "GET") => crate::compact_http::handle_context(
+                (Some(action @ "auto-compaction"), "GET" | "PATCH")
+                | (Some(action @ "context"), "GET")
+                | (Some(action @ "compact"), "POST") => crate::compact_http::handle_action(
                     app,
                     stream,
                     cookie.as_deref(),
                     &session_id,
                     &username,
+                    ip_text.as_deref(),
                     public_allowed,
                     grants_allowed,
+                    action,
+                    request,
                 ),
-                (Some("compact"), "POST") => {
-                    let body = request.json()?;
-                    crate::compact_http::handle_compact(
-                        app,
-                        stream,
-                        cookie.as_deref(),
-                        &session_id,
-                        &username,
-                        ip_text.as_deref(),
-                        public_allowed,
-                        grants_allowed,
-                        &body,
-                    )
-                }
                 (Some("fork"), "POST") => {
                     let body = request.json()?;
                     crate::session_http::fork_session(
@@ -818,7 +823,7 @@ fn route(
                     )
                 }
                 (None, "PATCH") => {
-                    let body = request.json()?;
+                    let body = request.session_capability_json(&app.config)?;
                     crate::session_http::patch_session(
                         app,
                         stream,
@@ -1361,16 +1366,21 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
     // also emits `attachment.detached` promptly when no request arrives.
     let reaper_app = app.clone();
     let reaper_shutdown = shutdown.clone();
-    std::thread::spawn(move || {
+    let reaper = std::thread::spawn(move || {
+        let mut frames = crate::browser::frames::FrameWorkers::new(
+            reaper_app.browser_frames.clone(),
+            reaper_shutdown.clone(),
+        );
         while !reaper_shutdown.load(Ordering::Relaxed) {
             reaper_app.attachments.reap_idle();
             reaper_app.browser.reap_idle(now_ms().max(0) as u64);
             reaper_app.browsers.reap_idle(now_ms().max(0) as u64);
             reaper_app.browser_artifacts.reap_expired();
             let _ = reaper_app.browser_control.reap();
-            reaper_app.browser_frames.pump();
+            frames.tick();
             std::thread::sleep(Duration::from_millis(200));
         }
+        frames.shutdown();
     });
     let active = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::Relaxed) {
@@ -1404,6 +1414,7 @@ pub fn serve_listener(app: App, listener: TcpListener, shutdown: Arc<AtomicBool>
             }
         }
     }
+    let _ = reaper.join();
     app.browser.stop_all();
     app.browsers.stop_all();
 }

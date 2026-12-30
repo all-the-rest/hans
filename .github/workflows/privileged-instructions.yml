@@ -1,0 +1,82 @@
+name: Instruction reader isolation
+on:
+  pull_request:
+    paths:
+      - src/instruction_state.rs
+      - src/sandbox/instructions.rs
+      - src/sandbox.rs
+      - tests/instruction_foundation.rs
+      - src/agent_instructions.rs
+      - src/instruction_provider_tests.rs
+      - src/agent_call.rs
+      - src/agent_turn.rs
+      - src/agent_hooks.rs
+      - src/codemode.rs
+      - .github/workflows/privileged-instructions.yml
+  push:
+    branches: [main]
+    paths:
+      - src/instruction_state.rs
+      - src/sandbox/instructions.rs
+      - src/sandbox.rs
+      - tests/instruction_foundation.rs
+      - src/agent_instructions.rs
+      - src/instruction_provider_tests.rs
+      - src/agent_call.rs
+      - src/agent_turn.rs
+      - src/agent_hooks.rs
+      - src/codemode.rs
+      - .github/workflows/privileged-instructions.yml
+permissions:
+  contents: read
+
+jobs:
+  owner-reader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # verified v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare compiler dependencies
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y mold
+      - name: Test durable state and actual unprivileged helper
+        run: |
+          cargo +1.100.1 build --locked --bin hans
+          export HANS_SANDBOX_HELPER="$PWD/target/debug/hans"
+          cargo +1.100.1 test --locked --test instruction_foundation -- --nocapture
+          cargo +1.100.1 test --locked --lib instruction_provider_tests -- --nocapture
+      - name: Build and verify actual per-user UID-drop reader
+        # Fork PRs retain the unprivileged checks above. Elevated evidence
+        # must come from a repository-owned branch; a skipped step is not proof.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          sudo -n true
+          cargo +1.100.1 build --locked --bin hans
+          cargo +1.100.1 test --locked --test instruction_foundation --no-run --message-format=json > "$RUNNER_TEMP/instruction-test.jsonl"
+          binary=$(python3 - "$RUNNER_TEMP/instruction-test.jsonl" <<'PY'
+          import json, sys
+          files = [event["executable"] for line in open(sys.argv[1]) if (event := json.loads(line)).get("reason") == "compiler-artifact" and event.get("target", {}).get("name") == "instruction_foundation" and event.get("executable")]
+          assert len(files) == 1, files
+          print(files[0])
+          PY
+          )
+          helper="$PWD/target/debug/hans"
+          case_name=privileged_reader_actually_drops_to_distinct_workspace_uids
+          result="$RUNNER_TEMP/hans-strict-reader.txt"
+          test -x "$binary"
+          test -x "$helper"
+          sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin \
+            HANS_STRICT_INSTRUCTIONS=1 HANS_SANDBOX_HELPER="$helper" \
+            timeout --signal=TERM --kill-after=10s 120s "$binary" --exact "$case_name" --show-output 2>&1 | tee "$result"
+          grep -Fxq 'running 1 test' "$result"
+          grep -Fxq "test $case_name ... ok" "$result"
+          grep -Fq 'strict instructions tested two actual distinct workspace UIDs' "$result"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$result"
+          printf 'Strict reader: 1/1 executed, distinct UIDs confirmed.\n' >> "$GITHUB_STEP_SUMMARY"

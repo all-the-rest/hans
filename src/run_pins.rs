@@ -64,6 +64,10 @@ pub struct RunPins {
     /// or vanished session read defers the capture) and reused for the rest of
     /// this run. Never serialized.
     pub tools: Option<Vec<Value>>,
+    /// Visible opt-in capability registry revisions, never persisted or inherited.
+    pub(crate) runtime_sources: Option<crate::runtime_capability_snapshot::CapabilityPin>,
+    pub(crate) runtime_leases:
+        Option<std::collections::BTreeMap<String, crate::mcp::RuntimeMcpLease>>,
 }
 
 impl RunPins {
@@ -72,6 +76,8 @@ impl RunPins {
             mcp_servers: Some(mcp_servers),
             system_prompt: Some(system_prompt),
             tools: None,
+            runtime_sources: None,
+            runtime_leases: None,
         }
     }
 
@@ -86,6 +92,8 @@ impl RunPins {
             mcp_servers: self.mcp_servers.clone(),
             system_prompt: self.system_prompt,
             tools: None,
+            runtime_sources: None,
+            runtime_leases: None,
         }
     }
 
@@ -98,6 +106,8 @@ impl RunPins {
             mcp_servers: self.mcp_servers.clone(),
             system_prompt: None,
             tools: None,
+            runtime_sources: None,
+            runtime_leases: None,
         }
     }
 
@@ -165,6 +175,8 @@ impl RunPins {
             mcp_servers: Some(mcp_servers),
             system_prompt: Some(system_prompt),
             tools: None,
+            runtime_sources: None,
+            runtime_leases: None,
         })
     }
 

@@ -1,0 +1,28 @@
+//! Owner/share-aware transcript projection.
+use super::{Message, Store};
+impl Store {
+    /// Read-only transcript for a shared viewer. The session is resolved with
+    /// the readable predicate first; decryption always uses the owner key.
+    pub fn list_readable_messages(
+        &self,
+        session_id: &str,
+        viewer: &str,
+        public_allowed: bool,
+        grants_allowed: bool,
+        limit: u32,
+    ) -> Result<Vec<Message>, String> {
+        match self.get_readable_session(session_id, viewer, public_allowed, grants_allowed)? {
+            Some(session) => {
+                let mut messages =
+                    self.messages_for(session_id, &session.username, limit, false, 0)?;
+                if session.username != viewer {
+                    crate::runtime_capability_privacy::redact_private_capability_messages(
+                        &mut messages,
+                    );
+                }
+                Ok(messages)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+}

@@ -505,6 +505,9 @@ fn plugin_frames_stay_in_their_namespace_and_goal_stays_identical() {
 
     for bad in [
         json!({"type": "done"}),
+        json!({"type": "compaction"}),
+        json!({"type": "context_estimate"}),
+        json!({"type": "compaction.completed"}),
         json!({"type": "text_delta"}),
         json!({"type": "reasoning_delta"}),
         json!({"type": "tool_args_delta"}),

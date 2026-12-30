@@ -185,3 +185,51 @@ pub(super) fn chown_tree(path: &Path, uid: u32, gid: u32, direct_base_child: boo
     }
     unsafe { libc::close(fd) };
 }
+
+/// Create a real directory (never a symlink) and make it private. Opening with
+/// O_NOFOLLOW closes the window where a planted symlink could redirect a
+/// privileged chmod/chown to another path.
+pub(super) fn make_private_dir(
+    path: &Path,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("cannot prepare sandbox directory {}: {e}", path.display()))?;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("path contains a NUL byte: {}", path.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot prepare sandbox directory {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let chmod = unsafe { libc::fchmod(fd, 0o700) };
+    let chown = match (uid, gid) {
+        (Some(uid), Some(gid)) => unsafe { libc::fchown(fd, uid, gid) },
+        _ => 0,
+    };
+    unsafe { libc::close(fd) };
+    if chmod < 0 {
+        return Err(format!(
+            "cannot chmod {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if chown < 0 {
+        return Err(format!(
+            "cannot chown {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}

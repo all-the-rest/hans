@@ -16,6 +16,9 @@ pub use crate::mcp_errors::{
     auth_required_result, classify_probe_error, is_auth_failure, AUTH_REQUIRED,
 };
 
+mod capabilities;
+mod runtime_dispatch;
+pub(crate) use runtime_dispatch::{RuntimeMcpGuard, RuntimeMcpLease};
 mod connection;
 mod reconcile;
 mod server;

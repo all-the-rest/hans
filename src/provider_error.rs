@@ -23,6 +23,7 @@ pub struct UpstreamError {
     status: u16,
     code: Option<String>,
     retry_after: Option<u64>,
+    native_context_rejection: bool,
 }
 
 impl UpstreamError {
@@ -31,6 +32,19 @@ impl UpstreamError {
             status,
             code: code.and_then(classify_code).map(str::to_string),
             retry_after,
+            // Exact machine-readable codes only. In particular a generic
+            // 413, quota/rate-limit response, Retry-After, or free-form body
+            // text must not become an automatic recovery candidate.
+            native_context_rejection: matches!(status, 400 | 413)
+                && retry_after.is_none()
+                && matches!(
+                    code,
+                    Some(
+                        "context_length_exceeded"
+                            | "context_limit_exceeded"
+                            | "context_window_exceeded"
+                    )
+                ),
         }
     }
 
@@ -59,6 +73,57 @@ impl fmt::Display for UpstreamError {
 }
 
 impl std::error::Error for UpstreamError {}
+
+/// Typed classification for a provider request failure. The error display is
+/// still the existing sanitized message. Only a native initial HTTP rejection
+/// can set the context-candidate bit. This is classification, not authorization
+/// to retry, auto-compact, or execute any tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderFailure {
+    message: String,
+    native_context_rejection: bool,
+}
+
+impl ProviderFailure {
+    pub(crate) fn from_native_http_rejection(
+        upstream: UpstreamError,
+        retry_hint_present: bool,
+        body_complete: bool,
+    ) -> Self {
+        Self {
+            message: format!("provider request failed ({})", upstream.detail()),
+            native_context_rejection: upstream.native_context_rejection
+                && !retry_hint_present
+                && body_complete,
+        }
+    }
+
+    /// True only for an allowlisted context code on the initial native HTTP
+    /// status rejection with a complete, bounded error body, before an SSE
+    /// stream was accepted.
+    /// Callers must still enforce user opt-in, cancellation, no deltas/side
+    /// effects, model budget, and the one-retry boundary independently.
+    pub fn is_native_context_rejection(&self) -> bool {
+        self.native_context_rejection
+    }
+}
+
+impl From<String> for ProviderFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            native_context_rejection: false,
+        }
+    }
+}
+
+impl fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderFailure {}
 
 /// Fallback classification when the upstream body carries no recognized code.
 pub fn default_code(status: u16) -> &'static str {
@@ -211,25 +276,43 @@ pub fn read_error_body_cancellable(
 /// reads are retried only while the wall-clock deadline has not expired and
 /// `cancelled` is false, then whatever was read so far is returned.
 pub fn read_error_body_until(
+    reader: impl Read,
+    deadline: Instant,
+    cancelled: impl FnMut() -> bool,
+) -> Vec<u8> {
+    read_error_body_with_completion(reader, deadline, cancelled).bytes
+}
+
+/// The ordinary diagnostic path still gets partial bytes. The typed native
+/// rejection path separately requires a clean EOF before any read cap,
+/// timeout, interruption or transport error, and validates HTTP framing.
+pub(crate) struct ErrorBodyRead {
+    pub bytes: Vec<u8>,
+    pub complete: bool,
+}
+
+pub(crate) fn read_error_body_with_completion(
     mut reader: impl Read,
     deadline: Instant,
     mut cancelled: impl FnMut() -> bool,
-) -> Vec<u8> {
+) -> ErrorBodyRead {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut complete = false;
     while (bytes.len() as u64) < MAX_ERROR_BODY_BYTES {
         if Instant::now() >= deadline || cancelled() {
             break;
         }
         match reader.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => {
+                complete = Instant::now() < deadline && !cancelled();
+                break;
+            }
             Ok(count) => {
                 let remaining = MAX_ERROR_BODY_BYTES as usize - bytes.len();
                 bytes.extend_from_slice(&chunk[..count.min(remaining)]);
             }
             Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                // Stop once the transport deadline has passed instead of
-                // spinning on repeated timeouts.
                 if Instant::now() >= deadline || cancelled() {
                     break;
                 }
@@ -238,7 +321,7 @@ pub fn read_error_body_until(
             Err(_) => break,
         }
     }
-    bytes
+    ErrorBodyRead { bytes, complete }
 }
 
 #[cfg(test)]

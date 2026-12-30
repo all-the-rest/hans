@@ -40,6 +40,90 @@ impl Request {
         self.body.len()
     }
 
+    /// Security-sensitive mutations must not accept browser-safelisted body
+    /// types. CORS response headers alone do not prevent writes using cookies
+    /// or credentials injected by a trusted reverse proxy.
+    fn require_capability_write(&self, config: &Config) -> Result<(), HttpError> {
+        let single = |key| {
+            let mut values = self.headers.iter().filter(|(name, _)| name == key);
+            let first = values.next().map(|(_, value)| value.as_str());
+            if values.next().is_some() {
+                Err(HttpError::new(400, "duplicate capability request header"))
+            } else {
+                Ok(first)
+            }
+        };
+        let content_type = single("content-type")?.unwrap_or_default();
+        if !content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+        {
+            return Err(HttpError::new(
+                415,
+                "capability writes require application/json",
+            ));
+        }
+        let site = single("sec-fetch-site")?;
+        let origin = single("origin")?;
+        // Non-browser authenticated clients need not send Origin. Reject an
+        // inconsistent cross-site/same-site browser request even without one.
+        if origin.is_none() {
+            return if matches!(site, None | Some("same-origin" | "none")) {
+                Ok(())
+            } else {
+                Err(HttpError::new(403, "origin not allowed"))
+            };
+        }
+        if origin_allowed(config, origin) {
+            return Ok(());
+        }
+        let origin = origin.unwrap_or_default();
+        let host = single("host")?.unwrap_or_default();
+        let authority = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"));
+        let valid_authority = !host.is_empty()
+            && host.is_ascii()
+            && !host.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '/' | '\\' | '?' | '#' | '@' | ',' | '%')
+            });
+        // Fetch Metadata is a forbidden request header in browsers. Require
+        // a real same-origin signal plus the exact Host for HTTPS behind TLS
+        // termination; do not infer trust from arbitrary forwarded headers.
+        // Direct HTTP clients without Fetch Metadata can use exact HTTP origin.
+        let same_origin = valid_authority
+            && authority == Some(host)
+            && (site == Some("same-origin")
+                || (site.is_none()
+                    && origin.starts_with("http://")
+                    && matches!(single("x-forwarded-proto")?, None | Some("http"))));
+        if same_origin {
+            Ok(())
+        } else {
+            Err(HttpError::new(403, "origin not allowed"))
+        }
+    }
+
+    pub(crate) fn capability_json(&self, config: &Config) -> Result<Value, HttpError> {
+        if self.method != "GET" {
+            self.require_capability_write(config)?;
+        }
+        self.json()
+    }
+
+    pub(crate) fn session_capability_json(&self, config: &Config) -> Result<Value, HttpError> {
+        let body = self.json()?;
+        if body.get("capabilities").is_some() {
+            self.require_capability_write(config)?;
+        }
+        Ok(body)
+    }
+
     pub(crate) fn json(&self) -> Result<Value, HttpError> {
         if self.body.is_empty() {
             return Ok(json!({}));
@@ -88,6 +172,7 @@ pub(crate) fn status_text(status: u16) -> &'static str {
         429 => "Too Many Requests",
         411 => "Length Required",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         500 => "Internal Server Error",
         _ => "OK",
     }
@@ -294,6 +379,7 @@ pub(crate) fn tag_for_status(status: u16) -> &'static str {
         405 => "MethodNotAllowed",
         409 => "Conflict",
         413 => "PayloadTooLarge",
+        415 => "UnsupportedMediaType",
         429 => "RateLimited",
         500 => "InternalError",
         502 => "BadGateway",
@@ -369,6 +455,7 @@ mod tag_tests {
         assert_eq!(tag_for_status(405), "MethodNotAllowed");
         assert_eq!(tag_for_status(409), "Conflict");
         assert_eq!(tag_for_status(413), "PayloadTooLarge");
+        assert_eq!(tag_for_status(415), "UnsupportedMediaType");
         assert_eq!(tag_for_status(429), "RateLimited");
         assert_eq!(tag_for_status(500), "InternalError");
         assert_eq!(tag_for_status(502), "BadGateway");
