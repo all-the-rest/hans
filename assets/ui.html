@@ -1835,9 +1835,11 @@
     browserAction("click", { x: Math.round(x), y: Math.round(y), button: "left" });
   });
 
-  function openSession(id) {
+  function openSession(id, preserveDrawer) {
     if (state.busy) return;
-    setDrawer(false);
+    // The initial automatic selection may finish after the user opens the
+    // drawer. Only an explicit session selection should close that drawer.
+    if (!preserveDrawer) setDrawer(false);
     var seq = ++openSeq;
     return api("/api/sessions/" + encodeURIComponent(id)).then(function (session) {
       if (seq !== openSeq) return;
@@ -1853,7 +1855,7 @@
       loadSubagents(session.id);
       loadShares();
       browserOnSession();
-      inputEl.focus();
+      if (!panelEl.classList.contains("open")) inputEl.focus();
     }).catch(showError);
   }
 
@@ -2119,7 +2121,7 @@
     return loadAgents();
   }).then(function () {
     if (userOpened) return;
-    if (state.sessions.length > 0) return openSession(state.sessions[0].id);
+    if (state.sessions.length > 0) return openSession(state.sessions[0].id, true);
     showEmpty();
   }).catch(function (error) {
     showError(error);
