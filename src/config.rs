@@ -86,6 +86,7 @@ pub use crate::provider_config::ProviderConfig;
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
+    pub prompt_profile: crate::prompt_profile::PromptProfile,
     pub max_steps: u32,
     pub history_messages: u32,
     pub auto_compaction: bool,
@@ -1044,6 +1045,9 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
     };
 
     let agent_input = root.get("agent").and_then(Value::as_object);
+    let prompt_profile = crate::prompt_profile::PromptProfile::parse(
+        agent_input.and_then(|a| a.get("promptProfile")),
+    )?;
     let max_steps = integer(agent_input.and_then(|a| a.get("maxSteps"))).unwrap_or(16);
     if max_steps < 1 {
         return fail("agent.maxSteps must be >= 1");
@@ -1303,6 +1307,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
         queue_max_depth,
         config_path: None,
         agent: AgentConfig {
+            prompt_profile,
             max_steps: max_steps as u32,
             history_messages: history_messages as u32,
             auto_compaction,

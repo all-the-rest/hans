@@ -346,6 +346,7 @@ impl Store {
                created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS messages_session_idx ON messages(session_id, id);
+             CREATE INDEX IF NOT EXISTS messages_transcript_idx ON messages(session_id, id) WHERE role<>'assistant_draft';
              CREATE TABLE IF NOT EXISTS tool_recovery_checkpoints (
                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
                upto_message_id INTEGER NOT NULL
