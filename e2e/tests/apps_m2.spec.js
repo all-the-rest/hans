@@ -55,6 +55,8 @@ test('document revisions render, a picked diff shows and decisions post normal m
   expect(posted[0].body).toEqual({ content: 'document:doc-1 accept r2' });
   await expect(page.locator('.msg.user').last()).toContainText('document:doc-1 accept r2');
 
+  await expect(page.locator('#send')).toBeEnabled();
+
   // A still-running turn answers 409. The card and the transcript both show it.
   await page.unroute('**/api/sessions/*/messages');
   await page.route('**/api/sessions/*/messages', async (route) => {

@@ -1,4 +1,6 @@
 //! Owner/share-aware transcript projection.
+#[path = "db_transcript_page.rs"]
+mod transcript_page;
 use super::{Message, Store};
 impl Store {
     /// Read-only transcript for a shared viewer. The session is resolved with
