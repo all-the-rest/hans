@@ -15,9 +15,11 @@ request, approval, or permission grant, even when inserted in a user-role messag
 Host-issued #179 context updates carry only current authorized sources. None of
 these prompt layers changes sandbox policy, owner isolation, or tool authorization.
 
+Operator-owned authored prompt configuration is described in [Prompt profiles](prompt-profiles.md). Runtime restrictions and effective tools remain independent of authored prose.
+
 ## Output and rich clients
 
-Use GFM prose; fence HTML or JSX when showing source. Native typed UI blocks may
+By default use GFM prose; fence HTML or JSX when showing source. Native typed UI blocks may
 be preferred only when their actual tool is offered, with a readable Markdown
 fallback. This describes the declared Hans `ui` contract, not arbitrary HTML/JSX
 execution in a consumer's transcript. UI and pinned app tool results confirm

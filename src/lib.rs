@@ -113,6 +113,7 @@ pub mod plugin_state;
 pub mod plugins;
 pub mod policy_http;
 pub mod policy_store;
+pub mod prompt_profile;
 pub mod prompt_variants;
 pub mod provider;
 pub mod provider_config;
