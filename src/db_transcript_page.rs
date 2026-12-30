@@ -1,15 +1,12 @@
 //! Keyset pages contain complete user turns, with one optional pre-user prefix.
 use crate::db::{MessageRow, Store, READABLE_SQL};
-use crate::http_io::HttpError;
+use crate::transcript_projection::{Limited, PageAccumulator, TranscriptPage, MAX_WIRE};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
 const MAX_ROWS: usize = 1024;
-const MAX_WIRE: usize = 2 * 1024 * 1024;
 // Bounds ciphertext reads before decryption/typed projection, including hidden fields.
 const MAX_RAW: usize = 2 * MAX_WIRE;
-const START: &[u8] = br#"{"messages":["#;
-const MIDDLE: &[u8] = br#"],"nextBefore":"#;
 const META: &str = "SELECT id, role='user',
     octet_length(content) + octet_length(role) + coalesce(octet_length(tool_calls),0)
     + coalesce(octet_length(tool_call_id),0) + coalesce(octet_length(name),0)
@@ -20,69 +17,34 @@ const META: &str = "SELECT id, role='user',
 const LOAD: &str = "SELECT id, role, content, tool_calls, tool_call_id, name, metadata,
     created_at, model, usage, tool_ok FROM messages WHERE session_id=?1 AND id=?2";
 
-fn internal(_: impl std::fmt::Display) -> HttpError {
-    HttpError::new(500, "Transcript read failed")
+#[derive(Clone, Copy)]
+pub(crate) struct TranscriptPageRequest {
+    limit: usize,
+    before: Option<i64>,
 }
-fn too_large() -> HttpError {
-    HttpError::new(413, "Transcript turn exceeds page limits")
-}
-fn bad() -> HttpError {
-    HttpError::new(400, "Invalid transcript page parameters")
-}
-fn parse(query: &str) -> Result<(usize, Option<i64>), HttpError> {
-    let (mut limit, mut before) = (None, None);
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (key, v) = pair.split_once('=').ok_or_else(bad)?;
-        if !v.bytes().all(|b| b.is_ascii_digit()) || v.starts_with('0') {
-            return Err(bad());
-        }
-        match key {
-            "limit" if limit.is_none() => {
-                limit = Some(
-                    v.parse::<usize>()
-                        .ok()
-                        .filter(|n| (1..=100).contains(n))
-                        .ok_or_else(bad)?,
-                )
-            }
-            "before" if before.is_none() => {
-                before = Some(v.parse::<i64>().ok().filter(|x| *x > 0).ok_or_else(bad)?)
-            }
-            _ => return Err(bad()),
-        }
+
+impl TranscriptPageRequest {
+    pub(crate) fn new(limit: usize, before: Option<i64>) -> Option<Self> {
+        ((1..=100).contains(&limit) && before.is_none_or(|id| id > 0))
+            .then_some(Self { limit, before })
     }
-    Ok((limit.unwrap_or(50), before))
+}
+
+#[derive(Debug)]
+pub(crate) enum TranscriptPageError {
+    Hidden,
+    InvalidParameters,
+    TurnTooLarge,
+    ReadFailed,
+}
+
+fn internal(_: impl std::fmt::Display) -> TranscriptPageError {
+    TranscriptPageError::ReadFailed
 }
 struct Meta {
     id: i64,
     user: bool,
     bytes: usize,
-}
-struct Parts {
-    groups: Vec<Vec<u8>>,
-    bytes: usize,
-    count: usize,
-    cursor: Option<i64>,
-}
-impl Parts {
-    fn body(self, more: bool) -> Vec<u8> {
-        let mut out = START.to_vec();
-        for (i, g) in self.groups.into_iter().rev().enumerate() {
-            if i > 0 {
-                out.push(b',')
-            }
-            out.extend(g)
-        }
-        out.extend(MIDDLE);
-        if let Some(cursor) = self.cursor.filter(|_| more) {
-            out.extend(format!("\"{cursor}\"").bytes())
-        } else {
-            out.extend(b"null")
-        }
-        out.push(b'}');
-        debug_assert!(out.len() <= MAX_WIRE);
-        out
-    }
 }
 impl Store {
     pub(crate) fn transcript_page(
@@ -91,8 +53,8 @@ impl Store {
         viewer: &str,
         public: bool,
         grants: bool,
-        query: &str,
-    ) -> Result<Vec<u8>, HttpError> {
+        request: Option<TranscriptPageRequest>,
+    ) -> Result<TranscriptPage, TranscriptPageError> {
         // Authorization, boundary validation and row reads share the same database snapshot.
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(internal)?;
@@ -101,12 +63,15 @@ impl Store {
             .query_row(&sql, params![viewer, public, grants, id], |r| r.get(0))
             .optional()
             .map_err(internal)?
-            .ok_or_else(|| HttpError::new(404, "Not found"))?;
-        let (limit, before) = parse(query)?;
+            .ok_or(TranscriptPageError::Hidden)?;
+        // A malformed wire query is represented as None by the caller, but
+        // only resolved after authorization in this same snapshot.
+        let TranscriptPageRequest { limit, before } =
+            request.ok_or(TranscriptPageError::InvalidParameters)?;
         if let Some(cursor) = before {
             let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id=?2 AND role='user')",params![id,cursor],|r|r.get(0)).map_err(internal)?;
             if !valid {
-                return Err(bad());
+                return Err(TranscriptPageError::InvalidParameters);
             }
         }
         let mut stmt = tx.prepare(META).map_err(internal)?;
@@ -128,52 +93,36 @@ impl Store {
             .map_err(internal)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(internal)?;
-        let mut p = Parts {
-            groups: vec![],
-            bytes: 0,
-            count: 0,
-            cursor: None,
-        };
+        let mut p = PageAccumulator::default();
         let mut raw_bytes = 0;
         for g in meta.split_inclusive(|r| r.user) {
             let first = g.last().expect("nonempty group");
             let more = first.id != meta.last().unwrap().id;
-            if p.groups.len() == limit {
-                return Ok(p.body(true));
+            if p.group_count() == limit {
+                return Ok(p.finish(true));
             }
             raw_bytes += g.iter().map(|r| r.bytes).sum::<usize>();
-            if p.count + g.len() > MAX_ROWS || raw_bytes > MAX_RAW {
-                if p.groups.is_empty() {
-                    return Err(too_large());
+            if p.row_count() + g.len() > MAX_ROWS || raw_bytes > MAX_RAW {
+                if p.group_count() == 0 {
+                    return Err(TranscriptPageError::TurnTooLarge);
                 }
-                return Ok(p.body(true));
+                return Ok(p.finish(true));
             }
             let Some(group) = self.project_group(&tx, id, &owner, viewer, g)? else {
-                if p.groups.is_empty() {
-                    return Err(too_large());
+                if p.group_count() == 0 {
+                    return Err(TranscriptPageError::TurnTooLarge);
                 }
-                return Ok(p.body(true));
+                return Ok(p.finish(true));
             };
-            let delimiter = usize::from(!p.groups.is_empty());
-            let cursor_len = if more {
-                2 + first.id.to_string().len()
-            } else {
-                4
-            };
-            let size =
-                START.len() + MIDDLE.len() + 1 + cursor_len + p.bytes + delimiter + group.len();
-            if size > MAX_WIRE {
-                if p.groups.is_empty() {
-                    return Err(too_large());
+            if !p.can_push(group.len(), first.id, more) {
+                if p.group_count() == 0 {
+                    return Err(TranscriptPageError::TurnTooLarge);
                 }
-                return Ok(p.body(true));
+                return Ok(p.finish(true));
             }
-            p.bytes += delimiter + group.len();
-            p.count += g.len();
-            p.cursor = Some(first.id);
-            p.groups.push(group);
+            p.push(group, g.len(), first.id);
         }
-        Ok(p.body(false))
+        Ok(p.finish(false))
     }
     fn project_group(
         &self,
@@ -182,7 +131,7 @@ impl Store {
         owner: &str,
         viewer: &str,
         group: &[Meta],
-    ) -> Result<Option<Vec<u8>>, HttpError> {
+    ) -> Result<Option<Vec<u8>>, TranscriptPageError> {
         let mut rows = Vec::with_capacity(group.len());
         let mut stmt = conn.prepare_cached(LOAD).map_err(internal)?;
         for m in group.iter().rev() {
@@ -255,19 +204,5 @@ impl Store {
             }
         }
         Ok(Some(bytes.0))
-    }
-}
-
-struct Limited(Vec<u8>);
-impl std::io::Write for Limited {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if data.len() > MAX_WIRE - self.0.len() {
-            return Err(std::io::Error::other("page byte budget"));
-        }
-        self.0.extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
