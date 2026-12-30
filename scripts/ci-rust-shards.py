@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Experimental unprivileged libtest-binary sharding; not a replacement CI gate."""
 import argparse
+from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -25,6 +27,11 @@ MAX_MEMBER = 512 * 1024 * 1024
 MAX_ARCHIVE = 8 * 1024 * 1024 * 1024
 MAX_COMPRESSED = 3 * 1024 * 1024 * 1024
 DISK_RESERVE = 256 * 1024 * 1024
+TIMINGS_FILE = Path(__file__).with_name("ci-rust-shard-timings.json")
+MAX_TIMINGS_BYTES = 256 * 1024
+MIN_WEIGHT_MS = 100
+MODES = ("count", "time")
+CONFIGURATIONS = (("count", 1), ("count", 2), ("count", 4), ("time", 2), ("time", 4))
 
 
 def check(ok, message):
@@ -89,6 +96,22 @@ def inventory(path, ignored=False):
     return sorted(values)
 
 
+def source_key(row):
+    # Cargo's source path is stable across compiler-artifact hash changes.
+    # In particular src/lib.rs and src/main.rs must not share a Hans weight.
+    path = Path(row["target"]["src_path"])
+    check(path.is_absolute() and path.is_file(), "Cargo target source is missing")
+    key = path.relative_to(ROOT).as_posix()
+    check(valid_source(key), "invalid repository-relative target source")
+    return key
+
+
+def valid_source(key):
+    return (isinstance(key, str) and 0 < len(key) <= 1024 and
+            re.fullmatch(r"[A-Za-z0-9_./-]+", key) is not None and
+            not key.startswith("/") and all(part not in ("", ".", "..") for part in key.split("/")))
+
+
 def collect(metadata):
     binaries = {}
     helpers = set()
@@ -102,7 +125,7 @@ def collect(metadata):
             tests = inventory(path)
             skipped = inventory(path, True)
             check(set(skipped) <= set(tests), "invalid ignored inventory")
-            binaries[path] = dict(tests=tests, ignored=skipped)
+            binaries[path] = dict(tests=tests, ignored=skipped, source=source_key(row))
         elif row["target"].get("name") == "hans":
             helpers.add(path)
         else:
@@ -141,9 +164,43 @@ def check_compressed(path):
     check(0 < size <= MAX_COMPRESSED, f"archive compressed budget exceeded: {size} > {MAX_COMPRESSED}")
 
 
-def pack(metadata, output):
+def validate_timings(timings):
+    check(isinstance(timings, dict) and set(timings) == {"format", "provenance", "sources"}
+          and type(timings["format"]) is int and timings["format"] == 1, "invalid timing schema")
+    provenance = timings["provenance"]
+    check(isinstance(provenance, dict) and bool(provenance) and len(provenance) <= 16,
+          "invalid timing provenance")
+    sources = timings["sources"]
+    check(isinstance(sources, dict) and len(sources) <= 2048, "invalid timing sources")
+    for source, record in sources.items():
+        check(valid_source(source) and isinstance(record, dict)
+              and set(record) == {"passed", "ignored", "samples_ms"}, "invalid timing record")
+        check(all(type(record[k]) is int and 0 <= record[k] <= 1000000 for k in ("passed", "ignored")),
+              "invalid timing test counts")
+        samples = record["samples_ms"]
+        check(isinstance(samples, list) and len(samples) == 2 and
+              all(type(ms) is int and 0 <= ms <= 24 * 60 * 60 * 1000 for ms in samples),
+              "invalid timing duration in milliseconds")
+    return timings
+
+
+def read_timings(path):
+    check(0 < path.stat().st_size <= MAX_TIMINGS_BYTES, "invalid timing file size")
+    # Reject duplicate keys rather than silently accepting the last entry.
+    def unique_keys(items):
+        result = {}
+        for key, value in items:
+            check(key not in result, "duplicate timing key")
+            result[key] = value
+        return result
+
+    return validate_timings(json.loads(path.read_text(), object_pairs_hook=unique_keys))
+
+
+def pack(metadata, output, timings_file):
     start = time.monotonic()
     manifest = collect(metadata)
+    manifest["timings"] = read_timings(timings_file)
     raw_bytes = raw_budget(manifest["files"])
     print(f"pack_free_bytes={shutil.disk_usage(output.parent).free} compressed_limit={MAX_COMPRESSED}", flush=True)
     with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
@@ -166,6 +223,7 @@ def restore(archive_name):
         check(archive.getinfo("manifest.json").file_size < 8 * 1024 * 1024, "manifest too large")
         manifest = json.loads(archive.read("manifest.json"))
         check(manifest["identity"] == identity(), "source/workspace/ABI/run mismatch")
+        validate_timings(manifest["timings"])
         records = manifest["files"]
         check(set(names) == set(records) | {"manifest.json"}, "unexpected archive members")
         check(set(records) == set(manifest["binaries"]) | {"target/debug/hans"}, "missing test/helper member")
@@ -193,15 +251,41 @@ def restore(archive_name):
         return manifest
 
 
-def partition(binaries, total):
+def timing_weights(binaries, timings):
+    # Unmatched (new/renamed/ambiguous/source count changed) targets receive
+    # the largest matched duration, not zero. With no matches use count mode.
+    counts = Counter(listing["source"] for listing in binaries.values())
+    measured = {}
+    for name, listing in binaries.items():
+        source = listing["source"]
+        entry = timings["sources"].get(source)
+        if (counts[source] == 1 and entry is not None and
+                entry["passed"] == len(listing["tests"]) - len(listing["ignored"]) and
+                entry["ignored"] == len(listing["ignored"])):
+            measured[name] = max(MIN_WEIGHT_MS, sum(entry["samples_ms"]) // 2)
+    if not measured:
+        return None, 0
+    fallback = max(measured.values())
+    return {name: measured.get(name, fallback) for name in binaries}, len(measured)
+
+
+def partition(binaries, total, mode="count", timings=None):
     # Whole libtest processes retain Cargo semantics, including nested ignored
-    # child-process helpers. Greedy count balancing is deterministic, not timing.
+    # child-process helpers. Preserve count-mode's original deterministic order
+    # for direct comparison; time-mode uses longest-processing-time first.
+    check(mode in MODES and total in (1, 2, 4), "invalid partition mode or count")
+    estimate, _ = timing_weights(binaries, timings) if mode == "time" else (None, 0)
+    if estimate is None:
+        estimate = {n: len(binaries[n]["tests"]) - len(binaries[n]["ignored"]) for n in binaries}
+        sort_weight = {n: len(binaries[n]["tests"]) for n in binaries}
+    else:
+        sort_weight = estimate
     bins = [[] for _ in range(total)]
     weights = [0] * total
-    for name in sorted(binaries, key=lambda n: (-len(binaries[n]["tests"]), n)):
+    for name in sorted(binaries, key=lambda n: (-sort_weight[n], n)):
         index = min(range(total), key=lambda i: (weights[i], i))
         bins[index].append(name)
-        weights[index] += len(binaries[name]["tests"]) - len(binaries[name]["ignored"])
+        weights[index] += estimate[name]
     return bins
 
 
@@ -217,13 +301,13 @@ def run_binary(path, listing):
     return dict(**listing, seconds=time.monotonic()-start)
 
 
-def run(archive, total, index, report):
+def run(archive, total, index, report, mode):
     start = time.monotonic()
     manifest = restore(archive)
     extract = time.monotonic()-start
-    selected = partition(manifest["binaries"], total)[index-1]
+    selected = partition(manifest["binaries"], total, mode, manifest["timings"])[index-1]
     result = {name: run_binary(name, manifest["binaries"][name]) for name in selected}
-    report.write_text(json.dumps(dict(identity=manifest["identity"], total=total, index=index,
+    report.write_text(json.dumps(dict(identity=manifest["identity"], mode=mode, total=total, index=index,
                                       archive=digest(archive), extract_seconds=extract,
                                       run_seconds=time.monotonic()-start-extract, binaries=result),
                                  sort_keys=True))
@@ -235,38 +319,51 @@ def aggregate(archive, reports, baseline):
         manifest = json.loads(source.read("manifest.json"))
     check(manifest["identity"] == identity(), "aggregate source mismatch")
     expected = manifest["binaries"]
+    timings = validate_timings(manifest["timings"])
+    estimate, matched = timing_weights(expected, timings)
+    print(f"timing_matches={matched}/{len(expected)} provenance={json.dumps(timings['provenance'], sort_keys=True)}")
+    if estimate is None:
+        print("No matching timings; time mode uses deterministic count fallback")
+    else:
+        for total in (2, 4):
+            allocation = partition(expected, total, "time", timings)
+            print(f"estimated_time_ms runners={total} loads={[sum(estimate[n] for n in part) for part in allocation]}")
     reference = json.loads(baseline.read_text())
     check(reference["identity"] == manifest["identity"] and reference["binaries"] == expected,
           "Cargo baseline and archived discovery differ")
-    expected_pairs = {(n, i) for n in (1, 2, 4) for i in range(1, n+1)}
+    expected_pairs = {(mode, n, i) for mode, n in CONFIGURATIONS for i in range(1, n+1)}
     seen = set()
     archive_digest = digest(archive)
-    by_count = {1: [], 2: [], 4: []}
+    by_count = {key: [] for key in CONFIGURATIONS}
     by_binary = {}
     for path in sorted(reports.glob("**/report.json")):
         report = json.loads(path.read_text())
-        key = (report["total"], report["index"])
+        key = (report["mode"], report["total"], report["index"])
         check(key in expected_pairs and key not in seen, "missing or duplicate shard")
         seen.add(key)
         check(report["identity"] == manifest["identity"] and report["archive"] == archive_digest,
               "report does not match archive")
-        assigned = partition(expected, key[0])[key[1]-1]
+        assigned = partition(expected, key[1], key[0], timings)[key[2]-1]
         check(set(report["binaries"]) == set(assigned), "shard membership mismatch")
         for binary, listing in report["binaries"].items():
-            check(all(listing[k] == expected[binary][k] for k in ("tests", "ignored")),
+            check(all(listing[k] == expected[binary][k] for k in ("tests", "ignored", "source")),
                   "test discovery differs")
-        by_count[key[0]].append(report["extract_seconds"] + report["run_seconds"])
+        check(all(type(report[k]) in (int, float) and math.isfinite(report[k]) and report[k] >= 0
+                  for k in ("extract_seconds", "run_seconds")), "invalid shard durations")
+        by_count[key[:2]].append(report["extract_seconds"] + report["run_seconds"])
         for binary, listing in report["binaries"].items():
+            check(type(listing["seconds"]) in (int, float) and math.isfinite(listing["seconds"])
+                  and listing["seconds"] >= 0, "invalid binary duration")
             by_binary.setdefault(binary, []).append(listing["seconds"])
-        print(f"shard={key[1]}/{key[0]} extract_s={report['extract_seconds']:.3f} run_s={report['run_seconds']:.3f}")
+        print(f"mode={key[0]} shard={key[2]}/{key[1]} extract_s={report['extract_seconds']:.3f} run_s={report['run_seconds']:.3f}")
     check(seen == expected_pairs, "missing shard report")
-    for total, times in by_count.items():
-        print(f"runners={total} max_extract_run_s={max(times):.3f} sum_extract_run_s={sum(times):.3f}")
+    for (mode, total), times in by_count.items():
+        print(f"mode={mode} runners={total} max_extract_run_s={max(times):.3f} sum_extract_run_s={sum(times):.3f}")
     print("Slowest binaries by mean runtime (s), across configurations:")
     means = {binary: sum(times)/len(times) for binary, times in by_binary.items()}
     for binary in sorted(means, key=lambda n: (-means[n], n))[:10]:
         print(f"{means[binary]:.3f} {binary} ({len(expected[binary]['tests'])} tests)")
-    print("All 1/2/4 partitions covered identical libtest inventories, including ignored tests")
+    print("All count 1/2/4 and time 2/4 partitions covered identical libtest inventories, including ignored tests")
 
 
 def main():
@@ -275,11 +372,13 @@ def main():
     p = sub.add_parser("pack")
     p.add_argument("metadata")
     p.add_argument("output", type=Path)
+    p.add_argument("--timings", type=Path, default=TIMINGS_FILE)
     p = sub.add_parser("run")
     p.add_argument("archive", type=Path)
     p.add_argument("total", type=int, choices=(1, 2, 4))
     p.add_argument("index", type=int)
     p.add_argument("report", type=Path)
+    p.add_argument("--mode", choices=MODES, default="count")
     p = sub.add_parser("aggregate")
     p.add_argument("archive", type=Path)
     p.add_argument("reports", type=Path)
@@ -289,10 +388,10 @@ def main():
     p.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.action == "pack":
-        pack(args.metadata, args.output)
+        pack(args.metadata, args.output, args.timings)
     elif args.action == "run":
         check(1 <= args.index <= args.total, "invalid partition")
-        run(args.archive, args.total, args.index, args.report)
+        run(args.archive, args.total, args.index, args.report, args.mode)
     elif args.action == "inventory":
         args.output.write_text(json.dumps(collect(args.metadata), sort_keys=True))
     else:

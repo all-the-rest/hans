@@ -36,6 +36,73 @@ for invalid in [
         raise AssertionError("oversized archive metadata accepted")
 
 
+# LPT is deterministic and preserves every harness, unlike balancing by test
+# count when a large fast unit-test binary hides several slow small suites.
+def listing(source, n, ignored=0):
+    tests = [f"test{i}" for i in range(n)]
+    return dict(source=source, tests=tests, ignored=tests[:ignored])
+
+
+def timing(ms, passed, ignored=0):
+    return dict(samples_ms=[ms, ms], passed=passed, ignored=ignored)
+
+
+binaries = {
+    "fast": listing("src/lib.rs", 699, 1),
+    "slow-a": listing("tests/a.rs", 7),
+    "slow-b": listing("tests/b.rs", 6),
+    "slow-c": listing("tests/c.rs", 5),
+    "slow-d": listing("tests/d.rs", 4),
+    "zero": listing("src/main.rs", 0),
+}
+timings = module.validate_timings({
+    "format": 1, "provenance": {"test": "synthetic"},
+    "sources": {
+        "src/lib.rs": timing(10000, 698, 1),
+        "tests/a.rs": timing(30000, 7),
+        "tests/b.rs": timing(29000, 6),
+        "tests/c.rs": timing(28000, 5),
+        "tests/d.rs": timing(27000, 4),
+        "src/main.rs": timing(0, 0),
+    },
+})
+weights, matches = module.timing_weights(binaries, timings)
+assert matches == 6 and weights["zero"] == module.MIN_WEIGHT_MS
+def loads(parts):
+    return [sum(weights[n] for n in group) for group in parts]
+
+
+count = module.partition(binaries, 2)
+weighted = module.partition(binaries, 2, "time", timings)
+assert max(loads(weighted)) < max(loads(count)), (weighted, count)
+assert sorted(sum(weighted, [])) == sorted(binaries)
+assert weighted == module.partition(dict(reversed(list(binaries.items()))), 2, "time", timings)
+for total in (1, 2, 4):
+    assert sorted(sum(module.partition(binaries, total, "time", timings), [])) == sorted(binaries)
+# Unknown, changed-count and ambiguous source are conservatively weighted.
+new = {**binaries, "unknown": listing("tests/new.rs", 1),
+       "renamed-fast": listing("src/lib.rs", 700, 1),
+       "changed": listing("tests/d.rs", 5)}
+new_weights, matches = module.timing_weights(new, timings)
+assert matches == 4 and all(new_weights[n] == 30000 for n in
+                            ("unknown", "fast", "renamed-fast", "slow-d", "changed"))
+empty_timings = {**timings, "sources": {}}
+assert module.partition(binaries, 2, "time", empty_timings) == count
+for bad in (-1, float("nan"), float("inf"), True, 1.5, 24 * 60 * 60 * 1000 + 1):
+    try:
+        module.validate_timings({**timings, "sources": {
+            "src/lib.rs": {**timing(0, 698, 1), "samples_ms": [0, bad]},
+        }})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"invalid duration accepted: {bad!r}")
+actual_timings = module.read_timings(module.TIMINGS_FILE)
+assert len(actual_timings["sources"]) == 67
+assert sum(v["passed"] for v in actual_timings["sources"].values()) == 1268
+assert sum(v["ignored"] for v in actual_timings["sources"].values()) == 2
+
+
 def invoke(*args, expected=0, **kwargs):
     done = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
     if (done.returncode == 0) != (expected == 0):
@@ -82,26 +149,42 @@ fn helper_and_workspace() {
     def runner(*args, **kwargs):
         return invoke(sys.executable, str(SCRIPT), *map(str, args), env=kwargs.pop("env", env), **kwargs)
     runner("inventory", "metadata.json", "baseline.json")
-    runner("pack", "metadata.json", "bundle.zip")
     before = json.loads((root / "baseline.json").read_text())
+    source_timings = {}
+    for i, listing in enumerate(before["binaries"].values()):
+        source_timings[listing["source"]] = timing(
+            (i + 1) * 10000, len(listing["tests"]) - len(listing["ignored"]), len(listing["ignored"]))
+    assert set(source_timings) == {"src/lib.rs", "src/main.rs", "tests/helper.rs"}
+    fixture_timings = {**timings, "sources": source_timings}
+    (root / "timings.json").write_text(json.dumps(fixture_timings))
+    runner("pack", "metadata.json", "bundle.zip", "--timings", "timings.json")
+    (root / "duplicate-timings.json").write_text('{"format": 1, "format": 1}')
+    runner("pack", "metadata.json", "duplicate.zip", "--timings", "duplicate-timings.json", expected=1)
+    assert not (root / "duplicate.zip").exists()
     with zipfile.ZipFile("bundle.zip") as bundle:
         packed = json.loads(bundle.read("manifest.json"))
         assert packed["files"] == before["files"]
+        assert packed["timings"] == fixture_timings
         for name, original in before["files"].items():
             data = bundle.read(name)
             assert len(data) == original["size"]
             assert hashlib.sha256(data).hexdigest() == original["sha256"]
             assert module.digest(root / name) == original["sha256"]
     shutil.rmtree(root / "target")
-    for n in (1, 2, 4):
+    for mode, n in module.CONFIGURATIONS:
         for i in range(1, n+1):
-            report = root / "reports" / f"{n}-{i}" / "report.json"
+            report = root / "reports" / f"{mode}-{n}-{i}" / "report.json"
             report.parent.mkdir(parents=True)
-            runner("run", "bundle.zip", n, i, report)
+            runner("run", "bundle.zip", n, i, report, "--mode", mode)
             shutil.rmtree(root / "target")
-    runner("aggregate", "bundle.zip", "reports", "baseline.json")
-    # Missing shard must fail, even though all remaining reports passed.
-    (root / "reports/4-4/report.json").unlink()
+    result = runner("aggregate", "bundle.zip", "reports", "baseline.json")
+    assert "timing_matches=3/3" in result and "mode=time runners=4" in result
+    # Mislabeled or missing time-based shard must fail, even if count passes.
+    mislabeled = root / "reports/time-4-4/report.json"
+    original = mislabeled.read_text()
+    mislabeled.write_text(json.dumps({**json.loads(original), "mode": "count"}))
+    runner("aggregate", "bundle.zip", "reports", "baseline.json", expected=1)
+    mislabeled.unlink()
     runner("aggregate", "bundle.zip", "reports", "baseline.json", expected=1)
     # A genuine failing test must fail the executable runner and not report success.
     fail_report = root / "failed.json"
@@ -117,4 +200,4 @@ fn helper_and_workspace() {
             tampered.writestr(record, content)
     runner("run", "tampered.zip", 1, 1, fail_report, expected=1)
     shutil.rmtree(root / "target")
-print("Synthetic real Cargo archive, helper, ignored tests, partitions, failed test, missing shard and tamper checks passed")
+print("Synthetic real Cargo archive, helper, ignored tests, count/time partitions, timing fallback, failed test, missing/mislabeled shard and tamper checks passed")

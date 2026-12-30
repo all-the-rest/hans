@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/test-sharding-benchmark.yml
       - scripts/ci-rust-shards.py
+      - scripts/ci-rust-shard-timings.json
       - scripts/test-ci-rust-shards.py
   workflow_dispatch:
 permissions:
@@ -84,13 +85,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { total: 1, index: 1 }
-          - { total: 2, index: 1 }
-          - { total: 2, index: 2 }
-          - { total: 4, index: 1 }
-          - { total: 4, index: 2 }
-          - { total: 4, index: 3 }
-          - { total: 4, index: 4 }
+          - { mode: count, total: 1, index: 1 }
+          - { mode: count, total: 2, index: 1 }
+          - { mode: count, total: 2, index: 2 }
+          - { mode: count, total: 4, index: 1 }
+          - { mode: count, total: 4, index: 2 }
+          - { mode: count, total: 4, index: 3 }
+          - { mode: count, total: 4, index: 4 }
+          - { mode: time, total: 2, index: 1 }
+          - { mode: time, total: 2, index: 2 }
+          - { mode: time, total: 4, index: 1 }
+          - { mode: time, total: 4, index: 2 }
+          - { mode: time, total: 4, index: 3 }
+          - { mode: time, total: 4, index: 4 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -103,16 +110,17 @@ jobs:
       - name: Verify same-run bundle, execute this partition
         env:
           ARCHIVE_SHA: ${{ needs.compile-once.outputs.archive_sha }}
+          MODE: ${{ matrix.mode }}
           TOTAL: ${{ matrix.total }}
           INDEX: ${{ matrix.index }}
         run: |
           set -euo pipefail
           [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]
           echo "$ARCHIVE_SHA  $RUNNER_TEMP/hans-tests.zip" | sha256sum --check
-          time python3 scripts/ci-rust-shards.py run "$RUNNER_TEMP/hans-tests.zip" "$TOTAL" "$INDEX" "$RUNNER_TEMP/report.json"
+          time python3 scripts/ci-rust-shards.py run "$RUNNER_TEMP/hans-tests.zip" "$TOTAL" "$INDEX" "$RUNNER_TEMP/report.json" --mode "$MODE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: shard-${{ matrix.index }}-of-${{ matrix.total }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: shard-${{ matrix.mode }}-${{ matrix.index }}-of-${{ matrix.total }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/report.json
           if-no-files-found: error
           retention-days: 2

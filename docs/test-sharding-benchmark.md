@@ -12,9 +12,10 @@ Why whole harnesses? They preserve Rust libtest's default intra-binary
 concurrency and process semantics; e.g., the ignored child-process fixture in
 `browser_reap` and the explicitly ignored live LLM fixture test remain intact.
 This is the equivalent Cargo-metadata alternative in #203, **not nextest**.
-Shards balance the number of discovered non-ignored tests; a heavy unit binary
-may dominate runtime, so use measured durations to decide whether per-test
-nextest is worth a later, separate compatibility review. Playwright's prior
+Count mode preserves the original deterministic test-count allocation; time
+mode experimentally balances measured per-harness duration using longest-
+processing-time first. Both retain whole libtest processes. A single dominant
+harness may still justify a separate per-test nextest compatibility review. Playwright's prior
 15–16 tests took about 40–43 seconds on two workers; first target Rust's
 roughly nine-minute execution, not extra browser runner/setup overhead.
 
@@ -34,8 +35,9 @@ build time, archive size / upload/download times from job logs, extraction
 and each shard's execution duration. Measure critical path as compile +
 upload + slowest selected shard's queue/setup/download/extraction/execution.
 Add the runner durations (including separate baseline/benchmark overhead
-only when reporting total experimental cost); compare 1, 2 and 4 runner
-configurations without conflating the extra simultaneous benchmark variants.
+only when reporting total experimental cost); compare count mode (1/2/4) and time mode (2/4) without conflating the extra
+simultaneous benchmark variants. One shard has no balancing choice, so its
+single count-mode run is the common reference.
 Repeat a fresh run for variance. Compare a realistic warm compile estimate from the immediate no-run build
 against the same archive transfer/shard cost. A persistent cross-run dependency
 cache is deliberately not introduced; the measured warm full Cargo baseline
@@ -68,6 +70,42 @@ compression or sharding will be faster. If the compressed cap or transfer
 cost remains excessive, consider partition-specific archives in a separate
 experiment rather than raising the cap again or dropping tests.
 
+Fourth run (`52803221128`, exact draft head `d84f86d`) completed all
+benchmark jobs and covered the same 1,268 passing and two ignored tests in
+all modes. Cold Cargo command 11m54.203s; warm Cargo command 10m7.838s;
+cold compile-only 1m22.598s; 1,601,153,555-byte ZIP took 71.332s to pack.
+From the compile job's first log to the last selected shard's final log
+(including transfer/setup), count mode took 13m31s (1 shard), 13m46s (2), and
+10m07s (4). Compile plus constituent runner durations were approximately
+13m25s, 15m32s, and 23m03s, excluding final aggregation. These are one-run
+measurements, not a production recommendation.
+
+## Duration-based comparison
+
+`scripts/ci-rust-shard-timings.json` contains all 67 harness timings from
+[the successful baseline job](https://github.com/all-the-rest/hans/actions/runs/52803221128/job/163445801173).
+Each has both cold/warm libtest `finished in` samples (integer ms), with
+passed/ignored counts. The source path is relative to the repository (Cargo
+`target.src_path`); `src/lib.rs` and `src/main.rs` remain distinct. A later
+hash change does not invalidate the logical source key. The historical mean
+is a scheduling estimate, not guaranteed runtime. Rounded zero values have a
+100ms minimum; a new/changed-count/ambiguous source uses the largest matched
+weight as a conservative fallback. If no source matches, time mode uses
+original deterministic count balancing. Results explicitly report match count,
+provenance and estimated partition load; refresh the checked-in measurements
+from a successful baseline when test execution changes significantly. The
+fresh baseline continues independently and does not delay sharding.
+
+The compile job validates and includes the bounded historical timing config in
+its same-run SHA-verified bundle. Both execution and aggregate membership
+checks use that exact config, and compare the Cargo source path alongside the
+exact test names/ignored names. Count and time modes have distinct mandatory
+reports; failing, missing, duplicate or wrong-membership reports reject the
+benchmark. The workflow retains one compile job and tests count 1/2/4 and
+time 2/4 against the same executable archive and cold/warm baseline; no new
+required gate. The estimated load is not an observed speedup; compare actual
+critical path and runner usage as above before changing default CI.
+
 Do not recommend a new production default until real same-SHA measurements,
 full coverage and cost tradeoff are reviewed.
 
@@ -92,4 +130,4 @@ behavior, deliberately failing test (must fail), missing report (must fail) and
 tampered archive member (must fail). To run that locally:
 `python3 scripts/test-ci-rust-shards.py` with Rust 1.100.1 installed.
 
-No performance result is asserted until GitHub executes the benchmark.
+No performance result for time-based sharding is asserted until GitHub executes the benchmark.
