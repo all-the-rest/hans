@@ -518,7 +518,7 @@ fn route(
                     )?;
                     crate::http_io::json_bytes(stream, &body, cookie.as_deref())
                 }
-                (None, "GET") => crate::session_http::get_session(
+                (None | Some("metadata"), "GET") => crate::session_http::get_session(
                     app,
                     stream,
                     cookie.as_deref(),
@@ -526,6 +526,7 @@ fn route(
                     &username,
                     public_allowed,
                     grants_allowed,
+                    action.is_none(),
                 ),
                 (Some(action), "GET") if action.starts_with("plugins/") => {
                     let Some(name) = decode_segment(&action["plugins/".len()..]).filter(|name| {

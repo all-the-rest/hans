@@ -20,7 +20,7 @@ test('goal bar follows commands, survives reload and clears', async ({ page, req
     await expect(page.locator('#title')).not.toHaveText('Hans');
     const opened = page.waitForResponse(
       (response) =>
-        response.url().endsWith(`/api/sessions/${id}`) &&
+        response.url().endsWith(`/api/sessions/${id}/metadata`) &&
         response.request().method() === 'GET',
     );
     await page.locator('#sessions .session', { hasText: title }).first().click();
