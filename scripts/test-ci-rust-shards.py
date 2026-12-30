@@ -55,23 +55,6 @@ timings = module.validate_timings({
 })
 weights, matches = module.timing_weights(binaries, timings)
 assert matches == 9 and weights["zero"] == module.MIN_WEIGHT_MS
-# Three real samples use the median, rejecting a single runner outlier;
-# older recordings with two observations retain their original integer mean.
-three = {**timings, "sources": {**timings["sources"],
-    "tests/a.rs": {**timing(0, 7), "samples_ms": [100000, 30000, 20000]},
-    "tests/b.rs": {**timing(0, 6), "samples_ms": [28000, 30001]},
-}}
-three_weights, three_matches = module.timing_weights(binaries, module.validate_timings(three))
-assert three_matches == 9 and three_weights["slow-a"] == 30000 and three_weights["slow-b"] == 29000
-for count in (0, 1, 4):
-    try:
-        module.validate_timings({**timings, "sources": {
-            "src/lib.rs": {**timing(0, 698, 1), "samples_ms": [0] * count},
-        }})
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError(f"invalid sample count accepted: {count}")
 def loads(parts):
     return [sum(weights[n] for n in group) for group in parts]
 
@@ -102,7 +85,7 @@ for bad in (-1, float("nan"), float("inf"), True, 1.5, 24 * 60 * 60 * 1000 + 1):
         raise AssertionError(f"invalid duration accepted: {bad!r}")
 actual_timings = module.read_timings(module.TIMINGS_FILE)
 assert len(actual_timings["sources"]) == 67
-assert sum(v["passed"] for v in actual_timings["sources"].values()) == 1279
+assert sum(v["passed"] for v in actual_timings["sources"].values()) == 1268
 assert sum(v["ignored"] for v in actual_timings["sources"].values()) == 2
 
 

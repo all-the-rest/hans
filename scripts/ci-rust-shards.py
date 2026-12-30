@@ -139,7 +139,7 @@ def validate_timings(timings):
         check(all(type(record[k]) is int and 0 <= record[k] <= 1000000 for k in ("passed", "ignored")),
               "invalid timing test counts")
         samples = record["samples_ms"]
-        check(isinstance(samples, list) and len(samples) in (2, 3) and
+        check(isinstance(samples, list) and len(samples) == 2 and
               all(type(ms) is int and 0 <= ms <= 24 * 60 * 60 * 1000 for ms in samples),
               "invalid timing duration in milliseconds")
     return timings
@@ -207,9 +207,7 @@ def timing_weights(binaries, timings):
         if (counts[source] == 1 and entry is not None and
                 entry["passed"] == len(listing["tests"]) - len(listing["ignored"]) and
                 entry["ignored"] == len(listing["ignored"])):
-            samples = sorted(entry["samples_ms"])
-            median = samples[1] if len(samples) == 3 else sum(samples) // 2
-            measured[name] = max(MIN_WEIGHT_MS, median)
+            measured[name] = max(MIN_WEIGHT_MS, sum(entry["samples_ms"]) // 2)
     if not measured:
         return None, 0
     fallback = max(measured.values())
