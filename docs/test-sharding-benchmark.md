@@ -43,6 +43,22 @@ and no-run compile are same-run warm, not claims about production cache hits.
 The aggregate reports the slowest ten binaries and maximum/sum extraction
 plus test times by configuration; a dominating harness is an explicit reason
 not to adopt binary-level sharding.
+Initial real benchmark (PR #213, head `ef321c3`, run `52786031544`):
+the existing profile's Cargo baseline passed both runs (1,268 passed, two
+ignored each). Cold full test: 11m 52.251s; warm full test: 10m 1.405s;
+warm no-run: 0.149s. The separate compile job took 1m 28.176s cold and
+0.209s warm, but the original 2 GiB raw archive limit rejected the bundle
+before compression. No shard speedup was measured in that run. An earlier
+full Hans target directory contained about 3.8 GiB of executable files
+(including build helpers, so not an exact archive measurement). The new
+finite 6 GiB raw / 3 GiB compressed / 512 MiB member limits keep the exact
+checked-in test profile; no debug stripping or test selection changes.
+Actual raw/compressed bytes, executable counts and largest members are logged,
+even at raw-budget refusal; packing reserves worst-case space per member, and
+restoration requires full raw size plus 256 MiB disk headroom. If those bounds
+or transfer costs make this design uncompetitive, report that rather than
+dropping tests, hiding transfer overhead or disabling limits.
+
 Do not recommend a new production default until real same-SHA measurements,
 full coverage and cost tradeoff are reviewed.
 

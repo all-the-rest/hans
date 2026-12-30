@@ -20,7 +20,11 @@ ROW = re.compile(r"(.+): (test|benchmark)$")
 PATH = re.compile(r"target/debug/(?:hans|deps/[A-Za-z0-9_.-]+|build/hans/[0-9a-f]{16}/out/[A-Za-z0-9_.-]+)$")
 SHA = re.compile(r"[a-f0-9]{40}$")
 MAX_MEMBER = 512 * 1024 * 1024
-MAX_ARCHIVE = 2 * 1024 * 1024 * 1024
+# Previous full Hans targets occupy about 3.8 GiB of executables. Keep finite
+# transfer/extraction budgets rather than silently dropping a Cargo target.
+MAX_ARCHIVE = 6 * 1024 * 1024 * 1024
+MAX_COMPRESSED = 3 * 1024 * 1024 * 1024
+DISK_RESERVE = 256 * 1024 * 1024
 
 
 def check(ok, message):
@@ -38,6 +42,9 @@ def identity():
     return dict(sha=sha, workspace=str(ROOT), architecture=platform.machine(),
                 system=platform.system(), glibc=command("getconf", "GNU_LIBC_VERSION").strip(),
                 rustc=command("rustc", "+1.100.1", "--version", "--verbose").strip(),
+                profile_overrides={name: os.getenv(name) for name in (
+                    "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG",
+                    "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")},
                 run_id=os.getenv("GITHUB_RUN_ID", "local"),
                 run_attempt=os.getenv("GITHUB_RUN_ATTEMPT", "local"))
 
@@ -110,18 +117,49 @@ def collect(metadata):
     return dict(identity=identity(), binaries=binaries, files=files)
 
 
+def raw_budget(records):
+    sizes = {name: data["size"] for name, data in records.items()}
+    check(sizes and all(type(size) is int and 0 < size <= MAX_MEMBER for size in sizes.values()),
+          "invalid or oversized executable")
+    total = sum(sizes.values())
+    largest = sorted(sizes, key=lambda n: (-sizes[n], n))[:5]
+    print(f"executable_count={len(sizes)} raw_bytes={total} raw_limit={MAX_ARCHIVE}", flush=True)
+    for name in largest:
+        print(f"large_member_bytes={sizes[name]} {name}", flush=True)
+    check(total <= MAX_ARCHIVE, f"archive raw budget exceeded: {total} > {MAX_ARCHIVE}")
+    return total
+
+
+def require_disk(path, needed):
+    free = shutil.disk_usage(path).free
+    check(free >= needed + DISK_RESERVE,
+          f"insufficient disk headroom: free={free} needed={needed} reserve={DISK_RESERVE}")
+
+
+def check_compressed(path):
+    size = path.stat().st_size
+    check(0 < size <= MAX_COMPRESSED, f"archive compressed budget exceeded: {size} > {MAX_COMPRESSED}")
+
+
 def pack(metadata, output):
     start = time.monotonic()
     manifest = collect(metadata)
-    check(sum(v["size"] for v in manifest["files"].values()) <= MAX_ARCHIVE, "archive too large")
+    raw_bytes = raw_budget(manifest["files"])
+    print(f"pack_free_bytes={shutil.disk_usage(output.parent).free} compressed_limit={MAX_COMPRESSED}", flush=True)
     with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
         archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True))
-        for path in manifest["files"]:
+        for path, data in manifest["files"].items():
+            # Deflate can expand slightly. Reserve the entire next member plus
+            # 1 MiB overhead instead of assuming a compression ratio.
+            require_disk(output.parent, data["size"] + 1024 * 1024)
             archive.write(ROOT / path, path)
-    print(f"archive_bytes={Path(output).stat().st_size} pack_seconds={time.monotonic()-start:.3f}")
+            check_compressed(output)
+    check_compressed(output)
+    print(f"archive_bytes={output.stat().st_size} raw_bytes={raw_bytes} pack_seconds={time.monotonic()-start:.3f}", flush=True)
 
 
 def restore(archive_name):
+    check_compressed(archive_name)
     with zipfile.ZipFile(archive_name) as archive:
         names = archive.namelist()
         check(len(names) == len(set(names)) and "manifest.json" in names, "invalid archive inventory")
@@ -131,7 +169,10 @@ def restore(archive_name):
         records = manifest["files"]
         check(set(names) == set(records) | {"manifest.json"}, "unexpected archive members")
         check(set(records) == set(manifest["binaries"]) | {"target/debug/hans"}, "missing test/helper member")
-        check(sum(archive.getinfo(n).file_size for n in records) <= MAX_ARCHIVE, "archive too large")
+        raw_bytes = raw_budget(records)
+        check(sum(archive.getinfo(n).file_size for n in records) == raw_bytes, "archive size inventory mismatch")
+        print(f"restore_free_bytes={shutil.disk_usage(ROOT).free} archive_bytes={archive_name.stat().st_size}", flush=True)
+        require_disk(ROOT, raw_bytes)
         for path, data in records.items():
             info = archive.getinfo(path)
             check(PATH.fullmatch(path) and info.file_size == data["size"] <= MAX_MEMBER, "invalid member")
@@ -189,6 +230,7 @@ def run(archive, total, index, report):
 
 
 def aggregate(archive, reports, baseline):
+    check_compressed(archive)
     with zipfile.ZipFile(archive) as source:
         manifest = json.loads(source.read("manifest.json"))
     check(manifest["identity"] == identity(), "aggregate source mismatch")

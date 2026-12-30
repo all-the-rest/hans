@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the actual entrypoint with a tiny real Cargo workspace and helper."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,26 @@ import tempfile
 import zipfile
 
 SCRIPT = Path(__file__).with_name("ci-rust-shards.py").resolve()
+
+# Regression for real Hans' >2 GiB executable inventory. Numeric metadata
+# checks require no multi-gigabyte synthetic files or local disk allocation.
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("ci_rust_shards", SCRIPT)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+records = {f"member-{i}": {"size": 80 * 1024 * 1024} for i in range(50)}
+assert module.raw_budget(records) == 4000 * 1024 * 1024
+for invalid in [
+    {f"member-{i}": {"size": 128 * 1024 * 1024} for i in range(49)},
+    {"too-large": {"size": module.MAX_MEMBER + 1}},
+]:
+    try:
+        module.raw_budget(invalid)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("oversized archive metadata accepted")
 
 
 def invoke(*args, expected=0, **kwargs):
