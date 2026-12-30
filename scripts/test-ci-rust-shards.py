@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the actual entrypoint with a tiny real Cargo workspace and helper."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,7 +23,6 @@ spec.loader.exec_module(module)
 records = {f"member-{i}": {"size": 80 * 1024 * 1024} for i in range(50)}
 assert module.raw_budget(records) == 4000 * 1024 * 1024
 measured = {f"member-{i}": {"size": 100 * 1024 * 1024} for i in range(68)}
-assert module.raw_budget(measured, module.MAX_INPUT) == 6800 * 1024 * 1024
 assert module.raw_budget(measured) == 6800 * 1024 * 1024
 for invalid in [
     {f"member-{i}": {"size": 128 * 1024 * 1024} for i in range(65)},
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="rust-shard-fixture-") as directory:
     root = Path(directory)
     (root / "src").mkdir()
     (root / "tests").mkdir()
-    (root / "Cargo.toml").write_text('[package]\nname="hans"\nversion="0.0.0"\nedition="2021"\n[profile.dev]\ndebug="line-tables-only"\n')
+    (root / "Cargo.toml").write_text('[package]\nname="hans"\nversion="0.0.0"\nedition="2021"\n[profile.dev]\ndebug=0\n')
     (root / "src/main.rs").write_text('fn main() { println!("helper"); }\n')
     (root / "src/lib.rs").write_text('''
 #[test]
@@ -86,10 +86,11 @@ fn helper_and_workspace() {
     before = json.loads((root / "baseline.json").read_text())
     with zipfile.ZipFile("bundle.zip") as bundle:
         packed = json.loads(bundle.read("manifest.json"))
-        assert packed["source_files"] == before["files"]
-        assert any(packed["files"][name]["size"] < original["size"]
-                   for name, original in before["files"].items())
+        assert packed["files"] == before["files"]
         for name, original in before["files"].items():
+            data = bundle.read(name)
+            assert len(data) == original["size"]
+            assert hashlib.sha256(data).hexdigest() == original["sha256"]
             assert module.digest(root / name) == original["sha256"]
     shutil.rmtree(root / "target")
     for n in (1, 2, 4):

@@ -50,41 +50,29 @@ warm no-run: 0.149s. The separate compile job took 1m 28.176s cold and
 0.209s warm, but the original 2 GiB raw archive limit rejected the bundle
 before compression. A second run (`52792341452`) measured an actual
 6,975,740,576 raw bytes (68 executables; largest 128,700,944 bytes) after
-1m 50.532s cold and 0.180s warm compile. Its 6 GiB raw transport limit also
-rejected the bundle. Neither run measured a shard speedup.
+1m 50.532s cold and 0.180s warm compile. Its 6 GiB raw limit also
+rejected the bundle. A third run (head `fa0536a`, compile job
+`163418495662`) measured the same raw size with 82,408,923,136 bytes
+available and a 1m 27.310s cold compile. Its experimental debug-only
+transport stripping failed strict ELF runtime-equivalence verification.
+None of these runs measured a shard speedup.
 
-The next experiment retains the exact compile profile and uses
-runner-provided GNU `objcopy --strip-debug` on **one temporary copy at a
-time**, not the original Cargo binary or a different build. The archived
-helper is derived from the exact original helper. We record tool version,
-tool SHA-256, source and transport executable hashes/sizes, verify originals
-remain unchanged, compare ELF entry/loader headers and contents/address/size
-of every allocated section (including dynamic symbols, relocations and
-unwind tables), compare linked dependency identities, and compare complete
-original/stripped libtest discovery including ignored tests. Debug metadata
-and therefore line-level backtraces may differ in the experimental shard
-jobs; normal CI retains all debug information. No `--strip-all` or
-`--strip-unneeded`, no compile-profile or test-selection change.
-
-Finite limits remain: 8 GiB source bytes, 8 GiB post-strip transport bytes,
-3 GiB compressed bytes and 512 MiB per executable. Packing reserves
-worst-case disk space for each temporary file and next compressed member,
-and restoration checks the complete raw transport size plus a 256 MiB
-reserve. Both original and transport sizes, executable count, largest
-members, strip/verify and total pack times are reported. The 8 GiB raw ceiling budgets the
-measured 6.50 GiB input with roughly 23% headroom; it deliberately does not
-assume a minimum reduction from debug stripping, which may be small.
-The compressed transfer cap remains 3 GiB. The transport cost is visible
-rather than treated as a claimed saving.
-If the bounds or measured transfer costs still make the approach
-uncompetitive, stop and evaluate a different experiment rather than drop
-tests or disable limits.
+The benchmark returns to byte-for-byte copies of the original Cargo test
+executables and helper, with no stripping or changed compile profile. The
+finite 8 GiB raw limit budgets the measured 6.50 GiB with about 23% headroom;
+the 3 GiB compressed and 512 MiB member limits remain. Packing reserves
+worst-case disk space per member, and restoration requires full raw size
+plus 256 MiB headroom. Actual executable count, raw/compressed bytes and
+largest members are reported. This is measured sizing, not a claim that
+compression or sharding will be faster. If the compressed cap or transfer
+cost remains excessive, consider partition-specific archives in a separate
+experiment rather than raising the cap again or dropping tests.
 
 Do not recommend a new production default until real same-SHA measurements,
 full coverage and cost tradeoff are reviewed.
 
-The archive contains only debug-stripped transport copies of Cargo-reported
-regular executable test harnesses and the matching `target/debug/hans`. The build records source SHA, run and
+The archive contains only Cargo-reported regular executable test harnesses
+and the matching `target/debug/hans`. The build records source SHA, run and
 attempt, absolute workspace (compile-time Cargo paths are embedded),
 architecture, OS, glibc and exact compiler version. Same-run, checksum-verified
 artifacts must restore to the same paths in a fresh checkout; member paths,
@@ -98,8 +86,9 @@ Each harness is run once per configuration with unchanged default libtest
 arguments, reporting successful, failed, ignored, measured and filtered counts.
 The aggregate compares exact test and ignored names against the Cargo
 baseline inventory and verifies every required shard report. A tiny real
-Cargo fixture verifies debug stripping with unchanged originals, successful
-sharding, helper path, ignored fixture behavior, deliberately failing test (must fail), missing report (must fail) and
+Cargo fixture verifies byte-identical archive members, successful sharding,
+helper path, ignored fixture
+behavior, deliberately failing test (must fail), missing report (must fail) and
 tampered archive member (must fail). To run that locally:
 `python3 scripts/test-ci-rust-shards.py` with Rust 1.100.1 installed.
 
