@@ -1,4 +1,17 @@
 #[test]
+fn transcript_page_empty_session_has_terminal_cursor() {
+    let s = start("page-empty", on(false, false));
+    let a = basic("alice");
+    let id = create(s.port, &a, "empty");
+    let url = format!("/api/sessions/{id}/messages");
+    for query in ["", "?limit=1", "?limit=100"] {
+        let (status, body) = req!(s, "GET", format!("{url}{query}"), a);
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&body), json!({"messages": [], "nextBefore": null}));
+    }
+}
+
+#[test]
 fn transcript_page_seeks_turns_with_stable_opaque_cursors_and_share_policy() {
     let s = start("page", on(true, true));
     let alice = basic("alice");
