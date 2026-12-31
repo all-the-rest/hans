@@ -37,6 +37,31 @@ impl Agent {
         model: Option<&str>,
         emit: &mut dyn FnMut(&Value) -> bool,
     ) -> Result<RunReceipt, RunReceiptError> {
+        self.run_accepted_operation_with_ack(
+            session_id,
+            username,
+            operation_id,
+            text,
+            model,
+            &mut |_| {},
+            emit,
+        )
+    }
+
+    /// The caller has explicitly requested one ordinary durable text turn.
+    /// Acknowledgement observes a committed receipt and cannot cancel the
+    /// accepted operation. Existing receipts return without calling it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_accepted_operation_with_ack(
+        &self,
+        session_id: &str,
+        username: &str,
+        operation_id: &str,
+        text: &str,
+        model: Option<&str>,
+        acknowledge: &mut dyn FnMut(&RunReceipt),
+        emit: &mut dyn FnMut(&Value) -> bool,
+    ) -> Result<RunReceipt, RunReceiptError> {
         let session = self
             .store
             .get_session(session_id, username)
@@ -90,20 +115,59 @@ impl Agent {
             RunClaim::Existing(previous) => return Ok(previous),
             RunClaim::Started(receipt, message) => (receipt, message),
         };
+        acknowledge(&receipt);
         let job_id = self.job_begin(&session, username, 0);
-        let result = self.run_unlocked_with_message(
-            &session,
-            username,
-            text,
-            emit,
-            &cancel,
-            0,
-            model.map(str::to_string),
-            &crate::run_pins::RunPins::default(),
-            Some(message),
-        );
-        self.job_finish(&job_id, &result);
+        // Match ordinary streamed turn ordering: after-turn frames precede
+        // the terminal frame. Keep the reservation until receipt settlement.
+        let mut terminal = None;
+        let result = {
+            let mut relay = |event: &Value| {
+                if event["type"] == "done" {
+                    terminal = Some(event.clone());
+                    return true;
+                }
+                emit(event)
+            };
+            let result = self.run_unlocked_with_message(
+                &session,
+                username,
+                text,
+                &mut relay,
+                &cancel,
+                0,
+                model.map(str::to_string),
+                &crate::run_pins::RunPins::default(),
+                Some(message),
+            );
+            self.job_finish(&job_id, &result);
+            // Same ordinary after-turn hooks as the streamed HTTP turn. The
+            // reservation remains held and the receipt stays nonterminal until
+            // notes have been emitted. Ancillary plugin failures remain notes.
+            if result.is_ok() {
+                for note in self.plugins.after_turn(
+                    &self.store,
+                    &self.sandbox,
+                    &session,
+                    &mut relay,
+                    self.app_config.queue_max_depth,
+                    Some(cancel.clone()),
+                ) {
+                    let _ = crate::plugin_session::emit_note(
+                        &self.store,
+                        &session,
+                        username,
+                        &note,
+                        &mut relay,
+                    );
+                }
+            }
+            result
+        };
+        if let Some(done) = terminal {
+            let _ = emit(&done);
+        }
         let status = match result {
+            Ok(_) if cancel.load(Ordering::Relaxed) => RunReceiptStatus::Interrupted,
             Ok(_) => RunReceiptStatus::Completed,
             Err(error)
                 if cancel.load(Ordering::Relaxed)
