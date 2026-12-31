@@ -508,6 +508,21 @@ fn route(
                 return Err(HttpError::new(404, "Not found"));
             }
             match (action, request.method.as_str()) {
+                (Some(action), _) if crate::asset_http::matches(action) => {
+                    crate::asset_http::handle(
+                        crate::asset_http::AssetRoute {
+                            app,
+                            stream,
+                            cookie: cookie.as_deref(),
+                            session: &session_id,
+                            owner: &username,
+                            public_allowed,
+                            grants_allowed,
+                            request,
+                        },
+                        action,
+                    )
+                }
                 (Some("messages"), "GET") => {
                     let body = crate::transcript_http::page_body(
                         &app.store,

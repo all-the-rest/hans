@@ -18,7 +18,20 @@ pub(crate) struct Request {
     pub(crate) path: String,
     pub(crate) query: String,
     pub(crate) headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: RequestBody,
+}
+
+enum RequestBody {
+    Complete(Vec<u8>),
+    // Only the exact retained-original content route can defer its body.
+    // The Option is consumed once, after the common auth/owner admission.
+    Deferred(std::sync::Mutex<Option<DeferredBody>>),
+}
+
+struct DeferredBody {
+    content_length: usize,
+    buffer: Vec<u8>,
+    body_start: usize,
 }
 
 impl Request {
@@ -37,13 +50,25 @@ impl Request {
     }
 
     pub(crate) fn body_len(&self) -> usize {
-        self.body.len()
+        match &self.body {
+            RequestBody::Complete(body) => body.len(),
+            RequestBody::Deferred(body) => body
+                .lock()
+                .ok()
+                .and_then(|body| body.as_ref().map(|body| body.content_length))
+                .unwrap_or(0),
+        }
     }
 
     /// Security-sensitive mutations must not accept browser-safelisted body
     /// types. CORS response headers alone do not prevent writes using cookies
     /// or credentials injected by a trusted reverse proxy.
-    fn require_capability_write(&self, config: &Config) -> Result<(), HttpError> {
+    fn require_scoped_write(
+        &self,
+        config: &Config,
+        expected_type: &str,
+        media_error: &'static str,
+    ) -> Result<(), HttpError> {
         let single = |key| {
             let mut values = self.headers.iter().filter(|(name, _)| name == key);
             let first = values.next().map(|(_, value)| value.as_str());
@@ -59,12 +84,9 @@ impl Request {
             .next()
             .unwrap_or_default()
             .trim()
-            .eq_ignore_ascii_case("application/json")
+            .eq_ignore_ascii_case(expected_type)
         {
-            return Err(HttpError::new(
-                415,
-                "capability writes require application/json",
-            ));
+            return Err(HttpError::new(415, media_error));
         }
         let site = single("sec-fetch-site")?;
         let origin = single("origin")?;
@@ -109,6 +131,119 @@ impl Request {
         }
     }
 
+    fn require_capability_write(&self, config: &Config) -> Result<(), HttpError> {
+        self.require_scoped_write(
+            config,
+            "application/json",
+            "capability writes require application/json",
+        )
+    }
+
+    pub(crate) fn require_asset_write(
+        &self,
+        config: &Config,
+        binary: bool,
+    ) -> Result<(), HttpError> {
+        let (media, message) = if binary {
+            (
+                "application/octet-stream",
+                "asset content requires application/octet-stream",
+            )
+        } else {
+            ("application/json", "asset writes require application/json")
+        };
+        self.require_scoped_write(config, media, message)
+    }
+
+    /// The dedicated content operation must declare one exact byte length.
+    /// Existing legacy parsing and its 1 MiB limit are unchanged.
+    pub(crate) fn deferred_asset_length(&self) -> Result<usize, HttpError> {
+        let mut encodings = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "content-encoding");
+        let encoding = encodings.next().map(|(_, value)| value.as_str());
+        if self.header("transfer-encoding").is_some()
+            || encodings.next().is_some()
+            || encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+        {
+            return Err(HttpError::new(
+                400,
+                "asset content requires an unencoded fixed-length body",
+            ));
+        }
+        if self
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "content-length")
+            .count()
+            != 1
+        {
+            return Err(HttpError::new(
+                400,
+                "asset content requires one content length",
+            ));
+        }
+        let RequestBody::Deferred(body) = &self.body else {
+            return Err(HttpError::new(400, "asset content request is not deferred"));
+        };
+        body.lock()
+            .map_err(|_| HttpError::new(400, "cannot inspect deferred asset content"))?
+            .as_ref()
+            .map(|body| body.content_length)
+            .ok_or_else(|| HttpError::new(400, "asset content body already consumed"))
+    }
+
+    /// Consume only after the actual route has authenticated, authorized the
+    /// owned session, admitted the current receipt and reserved capacity.
+    pub(crate) fn consume_asset_body(
+        &self,
+        stream: &mut TcpStream,
+        expected: usize,
+    ) -> Result<Vec<u8>, HttpError> {
+        if self.deferred_asset_length()? != expected || expected > crate::asset_store::MAX_ASSET {
+            return Err(HttpError::new(
+                400,
+                "asset content length does not match admission",
+            ));
+        }
+        let RequestBody::Deferred(body) = &self.body else {
+            return Err(HttpError::new(400, "asset content request is not deferred"));
+        };
+        let pending = body
+            .lock()
+            .map_err(|_| HttpError::new(400, "cannot consume deferred asset content"))?
+            .take()
+            .ok_or_else(|| HttpError::new(400, "asset content body already consumed"))?;
+        let mut bytes = pending.buffer[pending.body_start.min(pending.buffer.len())..].to_vec();
+        if bytes.len() > expected {
+            return Err(HttpError::new(
+                400,
+                "asset content length does not match admission",
+            ));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut chunk = [0u8; 4096];
+        while bytes.len() < expected {
+            let remaining_time = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| HttpError::new(400, "asset content deadline elapsed"))?;
+            stream
+                .set_read_timeout(Some(remaining_time))
+                .map_err(|_| HttpError::new(400, "cannot read asset content"))?;
+            let limit = chunk.len().min(expected - bytes.len());
+            let read = stream
+                .read(&mut chunk[..limit])
+                .map_err(|_| HttpError::new(400, "cannot read asset content"))?;
+            if read == 0 {
+                return Err(HttpError::new(400, "incomplete asset content"));
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn capability_json(&self, config: &Config) -> Result<Value, HttpError> {
         if self.method != "GET" {
             self.require_capability_write(config)?;
@@ -125,10 +260,13 @@ impl Request {
     }
 
     pub(crate) fn json(&self) -> Result<Value, HttpError> {
-        if self.body.is_empty() {
+        let RequestBody::Complete(body) = &self.body else {
+            return Err(HttpError::new(400, "deferred asset content is not JSON"));
+        };
+        if body.is_empty() {
             return Ok(json!({}));
         }
-        serde_json::from_slice(&self.body).map_err(|_| HttpError::new(400, "invalid JSON body"))
+        serde_json::from_slice(body).map_err(|_| HttpError::new(400, "invalid JSON body"))
     }
 }
 
@@ -174,11 +312,22 @@ pub(crate) fn status_text(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
 
-pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
+struct RequestHead {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    content_length: usize,
+    buffer: Vec<u8>,
+    body_start: usize,
+}
+
+fn read_request_head(stream: &mut impl Read) -> Result<RequestHead, HttpError> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -247,10 +396,31 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError>
         .transpose()
         .map_err(|_| HttpError::new(400, "invalid content-length"))?
         .unwrap_or(0);
+    Ok(RequestHead {
+        method,
+        path,
+        query,
+        headers,
+        content_length,
+        buffer,
+        body_start: header_end + 4,
+    })
+}
+
+fn consume_legacy_body(stream: &mut impl Read, head: RequestHead) -> Result<Request, HttpError> {
+    let RequestHead {
+        method,
+        path,
+        query,
+        headers,
+        content_length,
+        buffer,
+        body_start,
+    } = head;
     if content_length > MAX_BODY_BYTES {
         return Err(HttpError::new(413, "request body too large"));
     }
-    let body_start = header_end + 4;
+    let mut chunk = [0u8; 4096];
     let mut body = buffer[body_start.min(buffer.len())..].to_vec();
     while body.len() < content_length {
         let read = stream
@@ -267,8 +437,39 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError>
         path,
         query,
         headers,
-        body,
+        body: RequestBody::Complete(body),
     })
+}
+
+fn read_request_from(stream: &mut impl Read) -> Result<Request, HttpError> {
+    let head = read_request_head(stream)?;
+    if crate::asset_http::is_binary_upload(&head.method, &head.path) {
+        let RequestHead {
+            method,
+            path,
+            query,
+            headers,
+            content_length,
+            buffer,
+            body_start,
+        } = head;
+        return Ok(Request {
+            method,
+            path,
+            query,
+            headers,
+            body: RequestBody::Deferred(std::sync::Mutex::new(Some(DeferredBody {
+                content_length,
+                buffer,
+                body_start,
+            }))),
+        });
+    }
+    consume_legacy_body(stream, head)
+}
+
+pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
+    read_request_from(stream)
 }
 
 pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -500,5 +701,85 @@ mod tag_tests {
         assert_eq!(tag_for_status(429), "RateLimited");
         assert_eq!(tag_for_status(500), "InternalError");
         assert_eq!(tag_for_status(502), "BadGateway");
+    }
+}
+
+#[cfg(test)]
+mod asset_body_split_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn parsed(input: impl AsRef<[u8]>) -> Request {
+        match read_request_from(&mut Cursor::new(input)) {
+            Ok(request) => request,
+            Err(error) => panic!("ordinary request parse failed: {}", error.status),
+        }
+    }
+
+    #[test]
+    fn legacy_buffered_and_separate_body_are_unchanged() {
+        let request =
+            parsed(b"POST /sample?name=example HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/sample");
+        assert_eq!(request.query, "name=example");
+        match request.body {
+            RequestBody::Complete(body) => assert_eq!(body, b"hello"),
+            _ => panic!("legacy body deferred"),
+        }
+        let mut reader = b"POST /sample HTTP/1.1\r\nContent-Length: 5\r\n\r\n"
+            .as_slice()
+            .chain(b"hello".as_slice());
+        let request = match read_request_from(&mut reader) {
+            Ok(request) => request,
+            Err(error) => panic!("ordinary request parse failed: {}", error.status),
+        };
+        match request.body {
+            RequestBody::Complete(body) => assert_eq!(body, b"hello"),
+            _ => panic!("legacy body deferred"),
+        }
+    }
+
+    #[test]
+    fn legacy_body_limit_and_empty_get_unchanged() {
+        let get = parsed(b"GET /sample HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(get.body_len(), 0);
+        let mut input =
+            format!("POST /sample HTTP/1.1\r\nContent-Length: {MAX_BODY_BYTES}\r\n\r\n")
+                .into_bytes();
+        input.extend(std::iter::repeat_n(b'x', MAX_BODY_BYTES));
+        assert_eq!(parsed(input).body_len(), MAX_BODY_BYTES);
+        let input = format!(
+            "POST /sample HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        match read_request_from(&mut Cursor::new(input)) {
+            Ok(_) => panic!("legacy body limit changed"),
+            Err(error) => assert_eq!(error.status, 413),
+        }
+    }
+
+    #[test]
+    fn ordinary_asset_encoding_declaration_requires_single_identity() {
+        let base = "POST /api/sessions/ses_fixture/assets/uploads/11111111111111111111111111111111/content HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n";
+        let single = parsed(format!("{base}Content-Encoding: identity\r\n\r\n"));
+        assert!(single.deferred_asset_length().is_ok());
+        let repeated = parsed(format!(
+            "{base}Content-Encoding: identity\r\nContent-Encoding: identity\r\n\r\n"
+        ));
+        assert!(repeated.deferred_asset_length().is_err());
+        assert_eq!(status_text(503), "Service Unavailable");
+    }
+
+    #[test]
+    fn ordinary_exact_asset_content_head_is_deferred_not_json() {
+        let input = format!("POST /api/sessions/ses_fixture/assets/uploads/11111111111111111111111111111111/content HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
+        let request = parsed(input);
+        assert!(request.json().is_err());
+        let declared = match request.deferred_asset_length() {
+            Ok(length) => length,
+            Err(error) => panic!("ordinary asset head: {}", error.status),
+        };
+        assert_eq!(declared, MAX_BODY_BYTES + 1);
     }
 }

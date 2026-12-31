@@ -196,6 +196,42 @@ fn require_remote_model(config: &ProviderConfig, prefix: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Operator-declared input capability. Text remains mandatory and is the
+/// default even for a provider family that has an image-capable wire format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputModalities {
+    #[default]
+    TextOnly,
+    TextAndImage,
+}
+
+fn parse_input_modalities(value: Option<&Value>, index: usize) -> Result<InputModalities, String> {
+    let Some(value) = value else {
+        return Ok(InputModalities::TextOnly);
+    };
+    let invalid = || {
+        format!("models[{index}].inputModalities must contain text and optionally image, without duplicates")
+    };
+    let entries = value.as_array().ok_or_else(&invalid)?;
+    let mut text = false;
+    let mut image = false;
+    for entry in entries {
+        match entry.as_str() {
+            Some("text") if !text => text = true,
+            Some("image") if !image => image = true,
+            _ => return Err(invalid()),
+        }
+    }
+    if !text {
+        return Err(invalid());
+    }
+    Ok(if image {
+        InputModalities::TextAndImage
+    } else {
+        InputModalities::TextOnly
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelEntrySpec {
     pub id: String,
@@ -203,6 +239,7 @@ pub struct ModelEntrySpec {
     pub provider_name: String,
     pub model: Option<String>,
     pub context_limit: Option<u64>,
+    pub input_modalities: InputModalities,
     pub is_default: bool,
     /// Operator prompt-guidance override (`models[i].promptGuidance`);
     /// server-side prompt text, never exposed over HTTP.
@@ -305,6 +342,7 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
                 provider_name: name.clone(),
                 model: None,
                 context_limit: None,
+                input_modalities: InputModalities::TextOnly,
                 is_default: entries.is_empty(),
                 prompt_guidance: None,
             });
@@ -441,12 +479,14 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
                 ))
             }
         };
+        let input_modalities = parse_input_modalities(entry_obj.get("inputModalities"), index)?;
         entries.push(ModelEntrySpec {
             id: id.to_string(),
             label,
             provider_name,
             model,
             context_limit,
+            input_modalities,
             is_default,
             prompt_guidance,
         });
@@ -470,6 +510,12 @@ pub fn parse_models_config(root: &Value) -> Result<ParsedModels, String> {
             config.model = Some(model.clone());
         }
         require_remote_model(&config, &format!("providers.{}", spec.provider_name))?;
+        if spec.input_modalities == InputModalities::TextAndImage
+            && (spec.provider_name == "decision"
+                || !matches!(config.kind.as_str(), "openai" | "anthropic"))
+        {
+            return fail(format!("models[{index}].inputModalities image requires an openai or anthropic model provider"));
+        }
         effective.push(config);
     }
     // Unreferenced providers (other than `decision`) keep the strict rule.
@@ -516,6 +562,89 @@ mod tests {
                 "promptGuidance": guidance
             }]
         })
+    }
+
+    #[test]
+    fn input_modalities_default_to_text_and_are_per_model() {
+        let parsed = parse_models_config(&json!({
+            "providers": {"p": {"type": "openai", "baseUrl": "https://example.test", "apiKey": "fixture", "model": "ordinary"}},
+            "models": [
+                {"id":"plain", "provider":"p"},
+                {"id":"vision", "provider":"p", "model":"image-model", "inputModalities":["text","image"]},
+                {"id":"reverse", "provider":"p", "inputModalities":["image","text"]}
+            ]
+        })).unwrap();
+        assert_eq!(
+            parsed.entries[0].input_modalities,
+            InputModalities::TextOnly
+        );
+        assert_eq!(
+            parsed.entries[1].input_modalities,
+            InputModalities::TextAndImage
+        );
+        assert_eq!(
+            parsed.entries[2].input_modalities,
+            InputModalities::TextAndImage
+        );
+        let synthesized = parse_models_config(&json!({
+            "providers": {"p": {"type":"anthropic","baseUrl":"https://example.test","apiKey":"fixture","model":"image-model"}}
+        })).unwrap();
+        assert_eq!(
+            synthesized.entries[0].input_modalities,
+            InputModalities::TextOnly
+        );
+        let inline = parse_models_config(&json!({
+            "models": [{"id":"image", "provider":{"type":"anthropic","baseUrl":"https://example.test","apiKey":"fixture","model":"image-model"}, "inputModalities":["text","image"]}]
+        })).unwrap();
+        assert_eq!(
+            inline.entries[0].input_modalities,
+            InputModalities::TextAndImage
+        );
+    }
+
+    #[test]
+    fn input_modalities_are_explicit_and_limited_to_supported_provider_families() {
+        for invalid in [
+            json!(null),
+            json!("text"),
+            json!([]),
+            json!(["image"]),
+            json!(["text", "text"]),
+            json!(["text", "image", "image"]),
+            json!(["text", "audio"]),
+            json!(["text", true]),
+        ] {
+            let root = json!({
+                "providers": {"p":{"type":"openai","baseUrl":"https://example.test","apiKey":"fixture","model":"ordinary"}},
+                "models": [{"id":"m","provider":"p","inputModalities":invalid}]
+            });
+            assert!(parse_models_config(&root)
+                .unwrap_err()
+                .contains("inputModalities"));
+        }
+        let text_only = parse_models_config(&json!({
+            "providers": {"p":{"type":"fake"}},
+            "models": [{"id":"m","provider":"p","inputModalities":["text"]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            text_only.entries[0].input_modalities,
+            InputModalities::TextOnly
+        );
+        let unsupported = json!({
+            "providers": {"p":{"type":"fake"}},
+            "models": [{"id":"m","provider":"p","inputModalities":["text","image"]}]
+        });
+        assert!(parse_models_config(&unsupported)
+            .unwrap_err()
+            .contains("inputModalities image requires"));
+        let decision = json!({
+            "providers": {"decision":{"type":"openai","baseUrl":"https://example.test","apiKey":"fixture","model":"ordinary"}},
+            "models": [{"id":"m","provider":"decision","inputModalities":["text","image"]}]
+        });
+        assert!(parse_models_config(&decision)
+            .unwrap_err()
+            .contains("inputModalities image requires"));
     }
 
     #[test]

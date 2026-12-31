@@ -113,6 +113,13 @@ impl Usage {
     }
 }
 
+/// Opaque per-turn vision request. Only the internal accepted turn can
+/// supply a prepared reference; no persistent message carries this type.
+pub struct NativeVisionInput<'a> {
+    pub(crate) assets: &'a crate::prepared_turn_assets::PreparedTurnAssets,
+    pub(crate) current: usize,
+}
+
 pub trait Provider: Send + Sync {
     /// Native providers accept Hans's actual tool manifest; externally
     /// managed loops must explicitly reject the opt-in runtime contract.
@@ -147,6 +154,22 @@ pub trait Provider: Send + Sync {
         on_delta: &mut dyn FnMut(&ProviderDelta),
     ) -> Result<ChatResponse, String> {
         self.chat_stream(messages, tools, cancel, on_delta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_for_session_vision(
+        &self,
+        _session_key: &str,
+        _user: &str,
+        _messages: &[Value],
+        _tools: &[Value],
+        _cancel: &AtomicBool,
+        _on_delta: &mut dyn FnMut(&ProviderDelta),
+        _vision: &NativeVisionInput<'_>,
+    ) -> Result<ChatResponse, ProviderFailure> {
+        Err("selected provider does not support native image input"
+            .to_string()
+            .into())
     }
 
     /// Summary calls never offer tools. Native implementations use the
@@ -291,8 +314,15 @@ fn json_input(value: Option<&Value>) -> Value {
 /// into one user message, as required by the Messages API.
 #[rustfmt::skip]
 pub(crate) fn anthropic_messages(messages: &[Value]) -> (Option<String>, Vec<Value>) {
+    let (system, converted, _) = anthropic_messages_indexed(messages, None);
+    (system, converted)
+}
+
+#[rustfmt::skip]
+pub(crate) fn anthropic_messages_indexed(messages: &[Value], selected: Option<usize>) -> (Option<String>, Vec<Value>, Option<usize>) {
     let (mut system, mut out, mut results) = (String::new(), Vec::new(), Vec::new());
-    for message in messages {
+    let mut current = None;
+    for (index, message) in messages.iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         let content = text(message.get("content"));
         if role == "system" { system.push_str(&content); continue; }
@@ -312,10 +342,11 @@ pub(crate) fn anthropic_messages(messages: &[Value]) -> (Option<String>, Vec<Val
             }
         }
         let role = if role == "assistant" { "assistant" } else { "user" };
+        if selected == Some(index) && role == "user" { current = Some(out.len()); }
         out.push(json!({"role":role,"content":blocks}));
     }
     if !results.is_empty() { out.push(json!({"role":"user","content":results})); }
-    (if system.is_empty() { None } else { Some(system) }, out)
+    (if system.is_empty() { None } else { Some(system) }, out, current)
 }
 
 /// OpenAI definitions use `function.parameters`; Anthropic uses `input_schema`.
@@ -445,6 +476,10 @@ impl Provider for RemoteProvider {
 
     fn chat_for_compaction(&self, messages: &[Value], cancel: &AtomicBool) -> Result<ChatResponse,String> {
         self.chat_stream_impl_classified(None, messages, &[], cancel, &mut |_| {}, true).map_err(|error| error.to_string())
+    }
+
+    fn chat_for_session_vision(&self, session_key: &str, _user: &str, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta), vision: &NativeVisionInput<'_>) -> Result<ChatResponse, ProviderFailure> {
+        self.chat_stream_impl_selected(Some(session_key), messages, tools, cancel, on_delta, true, Some(vision))
     }
 
     fn chat_for_session_classified(&self, session_key: &str, _user: &str, messages: &[Value], tools: &[Value], cancel: &AtomicBool, on_delta: &mut dyn FnMut(&ProviderDelta)) -> Result<ChatResponse, ProviderFailure> {
