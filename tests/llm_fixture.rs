@@ -155,7 +155,10 @@ fn start_http(kind: &str) -> TestServer {
         "sandbox":{"runtime":"local","dataDir":dir.join("sandbox")},
         "providers":{"fixture":{"type":kind,"baseUrl":base_url(kind),
                         "apiKey":"fixture-only","model":"fixture","timeoutMs":5000}},
-        "models":[{"id":"fixture-model","provider":"fixture","label":"Synthetic only"}],
+        "models":[{"id":"fixture-model","provider":"fixture","label":"Synthetic only","inputModalities":["text","image"]}],
+        // The asset scenario makes exactly eleven authenticated local requests.
+        // Keep the normal production default untouched; this fixture tests provider wire behavior.
+        "limits":{"loginPerMinute":11},
         "agent":{"maxSteps":3,"promptProfile":{
             "base":{"mode":"replace","text":"You are FixtureChat."},
             "append":[{"id":"fixture.presentation","text":"Output plain synthetic text."}]
@@ -242,6 +245,105 @@ fn session_tool_loop(kind: &str) {
     assert_eq!(assistant["usage"]["outputTokens"], 2);
 }
 
+fn upload_fixture_asset(
+    server: &TestServer,
+    session: &str,
+    reference: &str,
+    name: &str,
+    bytes: &[u8],
+) -> String {
+    let uploads = format!("/api/sessions/{session}/assets/uploads");
+    let begun:Value=serde_json::from_str(&api(server,"POST",&uploads,Some(json!({"operationRef":reference,"issuedAt":hans::db::now_ms(),"displayName":name,"byteLength":bytes.len()})))).unwrap();
+    let receipt = begun["id"].as_str().unwrap();
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("fixture-user:fixture-password")
+    );
+    let body = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .post(&format!(
+            "http://127.0.0.1:{}{uploads}/{receipt}/content",
+            server.port
+        ))
+        .set("Authorization", &auth)
+        .set("Content-Type", "application/octet-stream")
+        .send_bytes(bytes)
+        .unwrap()
+        .into_string()
+        .unwrap();
+    serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn session_asset_turns(kind: &str) {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let server = start_http(kind);
+    let created: Value = serde_json::from_str(&api(
+        &server,
+        "POST",
+        "/api/sessions",
+        Some(json!({"title":"Synthetic asset fixture"})),
+    ))
+    .unwrap();
+    let session = created["id"].as_str().unwrap();
+    let path = format!("/api/sessions/{session}");
+    let notes = upload_fixture_asset(
+        &server,
+        session,
+        "11111111111111111111111111111111",
+        "fixture.txt",
+        b"ordinary retained document",
+    );
+    let mut image = Vec::new();
+    PngEncoder::new(&mut image)
+        .write_image(&[50; 16], 2, 2, ExtendedColorType::Rgba8)
+        .unwrap();
+    let selected = upload_fixture_asset(
+        &server,
+        session,
+        "22222222222222222222222222222222",
+        "fixture.png",
+        &image,
+    );
+    for (body, answer) in [
+        (
+            json!({"content":"synthetic asset turn","assets":[{"id":notes},{"id":selected}]}),
+            "fixture file only",
+        ),
+        (
+            json!({"content":"synthetic asset turn","assets":[{"id":notes},{"id":selected,"mode":"vision"}]}),
+            "fixture selected image",
+        ),
+        (
+            json!({"content":"synthetic asset turn"}),
+            "fixture unselected follow-up",
+        ),
+    ] {
+        let wire = api(&server, "POST", &format!("{path}/messages"), Some(body));
+        let events: Vec<Value> = wire
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(events.iter().any(|event| event["type"] == "done"));
+        // The real server persists each synthetic answer when the exact wire
+        // pointer values in the digest-pinned fixture match.
+        let detail: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
+        let rows = detail["messages"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .rev()
+                .find(|row| row["role"] == "assistant")
+                .unwrap()["content"],
+            answer
+        );
+        assert!(!detail.to_string().contains("base64"));
+    }
+}
+
 fn adapter_faults(provider: &dyn Provider) {
     let cancel = AtomicBool::new(false);
     let tools = [lookup_tool()];
@@ -266,13 +368,14 @@ fn actual_hans_adapters_and_session_tool_loop() {
         adapter_roundtrip(kind, provider.as_ref());
         session_tool_loop(kind);
         adapter_faults(provider.as_ref());
+        session_asset_turns(kind);
         let res = ureq::get(&format!("{}/_fixture/state", fixture_url(kind)))
             .call()
             .unwrap()
             .into_string()
             .unwrap();
         let state: Value = serde_json::from_str(&res).unwrap();
-        assert_eq!(state, json!({"consumed":7,"remaining":0,"mismatches":0}));
-        eprintln!("{kind}: all seven synthetic requests consumed");
+        assert_eq!(state, json!({"consumed":10,"remaining":0,"mismatches":0}));
+        eprintln!("{kind}: all ten synthetic requests consumed");
     }
 }

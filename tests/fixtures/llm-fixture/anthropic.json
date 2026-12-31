@@ -133,6 +133,86 @@
         "status": 429,
         "retryAfter": 2
       }
+    },
+    {
+      "api": "anthropic",
+      "name": "asset-file-only",
+      "match": {
+        "/messages/0/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          }
+        ],
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture file only"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "asset-selected-image",
+      "match": {
+        "/messages/0/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          }
+        ],
+        "/messages/2/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          },
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/ADIyMjIyMjIyADIyMjIyMjIyHDIDIb9trVoAAAAASUVORK5CYII="
+            }
+          }
+        ],
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture selected image"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "asset-unselected-follow-up",
+      "match": {
+        "/messages/0/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          }
+        ],
+        "/messages/2/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          }
+        ],
+        "/messages/4/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          }
+        ],
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture unselected follow-up"
+        ]
+      }
     }
   ]
 }

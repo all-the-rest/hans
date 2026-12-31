@@ -12,6 +12,8 @@ pub mod agent_events;
 pub mod agent_stream;
 pub mod agents;
 pub mod app;
+mod asset_http;
+mod asset_store;
 pub mod attachment;
 pub mod attachment_http;
 pub mod auth;
@@ -90,6 +92,7 @@ pub mod mcp_config_write;
 pub mod mcp_echo;
 // Foundation APIs for issue #103's second (HTTP) unit. Several helpers are
 // intentionally unused until those routes land; keep them without noise.
+mod image_rendition;
 #[allow(dead_code)]
 pub(crate) mod mcp_egress;
 pub mod mcp_errors;
@@ -115,6 +118,7 @@ pub mod plugin_state;
 pub mod plugins;
 pub mod policy_http;
 pub mod policy_store;
+mod prepared_turn_assets;
 pub mod prompt_profile;
 pub mod prompt_variants;
 pub mod provider;
@@ -123,6 +127,7 @@ mod provider_error;
 pub mod provider_opencode;
 pub mod provider_status;
 pub mod provider_stream;
+mod provider_vision_wire;
 pub mod psycho_plugin;
 pub(crate) mod psycho_plugin_host;
 pub mod queue_http;

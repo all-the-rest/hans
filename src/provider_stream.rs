@@ -15,8 +15,8 @@
 
 use crate::config::ProviderConfig;
 use crate::provider::{
-    anthropic_messages, anthropic_tools, emit_full_response, normalize_tool_calls, ChatResponse,
-    DeltaKind, ProviderDelta, RemoteProvider, SESSION_HEADER,
+    anthropic_messages_indexed, anthropic_tools, emit_full_response, normalize_tool_calls,
+    ChatResponse, DeltaKind, ProviderDelta, RemoteProvider, SESSION_HEADER,
 };
 use crate::provider_error::{
     read_error_body_with_completion, retry_after_seconds, ProviderFailure, UpstreamError,
@@ -630,6 +630,28 @@ impl RemoteProvider {
         on_delta: &mut dyn FnMut(&ProviderDelta),
         classify_native: bool,
     ) -> Result<ChatResponse, ProviderFailure> {
+        self.chat_stream_impl_selected(
+            session_key,
+            messages,
+            tools,
+            cancel,
+            on_delta,
+            classify_native,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chat_stream_impl_selected(
+        &self,
+        session_key: Option<&str>,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&ProviderDelta),
+        classify_native: bool,
+        vision: Option<&crate::provider::NativeVisionInput<'_>>,
+    ) -> Result<ChatResponse, ProviderFailure> {
         let config = self.config();
         if cancel.load(Ordering::Relaxed) {
             return Err("aborted".to_string().into());
@@ -645,7 +667,8 @@ impl RemoteProvider {
                 } else {
                     base
                 };
-                let (system, converted) = anthropic_messages(messages);
+                let (system, converted, current) =
+                    anthropic_messages_indexed(messages, vision.map(|vision| vision.current));
                 let mut body = json!({"model": config.model, "max_tokens": config.max_tokens.unwrap_or(4096), "messages": converted});
                 if let Some(system) = system {
                     body["system"] = json!(system);
@@ -653,6 +676,18 @@ impl RemoteProvider {
                 let definitions = anthropic_tools(tools);
                 if !definitions.is_empty() {
                     body["tools"] = Value::Array(definitions);
+                }
+                if let Some(vision) = vision {
+                    body["stream"] = json!(true);
+                    body = vision
+                        .assets
+                        .project_native(
+                            crate::provider_vision_wire::WireFormat::Anthropic,
+                            body,
+                            current
+                                .ok_or_else(|| "current vision message unavailable".to_string())?,
+                        )
+                        .map_err(ProviderFailure::from)?;
                 }
                 let url = format!("{}/v1/messages", root.trim_end_matches('/'));
                 let mut headers = vec![
@@ -680,6 +715,18 @@ impl RemoteProvider {
                 if let Some(max_tokens) = config.max_tokens {
                     body["max_tokens"] = json!(max_tokens);
                 }
+                if let Some(vision) = vision {
+                    body["stream"] = json!(true);
+                    body["stream_options"] = json!({"include_usage":true});
+                    body = vision
+                        .assets
+                        .project_native(
+                            crate::provider_vision_wire::WireFormat::OpenAi,
+                            body,
+                            vision.current,
+                        )
+                        .map_err(ProviderFailure::from)?;
+                }
                 let url = format!("{}/chat/completions", base.trim_end_matches('/'));
                 let mut headers = vec![("authorization", auth.as_str())];
                 headers.extend(session_header);
@@ -695,6 +742,11 @@ impl RemoteProvider {
                 )
             }
             _ => {
+                if vision.is_some() {
+                    return Err("selected provider does not support image input"
+                        .to_string()
+                        .into());
+                }
                 let response = self.chat_with(session_key, messages, tools, cancel)?;
                 emit_full_response(&response, on_delta);
                 Ok(response)

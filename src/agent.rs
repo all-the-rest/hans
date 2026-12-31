@@ -42,9 +42,7 @@ mod turn_impl;
 #[path = "agent_ui.rs"]
 mod ui_impl;
 
-use tool_recovery_impl::{
-    complete_history_window, older_interrupted_outcomes, to_provider_messages,
-};
+use tool_recovery_impl::{complete_history_window, older_interrupted_outcomes};
 
 type RateLimitHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -301,6 +299,32 @@ impl Agent {
         lock: Option<u64>,
         model_override: Option<String>,
     ) -> Result<Message, String> {
+        self.run_with_explicit_assets(
+            session,
+            username,
+            text,
+            emit,
+            cancel,
+            lock,
+            model_override,
+            &[],
+        )
+    }
+
+    /// In-process attachment turn only. Existing authorized callers retain
+    /// their admission requirements; no route or transport is introduced.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_explicit_assets(
+        &self,
+        session: &Session,
+        username: &str,
+        text: &str,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        cancel: &Arc<AtomicBool>,
+        lock: Option<u64>,
+        model_override: Option<String>,
+        selected: &[crate::prepared_turn_assets::AssetSelection],
+    ) -> Result<Message, String> {
         let (token, owned) = match lock {
             Some(token) => (token, false),
             None => match self.reserve(&session.id) {
@@ -308,18 +332,48 @@ impl Agent {
                 None => return Err("session is already running".to_string()),
             },
         };
-        let job_id = self.job_begin(session, username, 0);
-        let result = self.run_unlocked(
-            session,
-            username,
-            text,
-            emit,
-            cancel,
-            0,
-            model_override,
-            &crate::run_pins::RunPins::default(),
-        );
-        self.job_finish(&job_id, &result);
+        let result = (|| {
+            let prepared = if selected.is_empty() {
+                None
+            } else {
+                let (provider, effective) =
+                    self.resolve_model(session, username, model_override.as_deref())?;
+                let model = effective
+                    .as_deref()
+                    .ok_or("attachment turn needs a configured model")?;
+                let registry = self
+                    .models
+                    .as_ref()
+                    .ok_or("attachment turn needs a model registry")?;
+                Some(crate::prepared_turn_assets::PreparedTurnAssets::prepare(
+                    &crate::prepared_turn_assets::TurnAssetContext {
+                        store: &self.store,
+                        owner: username,
+                        session: &session.id,
+                        model,
+                        registry,
+                        provider: &provider,
+                    },
+                    text,
+                    selected,
+                )?)
+            };
+            let job_id = self.job_begin(session, username, 0);
+            let result = self.run_unlocked_with_assets(
+                session,
+                username,
+                text,
+                emit,
+                cancel,
+                0,
+                model_override,
+                &crate::run_pins::RunPins::default(),
+                None,
+                prepared.as_ref(),
+            );
+            self.job_finish(&job_id, &result);
+            result
+        })();
         if owned {
             self.release(&session.id, token);
         }
@@ -358,7 +412,8 @@ impl Agent {
         session: &Session,
         username: &str,
         preserve_uncovered: bool,
-    ) -> Result<Vec<Value>, String> {
+        current_id: Option<i64>,
+    ) -> Result<(Vec<Value>, Option<usize>), String> {
         // Latest compaction (#54): rows up to its boundary stay in the DB
         // but leave the provider window; the sealed summary is injected
         // once per history build, before the recent rows.
@@ -408,7 +463,10 @@ impl Agent {
                     compaction.upto_message_id, compaction.summary, recovery_note
                 ),
             })];
-            messages.extend(to_provider_messages(&history)?);
+            let (tail, current) =
+                tool_recovery_impl::to_provider_messages_indexed(&history, current_id)?;
+            messages.extend(tail);
+            let current = current.map(|index| index + 1);
             if serde_json::to_vec(&messages)
                 .map_err(|error| error.to_string())?
                 .len()
@@ -416,7 +474,7 @@ impl Agent {
             {
                 return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
             }
-            return Ok(messages);
+            return Ok((messages, current));
         }
         let limit = self.config.history_messages.max(256);
         let history = if preserve_uncovered {
@@ -448,7 +506,8 @@ impl Agent {
         } else {
             complete_history_window(&history, self.config.history_messages as usize)?
         };
-        let messages = to_provider_messages(complete)?;
+        let (messages, current) =
+            tool_recovery_impl::to_provider_messages_indexed(complete, current_id)?;
         if serde_json::to_vec(&messages)
             .map_err(|error| error.to_string())?
             .len()
@@ -456,7 +515,7 @@ impl Agent {
         {
             return Err("compaction required: uncompacted history exceeds 512 KiB".to_string());
         }
-        Ok(messages)
+        Ok((messages, current))
     }
 }
 

@@ -34,6 +34,8 @@ flate2 = "1"
 tar = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
+# Explicit vision rendition only; never decode file-only original assets.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "45be1bd42d7d8f56f1f0ea6fe2d358e4919cff15" }

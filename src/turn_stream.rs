@@ -105,6 +105,7 @@ pub(crate) fn stream_messages(
     username: &str,
     content: &str,
     model_override: Option<String>,
+    assets: &[crate::prepared_turn_assets::AssetSelection],
     lock: u64,
     cancel: Arc<AtomicBool>,
     cookie: Option<&str>,
@@ -180,15 +181,28 @@ pub(crate) fn stream_messages(
             let line = format!("data: {event}\n\n");
             out.write_all(line.as_bytes()).is_ok()
         };
-        let run = app.agent.run_with_model(
-            session,
-            username,
-            content,
-            &mut emit,
-            &cancel,
-            Some(lock),
-            model_override,
-        );
+        let run = if assets.is_empty() {
+            app.agent.run_with_model(
+                session,
+                username,
+                content,
+                &mut emit,
+                &cancel,
+                Some(lock),
+                model_override,
+            )
+        } else {
+            app.agent.run_with_explicit_assets(
+                session,
+                username,
+                content,
+                &mut emit,
+                &cancel,
+                Some(lock),
+                model_override,
+                assets,
+            )
+        };
         match run {
             Ok(_) => {
                 // Every plugin error is a note in the transcript, never a
