@@ -23,6 +23,7 @@ impl Agent {
         model_override: Option<String>,
         run_pins: &crate::run_pins::RunPins,
         accepted_message: Option<crate::queue_run_store::AcceptedUserMessage>,
+        assets: Option<&crate::prepared_turn_assets::PreparedTurnAssets>,
     ) -> Result<Message, String> {
         // Tools always resolve inside this run: a caller hands over the pin's
         // metadata only, never definitions captured for another agent.
@@ -34,6 +35,35 @@ impl Agent {
         if content.len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
+        // A selected attachment turn binds its actual resolved provider and
+        // immutable references before any user message is accepted. Ordinary
+        // text keeps its original resolution order.
+        let prepared_model = if let Some(assets) = assets {
+            if accepted_message.is_some() {
+                return Err("durable receipt attachments are not supported".into());
+            }
+            let (provider, effective) =
+                self.resolve_model(session, username, model_override.as_deref())?;
+            let model = effective
+                .as_deref()
+                .ok_or("attachment turn needs a configured model")?;
+            let registry = self
+                .models
+                .as_ref()
+                .ok_or("attachment turn needs a model registry")?;
+            assets.validate_for_request(&crate::prepared_turn_assets::TurnAssetContext {
+                store: &self.store,
+                owner: username,
+                session: &session.id,
+                model,
+                registry,
+                provider: &provider,
+            })?;
+            Some((provider, effective))
+        } else {
+            None
+        };
+        let asset_metadata = assets.map(|prepared| json!({"assets":prepared.metadata()}));
         let user_message = if let Some(message) = accepted_message {
             // Receipt consumer recovered prior outcomes before its atomic
             // claim; the persisted user message must not be inserted again.
@@ -50,6 +80,7 @@ impl Agent {
                 NewMessage {
                     role: "user",
                     content,
+                    metadata: asset_metadata.as_ref(),
                     ..Default::default()
                 },
             )?
@@ -67,8 +98,14 @@ impl Agent {
         // The agent choice stays fixed for the session (#78); only the
         // resolved capabilities are refreshed from the snapshot per step.
         let spec = agents::find(&session.agent).unwrap_or_else(agents::default_agent);
-        let (provider, effective_model) =
-            self.resolve_model(session, username, model_override.as_deref())?;
+        let (provider, effective_model) = match prepared_model {
+            Some(selected) => selected,
+            None => self.resolve_model(session, username, model_override.as_deref())?,
+        };
+        let vision = assets.filter(|prepared| prepared.has_images());
+        let media_estimate = vision
+            .map(|prepared| prepared.encoded_image_bytes().saturating_add(4096))
+            .unwrap_or(0);
 
         let mut auto_attempted = false;
         for step in 1..=self.config.max_steps {
@@ -140,14 +177,32 @@ impl Agent {
                 }
                 let mut messages = vec![system];
                 let base = budget
-                    .map(|b| b.estimate(&messages, &context.tools))
+                    .map(|b| {
+                        b.estimate(&messages, &context.tools)
+                            .map(|estimate| estimate.saturating_add(media_estimate))
+                    })
                     .transpose()?;
-                let history = self.build_history(session, username, budget.is_some());
+                let mut vision_index = None;
+                let history = self.build_history(
+                    session,
+                    username,
+                    budget.is_some(),
+                    vision.map(|_| user_message.id),
+                );
                 let (estimate, reason) = match history {
-                    Ok(history) => {
+                    Ok((history, current)) => {
+                        if vision.is_some() {
+                            vision_index = Some(
+                                current.ok_or("current vision message unavailable in history")?
+                                    + messages.len(),
+                            );
+                        }
                         messages.extend(history);
                         let estimate = budget
-                            .map(|b| b.estimate(&messages, &context.tools))
+                            .map(|b| {
+                                b.estimate(&messages, &context.tools)
+                                    .map(|estimate| estimate.saturating_add(media_estimate))
+                            })
                             .transpose()?;
                         let reason = budget
                             .zip(estimate)
@@ -250,6 +305,32 @@ impl Agent {
                         );
                     }
                 }
+                if let Some(assets) = assets {
+                    let model = effective_model
+                        .as_deref()
+                        .ok_or("attachment turn needs a configured model")?;
+                    let registry = self
+                        .models
+                        .as_ref()
+                        .ok_or("attachment turn needs a model registry")?;
+                    assets.validate_for_request(
+                        &crate::prepared_turn_assets::TurnAssetContext {
+                            store: &self.store,
+                            owner: username,
+                            session: &session.id,
+                            model,
+                            registry,
+                            provider: &provider,
+                        },
+                    )?;
+                }
+                let native_vision = match vision {
+                    Some(assets) => Some(crate::provider::NativeVisionInput {
+                        assets,
+                        current: vision_index.ok_or("current vision message unavailable")?,
+                    }),
+                    None => None,
+                };
                 let result = crate::agent_stream::stream_step(
                     &self.store,
                     &provider,
@@ -260,6 +341,7 @@ impl Agent {
                     cancel,
                     effective_model.as_deref(),
                     budget.is_some(),
+                    native_vision.as_ref(),
                     emit,
                 );
                 match result {

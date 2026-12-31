@@ -32,7 +32,7 @@ jobs:
           test "$(id -u)" -ne 0
           uname -r
           sudo -n true
-          cargo test --locked --test isolation --test mcp_sandbox --no-run \
+          cargo test --locked --lib --test isolation --test mcp_sandbox --test assets_http --no-run \
             --message-format=json > "$RUNNER_TEMP/hans-strict-harness.json"
       - name: Run and positively verify each required privileged case
         shell: bash
@@ -48,9 +48,13 @@ jobs:
           }
           isolation=$(test_binary isolation)
           mcp=$(test_binary mcp_sandbox)
+          assets_http=$(test_binary assets_http)
+          lib=$(jq -er 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "hans" and (.target.kind | index("lib")) and .executable != null) | .executable' "$manifest")
           helper="$PWD/target/debug/hans"
           test -x "$isolation"
           test -x "$mcp"
+          test -x "$assets_http"
+          test -x "$lib"
           test -x "$helper"
           echo "## Strict isolation evidence" >> "$GITHUB_STEP_SUMMARY"
           passed=0
@@ -89,6 +93,9 @@ jobs:
           done
           run_case "$mcp" uid_isolation_for_sandboxed_mcp_when_root
           run_case "$mcp" sandboxed_pool_manual_stop_and_idle_reap_target_one_entry
-          echo "**$passed/13 passed; $failed failed or missing.**" >> "$GITHUB_STEP_SUMMARY"
-          test "$passed" -eq 13
+          run_case "$isolation" confined_asset_writer_ordinary_lifecycle
+          run_case "$lib" asset_store::tests::native_retained_original_materializes_with_existing_confined_wrapper
+          run_case "$assets_http" native_owned_asset_http_materializes_retained_original
+          echo "**$passed/16 passed; $failed failed or missing.**" >> "$GITHUB_STEP_SUMMARY"
+          test "$passed" -eq 16
           test "$failed" -eq 0

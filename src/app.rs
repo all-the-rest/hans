@@ -356,6 +356,11 @@ impl App {
                 first_error = Some(error);
             }
         }
+        if let Err(error) = crate::asset_store::wipe_owner(&self.store, username) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
         self.browser_control.remove_user(username);
         self.browser_frames.remove_user(username);
         // Stop and remove the user's MCP servers first, then their sealed rows:

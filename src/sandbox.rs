@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod asset_writer;
 mod base;
 mod browser;
 mod ensure;
@@ -725,6 +726,11 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
 
     if command.first().map(String::as_str) == Some(instructions::INTERNAL_READER) {
         return instructions::reader_main(&command[1..]);
+    }
+    // The fixed asset operation runs only after the existing confinement has
+    // been established, exactly as the scoped instruction reader above.
+    if command.first().map(String::as_str) == Some(asset_writer::INTERNAL_WRITER) {
+        return asset_writer::writer_main(&command[1..]);
     }
     let error = Command::new(&command[0]).args(&command[1..]).exec();
     eprintln!("hans-sandbox: exec {} failed: {error}", command[0]);
