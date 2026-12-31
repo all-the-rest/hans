@@ -70,6 +70,14 @@ cargo test --locked --all-targets
 ratchet check --no-ratchet                       # CI: never writes baselines
 ```
 
+For local Rust verification, check only the touched targets: use
+`cargo check --locked --lib` or `cargo check --locked --tests` for compile-only
+feedback and `cargo test --locked --lib <filter>` when test execution is needed.
+A successful `cargo check` is not proof of native linking or test execution.
+The existing `.cargo/config.toml` selects clang and mold only for
+`x86_64-unknown-linux-gnu`; both must be installed for that target's links.
+Keep full suites and full gate runs in CI (central `build-verify`, Rule 11).
+
 `scripts/check.sh` bündelt diese Fast-Tier-Checks und führt danach im
 `EXIT`-Trap **nur bei vollständig grünem Lauf** `scripts/target-gc.py` über
 die vier unabhängigen Cargo-Targets aus, ohne den Check-Exit-Status zu
