@@ -19,6 +19,8 @@ instead of the generic mapping for that status.
 | `MethodNotAllowed` | 405 | Route exists, method does not | yes |
 | `Conflict` | 409 | State conflict (incl. paused session: `session is paused`) | yes |
 | `SessionBusy` † | 409 | A turn already holds the session reservation (session endpoints) | yes |
+| `ReceiptExpired` † | 409 | Durable text operationId is outside its retry window; do not silently create another operation | yes |
+| `ReceiptConflict` † | 409 | Durable text operationId refers to a different submission; not retryable | yes |
 | `SessionConflict` † | 409 | A session PATCH lost its compare-and-swap: the row changed since it was read (retry) | yes |
 | `ApprovalRequired` † | 409 | MCP single-tool run needs approval first (`mode: "ask"`, carries `server`/`tool`/`mode`/`status`) | yes |
 | `PayloadTooLarge` | 413 | Body/frame over cap | yes |

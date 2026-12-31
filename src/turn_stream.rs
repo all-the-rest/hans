@@ -91,9 +91,9 @@ struct SessionLock<'a> {
 
 impl Drop for SessionLock<'_> {
     fn drop(&mut self) {
-        self.agent.release(self.session_id, self.token);
         self.agent.end_turn(self.session_id, &self.cancel);
         self.agent.clear_turn_explicit(self.session_id);
+        self.agent.release(self.session_id, self.token);
     }
 }
 
