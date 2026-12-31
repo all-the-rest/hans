@@ -197,8 +197,8 @@
   .wrap { max-width: 860px; margin: 0 auto; display: grid; gap: 14px; }
   .wrap[hidden] { display: none; }
   #history-controls { display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
-  #history-controls[hidden], #history-load[hidden] { display: none; }
-  #history-load, .app-placeholder button { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+  #history-controls[hidden], #history-load[hidden], #history-refresh[hidden] { display: none; }
+  #history-load, #history-refresh, .app-placeholder button { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
   #history-load:disabled { opacity: .6; cursor: default; }
   .app-placeholder { display: grid; place-items: center; background: var(--panel-2); }
   .msg { display: grid; gap: 4px; }
@@ -442,6 +442,7 @@
     </section>
     <div id="history-controls" hidden>
       <button id="history-load" type="button">Load older messages</button>
+      <button id="history-refresh" type="button" hidden>Refresh recent messages</button>
       <span id="history-status" role="status" aria-live="polite"></span>
     </div>
     <section id="messages"></section>
@@ -484,8 +485,11 @@
   var historyControls = $("history-controls");
   var historyLoad = $("history-load");
   var historyStatus = $("history-status");
+  var historyRefresh = $("history-refresh");
+  var snapshotTimer = null;
   messagesEl.addEventListener("scroll", function () {
     followTail = messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 48;
+    if (followTail && history && history.refreshNeeded) scheduleSnapshot();
   });
   var inputEl = $("input");
   var sendEl = $("send");
@@ -509,6 +513,9 @@
   var browserDetachEl = $("browser-detach");
   var eventStreamStarted = false;
   var eventStreamAbort = null;
+  var eventRetry = null;
+  var eventConnected = false;
+  var eventActivity = 0;
 
   function setDrawer(open) {
     panelEl.classList.toggle("open", open);
@@ -589,6 +596,10 @@
     state.busy = !!busy;
     if (!state.busy) state.stopping = false;
     syncComposer();
+    if (history && history.refreshNeeded) {
+      updateHistoryControls();
+      if (!state.busy) scheduleSnapshot();
+    }
   }
 
   function setStopStatus(text) {
@@ -1834,7 +1845,13 @@
   function handleBusEvent(event) {
     if (!plainObject(event) || !plainObject(event.data)) return;
     var data = event.data;
+    if (event.type === "resync_required") { markSnapshotNeeded(); return; }
     if (!state.session || data.sessionId !== state.session.id) return;
+    // Reconcile on terminal notifications, not token-by-token updates. The local turn owns its live rendering.
+    if (event.type === "run.finished" || event.type === "run.interrupted" || event.type === "run.failed") {
+      if (!state.busy) markSnapshotNeeded();
+      return;
+    }
     if (event.type === "browser.frame") {
       browserFrame(data);
     } else if (event.type === "browser.control") {
@@ -1851,13 +1868,14 @@
     }
   }
 
-  function consumeEventStream(body) {
+  function consumeEventStream(body, controller) {
     var reader = body.getReader();
     var decoder = new TextDecoder();
     var buffer = "";
     function pump() {
       return reader.read().then(function (result) {
-        if (result.done) return;
+        if (result.done || eventStreamAbort !== controller) { reader.cancel().catch(function () {}); return; }
+        eventActivity = Date.now();
         buffer += decoder.decode(result.value, { stream: true });
         var blocks = buffer.split("\n\n");
         buffer = blocks.pop();
@@ -1880,20 +1898,44 @@
   }
 
   function connectEventStream() {
-    if (eventStreamAbort) return;
+    if (eventStreamAbort || !navigator.onLine || !eventStreamStarted) return;
+    clearTimeout(eventRetry);
+    eventRetry = null;
     var controller = new AbortController();
     eventStreamAbort = controller;
     fetch("/api/events", { credentials: "same-origin", signal: controller.signal })
       .then(function (response) {
-        if (!response.ok || !response.body) return null;
-        return consumeEventStream(response.body);
+        if (eventStreamAbort !== controller || !response.ok || !response.body) return null;
+        eventActivity = Date.now();
+        // A fresh stream cannot prove that all events across the gap were seen.
+        if (eventConnected) markSnapshotNeeded();
+        eventConnected = true;
+        return consumeEventStream(response.body, controller);
       })
       .catch(function () {})
       .then(function () {
-        if (eventStreamAbort === controller) eventStreamAbort = null;
-        if (eventStreamStarted) setTimeout(connectEventStream, 5000);
+        if (eventStreamAbort !== controller) return;
+        eventStreamAbort = null;
+        if (eventStreamStarted && navigator.onLine) eventRetry = setTimeout(connectEventStream, 5000);
       });
   }
+
+  function restartEventStream() {
+    clearTimeout(eventRetry);
+    eventRetry = null;
+    var previous = eventStreamAbort;
+    eventStreamAbort = null;
+    if (previous) previous.abort();
+    connectEventStream();
+  }
+  window.addEventListener("offline", restartEventStream);
+  window.addEventListener("online", restartEventStream);
+  window.addEventListener("pageshow", function (event) {
+    if (event.persisted) restartEventStream();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && Date.now() - eventActivity >= 20000) restartEventStream();
+  });
 
   function browserOnSession() {
     browserDetach(true);
@@ -1971,6 +2013,8 @@
     if (sessionAbort) sessionAbort.abort();
     sessionAbort = null;
     history = null;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = null;
     updateHistoryControls();
   }
 
@@ -2001,13 +2045,16 @@
   }
 
   function updateHistoryControls() {
-    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited);
+    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited || history.refreshNeeded || history.refreshing);
+    historyRefresh.hidden = !(history && history.refreshNeeded);
+    historyRefresh.disabled = !!(state.busy || state.opening || (history && (history.pending || history.refreshing)));
     historyLoad.hidden = !history || !(history.error || history.nextBefore);
-    historyLoad.disabled = !!(history && history.pending);
+    historyLoad.disabled = !!(history && (history.pending || history.refreshing));
     historyLoad.textContent = history && history.error
       ? (history.failedInitial ? "Retry transcript" : "Retry older messages") : "Load older messages";
     historyStatus.textContent = !history ? "" : history.pending === "initial" ? "Loading recent transcript…"
-      : history.pending === "older" ? "Loading older messages…" : history.error || (history.legacyLimited
+      : history.pending === "older" ? "Loading older messages…" : history.refreshing ? "Refreshing recent transcript…"
+      : history.refreshNeeded ? "New or recovered updates available. Refresh replaces the recent view; older messages can be loaded again and open widgets may reset." : history.error || (history.legacyLimited
         ? "Server does not support history paging; at most 1,000 messages are shown." : "");
   }
 
@@ -2050,6 +2097,64 @@
           || (before !== null && BigInt(page.nextBefore) >= BigInt(before)))) throw new Error("Invalid transcript cursor");
       return page;
     });
+  }
+
+  // Refresh only the recent idle transcript automatically. A reader who loaded older
+  // pages or has interactive output keeps their current view and an explicit refresh action.
+  function markSnapshotNeeded() {
+    if (!history || !state.pagedHistory || !state.session || !isOwner()) return;
+    history.refreshNeeded = true;
+    updateHistoryControls();
+    scheduleSnapshot();
+  }
+
+  function scheduleSnapshot() {
+    if (snapshotTimer !== null) return;
+    snapshotTimer = setTimeout(function () { snapshotTimer = null; refreshLatestSnapshot(); }, 80);
+  }
+
+  function refreshLatestSnapshot(explicit) {
+    var current = history;
+    function readerBusy() {
+      return current.loadedOlder || !followTail || Object.keys(state.apps).length || Object.keys(state.documents).length;
+    }
+    if (!current || !current.refreshNeeded || !state.pagedHistory || !state.session || !isOwner()
+        || state.busy || state.opening || current.pending || current.refreshing || (!explicit && readerBusy())) return;
+    var id = current.id;
+    var seq = current.seq;
+    var turn = streamSeq;
+    var goalSeq = goalEventSeq;
+    current.refreshNeeded = false;
+    current.refreshing = true;
+    updateHistoryControls();
+    Promise.all([fetchMetadata(id, sessionAbort.signal), fetchTranscriptPage(id, null, sessionAbort.signal)])
+      .then(function (result) {
+        if (history !== current || !sessionCurrent(id, seq)) return;
+        current.refreshing = false;
+        // Never paint a snapshot over a newly launched turn, scrolled reader or widget.
+        if (state.busy || streamSeq !== turn || (!explicit && readerBusy())) {
+          current.refreshNeeded = true;
+          updateHistoryControls();
+          if (!state.busy) scheduleSnapshot();
+          return;
+        }
+        state.session = result[0];
+        $("title").textContent = (state.session.agent && state.session.agent !== "general" ? "[" + state.session.agent + "] " : "") + (state.session.title || "Untitled session");
+        if (goalSeq === goalEventSeq) renderGoal(state.session.goal || null);
+        renderSessions();
+        renderStored(result[1].messages);
+        current.nextBefore = result[1].nextBefore;
+        current.loadedOlder = false;
+        current.error = "";
+        updateHistoryControls();
+        if (current.refreshNeeded) scheduleSnapshot();
+      }).catch(function (error) {
+        if (history !== current || !sessionCurrent(id, seq)) return;
+        current.refreshing = false;
+        current.refreshNeeded = true;
+        if (accessLost(error)) { openSession(id, true); return; }
+        updateHistoryControls();
+      });
   }
 
   function finishOpen(session, page) {
@@ -2107,7 +2212,7 @@
 
   function loadOlder() {
     var current = history;
-    if (!current || current.pending) return;
+    if (!current || current.pending || current.refreshing) return;
     if (current.failedInitial) { openSession(current.id, true); return; }
     if (current.nextBefore === null || !sessionCurrent(current.id, current.seq)) return;
     var before = current.nextBefore;
@@ -2117,6 +2222,7 @@
     fetchTranscriptPage(current.id, before, sessionAbort.signal).then(function (page) {
       if (history !== current || !sessionCurrent(current.id, current.seq)) return;
       prependStored(page.messages);
+      current.loadedOlder = true;
       current.nextBefore = page.nextBefore;
       current.pending = null;
       updateHistoryControls();
@@ -2136,6 +2242,9 @@
     });
   }
   historyLoad.addEventListener("click", loadOlder);
+  // An explicit refresh replaces transcript rows, not the current session or
+  // browser attachment. It uses the same generation guard as a silent refresh.
+  historyRefresh.addEventListener("click", function () { refreshLatestSnapshot(true); });
 
   function newSession() {
     if (state.busy) return;
