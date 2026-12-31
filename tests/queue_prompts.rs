@@ -112,6 +112,10 @@ impl Drop for HttpFixture {
 }
 
 fn http_fixture(script: Value) -> HttpFixture {
+    http_fixture_with_limit(script, 10000)
+}
+
+fn http_fixture_with_limit(script: Value, messages_per_minute: u32) -> HttpFixture {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).expect("random source");
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -132,7 +136,7 @@ fn http_fixture(script: Value) -> HttpFixture {
         "providers": {"main": {"type": "fake", "model": "m1", "script": script}},
         "models": [{"id": "m1", "provider": "main", "default": true}],
         "agent": {"maxSteps": 4, "historyMessages": 20},
-        "limits": {"loginPerMinute": 10000, "messagesPerMinute": 10000, "toolCallsPerMinute": 10000},
+        "limits": {"loginPerMinute": 10000, "messagesPerMinute": messages_per_minute, "toolCallsPerMinute": 10000},
         "sharing": {"enabled": true, "allowPublic": false, "allowedUsers": ["bob"]},
         "automations": {"enabled": true},
         "queue": {"maxDepthPerSession": 2}
@@ -510,3 +514,6 @@ fn direct_interleave_interrupt_retention_and_rekey() {
 }
 
 include!("support/queue_run_cases.rs");
+
+#[path = "support/durable_text_http_cases.rs"]
+mod durable_text_http_cases;
