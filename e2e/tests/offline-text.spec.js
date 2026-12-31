@@ -346,3 +346,23 @@ test('discarding the explicitly submitted item while offline disarms reconnect',
   await duplicateOnline(page);
   expect(calls).toHaveLength(0);
 });
+
+
+test('account change during reconnect verification clears the retained item even after ordinary chat navigation', async ({ page, context }) => {
+  const options = {};
+  const calls = await fixture(page, options);
+  await page.bringToFront();
+  await retain(page, context);
+  let release;
+  options.meGate = new Promise(resolve => { release = resolve; });
+  try {
+    await context.setOffline(false);
+    await expect.poll(() => options.meStarted).toBe(true);
+    options.account = 'another-fixture';
+    await page.getByText('Other fixture', { exact: true }).click();
+    await expect(page.locator('#title')).toHaveText('Other fixture');
+  } finally { release(); }
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
+  expect(calls).toHaveLength(0);
+});
