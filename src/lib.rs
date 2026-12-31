@@ -125,6 +125,7 @@ pub mod psycho_plugin;
 pub(crate) mod psycho_plugin_host;
 pub mod queue_http;
 pub mod queue_receipt_store;
+pub mod queue_run_store;
 pub mod queue_store;
 pub mod ratelimit;
 pub mod retention;

@@ -25,6 +25,8 @@ mod hooks_impl;
 mod instructions_impl;
 #[path = "agent_prompt.rs"]
 mod prompt_impl;
+#[path = "agent_receipt_run.rs"]
+mod receipt_run_impl;
 #[path = "mcp_proposal_tool.rs"]
 mod proposal_impl;
 #[path = "agent_runtime_dispatch.rs"]

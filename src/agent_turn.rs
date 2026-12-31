@@ -22,6 +22,7 @@ impl Agent {
         depth: u32,
         model_override: Option<String>,
         run_pins: &crate::run_pins::RunPins,
+        accepted_message: Option<crate::queue_run_store::AcceptedUserMessage>,
     ) -> Result<Message, String> {
         // Tools always resolve inside this run: a caller hands over the pin's
         // metadata only, never definitions captured for another agent.
@@ -33,16 +34,26 @@ impl Agent {
         if content.len() > 128 * 1024 {
             return Err("message exceeds 128 KiB".to_string());
         }
-        self.recover_interrupted_tool_calls(session, username)?;
-        let user_message = self.store.add_message(
-            &session.id,
-            username,
-            NewMessage {
-                role: "user",
-                content,
-                ..Default::default()
-            },
-        )?;
+        let user_message = if let Some(message) = accepted_message {
+            // Receipt consumer recovered prior outcomes before its atomic
+            // claim; the persisted user message must not be inserted again.
+            let message = message.into_message();
+            if message.role != "user" || message.content != content {
+                return Err("accepted receipt message mismatch".to_string());
+            }
+            message
+        } else {
+            self.recover_interrupted_tool_calls(session, username)?;
+            self.store.add_message(
+                &session.id,
+                username,
+                NewMessage {
+                    role: "user",
+                    content,
+                    ..Default::default()
+                },
+            )?
+        };
         self.publish_message_added(username, &session.id, &user_message);
         if session.title.is_empty() {
             self.store
