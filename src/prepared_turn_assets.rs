@@ -2,6 +2,7 @@
 //! references resolve descriptive metadata only; selected images resolve an
 //! original and normalize it into short-lived request data. This type has no
 //! transport, persistence, logging or provider execution entry point.
+use crate::asset_admission::{Admission, IMAGE_TURN};
 use crate::asset_store::AssetSummary;
 use crate::db::Store;
 use crate::image_rendition::{normalize_image, ImageRendition};
@@ -12,10 +13,7 @@ use crate::provider_vision_wire::{
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 const MAX_REFS: usize = 16;
 const MAX_IMAGES: usize = 4;
@@ -28,20 +26,20 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 // Deliberately conservative: one image-bearing prepared turn at a time in
 // this process, including its retained normalized bytes. File-only turns do
-// not take the slot. This does not claim a decoder-wide hard memory bound.
-static IMAGE_TURN_BUSY: AtomicBool = AtomicBool::new(false);
-struct ImageTurnSlot;
-impl ImageTurnSlot {
-    fn acquire() -> Result<Self, String> {
-        IMAGE_TURN_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| "image preparation is busy; retry explicitly".into())
-    }
+// not take the slot. Owner-fair bounded admission prevents one owner's
+// repeated turns from starving another; this does not claim a decoder-wide
+// hard memory bound.
+struct ImageTurnSlot {
+    _admission: Admission<'static>,
 }
-impl Drop for ImageTurnSlot {
-    fn drop(&mut self) {
-        IMAGE_TURN_BUSY.store(false, Ordering::Release);
+impl ImageTurnSlot {
+    fn acquire(owner: &str) -> Result<Self, String> {
+        IMAGE_TURN
+            .acquire(owner)
+            .map(|admission| Self {
+                _admission: admission,
+            })
+            .ok_or_else(|| "image preparation is busy; retry explicitly".into())
     }
 }
 
@@ -146,7 +144,7 @@ impl PreparedTurnAssets {
         let slot = if images == 0 {
             None
         } else {
-            Some(ImageTurnSlot::acquire()?)
+            Some(ImageTurnSlot::acquire(owner)?)
         };
         let mut assets = Vec::with_capacity(selected.len());
         let (mut raw, mut encoded) = (0usize, 0usize);

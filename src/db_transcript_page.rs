@@ -184,7 +184,7 @@ impl Store {
             crate::runtime_capability_privacy::redact_private_capability_messages(&mut rows);
             for row in &mut rows {
                 if let Some(value) = row.metadata.as_mut() {
-                    crate::run_pins::strip_metadata(value)
+                    crate::transcript_privacy::redact_non_owner_metadata(value)
                 }
             }
         }

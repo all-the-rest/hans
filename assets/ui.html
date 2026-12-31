@@ -112,6 +112,7 @@
   }
   header h1 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #status { color: var(--muted); font-size: 12px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   /* Compact user chip in the chat header; the sidebar footer keeps its own
      username text, with the role exposed via its title. */
   #user-tile {
@@ -390,7 +391,7 @@
   <main>
     <header>
       <button id="menu" type="button" aria-label="Toggle session list" aria-controls="sessions-panel" aria-expanded="false">☰</button>
-      <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span>
+      <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span><span id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
       <span id="user-tile" aria-label="Current user"><span id="user-avatar" aria-hidden="true"></span><span id="user-tile-name"></span><span id="user-tile-role"></span></span>
       <button id="share-button" type="button" aria-controls="sharing" aria-expanded="false" title="Session sharing" hidden>Share</button>
     </header>
@@ -446,11 +447,11 @@
     <div id="history-controls" hidden>
       <button id="history-load" type="button">Load older messages</button>
       <button id="history-refresh" type="button" hidden>Refresh recent messages</button>
-      <span id="history-status" role="status" aria-live="polite"></span>
+      <span id="history-status"></span>
     </div>
-    <section id="messages"></section>
+    <section id="messages" tabindex="-1"></section>
     <section id="pending-text" hidden aria-label="Pending offline message">
-      <div id="pending-text-status" role="status" aria-live="polite"></div>
+      <div id="pending-text-status"></div>
       <button id="pending-text-retry" type="button">Retry same message</button>
       <button id="pending-text-discard" type="button">Discard local copy</button>
     </section>
@@ -504,6 +505,7 @@
   var stopEl = $("stop");
   var composerEl = $("composer");
   var statusEl = $("status");
+  var announcerEl = $("announcer");
   var agentEl = $("agent");
   var panelEl = $("sessions-panel");
   var menuEl = $("menu");
@@ -522,7 +524,10 @@
   var eventStreamStarted = false;
   var eventStreamAbort = null;
   var eventRetry = null;
-  var eventConnected = false;
+  // Set whenever an event-stream attempt ends without a healthy live stream.
+  // The next healthy handshake reconciles the gap exactly once; the initial
+  // healthy handshake never triggers a redundant snapshot.
+  var eventNeedsRecovery = false;
   var eventActivity = 0;
   var durableTextSupported = false;
   var pendingText = null;
@@ -595,6 +600,14 @@
   }
 
   function setStatus(text) { statusEl.textContent = text || ""; }
+
+  // `#history-status` and `#pending-text-status` live inside containers that are
+  // hidden while idle, so their own live regions are unreliable for assistive
+  // technology. Mirror their messages into this always-mounted polite region.
+  function announce(text) {
+    var next = text || "";
+    if (announcerEl.textContent !== next) announcerEl.textContent = next;
+  }
 
   // One place controls the single action button and the composer's busy
   // semantics: Send while idle, Stop while a turn runs. They never appear
@@ -1871,12 +1884,13 @@
     if (!plainObject(event) || !plainObject(event.data)) return;
     var data = event.data;
     if (event.type === "resync_required") { markSnapshotNeeded(); return; }
-    if (!state.session || data.sessionId !== state.session.id) return;
     // Reconcile on terminal notifications, not token-by-token updates. The local turn owns its live rendering.
     if (event.type === "run.finished" || event.type === "run.interrupted" || event.type === "run.failed") {
-      if (!state.busy) markSnapshotNeeded();
+      if (!state.busy && history && history.seq === openSeq && data.sessionId === history.id
+          && (state.opening || sessionCurrent(history.id, history.seq))) markSnapshotNeeded();
       return;
     }
+    if (!state.session || data.sessionId !== state.session.id) return;
     if (event.type === "browser.frame") {
       browserFrame(data);
     } else if (event.type === "browser.control") {
@@ -1930,14 +1944,26 @@
     eventStreamAbort = controller;
     fetch("/api/events", { credentials: "same-origin", signal: controller.signal })
       .then(function (response) {
-        if (eventStreamAbort !== controller || !response.ok || !response.body) return null;
+        if (eventStreamAbort !== controller) return null;
+        if (!response.ok || !response.body) {
+          eventNeedsRecovery = true;
+          return null;
+        }
         eventActivity = Date.now();
         // A fresh stream cannot prove that all events across the gap were seen.
-        if (eventConnected) markSnapshotNeeded();
-        eventConnected = true;
-        return consumeEventStream(response.body, controller);
+        if (eventNeedsRecovery) {
+          eventNeedsRecovery = false;
+          markSnapshotNeeded();
+        }
+        return consumeEventStream(response.body, controller).then(function () {
+          // A stream that ends or fails may have hidden events; reconcile on
+          // the next healthy handshake rather than on this EOF.
+          if (eventStreamAbort === controller) eventNeedsRecovery = true;
+        });
       })
-      .catch(function () {})
+      .catch(function () {
+        if (eventStreamAbort === controller) eventNeedsRecovery = true;
+      })
       .then(function () {
         if (eventStreamAbort !== controller) return;
         eventStreamAbort = null;
@@ -1950,7 +1976,10 @@
     eventRetry = null;
     var previous = eventStreamAbort;
     eventStreamAbort = null;
-    if (previous) previous.abort();
+    if (previous) {
+      eventNeedsRecovery = true;
+      previous.abort();
+    }
     connectEventStream();
   }
   window.addEventListener("offline", restartEventStream);
@@ -2071,8 +2100,9 @@
   }
 
   function updateHistoryControls() {
-    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited || history.refreshNeeded || history.refreshing);
-    historyRefresh.hidden = !(history && history.refreshNeeded);
+    var showRefresh = !!(history && history.refreshNeeded && isOwner());
+    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited || showRefresh || history.refreshing);
+    historyRefresh.hidden = !showRefresh;
     historyRefresh.disabled = !!(state.busy || state.opening || (history && (history.pending || history.refreshing)));
     historyLoad.hidden = !history || !(history.error || history.nextBefore);
     historyLoad.disabled = !!(history && (history.pending || history.refreshing));
@@ -2080,8 +2110,13 @@
       ? (history.failedInitial ? "Retry transcript" : "Retry older messages") : "Load older messages";
     historyStatus.textContent = !history ? "" : history.pending === "initial" ? "Loading recent transcript…"
       : history.pending === "older" ? "Loading older messages…" : history.refreshing ? "Refreshing recent transcript…"
-      : history.refreshNeeded ? "New or recovered updates available. Refresh replaces the recent view; older messages can be loaded again and open widgets may reset." : history.error || (history.legacyLimited
+      : showRefresh ? "New or recovered updates available. Refresh replaces the recent view; older messages can be loaded again and open widgets may reset." : history.error || (history.legacyLimited
         ? "Server does not support history paging; at most 1,000 messages are shown." : "");
+    announceStatus();
+  }
+
+  function announceStatus() {
+    announce([pendingStatus.textContent, historyStatus.textContent].filter(Boolean).join(" "));
   }
 
   function historyError(error) {
@@ -2128,9 +2163,12 @@
   // Refresh only the recent idle transcript automatically. A reader who loaded older
   // pages or has interactive output keeps their current view and an explicit refresh action.
   function markSnapshotNeeded() {
-    if (!history || !state.pagedHistory || !state.session || !isOwner()) return;
+    if (!history || !state.pagedHistory) return;
+    // Invalidation during opening is retained on the target history object;
+    // ownership and session generation are verified before any snapshot fetch.
     history.refreshNeeded = true;
     updateHistoryControls();
+    if (state.opening || !sessionCurrent(history.id, history.seq)) return;
     scheduleSnapshot();
   }
 
@@ -2150,6 +2188,7 @@
     var seq = current.seq;
     var turn = streamSeq;
     var goalSeq = goalEventSeq;
+    var refreshFocused = document.activeElement === historyRefresh;
     current.refreshNeeded = false;
     current.refreshing = true;
     updateHistoryControls();
@@ -2168,12 +2207,26 @@
         syncComposer();
         $("title").textContent = (state.session.agent && state.session.agent !== "general" ? "[" + state.session.agent + "] " : "") + (state.session.title || "Untitled session");
         if (goalSeq === goalEventSeq) renderGoal(state.session.goal || null);
+        // Focus may have moved while the snapshot was loading.
+        var active = document.activeElement;
+        var activeId = active && active.id;
+        var activeInMessages = !!(active && messagesEl.contains(active));
+        var activePanelIndex = active && panelEl.contains(active)
+          ? Array.prototype.indexOf.call(panelEl.querySelectorAll("button"), active) : -1;
         renderSessions();
         renderStored(result[1].messages);
         current.nextBefore = result[1].nextBefore;
         current.loadedOlder = false;
         current.error = "";
         updateHistoryControls();
+        var focusNow = document.activeElement;
+        if (!focusNow || focusNow === document.body) {
+          var focusTarget = activeId ? $(activeId) : null;
+          if (!focusTarget && activePanelIndex >= 0) focusTarget = panelEl.querySelectorAll("button")[activePanelIndex];
+          if ((!focusTarget || focusTarget.disabled || focusTarget.hidden)
+              && (refreshFocused || activeInMessages || activePanelIndex >= 0)) focusTarget = messagesEl;
+          if (focusTarget && !focusTarget.disabled && !focusTarget.hidden) focusTarget.focus({ preventScroll: true });
+        }
         if (current.refreshNeeded) scheduleSnapshot();
       }).catch(function (error) {
         if (history !== current || !sessionCurrent(id, seq)) return;
@@ -2199,7 +2252,10 @@
     history.pending = null;
     history.nextBefore = page.nextBefore;
     history.legacyLimited = !state.pagedHistory && page.messages.length >= 1000;
+    // A non-owner must not keep a pending refresh action or announcement.
+    if (!isOwner()) history.refreshNeeded = false;
     updateHistoryControls();
+    if (history.refreshNeeded) scheduleSnapshot();
     loadSubagents(session.id);
     loadShares();
     browserOnSession();
@@ -2211,7 +2267,7 @@
     if (!preserveDrawer) setDrawer(false);
     var seq = beginSessionChange();
     $("title").textContent = "Hans";
-    history = { id: id, seq: seq, pending: "initial", nextBefore: null, error: "", failedInitial: false, legacyLimited: false };
+    history = { id: id, seq: seq, pending: "initial", nextBefore: null, error: "", failedInitial: false, legacyLimited: false, refreshNeeded: false };
     updateHistoryControls();
     var signal = sessionAbort.signal;
     var request = state.pagedHistory
@@ -2282,6 +2338,8 @@
       if (seq !== openSeq) return;
       state.session = session;
       state.opening = false;
+      history = { id: session.id, seq: seq, pending: null, nextBefore: null, error: "", failedInitial: false, legacyLimited: false, refreshNeeded: false };
+      updateHistoryControls();
       composerEl.hidden = false;
       syncComposer();
       sharingEl.hidden = true;
@@ -2473,12 +2531,13 @@
     pendingPanel.hidden = !visible;
     pendingRetry.hidden = !current;
     pendingDiscard.disabled = pendingSending;
-    if (!visible) { pendingStatus.textContent = ""; return; }
+    if (!visible) { pendingStatus.textContent = ""; announceStatus(); return; }
     // Do not display another chat's text, title or identifier. Recovery is
     // available to the same verified account even if the chat is unavailable.
     if (!current) {
       pendingStatus.textContent = "This tab has a pending message for another or unavailable chat. Reopen that chat to retry, or discard the local copy.";
       pendingRetry.disabled = true;
+      announceStatus();
       return;
     }
     pendingStatus.textContent = pendingText.stage === "accepted"
@@ -2490,6 +2549,7 @@
       : "Submitted offline. Retained in this tab for up to 12 hours; retry manually.";
     pendingRetry.textContent = pendingText.stage === "accepted" ? "Check same receipt" : "Retry same message";
     pendingRetry.disabled = pendingSending || !navigator.onLine || state.busy || state.opening;
+    announceStatus();
   }
 
   function retainOfflineText(text) {

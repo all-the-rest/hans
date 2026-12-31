@@ -2,6 +2,7 @@ use super::*;
 static TEST_IMAGE_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::{config::validate_config, crypto::Crypto};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+use std::sync::atomic::AtomicBool;
 
 fn retain(store: &Store, session: &str, name: &str, bytes: &[u8]) -> String {
     let mut nonce = [0; 16];

@@ -519,6 +519,7 @@ fn route(
                             public_allowed,
                             grants_allowed,
                             request,
+                            ip: ip_text.as_deref(),
                         },
                         action,
                     )
