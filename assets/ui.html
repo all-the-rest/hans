@@ -2555,8 +2555,11 @@
     // Reconfirm the ordinary account/session before an explicit retry. The
     // stored operation and browser scope are never credentials or authority.
     return api("/api/me").then(function (me) {
-      if (!current()) return null;
+      // A verified account change invalidates this retained item even if the
+      // user selected another chat while the identity check was in flight.
+      if (pendingText !== item) return null;
       if (!me || me.username !== item.owner) { durableTextSupported = false; clearPendingText(); syncComposer(); return null; }
+      if (!current()) return null;
       return fetchMetadata(item.session);
     }).then(function (session) {
       // Async checks may span session selection, another turn, expiry or a
