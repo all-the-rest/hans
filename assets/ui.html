@@ -2165,6 +2165,7 @@
           return;
         }
         state.session = result[0];
+        syncComposer();
         $("title").textContent = (state.session.agent && state.session.agent !== "general" ? "[" + state.session.agent + "] " : "") + (state.session.title || "Untitled session");
         if (goalSeq === goalEventSeq) renderGoal(state.session.goal || null);
         renderSessions();

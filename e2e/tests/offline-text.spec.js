@@ -14,7 +14,7 @@ async function fixture(page, options = {}) {
   await page.route('**/api/me', async route => {
     if (options.meGate) { options.meStarted = true; await options.meGate; }
     return route.fulfill({ json: {
-      username: account(), role: 'admin', version: 'fixture', sandbox: 'local', sandboxNetwork: false,
+      username: options.verifiedAccount || account(), role: 'admin', version: 'fixture', sandbox: 'local', sandboxNetwork: false,
     } });
   });
   await page.route('**/api/health', route => route.fulfill({ json: {
@@ -146,9 +146,19 @@ test('current-account verification before retry clears a switched account withou
   const options = {};
   const calls = await fixture(page, options);
   await retain(page, context);
-  options.account = 'another-fixture';
   await reconnectHidden(page, context);
-  await page.locator('#pending-text-retry').click();
+  // The already-open session's owner does not change just because the
+  // authoritative account check now returns a different account. Exercise
+  // that check explicitly, without rewriting concurrent metadata snapshots.
+  options.verifiedAccount = 'another-fixture';
+  let release;
+  options.meGate = new Promise(resolve => { release = resolve; });
+  try {
+    await page.locator('#pending-text-retry').click();
+    await expect.poll(() => options.meStarted).toBe(true);
+    await expect(page.locator('#pending-text-discard')).toBeDisabled();
+    expect(calls).toHaveLength(0);
+  } finally { release(); }
   await expect(page.locator('#pending-text')).toBeHidden();
   expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
   expect(calls).toHaveLength(0);
