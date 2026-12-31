@@ -22,6 +22,11 @@ impl Store {
                     crate::runtime_capability_privacy::redact_private_capability_messages(
                         &mut messages,
                     );
+                    for message in &mut messages {
+                        if let Some(metadata) = message.metadata.as_mut() {
+                            crate::transcript_privacy::redact_non_owner_metadata(metadata);
+                        }
+                    }
                 }
                 Ok(messages)
             }

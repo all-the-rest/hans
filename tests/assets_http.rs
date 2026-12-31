@@ -25,6 +25,7 @@ mod lifecycle_cases;
 struct TestServer {
     port: u16,
     dir: PathBuf,
+    limiter: Arc<hans::ratelimit::RateLimiter>,
     shutdown: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -60,7 +61,10 @@ fn start(runtime: &str) -> TestServer {
         "secret": "0123456789abcdef0123456789abcdef",
         "host": "127.0.0.1", "port": 8787,
         "db": dir.join("hans.db"),
-        "users": [{"username": "alice", "passwordHash": "scrypt$16$hans-events-alice$Hl251NZzYViXFJcTKfdiLUndGBv_-jA7OZ1Abj8eQ6c", "role": "admin"}],
+        "users": [
+            {"username": "alice", "passwordHash": "scrypt$16$hans-events-alice$Hl251NZzYViXFJcTKfdiLUndGBv_-jA7OZ1Abj8eQ6c", "role": "admin"},
+            {"username": "bob", "passwordHash": hans::auth::hash_password("bob-password").unwrap(), "role": "user"}
+        ],
         "sandbox": {"runtime": runtime, "dataDir": dir.join("sandboxes"), "uidBase": 32000, "allowNetwork": false},
         "provider": {"type": "fake", "script": []},
         "agent": {"maxSteps": 2, "historyMessages": 5},
@@ -81,6 +85,7 @@ fn start(runtime: &str) -> TestServer {
         .unwrap();
     let config: Config = load_config(&path).unwrap();
     let app = App::create(config, &mut |_| {}).unwrap();
+    let limiter = app.limiter.clone();
     let (listener, port) = bind("127.0.0.1", 0).unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
@@ -88,6 +93,7 @@ fn start(runtime: &str) -> TestServer {
     TestServer {
         port,
         dir,
+        limiter,
         shutdown,
         handle: Some(handle),
     }
@@ -338,5 +344,268 @@ fn native_owned_asset_http_materializes_retained_original() {
     );
     // The ordinary workspace copy has its independent user-workspace lifetime.
     assert_eq!(std::fs::read(&copy).unwrap(), original);
+    server.stop();
+}
+
+fn basic(user: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{user}-password"))
+    )
+}
+
+fn create_session(port: u16, auth: &str) -> String {
+    json_request(
+        port,
+        auth,
+        "POST",
+        "/api/sessions",
+        Some(&json!({"title": "Audit fixture"}).to_string()),
+        201,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn retain_original(
+    port: u16,
+    auth: &str,
+    session: &str,
+    op_ref: &str,
+    name: &str,
+    bytes: &[u8],
+) -> String {
+    let uploads = format!("/api/sessions/{session}/assets/uploads");
+    let intent = json!({"operationRef": op_ref, "issuedAt": hans::db::now_ms(),
+        "displayName": name, "byteLength": bytes.len()})
+    .to_string();
+    let receipt = json_request(port, auth, "POST", &uploads, Some(&intent), 200)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = raw_request(
+        port,
+        auth,
+        "POST",
+        &format!("{uploads}/{receipt}/content"),
+        "application/octet-stream",
+        bytes,
+    );
+    assert_eq!(status, 200);
+    serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn asset_routes_audit_content_free_and_limit_per_owner() {
+    let _fixture = FIXTURE_LOCK.lock().unwrap();
+    let server = start("landlock");
+    let alice = basic("alice");
+    let bob = basic("bob");
+    let session = create_session(server.port, &alice);
+    let bob_session = create_session(server.port, &bob);
+    let catalog = format!("/api/sessions/{session}/assets");
+    let original = b"sensitive-secret-content-bytes";
+    let id = retain_original(
+        server.port,
+        &alice,
+        &session,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sensitive-secret-name.bin",
+        original,
+    );
+    let item = format!("{catalog}/{id}");
+    let (status, _, downloaded) = raw_request(
+        server.port,
+        &alice,
+        "GET",
+        &format!("{item}/content"),
+        "application/octet-stream",
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(downloaded, original);
+    assert_eq!(
+        json_request(
+            server.port,
+            &alice,
+            "POST",
+            &format!("{item}/materialize"),
+            Some("{}"),
+            200
+        )["relativeReference"],
+        format!(".hans-assets/{id}.bin")
+    );
+    assert_eq!(
+        json_request(server.port, &alice, "DELETE", &item, None, 200)["removed"],
+        true
+    );
+    let intent = json!({"operationRef": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "issuedAt": hans::db::now_ms(), "displayName": "cancelled-secret.bin", "byteLength": 1})
+    .to_string();
+    let pending = json_request(
+        server.port,
+        &alice,
+        "POST",
+        &format!("{catalog}/uploads"),
+        Some(&intent),
+        200,
+    );
+    assert_eq!(
+        json_request(
+            server.port,
+            &alice,
+            "DELETE",
+            &format!("{catalog}/uploads/{}", pending["id"].as_str().unwrap()),
+            None,
+            200
+        )["cancelled"],
+        true
+    );
+
+    let (status, _, audit_bytes) = raw_request(
+        server.port,
+        &alice,
+        "GET",
+        "/api/audit",
+        "application/json",
+        b"",
+    );
+    assert_eq!(status, 200);
+    let audit = String::from_utf8(audit_bytes).unwrap();
+    let rows: Vec<Value> = serde_json::from_str::<Value>(&audit).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for action in [
+        "asset.upload.commit",
+        "asset.download",
+        "asset.materialize",
+        "asset.remove",
+        "asset.upload.cancel",
+    ] {
+        let matches: Vec<&Value> = rows.iter().filter(|row| row["action"] == action).collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected one content-free {action} audit row"
+        );
+        assert_eq!(matches[0]["username"], "alice");
+        assert_eq!(matches[0]["ip"], "127.0.0.1");
+        let detail = matches[0]["detail"].as_str().unwrap();
+        assert!(detail.starts_with(&format!("{session}:")) || detail.contains(&session));
+        assert!(!detail.contains("sensitive"), "{action}: {detail}");
+        assert!(!detail.contains("secret"), "{action}: {detail}");
+    }
+    assert!(!audit.contains("sensitive-secret-name.bin"));
+    assert!(!audit.contains("cancelled-secret.bin"));
+    assert!(!audit.contains(&format!("{:x}", Sha256::digest(original))));
+    assert!(!audit.contains("sensitive-secret-content-bytes"));
+
+    // Per-user limiter: exhaust alice's bucket, verify 429 and bob's isolation.
+    let now = hans::db::now_ms().max(0) as u64;
+    let mut exhausted = false;
+    for _ in 0..400 {
+        if server
+            .limiter
+            .check("assets:alice", 300, 60_000, now)
+            .is_err()
+        {
+            exhausted = true;
+            break;
+        }
+    }
+    assert!(exhausted, "alice's per-user bucket should be exhaustible");
+    let (status, headers, body) = raw_request(
+        server.port,
+        &alice,
+        "GET",
+        &catalog,
+        "application/json",
+        b"",
+    );
+    assert_eq!(status, 429, "{}", String::from_utf8_lossy(&body));
+    assert!(headers.contains("retry-after:"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["_tag"],
+        "RateLimited"
+    );
+    assert_eq!(
+        json_request(
+            server.port,
+            &bob,
+            "GET",
+            &format!("/api/sessions/{bob_session}/assets"),
+            None,
+            200
+        )["data"],
+        json!([])
+    );
+    server.stop();
+}
+
+#[test]
+fn two_owners_make_progress_under_repeated_asset_transfer() {
+    let _fixture = FIXTURE_LOCK.lock().unwrap();
+    let server = start("local");
+    let alice = basic("alice");
+    let bob = basic("bob");
+    let a_session = create_session(server.port, &alice);
+    let b_session = create_session(server.port, &bob);
+    let alice_bytes = vec![0x41; 1024 * 1024];
+    let bob_bytes = b"bob-owner-transfer";
+    let a_id = retain_original(
+        server.port,
+        &alice,
+        &a_session,
+        "cccccccccccccccccccccccccccccccc",
+        "alice.bin",
+        &alice_bytes,
+    );
+    let b_id = retain_original(
+        server.port,
+        &bob,
+        &b_session,
+        "dddddddddddddddddddddddddddddddd",
+        "bob.bin",
+        bob_bytes,
+    );
+    let alice_url = format!("/api/sessions/{a_session}/assets/{a_id}/content");
+    let bob_url = format!("/api/sessions/{b_session}/assets/{b_id}/content");
+    // Alice repeatedly holds the single global transfer slot while bob asks
+    // once; owner-fair FIFO admission must let bob through, not starve him.
+    let alice_port = server.port;
+    let alice_thread = std::thread::spawn(move || {
+        let mut ok = 0;
+        for _ in 0..6 {
+            let (status, _, bytes) = raw_request(
+                alice_port,
+                &alice,
+                "GET",
+                &alice_url,
+                "application/octet-stream",
+                b"",
+            );
+            assert_eq!(status, 200);
+            assert_eq!(bytes, alice_bytes);
+            ok += 1;
+        }
+        ok
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let (status, _, bytes) = raw_request(
+        server.port,
+        &bob,
+        "GET",
+        &bob_url,
+        "application/octet-stream",
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(bytes, bob_bytes);
+    assert_eq!(alice_thread.join().unwrap(), 6);
     server.stop();
 }

@@ -24,20 +24,40 @@ async function safeFulfill(route, options) {
   }
 }
 
+const fresh = { id: 'new-fixture', username: 'admin', title: 'New fixture', agent: 'general' };
+
 async function reconnectFixture(page, update, gate, opts = {}) {
-  const calls = { events: 0, pages: 0, browser: 0, posts: 0, delayedPageSettled: 0 };
-  await page.route('**/api/sessions', route => route.fulfill({ json: { data: [chat, other] } }));
-  await page.route('**/api/sessions/*/metadata', route => route.fulfill({
-    json: route.request().url().includes(other.id) ? other : chat,
-  }));
+  const calls = { events: 0, pages: 0, metadata: 0, pageLog: [], browser: 0, posts: 0, delayedPageSettled: 0 };
+  await page.route('**/api/sessions', route => {
+    if (route.request().method() === 'POST' && opts.newSession) {
+      return route.fulfill({ json: fresh });
+    }
+    return route.fulfill({ json: { data: [chat, other] } });
+  });
+  await page.route('**/api/sessions/*/metadata', async route => {
+    calls.metadata += 1;
+    if (opts.openGate && route.request().url().includes(other.id)) await opts.openGate.wait;
+    const id = route.request().url().includes(other.id) ? other.id
+      : route.request().url().includes(fresh.id) ? fresh.id : chat.id;
+    return route.fulfill({ json: id === other.id ? other : id === fresh.id ? fresh : chat });
+  });
   await page.route(url => /^\/api\/sessions\/[^/]+\/messages$/.test(url.pathname) && url.searchParams.has('limit'),
     async route => {
       const url = new URL(route.request().url());
-      if (url.pathname.includes(other.id)) {
-        return route.fulfill({ json: { messages: [row(31, 'user', 'Second session answer')], nextBefore: null } });
+      const id = url.pathname.split('/')[3];
+      const before = url.searchParams.has('before');
+      calls.pageLog.push({ id, before });
+      if (id === other.id) {
+        const messages = [row(31, 'user', 'Second session answer')];
+        if (opts.otherCompletion && calls.pageLog.filter(p => p.id === other.id).length > 1) {
+          messages.push(row(32, 'assistant', 'Second session completion'));
+        }
+        return route.fulfill({ json: { messages, nextBefore: null } });
+      }
+      if (id === fresh.id) {
+        return route.fulfill({ json: { messages: opts.newRows || [], nextBefore: null } });
       }
       calls.pages += 1;
-      const before = url.searchParams.has('before');
       const rows = before ? older : update.rows;
       if (opts.failSecondOlder && url.searchParams.get('before') === '1') {
         return route.fulfill({ status: 500, json: { message: 'Synthetic older read failed' } });
@@ -48,6 +68,7 @@ async function reconnectFixture(page, update, gate, opts = {}) {
         calls.delayedPageSettled += 1;
         return;
       }
+      if (!before && opts.refreshGate && calls.pages > 1) await opts.refreshGate.wait;
       return safeFulfill(route, { json: { messages: rows, nextBefore: before ? (opts.failSecondOlder ? '1' : null) : '11' } });
     });
   await page.route('**/api/sessions/*/children', route => route.fulfill({ json: { data: [] } }));
@@ -66,8 +87,11 @@ async function reconnectFixture(page, update, gate, opts = {}) {
   await page.route('**/api/events', async route => {
     calls.events += 1;
     const eventNo = calls.events;
-    await gate.wait;
     const event = opts.eventFor ? opts.eventFor(eventNo) : terminal;
+    if (event && event.status) {
+      return safeFulfill(route, { status: event.status, body: 'Synthetic event stream failure' });
+    }
+    await gate.wait;
     return safeFulfill(route, { contentType: 'text/event-stream', body: event ? frame(event) : ': connected\n\n' });
   });
   await page.goto('/');
@@ -107,6 +131,7 @@ test('older readers retain the view; explicit refresh updates recent rows withou
     await page.locator('#history-refresh').click();
     await expect(page.getByText('Completion in another tab', { exact: true })).toHaveCount(1);
     await expect(page.locator('#input')).toHaveValue('Unsent draft stays here');
+    await expect(page.locator('#messages')).toBeFocused();
     expect(calls.browser).toBe(1);
     expect(calls.posts).toBe(0);
   } finally { gate.release(); }
@@ -222,4 +247,143 @@ test('successful explicit recent refresh clears a previous older-page error', as
     await expect(page.locator('#history-status')).not.toContainText('Could not load transcript');
     await expect(page.locator('#history-load')).toHaveText('Load older messages');
   } finally { gate.release(); }
+});
+
+test('a healthy initial event-stream handshake does not redundantly refetch the transcript', async ({ page }) => {
+  const gate = deferred();
+  try {
+    const calls = await reconnectFixture(page, { rows: initial }, gate, { eventFor: () => null });
+    const handshake = page.waitForResponse('**/api/events');
+    gate.release();
+    await (await handshake).finished();
+    // Let any erroneous 80 ms coalesced refresh reach the page route.
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 200)));
+    expect(calls.events).toBe(1);
+    await expect(page.locator('#history-refresh')).toBeHidden();
+    expect(calls.pages).toBe(1);
+    expect(calls.metadata).toBe(1);
+  } finally { gate.release(); }
+});
+
+test('a first failed event handshake reconciles once on the successful retry', async ({ page }) => {
+  const update = { rows: initial };
+  const gate = deferred();
+  try {
+    const calls = await reconnectFixture(page, update, gate, { eventFor: n => n === 1 ? { status: 503 } : null });
+    await expect.poll(() => calls.events).toBe(1);
+    update.rows = completed;
+    // Only the failed handshake can arm recovery on this natural 5 s retry.
+    await expect.poll(() => calls.events, { timeout: 10000 }).toBe(2);
+    gate.release();
+    await expect(page.getByText('Completion in another tab', { exact: true })).toHaveCount(1);
+    await expect.poll(() => calls.pages).toBe(2);
+    await expect(page.locator('#history-refresh')).toBeHidden();
+  } finally { gate.release(); }
+});
+
+test('invalidation while opening refreshes the newly selected transcript exactly once', async ({ page }) => {
+  const update = { rows: initial };
+  const gate = deferred();
+  const openGate = deferred();
+  try {
+    const calls = await reconnectFixture(page, update, gate, { openGate, eventFor: n => n === 1 ? gap : null });
+    await expect.poll(() => calls.events).toBe(1);
+    await page.locator('#sessions button', { hasText: other.title }).click();
+    gate.release();
+    // `resync_required` lands while the new session's metadata request is held.
+    await expect.poll(() => calls.metadata).toBeGreaterThan(1);
+    await expect(page.locator('#history-refresh')).toBeDisabled();
+    openGate.release();
+    await expect(page.getByText('Second session answer', { exact: true })).toBeVisible();
+    await expect.poll(() => calls.pageLog.filter(p => p.id === other.id && !p.before).length).toBe(2);
+    await expect(page.locator('#history-refresh')).toBeHidden();
+    await expect(page.getByText('Completion in another tab', { exact: true })).toHaveCount(0);
+  } finally { gate.release(); openGate.release(); }
+});
+
+test('a terminal event for the opening session reconciles once after metadata arrives', async ({ page }) => {
+  const gate = deferred();
+  const openGate = deferred();
+  try {
+    const calls = await reconnectFixture(page, { rows: initial }, gate, {
+      openGate, otherCompletion: true,
+      eventFor: n => n === 1 ? { type: 'run.finished', data: { sessionId: other.id, messageId: 32 } } : { status: 503 },
+    });
+    await page.locator('#sessions button', { hasText: other.title }).click();
+    await expect.poll(() => calls.metadata).toBe(2);
+    await expect.poll(() => calls.pageLog.some(p => p.id === other.id)).toBe(true);
+    gate.release();
+    // EOF has been consumed; failed reconnects cannot trigger handshake recovery.
+    await expect.poll(() => calls.events, { timeout: 10000 }).toBeGreaterThan(1);
+    openGate.release();
+    await expect(page.getByText('Second session completion', { exact: true })).toHaveCount(1);
+    expect(calls.pageLog.filter(p => p.id === other.id && !p.before)).toHaveLength(2);
+  } finally { gate.release(); openGate.release(); }
+});
+
+test('a newly created session supports reconnect reconciliation without reopening', async ({ page }) => {
+  const gate = deferred();
+  try {
+    const calls = await reconnectFixture(page, { rows: initial }, gate, {
+      newSession: true, newRows: [row(41, 'assistant', 'Fresh chat recovered answer')], eventFor: n => n === 1 ? gap : null,
+    });
+    await expect.poll(() => calls.events).toBe(1);
+    await page.locator('#new').click();
+    await expect(page.locator('#title')).toHaveText(fresh.title);
+    gate.release();
+    await expect(page.getByText('Fresh chat recovered answer', { exact: true })).toHaveCount(1);
+    await expect.poll(() => calls.pageLog.filter(p => p.id === fresh.id).length).toBe(1);
+    await expect(page.locator('#history-refresh')).toBeHidden();
+  } finally { gate.release(); }
+});
+
+test('automatic refresh follows focus between session buttons and announces status in a persistent polite region', async ({ page }) => {
+  const update = { rows: initial };
+  const gate = deferred();
+  const refreshGate = deferred();
+  try {
+    const calls = await reconnectFixture(page, update, gate, { refreshGate });
+    const first = page.locator('#sessions button.session', { hasText: chat.title });
+    const second = page.locator('#sessions button.session', { hasText: other.title });
+    await first.focus();
+    await expect(first).toBeFocused();
+    update.rows = completed;
+    gate.release();
+    await expect(page.locator('#announcer')).toHaveAttribute('aria-live', 'polite');
+    await expect(page.locator('#announcer')).toHaveText('Refreshing recent transcript…');
+    await expect.poll(() => calls.pages).toBeGreaterThan(1);
+    await second.focus();
+    await expect(second).toBeFocused();
+    refreshGate.release();
+    await expect(page.getByText('Completion in another tab', { exact: true })).toHaveCount(1);
+    await expect(second).toBeFocused();
+  } finally { gate.release(); refreshGate.release(); }
+});
+
+test('refresh preserves moved focus and announces history alongside another chat’s pending message', async ({ page }) => {
+  const gate = deferred();
+  const refreshGate = deferred();
+  const update = { rows: initial };
+  try {
+    await page.addInitScript(session => {
+      const created = Date.now();
+      sessionStorage.setItem('hans-pending-text-v1', JSON.stringify({
+        owner: 'admin', session, created, text: 'Pending draft', operationId: `run-${created}-fixture`,
+        stage: 'pending', autoEligible: false,
+      }));
+    }, other.id);
+    const calls = await reconnectFixture(page, update, gate, { refreshGate });
+    const session = page.locator('#sessions button.session', { hasText: other.title });
+    await session.focus();
+    await expect(session).toBeFocused();
+    update.rows = completed;
+    gate.release();
+    await expect.poll(() => calls.pages).toBeGreaterThan(1);
+    await expect(page.locator('#announcer')).toContainText('pending message for another or unavailable chat');
+    await expect(page.locator('#announcer')).toContainText('Refreshing recent transcript…');
+    await page.locator('#input').focus();
+    refreshGate.release();
+    await expect(page.getByText('Completion in another tab', { exact: true })).toHaveCount(1);
+    await expect(page.locator('#input')).toBeFocused();
+  } finally { gate.release(); refreshGate.release(); }
 });

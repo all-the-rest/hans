@@ -1,25 +1,22 @@
 //! Explicit owned-session retained-original operations. The central router
 //! authenticates every request before dispatching here; receipt IDs are not
 //! authority and no operation accepts a host or workspace destination path.
+use crate::asset_admission::{Admission, ASSET_TRANSFER};
 use crate::asset_store::AssetSummary;
-use crate::http::App;
-use crate::http_io::{json_response, response_headers, HttpError, Request};
+use crate::db::now_ms;
+use crate::http::{send_rate_limited, App};
+use crate::http_io::{audit_rate_limited, json_response, response_headers, HttpError, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::{Mutex, MutexGuard};
-
-// One retained-original data-plane operation at a time in this pre-alpha
-// implementation. Metadata-only operations remain independent. Actual
-// physical storage/rotation capacity and future owner-removal admission still
-// require separate runtime verification before external activation.
-static TRANSFER: Mutex<()> = Mutex::new(());
-
-fn permit() -> Result<MutexGuard<'static, ()>, HttpError> {
-    TRANSFER
-        .try_lock()
-        .map_err(|_| HttpError::new(429, "asset transfer busy"))
+// One retained-original data-plane operation at a time globally, admitted
+// by bounded owner-fair FIFO so repeated work by one owner cannot starve
+// another. Metadata-only operations remain independent.
+fn permit(owner: &str) -> Result<Admission<'static>, HttpError> {
+    ASSET_TRANSFER
+        .acquire(owner)
+        .ok_or_else(|| HttpError::new(429, "asset transfer busy"))
 }
 
 fn valid_ref(value: &str) -> bool {
@@ -165,6 +162,14 @@ pub(crate) struct AssetRoute<'a> {
     pub(crate) public_allowed: bool,
     pub(crate) grants_allowed: bool,
     pub(crate) request: &'a Request,
+    // Authenticated client address, used only for the standard audit row.
+    pub(crate) ip: Option<&'a str>,
+}
+
+fn audit(app: &App, owner: &str, action: &str, reference: &str, ip: Option<&str>) {
+    // Fixed action plus non-content identifiers only: no display name, byte
+    // count, digest, relative path, bytes or secrets ever enter audit_log.
+    app.store.audit_best_effort(owner, action, reference, ip);
 }
 
 pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpError> {
@@ -177,16 +182,34 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
         public_allowed,
         grants_allowed,
         request,
+        ip,
     } = route;
     if let Err(error) =
         crate::session_http::owned_session(app, session, owner, public_allowed, grants_allowed)
     {
         return crate::session_http::send_scope_error(stream, cookie, error);
     }
+    // `handle` writes the stream directly for successful operations, so the
+    // rate-limit response is emitted here rather than returned to the router.
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("assets:{owner}"),
+        300,
+        60_000,
+        now_ms().max(0) as u64,
+    ) {
+        audit_rate_limited(
+            app,
+            &format!("assets:{owner}"),
+            owner,
+            "asset.rate_limited",
+            ip,
+        );
+        return send_rate_limited(stream, retry_after_ms, cookie);
+    }
     if request.method == "POST" {
         if let Some(receipt) = binary_action(action) {
             request.require_asset_write(&app.config, true)?;
-            let _reservation = permit()?;
+            let _reservation = permit(owner)?;
             let length = request.deferred_asset_length()?;
             // No complete original is read until current owner/session,
             // receipt intent, exact length and bounded capacity are admitted.
@@ -199,6 +222,13 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
                 .store
                 .commit_asset_upload(owner, session, receipt, admission.label.as_str(), &bytes)
                 .map_err(store_error)?;
+            audit(
+                app,
+                owner,
+                "asset.upload.commit",
+                &format!("{session}:{id}"),
+                ip,
+            );
             let summary = app
                 .store
                 .asset_summary(owner, session, &id)
@@ -261,6 +291,15 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
                 .store
                 .cancel_asset_upload(owner, session, receipt)
                 .map_err(store_error)?;
+            if cancelled {
+                audit(
+                    app,
+                    owner,
+                    "asset.upload.cancel",
+                    &format!("{session}:{receipt}"),
+                    ip,
+                );
+            }
             return json_response(stream, 200, &json!({"cancelled": cancelled}), cookie);
         }
     }
@@ -283,12 +322,13 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
             json_response(stream, 200, &summary_json(summary), cookie)
         }
         (Some("content"), "GET") => {
-            let _reservation = permit()?;
+            let _reservation = permit(owner)?;
             let original = app
                 .store
                 .original_asset(owner, session, id)
                 .map_err(store_error)?
                 .ok_or_else(|| HttpError::new(404, "Not found"))?;
+            audit(app, owner, "asset.download", &format!("{session}:{id}"), ip);
             // The retained original is inert binary; the descriptive label
             // is never a response header, media assertion or host path.
             let headers = attachment_headers(original.bytes.len(), cookie);
@@ -305,16 +345,24 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
             {
                 return Err(HttpError::new(404, "Not found"));
             }
+            audit(app, owner, "asset.remove", &format!("{session}:{id}"), ip);
             json_response(stream, 200, &json!({"removed": true}), cookie)
         }
         (Some("materialize"), "POST") => {
             request.require_asset_write(&app.config, false)?;
             empty_body(request)?;
-            let _reservation = permit()?;
+            let _reservation = permit(owner)?;
             let relative = app
                 .store
                 .materialize_original_asset(&app.sandbox, owner, session, id, None)
                 .map_err(store_error)?;
+            audit(
+                app,
+                owner,
+                "asset.materialize",
+                &format!("{session}:{id}"),
+                ip,
+            );
             json_response(stream, 200, &json!({"relativeReference": relative}), cookie)
         }
         _ => Err(HttpError::new(404, "Not found")),
