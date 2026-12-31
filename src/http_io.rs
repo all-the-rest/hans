@@ -348,6 +348,7 @@ pub(crate) fn health_response(
             "version": crate::VERSION,
             "transcriptPagination": true,
             "sessionMetadata": true,
+            "durableTextSubmission": true,
             "sandbox": app.sandbox_kind(),
             "provider": app.config.provider.kind,
         }),

@@ -27,11 +27,15 @@ fn accepted_idle_operation_persists_one_message_and_one_turn() {
         .unwrap()
         .is_empty());
     agent.release(&session.id, lock);
+    let mut frames = Vec::new();
     let receipt = agent
-        .run_accepted_operation(&session.id, "alice", &operation, "hello", None, &mut |_| {
+        .run_accepted_operation(&session.id, "alice", &operation, "hello", None, &mut |event| {
+            frames.push(event.clone());
             true
         })
         .unwrap();
+    assert_eq!(frames.last().unwrap()["type"], "done");
+    assert_eq!(frames.iter().filter(|frame| frame["type"] == "done").count(), 1);
     assert_eq!(receipt.status, RunReceiptStatus::Completed);
     assert_eq!(
         agent
