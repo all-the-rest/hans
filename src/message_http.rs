@@ -40,14 +40,6 @@ pub(crate) fn post_messages(
         return crate::pause_http::paused_conflict(stream, cookie);
     }
     let body = parsed?;
-    if body.get("delivery").is_some() {
-        return json_response(
-            stream,
-            400,
-            &json!({"_tag": "BadRequest", "message": "unsupported delivery"}),
-            cookie,
-        );
-    }
     let Some(content) = body.get("content").and_then(Value::as_str) else {
         return json_response(
             stream,
