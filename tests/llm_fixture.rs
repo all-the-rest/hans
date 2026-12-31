@@ -156,6 +156,9 @@ fn start_http(kind: &str) -> TestServer {
         "providers":{"fixture":{"type":kind,"baseUrl":base_url(kind),
                         "apiKey":"fixture-only","model":"fixture","timeoutMs":5000}},
         "models":[{"id":"fixture-model","provider":"fixture","label":"Synthetic only","inputModalities":["text","image"]}],
+        // The asset scenario makes exactly eleven authenticated local requests.
+        // Keep the normal production default untouched; this fixture tests provider wire behavior.
+        "limits":{"loginPerMinute":11},
         "agent":{"maxSteps":3,"promptProfile":{
             "base":{"mode":"replace","text":"You are FixtureChat."},
             "append":[{"id":"fixture.presentation","text":"Output plain synthetic text."}]
