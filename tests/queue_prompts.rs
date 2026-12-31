@@ -394,10 +394,13 @@ struct DirectFixture {
 }
 
 fn direct_fixture() -> DirectFixture {
+    // Several direct lifecycle cases can start in the same process/ms.
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "hans-queue-direct-{}-{}",
+        "hans-queue-direct-{}-{}-{}",
         std::process::id(),
-        now_ms()
+        now_ms(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
     ));
     let input = json!({
         "secret": "0123456789abcdef0123456789abcdef",
@@ -505,3 +508,5 @@ fn direct_interleave_interrupt_retention_and_rekey() {
     assert_eq!(pending[0].text, "REKEY_ME_PROMPT");
     let _ = std::fs::remove_dir_all(&f.dir);
 }
+
+include!("support/queue_run_cases.rs");
