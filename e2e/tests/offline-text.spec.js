@@ -1,0 +1,188 @@
+import { expect, test } from '@playwright/test';
+
+// Only synthetic chats, receipts and messages. The actual GUI is exercised;
+// the fake transport never invokes a real model or writes server data.
+const initial = [{ id: 1, role: 'assistant', content: 'Synthetic initial answer' }];
+const chat = { id: 'offline-fixture', username: 'admin', title: 'Offline fixture', agent: 'general' };
+const other = { id: 'other-fixture', username: 'admin', title: 'Other fixture', agent: 'general' };
+const text = 'Synthetic retained text';
+
+async function fixture(page, options = {}) {
+  const calls = [];
+  const account = () => options.account || 'admin';
+  const owner = session => ({ ...session, username: account() });
+  await page.route('**/api/me', route => route.fulfill({ json: {
+    username: account(), role: 'admin', version: 'fixture', sandbox: 'local', sandboxNetwork: false,
+  } }));
+  await page.route('**/api/health', route => route.fulfill({ json: {
+    ok: true, transcriptPagination: true, sessionMetadata: true, durableTextSubmission: true,
+  } }));
+  await page.route('**/api/agents', route => route.fulfill({ json: { data: [], default: 'general' } }));
+  await page.route('**/api/sessions', route => route.fulfill({ json: { data: options.otherFirst ? [owner(other), owner(chat)] : [owner(chat), owner(other)] } }));
+  await page.route('**/api/sessions/*/metadata', route => {
+    const isOther = route.request().url().includes(other.id);
+    if (!isOther && options.originalUnavailable) return route.fulfill({ status: 404, json: { message: 'Synthetic unavailable chat' } });
+    return route.fulfill({ json: owner(isOther ? other : chat) });
+  });
+  await page.route(url => /^\/api\/sessions\/[^/]+\/messages$/.test(url.pathname) && url.searchParams.has('limit'), route => route.fulfill({
+    json: { messages: options.rows || initial, nextBefore: null },
+  }));
+  await page.route('**/api/sessions/*/children', route => route.fulfill({ json: { data: [] } }));
+  await page.route('**/api/sessions/*/shares', route => route.fulfill({ json: { users: [], public: false } }));
+  await page.route('**/api/sessions/*/browser/control', route => route.fulfill({ json: { control: 'agent' } }));
+  await page.route('**/api/events', route => route.fulfill({ contentType: 'text/event-stream', body: ': connected\n\n' }));
+  await page.route(/\/api\/sessions\/[^/]+\/messages$/, async route => {
+    const body = route.request().postDataJSON();
+    calls.push(body);
+    if (options.respond) return options.respond(route, body, calls.length);
+    throw new Error('Unexpected message POST');
+  });
+  await page.goto('/');
+  await expect(page.getByText('Synthetic initial answer', { exact: true })).toBeVisible();
+  return calls;
+}
+
+async function retain(page, context) {
+  await context.setOffline(true);
+  await page.locator('#input').fill(text);
+  await page.locator('#send').click();
+  await expect(page.locator('#pending-text')).toBeVisible();
+  await expect(page.locator('#input')).toHaveValue('');
+  await expect(page.locator('#pending-text-retry')).toBeDisabled();
+}
+
+test('offline submit survives same-tab reload; reconnect is manual and retries preserve the operation', async ({ page, context }) => {
+  const options = { respond: async (route, body, count) => {
+    if (count === 1) return route.abort('failed');
+    const status = count === 2 ? 'started-or-unknown' : 'completed';
+    if (count === 3) options.rows = [...initial, { id: 2, role: 'user', content: text }];
+    return route.fulfill({ status: count === 2 ? 202 : 200, json: {
+      delivery: 'durable', operationId: body.operationId, id: 'receipt-fixture', messageId: 2, status,
+    } });
+  } };
+  const calls = await fixture(page, options);
+  await retain(page, context);
+  expect(calls).toHaveLength(0);
+  await context.setOffline(false);
+  await expect(page.locator('#pending-text-retry')).toBeEnabled();
+  expect(calls).toHaveLength(0);
+  await page.reload();
+  await expect(page.locator('#pending-text')).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await page.locator('#pending-text-retry').click();
+  await expect(page.locator('#pending-text-status')).toContainText('Delivery not confirmed');
+  await expect(page.locator('#pending-text-retry')).toBeEnabled();
+  await page.locator('#pending-text-retry').click();
+  await expect(page.locator('#pending-text-status')).toContainText('Server accepted');
+  await page.locator('#pending-text-retry').click();
+  await expect(page.locator('#pending-text')).toBeHidden();
+  await expect(page.getByText(text, { exact: true })).toHaveCount(1);
+  expect(calls).toHaveLength(3);
+  expect(calls[0]).toEqual({ delivery: 'durable', operationId: expect.stringMatching(/^run-\d+-[a-f0-9]{32}$/), content: text });
+  expect(calls[1]).toEqual(calls[0]);
+  expect(calls[2]).toEqual(calls[0]);
+  await page.reload();
+  await expect(page.getByText(text, { exact: true })).toHaveCount(1);
+  await expect(page.locator('#pending-text')).toBeHidden();
+});
+
+test('pending text stays scoped to the current chat; explicit discard does not send', async ({ page, context }) => {
+  const calls = await fixture(page);
+  await retain(page, context);
+  await context.setOffline(false);
+  await page.getByText('Other fixture', { exact: true }).click();
+  await expect(page.locator('#pending-text')).toBeVisible();
+  await expect(page.locator('#pending-text-status')).toContainText('another or unavailable chat');
+  await expect(page.locator('#pending-text-retry')).toBeHidden();
+  await expect(page.locator('#pending-text')).not.toContainText(text);
+  await page.getByText('Offline fixture', { exact: true }).click();
+  await expect(page.locator('#pending-text-retry')).toBeVisible();
+  await page.locator('#pending-text-discard').click();
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(calls).toHaveLength(0);
+});
+
+test('a different verified account cannot inherit the tab-local pending text', async ({ page, context }) => {
+  const options = {};
+  const calls = await fixture(page, options);
+  await retain(page, context);
+  await context.setOffline(false);
+  options.account = 'another-fixture';
+  await page.reload();
+  await expect(page.getByText('Synthetic initial answer', { exact: true })).toBeVisible();
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
+  expect(calls).toHaveLength(0);
+});
+
+test('offline slash commands stay in the composer rather than entering the pending slot', async ({ page, context }) => {
+  const calls = await fixture(page);
+  await context.setOffline(true);
+  await page.locator('#input').fill('/goal pause');
+  await page.locator('#send').click();
+  await expect(page.locator('#input')).toHaveValue('/goal pause');
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(calls).toHaveLength(0);
+});
+
+test('current-account verification before retry clears a switched account without sending', async ({ page, context }) => {
+  const options = {};
+  const calls = await fixture(page, options);
+  await retain(page, context);
+  options.account = 'another-fixture';
+  await context.setOffline(false);
+  await page.locator('#pending-text-retry').click();
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
+  expect(calls).toHaveLength(0);
+});
+
+test('expired pending text is cleared on reload without another operation', async ({ page, context }) => {
+  const calls = await fixture(page);
+  await retain(page, context);
+  await page.evaluate(() => {
+    const record = JSON.parse(sessionStorage.getItem('hans-pending-text-v1'));
+    record.created = Date.now() - 13 * 60 * 60 * 1000;
+    record.operationId = `run-${record.created}-expired-fixture`;
+    sessionStorage.setItem('hans-pending-text-v1', JSON.stringify(record));
+  });
+  await context.setOffline(false);
+  await page.reload();
+  await expect(page.getByText('Synthetic initial answer', { exact: true })).toBeVisible();
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
+  expect(calls).toHaveLength(0);
+});
+
+test('ordinary online messages still use the existing streaming contract', async ({ page }) => {
+  const calls = await fixture(page, { respond: route => route.fulfill({ contentType: 'text/event-stream',
+    body: 'data: {"type":"assistant","message":{"content":"Synthetic online reply"}}\n\ndata: {"type":"done"}\n\n',
+  }) });
+  await page.locator('#input').fill('Synthetic online question');
+  await page.locator('#send').click();
+  await expect(page.getByText('Synthetic online reply', { exact: true })).toBeVisible();
+  expect(calls).toEqual([{ content: 'Synthetic online question' }]);
+  await expect(page.locator('#pending-text')).toBeHidden();
+});
+
+
+test('after reload to another chat, an unavailable original still permits safe local discard', async ({ page, context }) => {
+  const options = {};
+  const calls = await fixture(page, options);
+  await retain(page, context);
+  options.otherFirst = true;
+  options.originalUnavailable = true;
+  await context.setOffline(false);
+  await page.reload();
+  await expect(page.locator('#title')).toHaveText('Other fixture');
+  await expect(page.locator('#pending-text-status')).toContainText('another or unavailable chat');
+  await expect(page.locator('#pending-text-retry')).toBeHidden();
+  await expect(page.locator('#pending-text')).not.toContainText(text);
+  await page.getByText('Offline fixture', { exact: true }).click();
+  await expect(page.locator('#title')).toHaveText('Transcript unavailable');
+  await expect(page.locator('#pending-text-discard')).toBeEnabled();
+  await page.locator('#pending-text-discard').click();
+  await expect(page.locator('#pending-text')).toBeHidden();
+  expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
+  expect(calls).toHaveLength(0);
+});
