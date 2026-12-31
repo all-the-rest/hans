@@ -2165,6 +2165,7 @@
           return;
         }
         state.session = result[0];
+        syncComposer();
         $("title").textContent = (state.session.agent && state.session.agent !== "general" ? "[" + state.session.agent + "] " : "") + (state.session.title || "Untitled session");
         if (goalSeq === goalEventSeq) renderGoal(state.session.goal || null);
         renderSessions();
@@ -2389,8 +2390,9 @@
     }
   }
 
-  // Tab-local, explicit submitted text only. No draft caching or automatic
-  // retry on reconnect. A stable identity is retained before the first POST.
+  // Tab-local, explicit submitted text only. A never-attempted submission
+  // may make one foreground reconnect attempt, never an automatic retry.
+  // Stable identity and consumed eligibility are persisted before any POST.
   function pendingForAccount() {
     return !!(pendingText && state.me && pendingText.owner === state.me.username);
   }
@@ -2407,7 +2409,9 @@
       && typeof value.operationId === "string"
       && value.operationId.indexOf("run-" + value.created + "-") === 0
       && /^[a-zA-Z0-9_-]{1,128}$/.test(value.operationId)
-      && ["pending", "attempted", "accepted"].indexOf(value.stage) !== -1;
+      && typeof value.autoEligible === "boolean"
+      && ["pending", "attempted", "accepted"].indexOf(value.stage) !== -1
+      && (!value.autoEligible || value.stage === "pending");
   }
 
   function clearPendingText() {
@@ -2446,7 +2450,10 @@
         setStatus("Offline message retry expired; local copy cleared. Review the transcript before sending again.");
         return;
       }
-      pendingText = value;
+      // Loading a prior tab record never arms automatic delivery. A user
+      // can still manually reconcile the same stable operation.
+      pendingText = Object.assign({}, value, { autoEligible: false });
+      storePendingText(pendingText);
       schedulePendingExpiry();
     } catch (error) { clearPendingText(); }
   }
@@ -2478,7 +2485,9 @@
       ? "Server accepted this message. The turn may be running or its outcome unknown. Check the same receipt manually."
       : pendingText.stage === "attempted"
       ? "Delivery not confirmed. Retry only this same operation, or review the transcript before discarding."
-      : "Submitted offline. Retained in this tab for up to 12 hours; not sent automatically.";
+      : pendingText.autoEligible
+      ? "Submitted offline. Retained in this tab for up to 12 hours. One foreground reconnect attempt in this open chat; otherwise retry manually."
+      : "Submitted offline. Retained in this tab for up to 12 hours; retry manually.";
     pendingRetry.textContent = pendingText.stage === "accepted" ? "Check same receipt" : "Retry same message";
     pendingRetry.disabled = pendingSending || !navigator.onLine || state.busy || state.opening;
   }
@@ -2501,16 +2510,44 @@
     try {
       var nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (b) { return b.toString(16).padStart(2, "0"); }).join("");
       if (!storePendingText({ owner: state.me.username, session: state.session.id, text: text,
-        created: created, operationId: "run-" + created + "-" + nonce, stage: "pending" })) throw new Error("storage");
+        created: created, operationId: "run-" + created + "-" + nonce, stage: "pending", autoEligible: true })) throw new Error("storage");
     } catch (error) { setStatus("Could not retain offline text in this tab; the input was not cleared."); return; }
     inputEl.value = "";
     inputEl.style.height = "auto";
     syncComposer();
   }
 
-  function retryPendingText() {
+  function foreground() {
+    return document.visibilityState === "visible" && !document.hidden;
+  }
+
+  function consumeAutoEligibility() {
+    if (!pendingForAccount() || !pendingText.autoEligible || pendingText.stage !== "pending") return false;
+    var consumed = Object.assign({}, pendingText, { autoEligible: false });
+    if (storePendingText(consumed)) return true;
+    // Fail closed on storage errors. No automatic request without a recorded
+    // consumed flag; a reload also disarms any surviving record.
+    pendingText = consumed;
+    schedulePendingExpiry();
+    syncComposer();
+    return false;
+  }
+
+  function onPendingReconnect() {
     expirePendingText();
-    if (!pendingForSession() || !navigator.onLine || pendingSending || state.busy || state.opening) return;
+    if (!navigator.onLine || !consumeAutoEligibility()) { syncComposer(); return; }
+    syncComposer();
+    // Consume on the first observed reconnect, even if the chat is currently
+    // hidden, busy or unavailable. Never defer to a later/background event.
+    if (!foreground() || !pendingForSession() || state.busy || state.opening || pendingSending) return;
+    return retryPendingText(true);
+  }
+
+  function retryPendingText(automatic) {
+    expirePendingText();
+    if (!durableTextSupported || !pendingForSession() || !navigator.onLine || pendingSending || state.busy || state.opening) return;
+    if (automatic && (!foreground() || pendingText.stage !== "pending" || pendingText.autoEligible)) return;
+    if (pendingText.autoEligible && !consumeAutoEligibility()) return;
     var item = pendingText;
     var seq = openSeq;
     function current() { return pendingText === item && pendingForSession() && sessionCurrent(item.session, seq); }
@@ -2519,13 +2556,21 @@
     // Reconfirm the ordinary account/session before an explicit retry. The
     // stored operation and browser scope are never credentials or authority.
     return api("/api/me").then(function (me) {
-      if (!current()) return null;
+      // A verified account change invalidates this retained item even if the
+      // user selected another chat while the identity check was in flight.
+      if (pendingText !== item) return null;
       if (!me || me.username !== item.owner) { durableTextSupported = false; clearPendingText(); syncComposer(); return null; }
+      if (!current()) return null;
       return fetchMetadata(item.session);
     }).then(function (session) {
-      if (!session || !current() || state.busy || !navigator.onLine) return null;
+      // Async checks may span session selection, another turn, expiry or a
+      // background transition. Recheck all admission conditions immediately
+      // before persisting the attempt and submitting the existing operation.
+      expirePendingText();
+      if (!session || !current() || !durableTextSupported || state.busy || state.opening || !navigator.onLine
+          || (automatic && (!foreground() || item.stage !== "pending" || item.autoEligible))) return null;
       if (session.username !== item.owner) { clearPendingText(); syncComposer(); return null; }
-      var attempted = Object.assign({}, item, { stage: item.stage === "accepted" ? "accepted" : "attempted" });
+      var attempted = Object.assign({}, item, { stage: item.stage === "accepted" ? "accepted" : "attempted", autoEligible: false });
       if (!storePendingText(attempted)) throw new Error("Could not update local pending state; no request sent");
       item = attempted;
       return api("/api/sessions/" + encodeURIComponent(item.session) + "/messages", {
@@ -2556,7 +2601,7 @@
     }).finally(function () { pendingSending = false; syncComposer(); });
   }
 
-  pendingRetry.addEventListener("click", retryPendingText);
+  pendingRetry.addEventListener("click", function () { retryPendingText(false); });
   pendingDiscard.addEventListener("click", function () {
     if (!pendingForAccount() || pendingSending) return;
     if (pendingText.stage !== "pending" && !window.confirm("Discard only the local copy? This does not cancel any server turn.")) return;
@@ -2564,7 +2609,7 @@
     syncComposer();
     setStatus("Local pending copy discarded.");
   });
-  window.addEventListener("online", syncComposer);
+  window.addEventListener("online", onPendingReconnect);
   window.addEventListener("offline", syncComposer);
 
   function send(event) {
