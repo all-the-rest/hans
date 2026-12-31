@@ -133,6 +133,59 @@
         "status": 429,
         "retryAfter": 2
       }
+    },
+    {
+      "api": "chat",
+      "name": "asset-file-only",
+      "match": {
+        "/messages/1/content": "synthetic asset turn",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture file only"
+        ]
+      }
+    },
+    {
+      "api": "chat",
+      "name": "asset-selected-image",
+      "match": {
+        "/messages/1/content": "synthetic asset turn",
+        "/messages/3/content": [
+          {
+            "type": "text",
+            "text": "synthetic asset turn"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/ADIyMjIyMjIyADIyMjIyMjIyHDIDIb9trVoAAAAASUVORK5CYII="
+            }
+          }
+        ],
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture selected image"
+        ]
+      }
+    },
+    {
+      "api": "chat",
+      "name": "asset-unselected-follow-up",
+      "match": {
+        "/messages/1/content": "synthetic asset turn",
+        "/messages/3/content": "synthetic asset turn",
+        "/messages/5/content": "synthetic asset turn",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture unselected follow-up"
+        ]
+      }
     }
   ]
 }

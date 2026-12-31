@@ -1037,6 +1037,7 @@ pub fn validate_config(input: &Value, source: &str) -> Result<Config, String> {
                 provider_name: "main".to_string(),
                 model: None,
                 context_limit: None,
+                input_modalities: crate::provider_config::InputModalities::TextOnly,
                 is_default: true,
                 prompt_guidance: None,
             }];

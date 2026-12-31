@@ -70,6 +70,39 @@ fn models_mode_catalogue_and_default_rules() {
 }
 
 #[test]
+fn modality_declaration_tracks_the_exact_selected_model_without_advertising_it() {
+    let input = json!({
+        "providers": {"p": {"type":"openai","baseUrl":"https://example.test","apiKey":"fixture","model":"text"}},
+        "models": [
+            {"id":"plain","provider":"p"},
+            {"id":"vision","provider":"p","model":"image","inputModalities":["text","image"]}
+        ]
+    });
+    let config = root_with(input.clone());
+    let registry = ModelRegistry::from_config(&config).unwrap();
+    let (_, plain) = registry.resolve_for_user(Some("plain"), "admin").unwrap();
+    let (_, vision) = registry.resolve_for_user(Some("vision"), "admin").unwrap();
+    assert!(registry
+        .selected_vision_format("plain", "admin", &plain)
+        .is_none());
+    assert!(matches!(
+        registry.selected_vision_format("vision", "admin", &vision),
+        Some(crate::provider_vision_wire::WireFormat::OpenAi)
+    ));
+    assert!(!registry.catalogue().to_string().contains("inputModalities"));
+    let mut changed = input;
+    changed["models"][1]["inputModalities"] = json!(["text"]);
+    registry.apply_config(&root_with(changed)).unwrap();
+    assert!(registry
+        .selected_vision_format("vision", "admin", &vision)
+        .is_none());
+    let (_, new_vision) = registry.resolve_for_user(Some("vision"), "admin").unwrap();
+    assert!(registry
+        .selected_vision_format("vision", "admin", &new_vision)
+        .is_none());
+}
+
+#[test]
 fn validation_errors() {
     // provider + models conflict, via validate_config.
     let mut value = json!({
