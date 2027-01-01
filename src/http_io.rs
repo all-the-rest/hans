@@ -551,6 +551,7 @@ pub(crate) fn health_response(
             "sessionMetadata": true,
             "durableTextSubmission": true,
             "durableTextReceiptObservation": true,
+            "pendingQuestionForms": true,
             "sandbox": app.sandbox_kind(),
             "provider": app.config.provider.kind,
         }),

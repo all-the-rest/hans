@@ -82,6 +82,14 @@ and returned to the agent as the tool result. Timeout/interrupt fail
 closed (`question timed out` / `question cancelled`). Audit records
 `form.ask` / `form.reply` with ids only — never answer text.
 
+`GET /api/sessions/:id/forms` returns the point-in-time owner-session
+snapshot `{"data":[{"id","question","fields","createdAt","expiresAt"}]}`
+of pending, unexpired forms, oldest first. It returns at most 100 forms
+(or an error rather than an incomplete snapshot) and neither reads
+answers nor mutates gates. Reconnect clients treat global form events
+as refresh hints; the existing reply and expiry validation still
+applies. Health advertises `pendingQuestionForms`.
+
 ## Owner custom rules and instructions (#64)
 
 On top of this static config, owners manage structured **custom rules**
