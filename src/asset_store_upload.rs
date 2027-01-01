@@ -15,12 +15,16 @@ const MAX_RECEIPTS_GLOBAL: i64 = 1024;
 
 pub(super) struct UploadClock {
     issued_at: i64,
-    now: i64,
+    fixed_now: Option<i64>,
 }
 
 impl UploadClock {
+    #[cfg(test)]
     pub(super) fn new(issued_at: i64, now: i64) -> Self {
-        Self { issued_at, now }
+        Self {
+            issued_at,
+            fixed_now: Some(now),
+        }
     }
 }
 
@@ -94,7 +98,10 @@ impl Store {
             nonce,
             label,
             declared_len,
-            UploadClock::new(issued_at, crate::db::now_ms()),
+            UploadClock {
+                issued_at,
+                fixed_now: None,
+            },
         )
     }
 
@@ -107,7 +114,10 @@ impl Store {
         declared_len: usize,
         clock: UploadClock,
     ) -> Result<UploadReceipt, String> {
-        let UploadClock { issued_at, now } = clock;
+        let UploadClock {
+            issued_at,
+            fixed_now,
+        } = clock;
         encrypted(self.crypto())?;
         let reference = client_reference(nonce, issued_at)?;
         let label = DisplayLabel::parse(label)?;
@@ -116,6 +126,8 @@ impl Store {
         }
         let mut connection = self.connection();
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        // Sample one server timestamp inside the transaction for all receipt decisions.
+        let now = fixed_now.unwrap_or_else(crate::db::now_ms);
         if !owned_session(&tx, owner, session)? {
             return Err("session not found".into());
         }
