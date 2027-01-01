@@ -48,6 +48,10 @@ impl Drop for TestServer {
 }
 
 fn start(runtime: &str) -> TestServer {
+    start_with_script(runtime, json!([]), 2)
+}
+
+fn start_with_script(runtime: &str, script: Value, max_steps: u32) -> TestServer {
     // Same synthetic low-cost test identity as the existing HTTP fixtures.
     // Catalog-only tests use local runtime but never invoke materialization;
     // the native materialization test requires actual Landlock, no fallback.
@@ -66,8 +70,8 @@ fn start(runtime: &str) -> TestServer {
             {"username": "bob", "passwordHash": hans::auth::hash_password("bob-password").unwrap(), "role": "user"}
         ],
         "sandbox": {"runtime": runtime, "dataDir": dir.join("sandboxes"), "uidBase": 32000, "allowNetwork": false},
-        "provider": {"type": "fake", "script": []},
-        "agent": {"maxSteps": 2, "historyMessages": 5},
+        "provider": {"type": "fake", "script": script},
+        "agent": {"maxSteps": max_steps, "historyMessages": 5},
         "limits": {"messagesPerMinute": 1000, "loginPerMinute": 1000, "toolCallsPerMinute": 1000}
     });
     let path = dir.join("hans.json");
@@ -607,5 +611,138 @@ fn two_owners_make_progress_under_repeated_asset_transfer() {
     assert_eq!(status, 200);
     assert_eq!(bytes, bob_bytes);
     assert_eq!(alice_thread.join().unwrap(), 6);
+    server.stop();
+}
+
+#[test]
+fn native_explicit_code_publication_persists_binary_downloads_and_image_preview() {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let _fixture = FIXTURE_LOCK.lock().unwrap();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+        .unwrap();
+    // A genuine one-page A4 PDF, including the binary marker and xref table.
+    let pdf = base64::engine::general_purpose::STANDARD.decode("JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA1OTUgODQyXSAvUmVzb3VyY2VzIDw8ID4+ID4+CmVuZG9iagp4cmVmCjAgNAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA2NCAwMDAwMCBuIAowMDAwMDAwMTIxIDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNCAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKMjA5CiUlRU9GCg==").unwrap();
+    // Synthetic fixture bytes; download preserves even non-UTF-8 data.
+    let fixtures: [(&str, &[u8], &str); 3] = [
+        ("report.pdf", &pdf, "application/pdf"),
+        ("photo.png", &png, "image/png"),
+        (
+            "result.bin",
+            b"\x00\xff\x01\x02",
+            "application/octet-stream",
+        ),
+    ];
+    let command = fixtures
+        .iter()
+        .map(|(name, bytes, _)| {
+            format!(
+                "printf '%s' '{}' | base64 -d > '{}'",
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+                name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let script = json!([
+        {"tool":"shell", "args":{"command":command}},
+        {"tool":"code", "args":{"source":"publish_file({path: 'report.pdf'});"}},
+        {"tool":"code", "args":{"source":"publish_file({path: 'photo.png'});"}},
+        {"tool":"code", "args":{"source":"publish_file({path: 'result.bin'});"}},
+        {"content":"done"}
+    ]);
+    let server = start_with_script("landlock", script, 8);
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:alice-password")
+    );
+    let created = json_request(
+        server.port,
+        &auth,
+        "POST",
+        "/api/sessions",
+        Some(&json!({"title":"Generated fixture"}).to_string()),
+        201,
+    );
+    let session = created["id"].as_str().unwrap();
+    let base = format!("/api/sessions/{session}");
+    let (status, _, body) = raw_request(
+        server.port,
+        &auth,
+        "POST",
+        &format!("{base}/messages"),
+        "application/json",
+        json!({"content":"Create and explicitly publish fixture outputs"})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(status, 200);
+    let body = String::from_utf8(body).unwrap();
+    let results: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 4, "{body}");
+    assert!(results[0]["message"]["metadata"]["generatedOutput"].is_null());
+    let reopened = json_request(server.port, &auth, "GET", &base, None, 200);
+    for (result, (name, bytes, mime)) in results[1..].iter().zip(fixtures) {
+        assert_eq!(result["ok"], true, "{result}");
+        let published = &result["message"]["metadata"]["generatedOutput"];
+        assert_eq!(published["displayName"], name);
+        assert_eq!(published["mime"], mime);
+        assert_eq!(published["byteLength"], bytes.len());
+        assert_eq!(published["sha256"], format!("{:x}", Sha256::digest(bytes)));
+        let id = published["id"].as_str().unwrap();
+        let (status, headers, downloaded) = raw_request(
+            server.port,
+            &auth,
+            "GET",
+            &format!("{base}/assets/{id}/content"),
+            "application/json",
+            b"",
+        );
+        assert_eq!(status, 200);
+        assert!(headers.contains("content-type: application/octet-stream"));
+        assert_eq!(downloaded, bytes);
+        let (status, headers, preview) = raw_request(
+            server.port,
+            &auth,
+            "GET",
+            &format!("{base}/assets/{id}/preview"),
+            "application/json",
+            b"",
+        );
+        if mime == "image/png" {
+            assert_eq!(status, 200);
+            assert!(headers.contains("content-type: image/png"));
+            assert_eq!(
+                image::load_from_memory(&preview)
+                    .unwrap()
+                    .to_rgba8()
+                    .get_pixel(0, 0)
+                    .0,
+                [255, 0, 0, 255]
+            );
+        } else {
+            assert_eq!(status, 404);
+        }
+        assert!(reopened["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["metadata"]["generatedOutput"] == *published));
+    }
+    let listed = json_request(
+        server.port,
+        &auth,
+        "GET",
+        &format!("{base}/assets"),
+        None,
+        200,
+    );
+    assert_eq!(listed["data"], json!([]));
     server.stop();
 }

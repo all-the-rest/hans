@@ -6,8 +6,8 @@ import { buildUrl } from "./api.js";
 export function generatedFromMessage(message) {
   const output = message?.role === "tool" && message.ok === true && message.metadata?.generatedOutput;
   if (!output || typeof output.id !== "string" || !/^[0-9a-f]{32}$/.test(output.id) ||
-      typeof output.displayName !== "string" || !/^document-r[0-9]{1,10}\.txt$/.test(output.displayName) ||
-      output.mime !== "text/plain" || !Number.isSafeInteger(output.byteLength) ||
+      typeof output.displayName !== "string" || !output.displayName.trim() || output.displayName.length > 200 || /[\x00-\x1f\x7f\/\\]/.test(output.displayName) ||
+      !["text/plain", "application/pdf", "application/octet-stream", "image/png", "image/jpeg"].includes(output.mime) || !Number.isSafeInteger(output.byteLength) ||
       output.byteLength < 0 || output.byteLength > 16 * 1024 * 1024 ||
       typeof output.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(output.sha256)) return null;
   return { kind: "generated-output", id: output.id, displayName: output.displayName,

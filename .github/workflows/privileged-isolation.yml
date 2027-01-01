@@ -96,6 +96,7 @@ jobs:
           run_case "$isolation" confined_asset_writer_ordinary_lifecycle
           run_case "$lib" asset_store::tests::native_retained_original_materializes_with_existing_confined_wrapper
           run_case "$assets_http" native_owned_asset_http_materializes_retained_original
-          echo "**$passed/16 passed; $failed failed or missing.**" >> "$GITHUB_STEP_SUMMARY"
-          test "$passed" -eq 16
+          run_case "$assets_http" native_explicit_code_publication_persists_binary_downloads_and_image_preview
+          echo "**$passed/17 passed; $failed failed or missing.**" >> "$GITHUB_STEP_SUMMARY"
+          test "$passed" -eq 17
           test "$failed" -eq 0
