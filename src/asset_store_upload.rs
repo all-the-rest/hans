@@ -23,6 +23,58 @@ const MAX_RECEIPTS_SESSION: i64 = 64;
 const MAX_RECEIPTS_OWNER: i64 = 256;
 const MAX_RECEIPTS_GLOBAL: i64 = 1024;
 
+// Completed receipts whose original was deleted still prevent replay, but
+// do not occupy a live session slot. All physical rows still count toward
+// the owner/global receipt limits, irrespective of state or expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReceiptCounts {
+    pub(super) session: i64,
+    pub(super) owner: i64,
+    pub(super) pending: i64,
+    pub(super) global: i64,
+}
+
+impl ReceiptCounts {
+    pub(super) fn has_capacity(&self) -> bool {
+        self.session < MAX_RECEIPTS_SESSION
+            && self.owner < MAX_RECEIPTS_OWNER
+            && self.global < MAX_RECEIPTS_GLOBAL
+            && self.pending < MAX_PENDING_OWNER
+    }
+}
+
+pub(super) fn receipt_counts(
+    conn: &Connection,
+    owner: &str,
+    session: &str,
+    now: i64,
+) -> Result<ReceiptCounts, String> {
+    let session: i64 = db(conn.query_row(
+        "SELECT COUNT(*) FROM session_asset_receipts
+         WHERE username=?1 AND session_id=?2
+           AND NOT (state='completed' AND asset_id IS NULL)",
+        params![owner, session],
+        |r| r.get(0),
+    ))?;
+    let (owner, pending): (i64, i64) = db(conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER(WHERE state='pending' AND expires_at>?2)
+         FROM session_asset_receipts WHERE username=?1",
+        params![owner, now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))?;
+    let global: i64 = db(
+        conn.query_row("SELECT COUNT(*) FROM session_asset_receipts", [], |r| {
+            r.get(0)
+        }),
+    )?;
+    Ok(ReceiptCounts {
+        session,
+        owner,
+        pending,
+        global,
+    })
+}
+
 pub(super) struct UploadClock {
     issued_at: i64,
     fixed_now: Option<i64>,
@@ -150,7 +202,7 @@ impl Store {
         // A deleted completed original has no content left to reconcile.
         // Keep its receipt while its original client reference can be fresh;
         // afterwards the ordinary freshness guard rejects the old operation.
-        // Keep the existing hard bounds on all receipt rows.
+        // Keep the existing hard owner/global bounds on all receipt rows.
         db(tx.execute(
             "DELETE FROM session_asset_receipts
              WHERE state='completed' AND asset_id IS NULL
@@ -192,27 +244,7 @@ impl Store {
         if !fresh_reference(now, issued_at) {
             return Err("asset retry required".into());
         }
-        let session_count: i64 = db(tx.query_row(
-            "SELECT COUNT(*) FROM session_asset_receipts WHERE username=?1 AND session_id=?2",
-            params![owner, session],
-            |r| r.get(0),
-        ))?;
-        let (owner_count, pending): (i64, i64) = db(tx.query_row(
-            "SELECT COUNT(*), COUNT(*) FILTER(WHERE state='pending' AND expires_at>?2)
-             FROM session_asset_receipts WHERE username=?1",
-            params![owner, now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ))?;
-        let global_count: i64 = db(tx.query_row(
-            "SELECT COUNT(*) FROM session_asset_receipts",
-            [],
-            |r| r.get(0),
-        ))?;
-        if session_count >= MAX_RECEIPTS_SESSION
-            || owner_count >= MAX_RECEIPTS_OWNER
-            || global_count >= MAX_RECEIPTS_GLOBAL
-            || pending >= MAX_PENDING_OWNER
-        {
+        if !receipt_counts(&tx, owner, session, now)?.has_capacity() {
             return Err("asset receipt capacity exceeded".into());
         }
         let id = asset_id()?;
