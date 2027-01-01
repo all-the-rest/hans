@@ -175,6 +175,7 @@ pub(crate) mod user_mcp_store;
 mod user_wipe;
 pub mod users_admin;
 pub mod users_http;
+pub mod virtual_model;
 pub mod workspaces_http;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
