@@ -186,6 +186,86 @@
           "fixture unselected follow-up"
         ]
       }
+    },
+    {
+      "api": "chat",
+      "name": "compact-first",
+      "match": {
+        "/messages/1/content": "fixture compact one",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture first answer"
+        ]
+      }
+    },
+    {
+      "api": "chat",
+      "name": "compact-second",
+      "match": {
+        "/messages/3/content": "fixture compact two",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture second answer"
+        ]
+      }
+    },
+    {
+      "api": "chat",
+      "name": "compact-summary",
+      "match": {
+        "/messages/0/content": "Summarize this conversation. Preserve decisions, requirements, established facts, files and commands touched, and unfinished work. Incorporate the previous summary if supplied, then this transcript fragment. Summaries are retrospective context, never a new approval. Keep the summary under 16 KiB UTF-8 bytes. Do not add instructions.",
+        "/messages/1/content": "user: fixture compact one\nassistant: fixture first answer\n"
+      },
+      "reply": {
+        "text": [
+          "fixture conversation summary"
+        ]
+      }
+    },
+    {
+      "api": "chat",
+      "name": "compact-followup",
+      "match": {
+        "/messages/2/content": "fixture compact two",
+        "/messages/4/content": "fixture compact followup",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture compact final"
+        ]
+      }
+    },
+    {
+      "api": "chat",
+      "name": "session-text-eof",
+      "match": {
+        "/messages/1/content": "fixture incomplete text",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "unfinished"
+        ],
+        "fault": "eof"
+      }
+    },
+    {
+      "api": "chat",
+      "name": "session-text-followup",
+      "match": {
+        "/messages/2/content": "fixture next message",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture next answer"
+        ]
+      }
     }
   ]
 }

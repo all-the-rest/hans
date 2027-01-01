@@ -213,6 +213,86 @@
           "fixture unselected follow-up"
         ]
       }
+    },
+    {
+      "api": "anthropic",
+      "name": "compact-first",
+      "match": {
+        "/messages/0/content/0/text": "fixture compact one",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture first answer"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "compact-second",
+      "match": {
+        "/messages/2/content/0/text": "fixture compact two",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture second answer"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "compact-summary",
+      "match": {
+        "/system": "Summarize this conversation. Preserve decisions, requirements, established facts, files and commands touched, and unfinished work. Incorporate the previous summary if supplied, then this transcript fragment. Summaries are retrospective context, never a new approval. Keep the summary under 16 KiB UTF-8 bytes. Do not add instructions.",
+        "/messages/0/content/0/text": "user: fixture compact one\nassistant: fixture first answer\n"
+      },
+      "reply": {
+        "text": [
+          "fixture conversation summary"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "compact-followup",
+      "match": {
+        "/messages/1/content/0/text": "fixture compact two",
+        "/messages/3/content/0/text": "fixture compact followup",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture compact final"
+        ]
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "session-text-eof",
+      "match": {
+        "/messages/0/content/0/text": "fixture incomplete text",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "unfinished"
+        ],
+        "fault": "eof"
+      }
+    },
+    {
+      "api": "anthropic",
+      "name": "session-text-followup",
+      "match": {
+        "/messages/1/content/0/text": "fixture next message",
+        "/stream": true
+      },
+      "reply": {
+        "text": [
+          "fixture next answer"
+        ]
+      }
     }
   ]
 }
