@@ -4,6 +4,16 @@ use super::*;
 #[path = "asset_store_admission.rs"]
 mod admission;
 
+// Generated publications share the exact same catalog capacity accounting.
+pub(super) fn check_generated_capacity(
+    conn: &Connection,
+    owner: &str,
+    session: &str,
+    size: i64,
+) -> Result<(), String> {
+    admission::check_capacity(conn, owner, session, size)
+}
+
 const PENDING_IDLE_MS: i64 = 15 * 60 * 1000;
 const PENDING_ABSOLUTE_MS: i64 = 60 * 60 * 1000;
 const COMPLETED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -346,6 +356,7 @@ impl Store {
         let metadata = serde_json::to_string(&Metadata {
             label: label.0,
             digest: hash,
+            generated: false,
         })
         .map_err(|error| error.to_string())?;
         // JSON string preserves an explicitly empty payload as a nonempty

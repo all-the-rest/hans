@@ -193,3 +193,42 @@ test('document revision downloads the selected UTF-8 content', async ({ page }) 
   expect(download.suggestedFilename()).toBe('document-r1.txt');
   expect(await readFile(await download.path(), 'utf8')).toBe(first);
 });
+
+// A deliberately published tool result is replayable without assistant prose.
+test('generated text output downloads exact bytes in a responsive card', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#sessions .session').first()).toBeVisible();
+  await expect(page.locator('#title')).not.toHaveText('Hans');
+  await expect(page.locator('#wrap')).toBeVisible();
+  const content = Buffer.from('Grüße — synthetic published text\n');
+  const id = 'a'.repeat(32);
+  const message = {
+    id: 'tool-generated-fixture', role: 'tool', name: 'document', ok: true,
+    content: 'Document stored', tool_call_id: 'generated-fixture',
+    blocks: [{ kind: 'tool', id: 'generated-fixture', name: 'document', status: 'done' }],
+    metadata: { generatedOutput: {
+      id, displayName: 'document-r1.txt', mime: 'text/plain',
+      byteLength: content.length, sha256: 'fd12463194c84447e9e5afeb29c0849de631f7a189ca5067ecc3effe9a13a9a9',
+    } },
+  };
+  await page.route(`**/api/sessions/*/assets/${id}/content`, route => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    headers: { 'content-length': String(content.length), 'content-disposition': 'attachment' },
+    body: content,
+  }));
+  await page.evaluate(message => window.hansRenderStored([message]), message);
+  const card = page.locator('.generated-output');
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText('document-r1.txt');
+  await expect(card).toContainText(`${content.length} bytes`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(card).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+  const event = page.waitForEvent('download');
+  await card.getByRole('button', { name: 'Download file' }).click();
+  const download = await event;
+  expect(download.suggestedFilename()).toBe('document-r1.txt');
+  expect(await readFile(await download.path())).toEqual(content);
+  await page.evaluate(message => window.hansRenderStored([message]), message);
+  await expect(card).toHaveCount(1);
+});

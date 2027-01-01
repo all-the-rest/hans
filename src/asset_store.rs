@@ -7,8 +7,11 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "generated_asset_store.rs"]
+mod generated;
 #[path = "asset_store_upload.rs"]
 mod upload;
+pub(crate) use generated::GeneratedText;
 
 pub(crate) const MAX_ASSET: usize = 16 * 1024 * 1024;
 const MAX_LABEL: usize = 200;
@@ -179,6 +182,8 @@ pub(crate) fn wipe_owner(store: &Store, owner: &str) -> Result<(), String> {
 struct Metadata {
     label: String,
     digest: String,
+    #[serde(default)]
+    generated: bool,
 }
 
 /// Descriptive bounded Unicode text, not a path or a permission grant.
@@ -221,6 +226,7 @@ pub(crate) struct AssetSummary {
     pub(crate) label: DisplayLabel,
     pub(crate) digest: String,
     pub(crate) byte_len: usize,
+    generated: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -269,6 +275,7 @@ fn summary(
         label,
         digest: data.digest,
         byte_len: size as usize,
+        generated: data.generated,
     })
 }
 
@@ -297,10 +304,12 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional())?;
-        row.map(|(size, sealed)| {
-            summary(self.crypto(), owner, session, id.to_owned(), size, &sealed)
-        })
-        .transpose()
+        Ok(row
+            .map(|(size, sealed)| {
+                summary(self.crypto(), owner, session, id.to_owned(), size, &sealed)
+            })
+            .transpose()?
+            .filter(|asset| !asset.generated))
     }
 
     pub(crate) fn original_asset(
@@ -308,6 +317,27 @@ impl Store {
         owner: &str,
         session: &str,
         id: &str,
+    ) -> Result<Option<Original>, String> {
+        self.read_asset(owner, session, id, false)
+    }
+
+    /// Existing inert owner-only download route is the only byte consumer
+    /// that also accepts generated publications.
+    pub(crate) fn download_asset(
+        &self,
+        owner: &str,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<Original>, String> {
+        self.read_asset(owner, session, id, true)
+    }
+
+    fn read_asset(
+        &self,
+        owner: &str,
+        session: &str,
+        id: &str,
+        include_generated: bool,
     ) -> Result<Option<Original>, String> {
         encrypted(self.crypto())?;
         let connection = self.connection();
@@ -333,6 +363,9 @@ impl Store {
             size,
             &metadata,
         )?;
+        if meta.generated && !include_generated {
+            return Ok(None);
+        }
         let plaintext = unseal(self.crypto(), owner, session, id, "original", &sealed)?;
         let encoded: String =
             serde_json::from_str(&plaintext).map_err(|error| error.to_string())?;
@@ -393,11 +426,16 @@ impl Store {
                 ))
             }),
         )?;
-        rows.map(|row| {
-            let (id, size, metadata) = db(row)?;
-            summary(self.crypto(), owner, session, id, size, &metadata)
-        })
-        .collect()
+        let assets = rows
+            .map(|row| {
+                let (id, size, metadata) = db(row)?;
+                summary(self.crypto(), owner, session, id, size, &metadata)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(assets
+            .into_iter()
+            .filter(|asset| !asset.generated)
+            .collect())
     }
 
     pub(crate) fn remove_original_asset(
