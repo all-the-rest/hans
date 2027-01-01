@@ -20,6 +20,7 @@ import {
   actionTarget,
   applyEvent,
   blocksFromMessages,
+  copyDocumentText,
   planTranscript,
   questionMessage,
   questionValues,
@@ -580,14 +581,9 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
             }));
             const submit = () => {
               if (action.id === "copy") {
-                try {
-                  // Explicit local copy of the exact document revision already
-                  // available in this transcript, never a message or file path.
-                  renderer.copyToClipboardOSC52(action.clipboardText);
-                  setStatus("Copy requested; paste the text in a clipboard-enabled app.");
-                } catch (_error) {
-                  setStatus("Could not request clipboard copy.");
-                }
+                // Explicit local copy of the exact document revision already
+                // available in this transcript, never a message or file path.
+                setStatus(copyDocumentText(renderer, action.clipboardText));
                 return;
               }
               sendValue(action.value, { document: true })

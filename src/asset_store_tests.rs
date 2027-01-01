@@ -43,6 +43,26 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn ordinary_upload_receipt_uses_injected_server_time() {
+    let fixture = Fixture::new();
+    let store = fixture.open(Crypto::new([1; 32]));
+    let session = store.create_session("fixture", "Asset").unwrap();
+    let nonce = asset_id().unwrap();
+    let now = 2_000;
+    let receipt = store
+        .begin_asset_upload_at(
+            "fixture",
+            &session.id,
+            &nonce,
+            "example.bin",
+            1,
+            UploadClock::new(1_000, now),
+        )
+        .unwrap();
+    assert_eq!(receipt.expires_at, now + 15 * 60 * 1000);
+}
+
+#[test]
 fn exact_original_reopens_and_rotates() {
     let fixture = Fixture::new();
     let old = Crypto::new([1; 32]);
