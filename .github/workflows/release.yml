@@ -133,7 +133,12 @@ jobs:
           docker logs hans-smoke-user >&2 || true
           exit 1
 
-      - name: Push the image to GitHub Container Registry
+      - name: Verify both release binaries and backend API
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/check-image-variants.sh "hans:$version" "hans:$version-backend"
+
+      - name: Push the images to GitHub Container Registry
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -143,6 +148,11 @@ jobs:
           docker tag "hans:$version" "$image:$version"
           docker tag "hans:$version" "$image:latest"
           docker push "$image:$version"
+          docker tag "hans:$version-backend" "$image:$version-backend"
+          docker push "$image:$version-backend"
+          # Report the registry digest, never an unverified input tag.
+          docker buildx imagetools inspect "$image:$version-backend"
+          # Move the existing Web-enabled alias only after both versioned images are published.
           docker push "$image:latest"
 
       - name: Create the GitHub release

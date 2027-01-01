@@ -58,8 +58,10 @@ def same_repo(value, repo):
 
 SHARDS = {f"test-shards ({i})" for i in range(1, 5)}
 REQUIRED = SHARDS | {"test-checks", "test", "tui", "tunnel",
-                     "e2e", "ratchet"}
+                     "e2e", "ratchet", "backend-variant"}
 REQUIRED_STEPS = {
+    "backend-variant": {"Build both shipped image variants",
+                        "Verify binary separation and API smoke"},
     "test-checks": {"Run cargo fmt --all -- --check",
                     "Run cargo clippy --locked --all-targets -- -D warnings",
                     "Test the sharding runner and aggregate gate",

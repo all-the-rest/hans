@@ -143,6 +143,21 @@ class ReleaseGateTests(unittest.TestCase):
                         next(s for s in selected["steps"] if s["name"] == step_name)["conclusion"] = "skipped"
                     self.assertEqual(self.invoke(f, 1), 3)
 
+    def test_backend_variant_build_and_smoke_are_mandatory(self):
+        required = {"Build both shipped image variants", "Verify binary separation and API smoke"}
+        self.assertIn("backend-variant", gate.REQUIRED)
+        self.assertEqual(gate.REQUIRED_STEPS["backend-variant"], required)
+        for name in sorted(required):
+            for omit in (False, True):
+                with self.subTest(step=name, omit=omit):
+                    f = fixture()
+                    backend = next(j for j in f[2][2][0]["jobs"] if j["name"] == "backend-variant")
+                    if omit:
+                        backend["steps"] = [s for s in backend["steps"] if s["name"] != name]
+                    else:
+                        next(s for s in backend["steps"] if s["name"] == name)["conclusion"] = "skipped"
+                    self.assertEqual(self.invoke(f, 1), 3)
+
     def test_wrong_attempt_job_identity_and_duplicate(self):
         for change in ({"run_id": 404}, {"head_sha": "b" * 40},
                        {"head_branch": "feature"}, {"run_attempt": 1}):
