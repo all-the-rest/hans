@@ -1,0 +1,25 @@
+namespace hans_blood_fixture
+
+// A complete bounded snapshot of one synthetic fixture session. No file paths,
+// live transcript databases, tool actions, or external providers are involved.
+@derive(std.Json,Eq)
+pub struct FixtureExport {
+    session:SessionInfo
+    messages:Vec<Message> = []
+}
+pub fn export_fixture_transcript(session_id:str)->FixtureExport needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(session_id) {fail sql.Error.Usage}
+    sql.tx(|mut tx:sql.Tx| -> FixtureExport {
+        let meta=tx.query_one<SessionInfo>(sql"SELECT id,title,created_at,updated_at,archived FROM fixture_session_meta WHERE id=$session_id")?
+        let turns=tx.query_as<TurnRef>(sql"SELECT t.id AS turn_id,m.id AS user_id FROM fixture_turns t JOIN fixture_messages m ON m.turn_id=t.id WHERE t.session_id=$session_id AND m.role='user' ORDER BY m.id ASC LIMIT 257")?
+        if turns.len()>MAX_TURNS.to_u64() || tx.scalar<i64>(sql"SELECT count(*) FROM fixture_turns WHERE session_id=$session_id")?!=turns.len().to_i64() {fail sql.Error.Usage}
+        let snapshot=FixtureExport {session:meta.clone()}
+        for item in turns {
+            let rows=load_turn(tx,item.turn_id)?
+            if rows[0].id!=item.user_id {fail sql.Error.Usage}
+            for row in rows {snapshot.messages.push(row.clone())}
+        }
+        if std.json.encode(snapshot).len()>2097152u64 {fail sql.Error.Usage}
+        snapshot
+    })?
+}

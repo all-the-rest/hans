@@ -1,0 +1,31 @@
+namespace hans_blood_fixture
+
+test "complete synthetic export includes exact ordered pairs and metadata, not other sessions" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_named_fixture_session("export-demo","Example",1)?
+        create_fixture_session("other-demo")?
+        let one=append_fixture_turn("export-demo","one","line one\nline two",2)?
+        let _=append_fixture_turn("other-demo","other","unrelated",3)?
+        let two=append_fixture_turn("export-demo","two","second",4)?
+        set_fixture_archived("export-demo",true,5)?
+        let result=export_fixture_transcript("export-demo")?
+        assert result.session.id=="export-demo" && result.session.archived && result.session.updated_at==5
+        assert result.messages.len()==4 && result.messages[0].id==one.user_id && result.messages[3].id==two.assistant_id
+        assert result.messages[0].content=="line one\nline two"
+        assert !std.json.encode(result).contains("unrelated")
+        assert export_fixture_transcript("export-demo")?==result
+        assert (try export_fixture_transcript("invalid/id")) is .Err(sql.Error.Usage)
+        assert (try export_fixture_transcript("missing")) is .Err(sql.Error.NotFound)
+    }
+}
+
+test "empty synthetic session export is valid and does not invent a turn" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_fixture_session("empty")?
+        let result=export_fixture_transcript("empty")?
+        assert result.session.id=="empty" && result.messages.is_empty()
+        assert transcript_page("empty",1,.None)?.messages.is_empty()
+    }
+}

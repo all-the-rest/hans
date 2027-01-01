@@ -3,9 +3,17 @@ pub fn main()->u8 needs {std.sys.Env,std.sys.Stdio} fails {sql.Error,std.sys.IoE
     let args=std.os.args()
     let show_sessions=args.len()==1 && args[0]=="--sessions"
     let show_search=args.len()==1 && args[0]=="--search"
-    if !args.is_empty() && !show_sessions && !show_search {return 2u8}
+    let show_export=args.len()==1 && args[0]=="--export"
+    if !args.is_empty() && !show_sessions && !show_search && !show_export {return 2u8}
     provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
         ensure_fixture_schema()?
+        if show_export {
+            create_named_fixture_session("export-demo","Synthetic export",1)?
+            let _=append_fixture_turn("export-demo","fixture-one","Hello from the local synthetic fixture",2)?
+            std.sys.Stdio.write_out(std.json.encode(export_fixture_transcript("export-demo")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0u8
+        }
         if show_search {
             create_fixture_session("search-demo")?
             let receipt=append_fixture_turn("search-demo","fixture-one","Hello from the local synthetic fixture",1)?
