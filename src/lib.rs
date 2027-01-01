@@ -112,6 +112,7 @@ pub mod mcp_schema;
 pub mod mcp_subset;
 pub(crate) mod message_http;
 pub mod models;
+pub mod virtual_model;
 pub mod models_http;
 pub mod pause_http;
 pub mod plugin_http;
