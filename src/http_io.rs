@@ -550,6 +550,7 @@ pub(crate) fn health_response(
             "transcriptPagination": true,
             "sessionMetadata": true,
             "durableTextSubmission": true,
+            "durableTextReceiptObservation": true,
             "sandbox": app.sandbox_kind(),
             "provider": app.config.provider.kind,
         }),

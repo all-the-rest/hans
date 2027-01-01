@@ -114,6 +114,141 @@ fn respond_error(
     }
 }
 
+struct Submission<'a> {
+    operation_id: &'a str,
+    content: &'a str,
+    model: Option<String>,
+}
+
+enum InputError {
+    BadRequest(&'static str),
+    Model(String),
+}
+
+// Submission and observation must compare exactly the same canonical input.
+fn parse_input(body: &Value) -> Result<Submission<'_>, InputError> {
+    let Some(fields) = body.as_object() else {
+        return Err(InputError::BadRequest("body must be an object"));
+    };
+    if !requested(body) {
+        return Err(InputError::BadRequest("delivery must be durable"));
+    }
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "delivery" | "operationId" | "content" | "model" | "queue" | "explicitActions"
+        )
+    }) {
+        return Err(InputError::BadRequest(
+            "durable delivery supports text only",
+        ));
+    }
+    let no_actions = match body.get("explicitActions") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(actions)) => actions.is_empty(),
+        _ => false,
+    };
+    if !matches!(body.get("queue"), None | Some(Value::Bool(false))) || !no_actions {
+        return Err(InputError::BadRequest(
+            "durable delivery cannot be combined with queue or explicit actions",
+        ));
+    }
+    let Some(operation_id) = body.get("operationId").and_then(Value::as_str) else {
+        return Err(InputError::BadRequest("operationId is required"));
+    };
+    let Some(content) = body.get("content").and_then(Value::as_str) else {
+        return Err(InputError::BadRequest("content is required"));
+    };
+    if content.trim().is_empty() || content.trim().len() > MAX_TEXT_BYTES {
+        return Err(InputError::BadRequest(
+            "content must be nonempty and at most 128 KiB",
+        ));
+    }
+    let model = crate::models_http::requested_model(body).map_err(InputError::Model)?;
+    Ok(Submission {
+        operation_id,
+        content,
+        model,
+    })
+}
+
+fn respond_input_error(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    username: &str,
+    error: InputError,
+) -> Result<(), HttpError> {
+    match error {
+        InputError::BadRequest(message) => bad_request(stream, cookie, message),
+        InputError::Model(message) => {
+            crate::models_http::unknown_model(stream, app, cookie, message, username)
+        }
+    }
+}
+
+/// Read-only observation of the existing durable submission receipt. Never
+/// call the agent, claim a receipt, recover a session or write an audit row.
+pub(crate) fn observe(
+    app: &App,
+    request: &crate::http::Request,
+    stream: &mut TcpStream,
+    session_id: &str,
+    username: &str,
+    cookie: Option<&str>,
+) -> Result<(), HttpError> {
+    // Unlike transcript access, a receipt is an owner-only control record.
+    if app
+        .store
+        .get_session(session_id, username)
+        .map_err(|e| HttpError::new(500, e))?
+        .is_none()
+    {
+        return Err(HttpError::new(404, "Not found"));
+    }
+    let body = request.json()?;
+    let Submission {
+        operation_id,
+        content,
+        model,
+    } = match parse_input(&body) {
+        Ok(input) => input,
+        Err(error) => return respond_input_error(app, stream, cookie, username, error),
+    };
+    // Same bounded in-memory message rate bucket as durable POST, without
+    // persisting audit entries for a mere observation.
+    if let Err(retry_after_ms) = app.limiter.check(
+        &format!("messages:{username}"),
+        app.config.limits.messages_per_minute,
+        60_000,
+        now_ms().max(0) as u64,
+    ) {
+        return send_rate_limited(stream, retry_after_ms, cookie);
+    }
+    match app.store.run_receipt(
+        username,
+        session_id,
+        operation_id,
+        content,
+        model.as_deref(),
+    ) {
+        Ok(Some(receipt)) => respond_receipt(stream, cookie, operation_id, &receipt),
+        // A missing row is a point-in-time observation, not a reservation
+        // or a guarantee that a previous in-flight request cannot commit.
+        Ok(None) => json_response(
+            stream,
+            200,
+            &json!({
+                "delivery": "durable",
+                "operationId": operation_id,
+                "status": "not-observed",
+            }),
+            cookie,
+        ),
+        Err(error) => respond_error(app, stream, cookie, username, error),
+    }
+}
+
 /// The caller has already passed the ordinary POST messages ownership gate.
 /// New acceptance still reserves the same session and enforces the Agent's
 /// actual owner/model/pause checks. A retained receipt is read-only.
@@ -126,47 +261,13 @@ pub(crate) fn submit(
     ip: Option<&str>,
     body: &Value,
 ) -> Result<(), HttpError> {
-    let Some(fields) = body.as_object() else {
-        return bad_request(stream, cookie, "body must be an object");
-    };
-    if fields.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "delivery" | "operationId" | "content" | "model" | "queue" | "explicitActions"
-        )
-    }) {
-        return bad_request(stream, cookie, "durable delivery supports text only");
-    }
-    let no_actions = match body.get("explicitActions") {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(actions)) => actions.is_empty(),
-        _ => false,
-    };
-    if !matches!(body.get("queue"), None | Some(Value::Bool(false))) || !no_actions {
-        return bad_request(
-            stream,
-            cookie,
-            "durable delivery cannot be combined with queue or explicit actions",
-        );
-    }
-    let Some(operation_id) = body.get("operationId").and_then(Value::as_str) else {
-        return bad_request(stream, cookie, "operationId is required");
-    };
-    let Some(content) = body.get("content").and_then(Value::as_str) else {
-        return bad_request(stream, cookie, "content is required");
-    };
-    if content.trim().is_empty() || content.trim().len() > MAX_TEXT_BYTES {
-        return bad_request(
-            stream,
-            cookie,
-            "content must be nonempty and at most 128 KiB",
-        );
-    }
-    let model = match crate::models_http::requested_model(body) {
-        Ok(model) => model,
-        Err(message) => {
-            return crate::models_http::unknown_model(stream, app, cookie, message, username)
-        }
+    let Submission {
+        operation_id,
+        content,
+        model,
+    } = match parse_input(body) {
+        Ok(input) => input,
+        Err(error) => return respond_input_error(app, stream, cookie, username, error),
     };
     // Same rate bucket as ordinary streaming / busy-queue messages. A
     // repeated receipt lookup does not bypass this bound.
