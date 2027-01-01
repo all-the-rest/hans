@@ -51,6 +51,21 @@ refuse it. An expired or conflicting ID returns a fixed 409
 (`ReceiptExpired` or `ReceiptConflict`), not a new turn; the client should
 show the result and not silently replay it with another ID.
 
+For clients that only need to reconcile status without making another
+submission, `POST /api/sessions/:id/messages/receipt` accepts the same
+durable text body, including the original operation ID, content and optional
+model. It is an owner-only observation; the method is POST to keep the
+text fingerprint out of URLs. It uses the same message rate bucket and
+never reserves or starts a turn, persists a receipt, changes the session
+or invokes a model/tool. Found receipts return the same acknowledgement
+and HTTP status as above. A valid operation with no retained receipt
+returns HTTP 200 with `delivery: "durable"`, the `operationId` and
+`status: "not-observed"` (no message or receipt ID). This is only
+point-in-time absence, not permission to automatically replay an ambiguous
+submission. Expired and conflicting IDs keep their existing 409 tags.
+Clients discover this capability through `GET /api/health`
+(`durableTextReceiptObservation`).
+
 The guarantee is one persisted user message and at most one initiation
 for the retained operation, not exactly-once external effects. A process
 loss after acceptance can leave an unknown outcome. Reconcile transcript

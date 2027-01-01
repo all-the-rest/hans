@@ -930,6 +930,14 @@ fn route(
                         )
                         .map_err(|e| HttpError::new(500, e.to_string()))
                 }
+                (Some("messages/receipt"), "POST") => crate::durable_text_http::observe(
+                    app,
+                    request,
+                    stream,
+                    &session_id,
+                    &username,
+                    cookie.as_deref(),
+                ),
                 (Some("messages"), "POST") => crate::message_http::post_messages(
                     app,
                     request,
