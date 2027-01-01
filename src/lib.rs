@@ -112,7 +112,6 @@ pub mod mcp_schema;
 pub mod mcp_subset;
 pub(crate) mod message_http;
 pub mod models;
-pub mod virtual_model;
 pub mod models_http;
 pub mod pause_http;
 pub mod plugin_http;
@@ -176,6 +175,7 @@ pub(crate) mod user_mcp_store;
 mod user_wipe;
 pub mod users_admin;
 pub mod users_http;
+pub mod virtual_model;
 pub mod workspaces_http;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
