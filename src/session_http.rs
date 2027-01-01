@@ -293,7 +293,7 @@ pub(crate) fn get_session(
             // the owner's automation run options.
             for message in &mut messages {
                 if let Some(metadata) = message.metadata.as_mut() {
-                    crate::run_pins::strip_metadata(metadata);
+                    crate::transcript_privacy::redact_non_owner_metadata(metadata);
                 }
             }
         }

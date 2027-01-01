@@ -1,4 +1,17 @@
 #[test]
+fn transcript_page_empty_session_has_terminal_cursor() {
+    let s = start("page-empty", on(false, false));
+    let a = basic("alice");
+    let id = create(s.port, &a, "empty");
+    let url = format!("/api/sessions/{id}/messages");
+    for query in ["", "?limit=1", "?limit=100"] {
+        let (status, body) = req!(s, "GET", format!("{url}{query}"), a);
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&body), json!({"messages": [], "nextBefore": null}));
+    }
+}
+
+#[test]
 fn transcript_page_seeks_turns_with_stable_opaque_cursors_and_share_policy() {
     let s = start("page", on(true, true));
     let alice = basic("alice");
@@ -254,4 +267,45 @@ fn session_metadata_matches_authorized_detail_without_reading_history() {
     assert_eq!(status, 200);
     assert!(json_body(&body).get("messages").is_none());
     assert!(body.len() < 10000);
+}
+
+#[test]
+fn non_owner_transcript_projections_strip_asset_metadata() {
+    let s = start("asset-privacy", on(true, true));
+    let alice = basic("alice");
+    let bob = basic("bob");
+    let carol = basic("carol");
+    let id = create(s.port, &alice, "asset privacy");
+    let assets = json!([{"id": "0123456789abcdef0123456789abcdef", "label": "private-photo.png",
+        "digest": "deadbeef", "byteLen": 4096, "mode": "vision"}]);
+    let metadata = json!({"assets": assets, "status": "completed"});
+    s.store.add_message(&id, "alice", NewMessage {
+        role: "user", content: "shared question", metadata: Some(&metadata), ..Default::default()
+    }).unwrap();
+    s.store.add_message(&id, "alice", NewMessage {
+        role: "assistant", content: "shared answer", ..Default::default()
+    }).unwrap();
+    let page_url = format!("/api/sessions/{id}/messages?limit=20");
+    let detail_url = format!("/api/sessions/{id}");
+    // Owner positive control on both the paged and detail transcript routes.
+    for path in [&page_url, &detail_url] {
+        let (status, body) = req!(s, "GET", path, alice);
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&body)["messages"][0]["metadata"]["assets"], assets);
+    }
+    assert_eq!(grant(s.port, &alice, &id, "bob").0, 200);
+    assert_eq!(public_toggle(s.port, &alice, &id, r#"{"public":true}"#).0, 200);
+    for reader in [&bob, &carol] {
+        for path in [&page_url, &detail_url] {
+            let (status, body) = req!(s, "GET", path, reader);
+            assert_eq!(status, 200);
+            let rows = json_body(&body)["messages"].as_array().unwrap().clone();
+            assert_eq!(rows[0]["content"], "shared question");
+            assert_eq!(rows[1]["content"], "shared answer");
+            assert!(rows[0]["metadata"].get("assets").is_none(), "{path}");
+            assert_eq!(rows[0]["metadata"]["status"], "completed");
+            assert!(!body.contains("private-photo.png"));
+            assert!(!body.contains("deadbeef"));
+        }
+    }
 }

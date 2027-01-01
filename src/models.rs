@@ -20,7 +20,7 @@
 
 use crate::config::Config;
 use crate::provider::{create_provider, Provider};
-use crate::provider_config::{none_provider, ProviderConfig};
+use crate::provider_config::{none_provider, InputModalities, ProviderConfig};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 
@@ -34,6 +34,7 @@ pub struct ModelEntry {
     pub provider_name: String,
     pub kind: String,
     pub context_limit: Option<u64>,
+    input_modalities: InputModalities,
     pub is_default: bool,
     pub provider: Arc<dyn Provider>,
     config: ProviderConfig,
@@ -132,6 +133,7 @@ impl ModelRegistry {
                 provider_name: spec.provider_name.clone(),
                 kind: provider_config.kind.clone(),
                 context_limit: spec.context_limit,
+                input_modalities: spec.input_modalities,
                 is_default: spec.is_default,
                 provider,
                 key_present,
@@ -324,6 +326,33 @@ impl ModelRegistry {
             .and_then(|entry| entry.context_limit)
     }
 
+    /// Internal image format for the exact selected effective provider. No
+    /// catalogue capability is advertised until the whole consumer is wired.
+    pub(crate) fn selected_vision_format(
+        &self,
+        id: &str,
+        user: &str,
+        provider: &Arc<dyn Provider>,
+    ) -> Option<crate::provider_vision_wire::WireFormat> {
+        let inner = self.read();
+        let entry = inner.entries.iter().find(|entry| {
+            entry.id == id
+                && Self::allowed(entry, Some(user))
+                && Arc::ptr_eq(&entry.provider, provider)
+        })?;
+        if entry.provider_name == "decision"
+            || entry.input_modalities != InputModalities::TextAndImage
+            || !is_configured(&entry.kind, entry.key_present, &entry.config)
+        {
+            return None;
+        }
+        match entry.kind.as_str() {
+            "openai" => Some(crate::provider_vision_wire::WireFormat::OpenAi),
+            "anthropic" => Some(crate::provider_vision_wire::WireFormat::Anthropic),
+            _ => None,
+        }
+    }
+
     /// Return limits only for the actual native provider handle selected for
     /// this owner. An absent configured output reserve is not guessed.
     pub(crate) fn native_compaction_limits(
@@ -393,6 +422,7 @@ impl ModelRegistry {
                 provider_name: String::new(),
                 kind: String::new(),
                 context_limit: None,
+                input_modalities: InputModalities::TextOnly,
                 is_default: index == 0,
                 provider,
                 config: none_provider(),
