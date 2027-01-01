@@ -52,6 +52,11 @@ fn durable_ack_closes_before_turn_and_same_operation_does_not_run_twice() {
     // request() read to EOF and dropped the client socket. The explicit
     // accepted turn must still be running, not cancelled by that closure.
     assert!(f.agent.is_busy(&session));
+    let observation = format!("{path}/receipt");
+    assert_eq!(
+        rj(&f, "POST", &observation, &auth, &body),
+        (202, receipt.clone())
+    );
     let (status, repeated) = rj(&f, "POST", &path, &auth, &body);
     assert_eq!(status, 202, "{repeated}");
     assert_eq!(repeated, receipt);
@@ -74,6 +79,10 @@ fn durable_ack_closes_before_turn_and_same_operation_does_not_run_twice() {
     assert_eq!(terminal["status"], "completed");
     assert_eq!(terminal["id"], receipt["id"]);
     assert_eq!(terminal["messageId"], receipt["messageId"]);
+    assert_eq!(
+        rj(&f, "POST", &observation, &auth, &body),
+        (200, terminal.clone())
+    );
     let texts = contents(&f, &session, &auth);
     assert_eq!(
         texts.iter().filter(|text| *text == "durable text").count(),
@@ -98,6 +107,10 @@ fn durable_ack_closes_before_turn_and_same_operation_does_not_run_twice() {
         )
         .0,
         200
+    );
+    assert_eq!(
+        rj(&f, "POST", &observation, &auth, &body),
+        (200, terminal.clone())
     );
     assert_eq!(rj(&f, "POST", &path, &auth, &body), (200, terminal));
     assert_eq!(
@@ -240,6 +253,10 @@ fn durable_and_ordinary_messages_share_rate_limit() {
         (429, Some("RateLimited"))
     );
     assert_eq!(rj(&f, "POST", &path, &auth, &body).0, 429);
+    assert_eq!(
+        rj(&f, "POST", &format!("{path}/receipt"), &auth, &body).0,
+        429
+    );
     wait_idle(&f, &session);
     let texts = contents(&f, &session, &auth);
     assert_eq!(
@@ -247,4 +264,93 @@ fn durable_and_ordinary_messages_share_rate_limit() {
         1
     );
     assert!(!texts.iter().any(|text| text == "ordinary denied"));
+}
+
+#[test]
+fn durable_receipt_observation_never_accepts_an_unsent_message() {
+    let f = http_fixture(json!([{"content":"one answer"}]));
+    let auth = basic("alice");
+    assert_eq!(
+        rj(&f, "GET", "/api/health", &auth, "").1["durableTextReceiptObservation"],
+        true
+    );
+    let session = create(&f, &auth);
+    let path = format!("/api/sessions/{session}/messages");
+    let observation = format!("{path}/receipt");
+    let id = operation("observe-then-submit");
+    let body = payload(&id, "one message");
+    let before = f.store.get_session(&session, "alice").unwrap().unwrap();
+    let expected = json!({
+        "delivery":"durable", "operationId":id, "status":"not-observed"
+    });
+    let missing = rj(&f, "POST", &observation, &auth, &body);
+    assert_eq!(missing, (200, expected));
+    assert_eq!(rj(&f, "POST", &observation, &auth, &body), missing);
+    let expired = format!("run-{}-old", now_ms() - 13 * 60 * 60 * 1000);
+    let (status, error) = rj(
+        &f,
+        "POST",
+        &observation,
+        &auth,
+        &payload(&expired, "old message"),
+    );
+    assert_eq!(
+        (status, error["_tag"].as_str()),
+        (409, Some("ReceiptExpired"))
+    );
+    assert_eq!(
+        rj(&f, "POST", &observation, &auth, r#"{"content":"ordinary"}"#).0,
+        400
+    );
+    assert_eq!(rj(&f, "POST", &observation, &basic("bob"), &body).0, 404);
+    assert!(!f.agent.is_busy(&session));
+    assert!(contents(&f, &session, &auth).is_empty());
+    assert!(f
+        .store
+        .list_pending_queue("alice", &session)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        f.store
+            .get_session(&session, "alice")
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        before.updated_at
+    );
+
+    // Only the explicit submission may create the message and invoke the
+    // ordinary deterministic fake provider.
+    let (status, accepted) = rj(&f, "POST", &path, &auth, &body);
+    assert_eq!(status, 202);
+    wait_idle(&f, &session);
+    let (status, observed) = rj(&f, "POST", &observation, &auth, &body);
+    assert_eq!(status, 200);
+    assert_eq!(observed["status"], "completed");
+    assert_eq!(observed["id"], accepted["id"]);
+    assert_eq!(observed["messageId"], accepted["messageId"]);
+    let (status, conflict) = rj(
+        &f,
+        "POST",
+        &observation,
+        &auth,
+        &payload(&id, "different text"),
+    );
+    assert_eq!(
+        (status, conflict["_tag"].as_str()),
+        (409, Some("ReceiptConflict"))
+    );
+    let model_conflict =
+        json!({"delivery":"durable","operationId":id,"content":"one message","model":"m1"});
+    let (status, conflict) = rj(&f, "POST", &observation, &auth, &model_conflict.to_string());
+    assert_eq!(
+        (status, conflict["_tag"].as_str()),
+        (409, Some("ReceiptConflict"))
+    );
+    let texts = contents(&f, &session, &auth);
+    assert_eq!(texts.iter().filter(|x| *x == "one message").count(), 1);
+    assert_eq!(texts.iter().filter(|x| *x == "one answer").count(), 1);
+    assert_eq!(rj(&f, "POST", &observation, &auth, &body), (200, observed));
+    assert_eq!(contents(&f, &session, &auth), texts);
+    assert!(!f.agent.is_busy(&session));
 }

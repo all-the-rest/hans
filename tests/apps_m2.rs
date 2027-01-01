@@ -344,3 +344,71 @@ fn app_tools_are_offered_to_general_and_build_but_not_plan() {
         .iter()
         .all(|name| !APP_TOOL_NAMES.contains(&name.as_str())));
 }
+
+#[test]
+fn explicit_document_publication_is_a_persisted_owned_download() {
+    let content = "Grüße — synthetic published text\n";
+    let script = json!([
+        {"tool":"document","args":{"id":"note","title":"Note","content":"not published"}},
+        {"tool":"document","args":{"id":"note","title":"Note","content":content,"publish":true}},
+        {"content":"done"}
+    ]);
+    let server = start("generated-text", script, json!([]));
+    let owner = basic("alice", "alice-password");
+    let id = session(&server, &owner, "published document");
+    let body = send(&server, &owner, &id, "fixture document");
+    let results: Vec<_> = events(&body)
+        .into_iter()
+        .filter(|event| event["type"] == "tool_result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results[0]["message"]["metadata"]["generatedOutput"].is_null());
+    let published = &results[1]["message"]["metadata"]["generatedOutput"];
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(published["mime"], "text/plain");
+    assert_eq!(published["byteLength"], content.len());
+    assert_eq!(published["displayName"], "document-r2.txt");
+    let asset = published["id"].as_str().unwrap();
+    let route = format!("/api/sessions/{id}/assets/{asset}/content");
+    let (status, downloaded) = request(server.port, "GET", &route, &owner, None);
+    assert_eq!(status, 200);
+    assert_eq!(downloaded.as_bytes(), content.as_bytes());
+
+    let (status, stored) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{id}"),
+        &owner,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(json_body(&stored)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["id"] == results[1]["message"]["id"]
+            && message["metadata"]["generatedOutput"] == *published));
+    let (status, list) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{id}/assets"),
+        &owner,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        json_body(&list)["data"],
+        json!([]),
+        "generated files aren't selectable originals"
+    );
+    let (status, _) = request(
+        server.port,
+        "DELETE",
+        &format!("/api/sessions/{id}/assets/{asset}"),
+        &owner,
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, _) = request(server.port, "GET", &route, &owner, None);
+    assert_eq!(status, 404);
+}

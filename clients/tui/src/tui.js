@@ -15,6 +15,7 @@ import {
   TextRenderable,
   createCliRenderer,
 } from "@opentui/core";
+import { savePublishedText } from "./generated.js";
 import { HansClient, describeEvent, describeGoal, parseCommand, resolveConfig, sessionLabel, sessionRows, statusText } from "./api.js";
 import {
   actionTarget,
@@ -538,6 +539,57 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
           send.onMouseUp = () => submitQuestion(item);
           card.add(send);
           state.actionWidgets.push(send);
+          blockLayer.add(card);
+          blockWidgets.push(card);
+        } else if (item.widget === "generated-output") {
+          const card = new BoxRenderable(renderer, {
+            id: item.key, width: "100%", flexDirection: "column", border: true,
+            borderColor: COLORS.accent, backgroundColor: COLORS.panel, padding: 1,
+          });
+          card.add(new TextRenderable(renderer, {
+            id: `${item.key}-title`, content: item.title, fg: COLORS.accent, width: "100%",
+          }));
+          card.add(new TextRenderable(renderer, {
+            id: `${item.key}-metadata`, content: item.lines.join(" "), fg: COLORS.muted,
+          }));
+          const path = new InputRenderable(renderer, {
+            id: `${item.key}-path`, height: 1, flexGrow: 1,
+            backgroundColor: COLORS.panel, textColor: COLORS.text,
+            placeholder: "Local destination (no overwrite)", placeholderColor: COLORS.muted,
+          });
+          path.value = item.source.displayName;
+          card.add(path);
+          state.actionWidgets.push(path);
+          const save = new BoxRenderable(renderer, {
+            id: `${item.key}-save`, height: 1, focusable: true, border: true,
+            focusedBorderColor: COLORS.accent, borderColor: COLORS.line,
+            backgroundColor: COLORS.panel,
+          });
+          save.add(new TextRenderable(renderer, {
+            id: `${item.key}-save-label`, content: " Save local file ", fg: COLORS.accent,
+          }));
+          const sourceSession = state.session?.id;
+          let pending = false;
+          const submit = async () => {
+            if (pending || !sourceSession || sourceSession !== state.session?.id) return;
+            pending = true;
+            try {
+              await savePublishedText(client, sourceSession, item.source, path.value);
+              setStatus("File saved.");
+            } catch {
+              setStatus("Could not save file (unavailable, integrity, or destination already exists).");
+            } finally { pending = false; }
+          };
+          save.onKeyDown = (key) => {
+            if (key.name === "return" || key.name === "linefeed") {
+              void submit();
+              return true;
+            }
+            return false;
+          };
+          save.onMouseUp = () => { void submit(); };
+          card.add(save);
+          state.actionWidgets.push(save);
           blockLayer.add(card);
           blockWidgets.push(card);
         } else if (item.widget === "document") {

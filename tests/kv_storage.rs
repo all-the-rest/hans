@@ -203,6 +203,7 @@ fn dummy_hooks(storage: Option<hans::codemode::StorageHook>) -> CodeHooks {
         ui: inert.clone(),
         app_bundle: inert.clone(),
         document: inert.clone(),
+        publish_file: None,
         task: inert.clone(),
         invoke_function: None,
         save_function: inert,

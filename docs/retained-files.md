@@ -59,6 +59,14 @@ responses (`429`) may be retried explicitly; capacity (`413`), conflict (`409`)
 and missing/not retained (`404`) are distinct ordinary outcomes. These logical
 limits are not promises about disk space, backup sizes or physical erasure.
 
+Upload receipts have separate capacity accounting. A deleted completed original
+no longer occupies one of the 64 session receipt slots, but its detached receipt
+still counts toward the unchanged 256 receipts per owner and 1024 per instance
+while retained. Pending and cancelled receipts still count toward the session
+limit. Deletion does not change receipt replay protection or the existing
+cleanup deadlines. A deliberate new upload uses a new operation reference; a
+retry of the deleted operation does not restore its original.
+
 Materialization is explicit. Use the returned relative file reference rather
 than inventing a destination. An unchanged copy can be requested again; an
 edited or conflicting copy is not overwritten. If the result is uncertain,

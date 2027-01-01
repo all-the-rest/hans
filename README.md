@@ -1071,7 +1071,9 @@ Build release artifacts (tarball, checksum, Docker image):
 ./scripts/build-release.sh
 ```
 
-The release workflow runs on a `v*` tag, tests, builds, pushes `ghcr.io/all-the-rest/hans:<version>` and `:latest`, and publishes the tarball with its SHA-256.
+The release workflow runs on a `v*` tag, requires the exact successful Main-CI, builds and smoke-tests both image variants, and publishes the standard tarball with its SHA-256. The existing `ghcr.io/all-the-rest/hans:<version>` and `:latest` tags include the embedded Web UI. External clients can instead use the distinct `ghcr.io/all-the-rest/hans:<version>-backend` tag (pin its registry digest). This backend-only variant has identical API, authentication and SSE behavior, but the authenticated `/` browser page returns 404; the HTML is not compiled into the binary. The separate TUI and the server-side UI block protocol are unchanged.
+
+To build just the backend binary locally, use `cargo build --release --locked --no-default-features`. For the corresponding Docker image use `docker build --build-arg HANS_EMBEDDED_WEB_UI=0 -t hans:backend .`. The standalone release tarball and its updater remain the standard Web-enabled variant; use the backend image or rebuild from source instead of the standalone updater to stay backend-only.
 
 ## Layout
 

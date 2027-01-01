@@ -193,3 +193,74 @@ test('document revision downloads the selected UTF-8 content', async ({ page }) 
   expect(download.suggestedFilename()).toBe('document-r1.txt');
   expect(await readFile(await download.path(), 'utf8')).toBe(first);
 });
+
+// A deliberately published tool result is replayable without assistant prose.
+test('generated text output downloads exact bytes in a responsive card', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#sessions .session').first()).toBeVisible();
+  await expect(page.locator('#title')).not.toHaveText('Hans');
+  await expect(page.locator('#wrap')).toBeVisible();
+  const content = Buffer.from('Grüße — synthetic published text\n');
+  const id = 'a'.repeat(32);
+  const message = {
+    id: 'tool-generated-fixture', role: 'tool', name: 'document', ok: true,
+    content: 'Document stored', tool_call_id: 'generated-fixture',
+    blocks: [{ kind: 'tool', id: 'generated-fixture', name: 'document', status: 'done' }],
+    metadata: { generatedOutput: {
+      id, displayName: 'document-r1.txt', mime: 'text/plain',
+      byteLength: content.length, sha256: 'fd12463194c84447e9e5afeb29c0849de631f7a189ca5067ecc3effe9a13a9a9',
+    } },
+  };
+  await page.route(`**/api/sessions/*/assets/${id}/content`, route => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    headers: { 'content-length': String(content.length), 'content-disposition': 'attachment' },
+    body: content,
+  }));
+  await page.evaluate(message => window.hansRenderStored([message]), message);
+  const card = page.locator('.generated-output');
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText('document-r1.txt');
+  await expect(card).toContainText(`${content.length} bytes`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(card).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+  const event = page.waitForEvent('download');
+  await card.getByRole('button', { name: 'Download file' }).click();
+  const download = await event;
+  expect(download.suggestedFilename()).toBe('document-r1.txt');
+  expect(await readFile(await download.path())).toEqual(content);
+  await page.evaluate(message => window.hansRenderStored([message]), message);
+  await expect(card).toHaveCount(1);
+});
+
+// A server-declared raster gets only its normalized owner-scoped preview;
+// other generated formats are offered as inert downloads, never embedded.
+test('generated binary card previews only verified raster metadata', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#sessions .session').first()).toBeVisible();
+  await expect(page.locator('#title')).not.toHaveText('Hans');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+  const imageId = 'b'.repeat(32), pdfId = 'c'.repeat(32);
+  const message = (id, name, mime) => ({
+    id: 'tool-' + id, role: 'tool', name: 'code', ok: true,
+    content: 'Published file', tool_call_id: id,
+    blocks: [{kind:'tool', id, name:'code', status:'done'}],
+    metadata: { generatedOutput: { id, displayName: name, mime, byteLength: png.length, sha256: 'd'.repeat(64) } },
+  });
+  let previewAttempts = 0;
+  await page.route(`**/api/sessions/*/assets/${imageId}/preview`, route => {
+    previewAttempts++;
+    return previewAttempts === 1 ? route.fulfill({ status: 429, body: 'Temporarily busy' }) : route.fulfill({ status: 200, contentType: 'image/png', body: png });
+  });
+  await page.evaluate(messages => window.hansRenderStored(messages), [message(imageId, 'photo.png', 'image/png'), message(pdfId, 'report.pdf', 'application/pdf')]);
+  const image = page.locator('.generated-output').filter({ hasText: 'photo.png' });
+  const pdf = page.locator('.generated-output').filter({ hasText: 'report.pdf' });
+  await expect(image.locator('img')).toHaveCount(1);
+  await expect(image.getByRole('button', { name: 'Retry image preview' })).toBeVisible();
+  await image.getByRole('button', { name: 'Retry image preview' }).click();
+  await expect(image.locator('img')).toHaveAttribute('src', new RegExp(`/assets/${imageId}/preview$`));
+  await expect.poll(() => image.locator('img').evaluate(img => img.naturalWidth)).toBe(1);
+  await expect(image.getByRole('button', { name: 'Retry image preview' })).toBeHidden();
+  await expect(pdf.locator('img,iframe,object,embed')).toHaveCount(0);
+  await expect(pdf.getByRole('button', { name: 'Download file' })).toBeVisible();
+});

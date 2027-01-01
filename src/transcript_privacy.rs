@@ -10,6 +10,7 @@ pub(crate) fn redact_non_owner_metadata(metadata: &mut Value) {
     crate::run_pins::strip_metadata(metadata);
     if let Some(object) = metadata.as_object_mut() {
         object.remove("assets");
+        object.remove("generatedOutput");
     }
 }
 
@@ -24,6 +25,7 @@ mod tests {
             "automation": {"id": "run-1"},
             "runPins": {"mcpServers": [], "systemPrompt": "default"},
             "assets": [{"id": "a1", "label": "secret.txt", "digest": "deadbeef", "byteLen": 12, "mode": "vision"}],
+            "generatedOutput": {"id": "test-out", "displayName": "test-output.txt"},
             "status": "completed"
         });
         redact_non_owner_metadata(&mut metadata);
