@@ -484,6 +484,103 @@ fn plan_agent_is_denied_immediately_and_never_asked() {
 }
 
 #[test]
+fn pending_question_form_snapshot_observes_lifecycle() {
+    let server = start(
+        "form-snapshot",
+        json!([
+            {"tool": "question", "args": {"question": "Which color?", "fields": [
+                {"id": "color", "label": "Color", "type": "select", "options": ["red", "blue"], "required": true},
+                {"id": "note", "label": "Note", "type": "text"}
+            ]}},
+            {"content": "form done"}
+        ]),
+        None,
+    );
+    let auth = basic("alice", "alice-password");
+    let id = session(&server, &auth, "ask me", "general");
+    let forms_path = format!("/api/sessions/{id}/forms");
+    let (status, body) = request(server.port, "GET", "/api/health", &auth, None);
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["pendingQuestionForms"], true);
+    let (status, body) = request(server.port, "GET", &forms_path, &auth, None);
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body), json!({"data": []}));
+    let expired = hans::gate_store::create_form(
+        &server.app.store,
+        "alice",
+        &id,
+        None,
+        &json!({"question": "Expired fixture", "fields": [{"id": "note", "label": "Note", "type": "text"}]}),
+        now_ms() - 1,
+    )
+    .unwrap();
+    let rx = spawn_turn(&server, &auth, &id, "ask the user");
+    // Wait for the turn-stream form event (the formId source for clients).
+    let mut asked = None;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(event) => {
+                let is_asked = event["type"] == "form_asked";
+                if is_asked {
+                    asked = Some(event);
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let asked = asked.expect("form_asked event");
+    let form_id = asked["formId"].as_str().unwrap().to_string();
+    assert_eq!(asked["fields"][0]["id"], "color");
+    let (status, body) = request(server.port, "GET", &forms_path, &auth, None);
+    assert_eq!(status, 200, "{body}");
+    let snapshot = json_body(&body);
+    let rows = snapshot["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let pending = &rows[0];
+    assert_eq!(pending["id"], form_id);
+    assert_eq!(pending["question"], asked["question"]);
+    assert_eq!(pending["fields"], asked["fields"]);
+    assert_eq!(pending.as_object().unwrap().len(), 5);
+    assert!(pending["createdAt"].is_i64());
+    assert!(pending["expiresAt"].as_i64().unwrap() > now_ms());
+    // Observation does not expire rows or answer a gate.
+    let expired_row = hans::gate_store::get_form(&server.app.store, "alice", &id, &expired)
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired_row.status, "pending");
+    assert!(expired_row.answers.is_none());
+    let pending_row = hans::gate_store::get_form(&server.app.store, "alice", &id, &form_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_row.status, "pending");
+    assert!(pending_row.answers.is_none());
+    let other = session(&server, &auth, "separate session", "general");
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{other}/forms"),
+        &auth,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body), json!({"data": []}));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        &format!("/api/sessions/{id}/forms/{form_id}/reply"),
+        &auth,
+        Some(&json!({"answers": {"color": "red"}}).to_string()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = request(server.port, "GET", &forms_path, &auth, None);
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body), json!({"data": []}));
+    assert!(collect(&rx).iter().any(|e| e["type"] == "form_replied"));
+}
+
+#[test]
 fn question_form_pauses_turn_validates_and_returns_answers() {
     let server = start(
         "form",

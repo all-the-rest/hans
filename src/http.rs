@@ -1091,6 +1091,15 @@ fn route(
                         ),
                     )
                 }
+                (Some("forms"), "GET") => crate::gate_http::list_forms(
+                    app,
+                    stream,
+                    cookie.as_deref(),
+                    &session_id,
+                    &username,
+                    public_allowed,
+                    grants_allowed,
+                ),
                 (Some("permissions"), "GET") => crate::gate_http::list_permissions(
                     app,
                     stream,
