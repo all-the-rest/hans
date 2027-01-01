@@ -274,9 +274,12 @@ test("real ui SSE frames render document cards and vetted applet badges", () => 
   assert.equal(plan[0].widget, "document");
   assert.equal(plan[0].title, "▤ Spec · r2");
   assert.match(plan[0].preview, /alpha beta/);
-  assert.deepEqual(plan[0].actions.map((action) => action.value), [
+  assert.deepEqual(plan[0].actions.filter((action) => action.id !== "copy").map((action) => action.value), [
     "document:spec accept r2", "document:spec reject r2",
   ]);
+  assert.deepEqual(plan[0].actions.find((action) => action.id === "copy"), {
+    id: "copy", label: "Copy text", clipboardText: "alpha\nbeta",
+  });
   assert.equal(plan[1].action.type, "url");
   assert.match(plan[1].lines.join(" "), /v1\.2\.3 · sha256:0123456789ab…/);
   assert.equal(documentMessage("spec", 2, "reject"), "document:spec reject r2");
@@ -308,4 +311,14 @@ test("lineDiff produces a readable unified diff with context", () => {
   assert.match(diff, /\+\+\+changed|\+changed/);
   assert.match(diff, / one\n/);
   assert.equal(lineDiff(before, before), "");
+});
+
+
+test("document copy provides full UTF-8 revision text, not the truncated preview or an agent message", () => {
+  const content = "Grüße — selected revision\n" + "Long text ".repeat(100);
+  const [item] = planTranscript([{ kind: "document", id: "export", title: "Notes", revision: 3, content }]);
+  const action = item.actions.find((entry) => entry.id === "copy");
+  assert.ok(item.preview.length < content.length);
+  assert.equal(action.clipboardText, content);
+  assert.equal(action.value, undefined);
 });

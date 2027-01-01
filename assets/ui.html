@@ -990,6 +990,7 @@
     var target = "r" + to;
     entry.acceptButton.textContent = "Accept " + target;
     entry.rejectButton.textContent = "Reject " + target;
+    entry.downloadButton.textContent = "Download " + target + " (.txt)";
     if (entry.diffRequested) renderDocumentDiff(entry);
   }
 
@@ -1000,6 +1001,23 @@
     postMessageText(documentMessage(entry.id, revision, decision), function (text) {
       entry.errorEl.textContent = text;
     });
+  }
+
+  // Export only the selected, already visible document revision. No path,
+  // network request or agent action is involved.
+  function downloadDocument(entry) {
+    var revision = Number(entry.toSelect.value);
+    var selected = entry.revisions[revision];
+    if (!selected) return;
+    var url = URL.createObjectURL(new Blob([selected.content], { type: "text/plain;charset=utf-8" }));
+    var anchor = el("a");
+    anchor.href = url;
+    anchor.download = "document-r" + revision + ".txt";
+    document.body.appendChild(anchor);
+    try { anchor.click(); } finally {
+      anchor.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    }
   }
 
   function addDocumentCard(block) {
@@ -1034,6 +1052,8 @@
       acceptButton.type = "button";
       var rejectButton = el("button", "reject", "Reject");
       rejectButton.type = "button";
+      var downloadButton = el("button", "", "Download (.txt)");
+      downloadButton.type = "button";
       controls.appendChild(fromLabel);
       controls.appendChild(fromSelect);
       controls.appendChild(toLabel);
@@ -1041,6 +1061,7 @@
       controls.appendChild(diffButton);
       controls.appendChild(acceptButton);
       controls.appendChild(rejectButton);
+      controls.appendChild(downloadButton);
       var diffEl = el("pre", "doc-diff");
       var errorEl = el("div", "doc-error");
       card.appendChild(head);
@@ -1051,7 +1072,7 @@
       entry = {
         id: id, card: card, revisions: {}, titleEl: titleEl, badgeEl: badgeEl,
         previewEl: previewEl, fromSelect: fromSelect, toSelect: toSelect,
-        acceptButton: acceptButton, rejectButton: rejectButton,
+        acceptButton: acceptButton, rejectButton: rejectButton, downloadButton: downloadButton,
         diffEl: diffEl, errorEl: errorEl, diffRequested: false
       };
       state.documents[id] = entry;
@@ -1068,6 +1089,7 @@
       });
       acceptButton.addEventListener("click", function () { postDocumentDecision(entry, "accept"); });
       rejectButton.addEventListener("click", function () { postDocumentDecision(entry, "reject"); });
+      downloadButton.addEventListener("click", function () { downloadDocument(entry); });
       wrapEl().appendChild(card);
       scrollDown();
     }
