@@ -64,11 +64,11 @@ token deltas. Ordinary online SSE retains its existing behavior.
 In the embedded Web GUI, submitting ordinary text while offline retains
 one pending message in the current browser tab. It is not a general draft
 or transcript cache. The pending copy is limited to 128 KiB of text and
-expires after 12 hours. If tab storage cannot retain the message, the
-composer keeps the text and shows an error. The copy is tied to the
+has no local age-based expiry. If tab storage cannot retain the message,
+the composer keeps the text and shows an error. The copy is tied to the
 current account and chat; an unavailable or different chat does not
-receive it. Same-tab reload recovery is supported, not retention after
-closing the tab or a shared outbox across tabs or devices.
+receive or display its text. Same-tab reload recovery is supported, not
+retention after closing the tab or a shared outbox across tabs or devices.
 
 A newly submitted, never-attempted message may make one automatic attempt
 on the first observed reconnect, only in the foreground while its
@@ -77,10 +77,20 @@ different chat, the automatic opportunity is consumed and the item remains
 manual. Reload/startup never arms automatic sending again. Untouched text
 in the composer is never sent automatically. An ambiguous request, refusal
 (including busy or paused), or accepted-but-unknown receipt never arms
-another automatic attempt. Use the visible retry/check-receipt action in
-the original chat to reconcile the same operation ID; review the transcript
-if the retry expires or conflicts. Discarding the local copy does not cancel
-an already accepted turn; use the ordinary explicit interrupt to cancel one.
+another automatic attempt. The client nonce is assigned when the message
+is queued; immediately before its first actual POST, the GUI binds that
+nonce to a current wire timestamp and persists the resulting operation ID.
+A previously attempted ID is never restamped. This lets a never-sent
+message remain pending while offline without using an already stale
+operation ID when it first reaches the server. Use the visible manual
+retry/check-receipt action in the original chat to reconcile the same
+attempted operation ID. The server's existing 12-hour retry window and
+receipt retention remain unchanged. If it reports expiry or conflict,
+the local text remains visible and the retry action is disabled. Review
+the transcript before the user deliberately discards the copy or starts a
+new message; nothing is automatically replayed with a new ID. Discarding
+the local copy does not cancel an already accepted turn; use the ordinary
+explicit interrupt to cancel one.
 
 Multiple online clients can independently reconnect and reconcile Hans's
 server-side events and bounded transcript snapshots. The operation receipt
