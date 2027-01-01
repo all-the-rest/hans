@@ -232,3 +232,35 @@ test('generated text output downloads exact bytes in a responsive card', async (
   await page.evaluate(message => window.hansRenderStored([message]), message);
   await expect(card).toHaveCount(1);
 });
+
+// A server-declared raster gets only its normalized owner-scoped preview;
+// other generated formats are offered as inert downloads, never embedded.
+test('generated binary card previews only verified raster metadata', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#sessions .session').first()).toBeVisible();
+  await expect(page.locator('#title')).not.toHaveText('Hans');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+  const imageId = 'b'.repeat(32), pdfId = 'c'.repeat(32);
+  const message = (id, name, mime) => ({
+    id: 'tool-' + id, role: 'tool', name: 'code', ok: true,
+    content: 'Published file', tool_call_id: id,
+    blocks: [{kind:'tool', id, name:'code', status:'done'}],
+    metadata: { generatedOutput: { id, displayName: name, mime, byteLength: png.length, sha256: 'd'.repeat(64) } },
+  });
+  let previewAttempts = 0;
+  await page.route(`**/api/sessions/*/assets/${imageId}/preview`, route => {
+    previewAttempts++;
+    return previewAttempts === 1 ? route.fulfill({ status: 429, body: 'Temporarily busy' }) : route.fulfill({ status: 200, contentType: 'image/png', body: png });
+  });
+  await page.evaluate(messages => window.hansRenderStored(messages), [message(imageId, 'photo.png', 'image/png'), message(pdfId, 'report.pdf', 'application/pdf')]);
+  const image = page.locator('.generated-output').filter({ hasText: 'photo.png' });
+  const pdf = page.locator('.generated-output').filter({ hasText: 'report.pdf' });
+  await expect(image.locator('img')).toHaveCount(1);
+  await expect(image.getByRole('button', { name: 'Retry image preview' })).toBeVisible();
+  await image.getByRole('button', { name: 'Retry image preview' }).click();
+  await expect(image.locator('img')).toHaveAttribute('src', new RegExp(`/assets/${imageId}/preview$`));
+  await expect.poll(() => image.locator('img').evaluate(img => img.naturalWidth)).toBe(1);
+  await expect(image.getByRole('button', { name: 'Retry image preview' })).toBeHidden();
+  await expect(pdf.locator('img,iframe,object,embed')).toHaveCount(0);
+  await expect(pdf.getByRole('button', { name: 'Download file' })).toBeVisible();
+});

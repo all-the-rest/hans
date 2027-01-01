@@ -23,6 +23,7 @@ mod base;
 mod browser;
 mod ensure;
 mod instructions;
+pub(crate) mod output_reader;
 pub use instructions::{
     InstructionFile, InstructionFileRead, MAX_INSTRUCTION_FILES, MAX_INSTRUCTION_FILE_BYTES,
     MAX_INSTRUCTION_TOTAL_BYTES,
@@ -731,6 +732,9 @@ pub fn sandbox_exec_main(args: &[String]) -> i32 {
     // been established, exactly as the scoped instruction reader above.
     if command.first().map(String::as_str) == Some(asset_writer::INTERNAL_WRITER) {
         return asset_writer::writer_main(&command[1..]);
+    }
+    if command.first().map(String::as_str) == Some(output_reader::INTERNAL_READER) {
+        return output_reader::reader_main(&command[1..]);
     }
     let error = Command::new(&command[0]).args(&command[1..]).exec();
     eprintln!("hans-sandbox: exec {} failed: {error}", command[0]);

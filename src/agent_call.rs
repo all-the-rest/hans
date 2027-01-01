@@ -161,7 +161,7 @@ impl Agent {
                 } else {
                     None
                 };
-                let hooks = self.code_hooks_with_discovery(
+                let mut hooks = self.code_hooks_with_discovery(
                     session,
                     username,
                     spec,
@@ -172,6 +172,43 @@ impl Agent {
                     context,
                     observer.clone(),
                 );
+                let publications = Arc::new(Mutex::new(None));
+                if crate::tools::app_tool_allowed(spec) && spec.tools.contains(&"read_file") {
+                    let handle = self.clone();
+                    let owner = username.to_owned();
+                    let cancel = cancel.clone();
+                    let pending = publications.clone();
+                    hooks.publish_file = Some(Arc::new(move |args: &Value| {
+                        let path = args
+                            .as_object()
+                            .filter(|o| o.len() == 1)
+                            .and_then(|o| o.get("path"))
+                            .and_then(Value::as_str)
+                            .ok_or("publish_file expects only {path}")?;
+                        let mut pending =
+                            pending.lock().map_err(|_| "file publication unavailable")?;
+                        if pending.is_some() {
+                            return Err("publish one file per Code Mode call".into());
+                        }
+                        if handle
+                            .limiter
+                            .check(
+                                &format!("tools:{owner}"),
+                                handle.limits.tool_calls_per_minute,
+                                60_000,
+                                now_ms().max(0) as u64,
+                            )
+                            .is_err()
+                        {
+                            return Err("tool rate limit exceeded".into());
+                        }
+                        let bytes = handle.sandbox.read_output_bytes(&owner, path, &cancel)?;
+                        *pending = Some(crate::asset_store::GeneratedFile::for_sandbox_file(
+                            path, bytes,
+                        )?);
+                        Ok("File selected for publication when this Code Mode call successfully completes.".into())
+                    }));
+                }
                 let result = crate::codemode::run_with_discovery(
                     &self.sandbox,
                     username,
@@ -181,6 +218,12 @@ impl Agent {
                     Some(hooks),
                     observer,
                 );
+                if result.is_ok() && !cancel.load(Ordering::Relaxed) {
+                    generated = publications
+                        .lock()
+                        .map_err(|_| "file publication unavailable")?
+                        .take();
+                }
                 let queued = events
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -380,7 +423,7 @@ impl Agent {
             }
         }
         let tool_message = if let Some(publication) = generated {
-            let published = self.store.add_published_text_result(
+            let published = self.store.add_published_file_result(
                 username,
                 &session.id,
                 NewMessage {
@@ -398,7 +441,12 @@ impl Agent {
                 Ok(message) => Some(message),
                 Err(_) => {
                     ok = false;
-                    output = "Error: document revision stored, file publication unavailable".into();
+                    output = if call.name == "document" {
+                        "Error: document revision stored, file publication unavailable"
+                    } else {
+                        "Error: file publication unavailable"
+                    }
+                    .into();
                     None
                 }
             }

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 mod generated;
 #[path = "asset_store_upload.rs"]
 mod upload;
-pub(crate) use generated::GeneratedText;
+pub(crate) use generated::GeneratedFile;
 
 pub(crate) const MAX_ASSET: usize = 16 * 1024 * 1024;
 const MAX_LABEL: usize = 200;
@@ -318,7 +318,7 @@ impl Store {
         session: &str,
         id: &str,
     ) -> Result<Option<Original>, String> {
-        self.read_asset(owner, session, id, false)
+        self.read_asset(owner, session, id, false, false)
     }
 
     /// Existing inert owner-only download route is the only byte consumer
@@ -329,7 +329,17 @@ impl Store {
         session: &str,
         id: &str,
     ) -> Result<Option<Original>, String> {
-        self.read_asset(owner, session, id, true)
+        self.read_asset(owner, session, id, true, false)
+    }
+
+    /// Only generated originals can supply an on-demand normalized preview.
+    pub(crate) fn generated_preview_asset(
+        &self,
+        owner: &str,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<Original>, String> {
+        self.read_asset(owner, session, id, true, true)
     }
 
     fn read_asset(
@@ -338,6 +348,7 @@ impl Store {
         session: &str,
         id: &str,
         include_generated: bool,
+        generated_only: bool,
     ) -> Result<Option<Original>, String> {
         encrypted(self.crypto())?;
         let connection = self.connection();
@@ -363,7 +374,7 @@ impl Store {
             size,
             &metadata,
         )?;
-        if meta.generated && !include_generated {
+        if (meta.generated && !include_generated) || (generated_only && !meta.generated) {
             return Ok(None);
         }
         let plaintext = unseal(self.crypto(), owner, session, id, "original", &sealed)?;

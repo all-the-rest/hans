@@ -410,6 +410,7 @@ impl Agent {
             ui,
             app_bundle,
             document,
+            publish_file: None,
             task,
             invoke_function,
             save_function,

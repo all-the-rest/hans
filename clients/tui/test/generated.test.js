@@ -42,3 +42,11 @@ test("explicit local save checks inert bytes and does not overwrite", async () =
     assert.deepEqual(await readFile(file), content);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("explicitly published binary and raster metadata remains downloadable", () => {
+  for (const [displayName, mime] of [["report.pdf", "application/pdf"], ["photo.png", "image/png"], ["result.bin", "application/octet-stream"]]) {
+    const output = generatedFromMessage({ ...message, name: "code", metadata: { generatedOutput: { ...metadata, displayName, mime } } });
+    assert.equal(output.displayName, displayName);
+    assert.equal(output.mime, mime);
+  }
+});

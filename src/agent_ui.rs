@@ -108,7 +108,7 @@ impl Agent {
         args: &Value,
         emit: &mut dyn FnMut(&Value) -> bool,
         direct: bool,
-    ) -> Result<(String, Option<crate::asset_store::GeneratedText>), String> {
+    ) -> Result<(String, Option<crate::asset_store::GeneratedFile>), String> {
         let publish = match args.get("publish") {
             None | Some(Value::Bool(false)) => false,
             Some(Value::Bool(true)) if direct => true,
@@ -147,7 +147,7 @@ impl Agent {
         };
         self.emit_ui(session_id, username, vec![block], emit)?;
         let publication =
-            publish.then(|| crate::asset_store::GeneratedText::for_document(revision, content));
+            publish.then(|| crate::asset_store::GeneratedFile::for_document(revision, content));
         Ok((
             format!("Document \"{id}\" stored as revision {revision}."),
             publication,
