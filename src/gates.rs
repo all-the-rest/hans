@@ -137,7 +137,7 @@ pub fn action_string(tool: &str, args: &Value) -> String {
     } else {
         let key = match tool {
             "shell" => "command",
-            "read_file" | "write_file" | "edit_file" | "list_files" => "path",
+            "read_file" | "write_file" | "edit_file" | "list_files" | "publish_file" => "path",
             "glob" | "grep" => "pattern",
             "code" => "source",
             "task" => "agent",

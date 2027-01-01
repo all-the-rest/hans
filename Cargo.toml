@@ -12,6 +12,10 @@ default-run = "hans"
 name = "hans"
 path = "src/main.rs"
 
+[features]
+default = ["embedded-web-ui"]
+embedded-web-ui = []
+
 [dependencies]
 # Confined JavaScript VM for Code Mode: no filesystem, network, process or
 # timers; programs only reach the host functions Hans gives them.

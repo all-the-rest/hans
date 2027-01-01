@@ -94,6 +94,7 @@ impl Agent {
             .or_else(|| self.gate_denied_for(session, username, &call, cancel, &mut gate_emit));
         let started = Instant::now();
         let discovery_error = Arc::new(Mutex::new(None::<String>));
+        let mut generated = None;
         let result = if let Some(message) = gate_denied {
             Err(message)
         } else if crate::runtime_capability_privacy::private_tool(&call.name) {
@@ -160,7 +161,7 @@ impl Agent {
                 } else {
                     None
                 };
-                let hooks = self.code_hooks_with_discovery(
+                let mut hooks = self.code_hooks_with_discovery(
                     session,
                     username,
                     spec,
@@ -171,6 +172,43 @@ impl Agent {
                     context,
                     observer.clone(),
                 );
+                let publications = Arc::new(Mutex::new(None));
+                if crate::tools::app_tool_allowed(spec) && spec.tools.contains(&"read_file") {
+                    let handle = self.clone();
+                    let owner = username.to_owned();
+                    let cancel = cancel.clone();
+                    let pending = publications.clone();
+                    hooks.publish_file = Some(Arc::new(move |args: &Value| {
+                        let path = args
+                            .as_object()
+                            .filter(|o| o.len() == 1)
+                            .and_then(|o| o.get("path"))
+                            .and_then(Value::as_str)
+                            .ok_or("publish_file expects only {path}")?;
+                        let mut pending =
+                            pending.lock().map_err(|_| "file publication unavailable")?;
+                        if pending.is_some() {
+                            return Err("publish one file per Code Mode call".into());
+                        }
+                        if handle
+                            .limiter
+                            .check(
+                                &format!("tools:{owner}"),
+                                handle.limits.tool_calls_per_minute,
+                                60_000,
+                                now_ms().max(0) as u64,
+                            )
+                            .is_err()
+                        {
+                            return Err("tool rate limit exceeded".into());
+                        }
+                        let bytes = handle.sandbox.read_output_bytes(&owner, path, &cancel)?;
+                        *pending = Some(crate::asset_store::GeneratedFile::for_sandbox_file(
+                            path, bytes,
+                        )?);
+                        Ok("File selected for publication when this Code Mode call successfully completes.".into())
+                    }));
+                }
                 let result = crate::codemode::run_with_discovery(
                     &self.sandbox,
                     username,
@@ -180,6 +218,12 @@ impl Agent {
                     Some(hooks),
                     observer,
                 );
+                if result.is_ok() && !cancel.load(Ordering::Relaxed) {
+                    generated = publications
+                        .lock()
+                        .map_err(|_| "file publication unavailable")?
+                        .take();
+                }
                 let queued = events
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -241,7 +285,17 @@ impl Agent {
             } else if call.name == "app_bundle" {
                 self.app_bundle_tool(&session.id, username, &call.arguments, &mut *emit)
             } else {
-                self.document_tool(&session.id, username, &call.arguments, &mut *emit)
+                self.document_tool_with_publication(
+                    &session.id,
+                    username,
+                    &call.arguments,
+                    &mut *emit,
+                    true,
+                )
+                .map(|(text, publication)| {
+                    generated = publication;
+                    text
+                })
             }
         } else if call.name == "rename_session" {
             // Session metadata is outside the sandbox, but the store
@@ -357,7 +411,7 @@ impl Agent {
         } else {
             execute_tool(&self.sandbox, username, &call.name, &call.arguments, cancel)
         };
-        let (ok, output) = match result {
+        let (mut ok, mut output) = match result {
             Ok(output) => (true, output),
             Err(error) => (false, format!("Error: {error}")),
         };
@@ -368,6 +422,37 @@ impl Agent {
                 }
             }
         }
+        let tool_message = if let Some(publication) = generated {
+            let published = self.store.add_published_file_result(
+                username,
+                &session.id,
+                NewMessage {
+                    role: "tool",
+                    content: &output,
+                    tool_call_id: Some(&call.id),
+                    name: Some(&call.name),
+                    tool_ok: Some(ok),
+                    metadata: Some(&result_metadata),
+                    ..Default::default()
+                },
+                publication,
+            );
+            match published {
+                Ok(message) => Some(message),
+                Err(_) => {
+                    ok = false;
+                    output = if call.name == "document" {
+                        "Error: document revision stored, file publication unavailable"
+                    } else {
+                        "Error: file publication unavailable"
+                    }
+                    .into();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let audit_detail = if let Some((server, tool)) = crate::mcp::parse_full_name(&call.name) {
             format!(
                 "mcp server={server} tool={tool} ok={ok} {}ms",
@@ -378,19 +463,22 @@ impl Agent {
         };
         self.store
             .audit_best_effort(username, "tool", &audit_detail, None);
-        let tool_message = self.store.add_message(
-            &session.id,
-            username,
-            NewMessage {
-                role: "tool",
-                content: &output,
-                tool_call_id: Some(&call.id),
-                name: Some(&call.name),
-                tool_ok: Some(ok),
-                metadata: Some(&result_metadata),
-                ..Default::default()
-            },
-        )?;
+        let tool_message = match tool_message {
+            Some(message) => message,
+            None => self.store.add_message(
+                &session.id,
+                username,
+                NewMessage {
+                    role: "tool",
+                    content: &output,
+                    tool_call_id: Some(&call.id),
+                    name: Some(&call.name),
+                    tool_ok: Some(ok),
+                    metadata: Some(&result_metadata),
+                    ..Default::default()
+                },
+            )?,
+        };
         self.publish_message_added(username, &session.id, &tool_message);
         if !emit(&json!({
             "type": "tool_result",

@@ -45,6 +45,8 @@ pub struct CodeHooks {
     pub ui: SessionHook,
     pub app_bundle: SessionHook,
     pub document: SessionHook,
+    /// Explicit publication is offered only by a real chat Code Mode turn.
+    pub publish_file: Option<SessionHook>,
     pub task: SessionHook,
     /// `None` withholds the `invoke_function` global (e.g. in tests that
     /// never exercise persisted functions).
@@ -148,6 +150,16 @@ fn invoke_hook(context: &Context, name: &str, args: Vec<HostValue>) -> HostResul
             Ok(value) => Ok(HostValue::from_json(&value)),
             Err(message) => Err(HostValue::from(Failure::new("ToolError", message))),
         };
+    }
+    if name == "publish_file" {
+        let hook = hooks.publish_file.as_ref().ok_or_else(|| {
+            HostValue::from(Failure::new("TypeError", "file publication unavailable"))
+        })?;
+        // Publishing may not bypass an existing path-specific read decision.
+        gate_check(context, "read_file", &arguments)?;
+        return hook(&arguments)
+            .map(|text| HostValue::from_json(&Value::String(text)))
+            .map_err(|message| HostValue::from(Failure::new("ToolError", message)));
     }
     let hook = match name {
         "rename_session" => &hooks.rename_session,
@@ -339,6 +351,13 @@ pub fn run_with_discovery(
                     global(&context, "task", true),
                     global(&context, "save_function", true),
                 ]);
+                if context
+                    .hooks
+                    .as_ref()
+                    .is_some_and(|hooks| hooks.publish_file.is_some())
+                {
+                    globals.push(global(&context, "publish_file", true));
+                }
                 if context
                     .hooks
                     .as_ref()

@@ -1,72 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-// Only synthetic chats, receipts and messages. The actual GUI is exercised;
-// the fake transport never invokes a real model or writes server data.
-const initial = [{ id: 1, role: 'assistant', content: 'Synthetic initial answer' }];
-const chat = { id: 'offline-fixture', username: 'admin', title: 'Offline fixture', agent: 'general' };
-const other = { id: 'other-fixture', username: 'admin', title: 'Other fixture', agent: 'general' };
-const text = 'Synthetic retained text';
-
-async function fixture(page, options = {}) {
-  const calls = [];
-  const account = () => options.account || 'admin';
-  const owner = session => ({ ...session, username: account(), ...(options.goal ? { goal: options.goal } : {}) });
-  await page.route('**/api/me', async route => {
-    if (options.meGate) { options.meStarted = true; await options.meGate; }
-    return route.fulfill({ json: {
-      username: options.verifiedAccount || account(), role: 'admin', version: 'fixture', sandbox: 'local', sandboxNetwork: false,
-    } });
-  });
-  await page.route('**/api/health', route => route.fulfill({ json: {
-    ok: true, transcriptPagination: true, sessionMetadata: true, durableTextSubmission: true,
-  } }));
-  await page.route('**/api/agents', route => route.fulfill({ json: { data: [], default: 'general' } }));
-  await page.route('**/api/sessions', route => route.fulfill({ json: { data: options.otherFirst ? [owner(other), owner(chat)] : [owner(chat), owner(other)] } }));
-  await page.route('**/api/sessions/*/metadata', route => {
-    const isOther = route.request().url().includes(other.id);
-    if (!isOther && options.originalUnavailable) return route.fulfill({ status: 404, json: { message: 'Synthetic unavailable chat' } });
-    return route.fulfill({ json: owner(isOther ? other : chat) });
-  });
-  await page.route(url => /^\/api\/sessions\/[^/]+\/messages$/.test(url.pathname) && url.searchParams.has('limit'), route => route.fulfill({
-    json: { messages: options.rows || initial, nextBefore: null },
-  }));
-  await page.route('**/api/sessions/*/children', route => route.fulfill({ json: { data: [] } }));
-  await page.route('**/api/sessions/*/shares', route => route.fulfill({ json: { users: [], public: false } }));
-  await page.route('**/api/sessions/*/browser/control', route => route.fulfill({ json: { control: 'agent' } }));
-  await page.route('**/api/sessions/*/command', async route => {
-    if (!options.commandGate) throw new Error('Unexpected command POST');
-    await options.commandGate;
-    return route.fulfill({ contentType: 'text/event-stream', body: 'data: {\"type\":\"done\"}\n\n' });
-  });
-  await page.route('**/api/events', route => route.fulfill({ contentType: 'text/event-stream', body: ': connected\n\n' }));
-  await page.route(/\/api\/sessions\/[^/]+\/messages$/, async route => {
-    const body = route.request().postDataJSON();
-    calls.push(body);
-    if (options.respond) return options.respond(route, body, calls.length);
-    throw new Error('Unexpected message POST');
-  });
-  await page.goto('/');
-  await expect(page.getByText('Synthetic initial answer', { exact: true })).toBeVisible();
-  return calls;
-}
-
-async function retain(page, context) {
-  await context.setOffline(true);
-  await page.locator('#input').fill(text);
-  await page.locator('#send').click();
-  await expect(page.locator('#pending-text')).toBeVisible();
-  await expect(page.locator('#input')).toHaveValue('');
-  await expect(page.locator('#pending-text-retry')).toBeDisabled();
-}
-
-// A hidden reconnect deliberately consumes the automatic attempt without
-// sending. Existing manual-recovery acceptance remains unchanged.
-async function reconnectHidden(page, context) {
-  await page.evaluate(() => Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' }));
-  await context.setOffline(false);
-  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('hans-pending-text-v1'))?.autoEligible)).toBe(false);
-  await page.evaluate(() => delete document.visibilityState);
-}
+import { initial, text, fixture, retain, reconnectHidden, duplicateOnline, accepted } from './offline-text-fixture.js';
 
 test('offline submit survives same-tab reload; a hidden reconnect stays manual and retries preserve the operation', async ({ page, context }) => {
   const options = { respond: async (route, body, count) => {
@@ -184,22 +118,66 @@ test('current-account verification before retry clears a switched account withou
   expect(calls).toHaveLength(0);
 });
 
-test('expired pending text is cleared on reload without another operation', async ({ page, context }) => {
-  const calls = await fixture(page);
+test('a never-sent message survives a long wait and starts its wire identity only when sent', async ({ page, context }) => {
+  const calls = await fixture(page, { respond: accepted });
   await retain(page, context);
   await reconnectHidden(page, context);
-  await page.evaluate(() => {
+  const old = await page.evaluate(() => {
     const record = JSON.parse(sessionStorage.getItem('hans-pending-text-v1'));
     record.created = Date.now() - 13 * 60 * 60 * 1000;
-    record.operationId = `run-${record.created}-expired-fixture`;
+    record.operationId = `run-${record.created}-${record.operationId.split('-')[2]}`;
     sessionStorage.setItem('hans-pending-text-v1', JSON.stringify(record));
+    return record;
   });
   await page.reload();
-  await expect(page.getByText('Synthetic initial answer', { exact: true })).toBeVisible();
-  await expect(page.locator('#pending-text')).toBeHidden();
-  expect(await page.evaluate(() => sessionStorage.getItem('hans-pending-text-v1'))).toBeNull();
+  await expect(page.locator('#pending-text-preview')).toHaveText(text);
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('hans-pending-text-v1')).operationId)).toBe(old.operationId);
   expect(calls).toHaveLength(0);
+  await page.locator('#pending-text-retry').click();
+  await expect(page.locator('#pending-text-status')).toContainText('Server accepted');
+  expect(calls).toHaveLength(1);
+  const sent = calls[0].operationId.split('-');
+  expect(Number(sent[1])).toBeGreaterThan(old.created + 12 * 60 * 60 * 1000);
+  expect(sent[2]).toBe(old.operationId.split('-')[2]);
+  expect(calls[0].content).toBe(text);
+  const attempted = await page.evaluate(() => JSON.parse(sessionStorage.getItem('hans-pending-text-v1')));
+  expect(attempted.created).toBe(old.created);
+  expect(attempted.operationId).toBe(calls[0].operationId);
+  await page.reload();
+  await expect(page.locator('#pending-text-status')).toContainText('Server accepted');
+  expect(calls).toHaveLength(1);
 });
+
+for (const tag of ['ReceiptExpired', 'ReceiptConflict']) {
+  test(`an unreconciled ${tag} retains the same local text and disarms retry`, async ({ page, context }) => {
+    const calls = await fixture(page, { respond: (route, body, count) => count === 1
+      ? route.abort('failed') : route.fulfill({ status: 409, json: { _tag: tag, message: 'Synthetic refusal' } }) });
+    await retain(page, context);
+    await reconnectHidden(page, context);
+    await page.locator('#pending-text-retry').click();
+    await expect(page.locator('#pending-text-status')).toContainText('Delivery not confirmed');
+    // Simulate elapsed wall-clock time without firing repeated poll timers.
+    await page.clock.setFixedTime(new Date(Date.now() + 13 * 60 * 60 * 1000));
+    await page.reload();
+    await expect(page.locator('#pending-text-preview')).toHaveText(text);
+    expect(calls).toHaveLength(1);
+    await page.locator('#pending-text-retry').click();
+    await expect(page.locator('#pending-text-status')).toContainText('The server could not reconcile');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    await expect(page.locator('#pending-text-retry')).toBeDisabled();
+    await context.setOffline(true);
+    await context.setOffline(false);
+    await page.reload();
+    await expect(page.locator('#pending-text-preview')).toHaveText(text);
+    await expect(page.locator('#pending-text-retry')).toBeDisabled();
+    expect(calls).toHaveLength(2);
+    const blocked = await page.evaluate(() => JSON.parse(sessionStorage.getItem('hans-pending-text-v1')));
+    expect(blocked.stage).toBe('blocked');
+    expect(blocked.operationId).toBe(calls[0].operationId);
+    expect(blocked.text).toBe(text);
+  });
+}
 
 test('ordinary online messages still use the existing streaming contract', async ({ page }) => {
   const calls = await fixture(page, { respond: route => route.fulfill({ contentType: 'text/event-stream',
@@ -234,14 +212,6 @@ test('after reload to another chat, an unavailable original still permits safe l
   expect(calls).toHaveLength(0);
 });
 
-
-const duplicateOnline = page => page.evaluate(() => {
-  window.dispatchEvent(new Event('online'));
-  window.dispatchEvent(new Event('online'));
-});
-const accepted = (route, body) => route.fulfill({ status: 202, json: {
-  delivery: 'durable', operationId: body.operationId, id: 'receipt-fixture', messageId: 2, status: 'started-or-unknown',
-} });
 
 test('foreground reconnect makes one automatic attempt, duplicate events and later reconnects do not resend', async ({ page, context }) => {
   const options = { respond: accepted };

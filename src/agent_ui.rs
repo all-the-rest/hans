@@ -97,6 +97,26 @@ impl Agent {
         args: &Value,
         emit: &mut dyn FnMut(&Value) -> bool,
     ) -> Result<String, String> {
+        self.document_tool_with_publication(session_id, username, args, emit, false)
+            .map(|(text, _)| text)
+    }
+
+    pub(super) fn document_tool_with_publication(
+        &self,
+        session_id: &str,
+        username: &str,
+        args: &Value,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        direct: bool,
+    ) -> Result<(String, Option<crate::asset_store::GeneratedFile>), String> {
+        let publish = match args.get("publish") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if direct => true,
+            Some(Value::Bool(true)) => {
+                return Err("publication requires a direct document tool call".into())
+            }
+            _ => return Err("document.publish must be a boolean".into()),
+        };
         let field = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
@@ -126,6 +146,11 @@ impl Agent {
             content: content.to_string(),
         };
         self.emit_ui(session_id, username, vec![block], emit)?;
-        Ok(format!("Document \"{id}\" stored as revision {revision}."))
+        let publication =
+            publish.then(|| crate::asset_store::GeneratedFile::for_document(revision, content));
+        Ok((
+            format!("Document \"{id}\" stored as revision {revision}."),
+            publication,
+        ))
     }
 }

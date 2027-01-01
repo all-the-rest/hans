@@ -1,4 +1,4 @@
-use super::upload::UploadClock;
+use super::upload::{receipt_counts, ReceiptCounts, UploadClock};
 use super::*;
 
 fn retain(
@@ -510,6 +510,115 @@ fn deleted_original_receipt_retires_after_reference_freshness() {
         )
         .unwrap();
     assert_eq!(count(), 0);
+}
+
+#[test]
+fn detached_receipt_releases_only_live_session_slot() {
+    let fixture = Fixture::new();
+    let store = fixture.open(Crypto::new([9; 32]));
+    let session = store.create_session("fixture", "Asset").unwrap();
+    let other_session = store.create_session("fixture", "Other session").unwrap();
+    let other_owner = store.create_session("other", "Other owner").unwrap();
+    retain(&store, "fixture", &session.id, "retained.bin", b"x").unwrap();
+    let deleted = retain(&store, "fixture", &session.id, "removed.bin", b"y").unwrap();
+    retain(&store, "fixture", &other_session.id, "other.bin", b"z").unwrap();
+    retain(&store, "other", &other_owner.id, "other.bin", b"q").unwrap();
+    let cancelled = store
+        .begin_asset_upload(
+            "fixture",
+            &session.id,
+            &asset_id().unwrap(),
+            crate::db::now_ms(),
+            "cancelled.bin",
+            1,
+        )
+        .unwrap();
+    assert!(store
+        .cancel_asset_upload("fixture", &session.id, &cancelled.id)
+        .unwrap());
+    store
+        .begin_asset_upload(
+            "fixture",
+            &session.id,
+            &asset_id().unwrap(),
+            crate::db::now_ms(),
+            "pending.bin",
+            1,
+        )
+        .unwrap();
+    let counts = || {
+        receipt_counts(
+            &store.connection(),
+            "fixture",
+            &session.id,
+            crate::db::now_ms(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        counts(),
+        ReceiptCounts {
+            session: 4,
+            owner: 5,
+            pending: 1,
+            global: 6,
+        }
+    );
+    assert!(store
+        .remove_original_asset("fixture", &session.id, &deleted)
+        .unwrap());
+    assert_eq!(
+        counts(),
+        ReceiptCounts {
+            session: 3,
+            owner: 5,
+            pending: 1,
+            global: 6,
+        }
+    );
+    let replacement = retain(&store, "fixture", &session.id, "removed.bin", b"y").unwrap();
+    assert_ne!(replacement, deleted);
+    assert_eq!(
+        counts(),
+        ReceiptCounts {
+            session: 4,
+            owner: 6,
+            pending: 1,
+            global: 7,
+        }
+    );
+}
+
+// Pure accounting assertions: no bulk uploads or resource pressure.
+#[test]
+fn receipt_admission_keeps_existing_physical_and_pending_limits() {
+    let allowed = ReceiptCounts {
+        session: 63,
+        owner: 255,
+        pending: 1,
+        global: 1023,
+    };
+    assert!(allowed.has_capacity());
+    assert!(!ReceiptCounts {
+        session: 64,
+        ..allowed
+    }
+    .has_capacity());
+    assert!(!ReceiptCounts {
+        owner: 256,
+        ..allowed
+    }
+    .has_capacity());
+    assert!(!ReceiptCounts {
+        global: 1024,
+        ..allowed
+    }
+    .has_capacity());
+    assert!(!ReceiptCounts {
+        pending: 2,
+        ..allowed
+    }
+    .has_capacity());
 }
 
 #[test]

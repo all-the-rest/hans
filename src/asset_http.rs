@@ -325,7 +325,7 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
             let _reservation = permit(owner)?;
             let original = app
                 .store
-                .original_asset(owner, session, id)
+                .download_asset(owner, session, id)
                 .map_err(store_error)?
                 .ok_or_else(|| HttpError::new(404, "Not found"))?;
             audit(app, owner, "asset.download", &format!("{session}:{id}"), ip);
@@ -333,6 +333,21 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
             // is never a response header, media assertion or host path.
             let headers = attachment_headers(original.bytes.len(), cookie);
             write_original_response(stream, &headers, &original.bytes);
+            Ok(())
+        }
+        (Some("preview"), "GET") => {
+            let _reservation = permit(owner)?;
+            let original = app
+                .store
+                .generated_preview_asset(owner, session, id)
+                .map_err(store_error)?
+                .ok_or_else(|| HttpError::new(404, "Not found"))?;
+            // Decode and re-encode bounded raster pixels only. Never serve the
+            // original inline, even when its label claims to be an image.
+            let image = crate::image_rendition::normalize_image(&original.bytes)
+                .map_err(|_| HttpError::new(404, "No image preview"))?;
+            let headers = response_headers(200, image.mime, image.bytes.len(), cookie);
+            write_original_response(stream, &headers, &image.bytes);
             Ok(())
         }
         (None, "DELETE") => {
