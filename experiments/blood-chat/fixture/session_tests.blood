@@ -1,0 +1,71 @@
+namespace hans_blood_fixture
+
+test "session metadata lists recent activity with stable tie boundary and archive display" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        assert list_fixture_sessions(2,.None,true)?.sessions.is_empty()
+        create_named_fixture_session("fixture-a","Alpha",10)?
+        create_named_fixture_session("fixture-b","Beta",10)?
+        create_named_fixture_session("fixture-c","Gamma",20)?
+        let first=list_fixture_sessions(2,.None,true)?
+        assert first.sessions.len()==2 && first.sessions[0].id=="fixture-c" && first.sessions[1].id=="fixture-b"
+        let .Some(cursor)=first.nextBefore else {assert false;return}
+        assert cursor.updated_at==10 && cursor.id=="fixture-b"
+        let remaining=list_fixture_sessions(2,.Some(cursor),true)?
+        assert remaining.sessions.len()==1 && remaining.sessions[0].id=="fixture-a" && remaining.nextBefore.is_none()
+        rename_fixture_session("fixture-a","Alpha renamed",30)?
+        set_fixture_archived("fixture-b",true,31)?
+        let all=list_fixture_sessions(8,.None,true)?
+        assert all.sessions[0].id=="fixture-b" && all.sessions[0].archived
+        let active=list_fixture_sessions(8,.None,false)?
+        assert active.sessions.len()==2 && active.sessions[0].id=="fixture-a" && active.sessions[0].title=="Alpha renamed"
+        assert active.sessions[0].created_at==10 && active.sessions[0].updated_at==30
+        set_fixture_archived("fixture-b",false,32)?
+        assert list_fixture_sessions(8,.None,false)?.sessions.len()==3
+        assert (try rename_fixture_session("fixture-a","stale",1)) is .Err(sql.Error.Usage)
+        assert get_fixture_session("fixture-a")?.title=="Alpha renamed"
+        assert (try list_fixture_sessions(0,.None,true)) is .Err(sql.Error.Usage)
+        assert (try list_fixture_sessions(9,.None,true)) is .Err(sql.Error.Usage)
+        assert (try list_fixture_sessions(1,.Some(SessionCursor {updated_at:0,id:"invalid/id"}),true)) is .Err(sql.Error.Usage)
+    }
+}
+test "fixture turns update only their own session and replay leaves metadata unchanged" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_named_fixture_session("fixture-a","A",1)?
+        create_named_fixture_session("fixture-b","B",2)?
+        let a=append_fixture_turn("fixture-a","client-one","ordinary a",5)?
+        let b=append_fixture_turn("fixture-b","client-one","ordinary b",7)?
+        assert a.user_id!=b.user_id
+        assert append_fixture_turn("fixture-a","client-one","ordinary a",99)?==a
+        assert get_fixture_session("fixture-a")?.updated_at==5 && get_fixture_session("fixture-b")?.updated_at==7
+        assert transcript_page("fixture-a",1,.None)?.messages[0].content=="ordinary a"
+        assert transcript_page("fixture-b",1,.None)?.messages[0].content=="ordinary b"
+        rename_fixture_session("fixture-a","A changed",10)?
+        assert get_fixture_session("fixture-b")?.title=="B"
+        assert (try get_fixture_session("missing")) is .Err(sql.Error.NotFound)
+    }
+}
+test "ordinary older synthetic schema backfills metadata without replacing sessions and survives reopen" {
+    provide {std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,std.sys.Random.Live} {
+        let temp=std.r#test.TempDir.with_prefix("hans_fixture_sessions")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("fixture.sqlite3")?
+        provide {sql.sqlite.Open(path,.{})} {
+            // Exact prior fixture table, no real Hans schema or data.
+            sql.exec_script("CREATE TABLE fixture_sessions(id TEXT PRIMARY KEY NOT NULL); INSERT INTO fixture_sessions VALUES('old-fixture');")?
+            ensure_fixture_schema()?
+            let old=get_fixture_session("old-fixture")?
+            assert old.title=="old-fixture" && old.created_at==0 && !old.archived
+            rename_fixture_session("old-fixture","Retained fixture",5)?
+            set_fixture_archived("old-fixture",true,6)?
+        }
+        provide {sql.sqlite.Open(path,.{})} {
+            ensure_fixture_schema()?
+            let old=get_fixture_session("old-fixture")?
+            assert old.title=="Retained fixture" && old.archived && old.updated_at==6
+            assert sql"SELECT count(*) FROM fixture_sessions".scalar<i64>()?==1
+            assert list_fixture_sessions(1,.None,false)?.sessions.is_empty()
+        }
+    }
+}

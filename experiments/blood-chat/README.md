@@ -17,9 +17,14 @@ unchanged.
   the pair. Same test identity with different content is refused.
 - Complete-turn keyset pages, chronological rows, user-message cursor in
   the same fixture session, nextBefore string, bounded 1–100 turn limit.
-- Native CLI uses only a new in-memory synthetic fixture, prints a fixed
-  JSON example and accepts no arguments. File-persistence tests use only
-  new temporary database files with the experiment's distinct fixture tables.
+- Local session metadata: stable IDs, title/rename, activity time, archive
+  display, and bounded session-list keyset pages ordered by recent activity
+  and ID. Archive is only a display flag, not an execution or access policy;
+  a cursor is a boundary, not a frozen snapshot across later edits.
+- Native CLI uses only a new in-memory synthetic fixture and prints fixed
+  JSON examples. It accepts no arguments or the single `--sessions` switch.
+  File-persistence tests use only new temporary databases with the
+  experiment's distinct fixture tables.
 
 This borrows the ordinary pagination shape from the prepared Hans
 `src/db_transcript_page.rs` contract. It is not the actual Hans encrypted
@@ -46,16 +51,19 @@ blood --frozen test --engine native
 mkdir -p target
 blood --frozen build hans_blood_fixture.main -o target/hans-blood-fixture
 ./target/hans-blood-fixture
+./target/hans-blood-fixture --sessions
 ```
 
 The sample prints the latest complete fixed synthetic pair and a cursor
-for the older pair. No network is needed for use. The workspace is not
+for the older pair. The session switch prints fixed local metadata after a
+rename and archive display change. No network is needed for use. The workspace is not
 included in the existing Rust build or release.
 
 ## Observed verification (Linux x86_64)
 
 Blood 0.0.30 frozen check and lint succeeded (zero lint findings); all
-four native tests passed. The native CLI built to 5,044,632 bytes and
-returned the expected latest pair (IDs 3 and 4, cursor "3"); supplying
-an extra argument returned exit status 2. This is not a size comparison
+seven native tests passed. The native CLI built to 5,065,112 bytes.
+The default output was byte-identical to the previous native fixture
+(IDs 3 and 4, cursor "3"); the session mode reported the expected rename,
+ordering and archive flag. An unsupported argument returned exit status 2. This is not a size comparison
 with production Hans, since the implemented scope is much smaller.

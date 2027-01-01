@@ -1,0 +1,84 @@
+namespace hans_blood_fixture
+@derive(sql.Row)
+struct FixtureSessionId { id:str }
+@derive(sql.Row,std.Json,Eq)
+pub struct SessionInfo {
+    id:str
+    title:str
+    created_at:i64
+    updated_at:i64
+    archived:bool
+}
+@derive(std.Json,Eq)
+pub struct SessionCursor {
+    updated_at:i64
+    id:str
+}
+@derive(std.Json,Eq)
+pub struct SessionPage {
+    sessions:Vec<SessionInfo> = []
+    nextBefore:Option<SessionCursor> = .None
+}
+fn valid_fixture_title(title:str)->bool { !title.is_empty() && title.len()<=200u64 }
+// Only the synthetic fixture schema, not a production Hans migration.
+fn ensure_fixture_session_meta() needs {sql.Db} fails {sql.Error} {
+    sql.tx_write(|mut tx:sql.Tx| -> () {
+        let _=tx.exec(sql"CREATE TABLE IF NOT EXISTS fixture_session_meta(id TEXT PRIMARY KEY NOT NULL REFERENCES fixture_sessions(id),title TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)))")?
+        let rows=tx.query_as<FixtureSessionId>(sql"SELECT id FROM fixture_sessions ORDER BY id ASC LIMIT 9")?
+        if rows.len()>MAX_SESSIONS.to_u64() {fail sql.Error.Usage}
+        for row in rows {
+            let id=row.id
+            if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_session_meta WHERE id=$id")? == 0 {
+                let _=tx.exec(sql"INSERT INTO fixture_session_meta(id,title,created_at,updated_at,archived) VALUES($id,$id,0,0,0)")?
+            }
+        }
+    })?
+}
+pub fn create_named_fixture_session(id:str,title:str,at:i64) needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(id)||!valid_fixture_title(title)||at<0 {fail sql.Error.Usage}
+    sql.tx_write(|mut tx:sql.Tx| -> () {
+        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_sessions")? >= MAX_SESSIONS {fail sql.Error.Usage}
+        let _=tx.exec(sql"INSERT INTO fixture_sessions(id) VALUES($id)")?
+        let _=tx.exec(sql"INSERT INTO fixture_session_meta(id,title,created_at,updated_at,archived) VALUES($id,$title,$at,$at,0)")?
+    })?
+}
+pub fn get_fixture_session(id:str)->SessionInfo needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(id) {fail sql.Error.Usage}
+    sql"SELECT id,title,created_at,updated_at,archived FROM fixture_session_meta WHERE id=$id".query_one<SessionInfo>()?
+}
+pub fn rename_fixture_session(id:str,title:str,at:i64) needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(id)||!valid_fixture_title(title)||at<0 {fail sql.Error.Usage}
+    sql.tx_write(|mut tx:sql.Tx| -> () {
+        let old=tx.query_one<SessionInfo>(sql"SELECT id,title,created_at,updated_at,archived FROM fixture_session_meta WHERE id=$id")?
+        if at<old.updated_at {fail sql.Error.Usage}
+        let _=tx.exec(sql"UPDATE fixture_session_meta SET title=$title,updated_at=$at WHERE id=$id")?
+    })?
+}
+pub fn set_fixture_archived(id:str,archived:bool,at:i64) needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(id)||at<0 {fail sql.Error.Usage}
+    sql.tx_write(|mut tx:sql.Tx| -> () {
+        let old=tx.query_one<SessionInfo>(sql"SELECT id,title,created_at,updated_at,archived FROM fixture_session_meta WHERE id=$id")?
+        if at<old.updated_at {fail sql.Error.Usage}
+        let archived_value:i64=if archived {1}else{0}
+        let _=tx.exec(sql"UPDATE fixture_session_meta SET archived=$archived_value,updated_at=$at WHERE id=$id")?
+    })?
+}
+// Latest activity first, stable id tie-break; cursor is a keyset boundary,
+// not a frozen snapshot across later edits. Archived is only display metadata.
+pub fn list_fixture_sessions(limit:i64,before:Option<SessionCursor>,include_archived:bool)->SessionPage needs {sql.Db} fails {sql.Error} {
+    if limit<1||limit>MAX_SESSIONS {fail sql.Error.Usage}
+    let before_at=std.i64.MAX
+    let before_id="~" // sorts after every valid fixture ASCII id
+    if before is .Some(cursor) {
+        if cursor.updated_at<0||!valid_fixture_id(cursor.id) {fail sql.Error.Usage}
+        before_at=cursor.updated_at; before_id=cursor.id.clone()
+    }
+    let count=limit+1
+    let show_archived:i64=if include_archived {1}else{0}
+    let rows=sql"SELECT id,title,created_at,updated_at,archived FROM fixture_session_meta WHERE ($show_archived=1 OR archived=0) AND (updated_at<$before_at OR (updated_at=$before_at AND id<$before_id)) ORDER BY updated_at DESC,id DESC LIMIT $count".query_as<SessionInfo>()?
+    let take=std.num.min(rows.len(),limit.to_u64())
+    let page=SessionPage {}
+    for i in 0..take {page.sessions.push(rows[i].clone())}
+    if rows.len()>take && take>0 {let last=rows[take-1];page.nextBefore=.Some(SessionCursor {updated_at:last.updated_at,id:last.id.clone()})}
+    page
+}

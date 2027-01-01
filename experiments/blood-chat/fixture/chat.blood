@@ -37,13 +37,10 @@ fn valid_fixture_id(value:str)->bool {
 }
 pub fn ensure_fixture_schema() needs {sql.Db} fails {sql.Error} {
     sql.exec_script("CREATE TABLE IF NOT EXISTS fixture_sessions(id TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS fixture_turns(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES fixture_sessions(id), client_id TEXT NOT NULL, UNIQUE(session_id,client_id)); CREATE TABLE IF NOT EXISTS fixture_messages(id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES fixture_turns(id), role TEXT NOT NULL CHECK(role IN ('user','assistant')), content TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(turn_id,role)); CREATE INDEX IF NOT EXISTS fixture_messages_turn ON fixture_messages(turn_id,id);")?
+    ensure_fixture_session_meta()?
 }
 pub fn create_fixture_session(id:str) needs {sql.Db} fails {sql.Error} {
-    if !valid_fixture_id(id) {fail sql.Error.Usage}
-    sql.tx_write(|mut tx:sql.Tx| -> () {
-        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_sessions")? >= MAX_SESSIONS {fail sql.Error.Usage}
-        let _=tx.exec(sql"INSERT INTO fixture_sessions(id) VALUES($id)")?
-    })?
+    create_named_fixture_session(id,id,0)?
 }
 fn fixture_reply(content:str)->str { "Fixture reply: ${content}" }
 fn load_turn(tx:sql.Tx,turn_id:i64)->Vec<Message> needs {sql.Db} fails {sql.Error} {
@@ -66,6 +63,8 @@ pub fn append_fixture_turn(session_id:str,client_id:str,text:str,at:i64)->TurnRe
         let user=tx.returning_one<IdRow>(sql"INSERT INTO fixture_messages(turn_id,role,content,created_at) VALUES($turn,'user',$text,$at) RETURNING id")?.id
         let answer=fixture_reply(text)
         let assistant=tx.returning_one<IdRow>(sql"INSERT INTO fixture_messages(turn_id,role,content,created_at) VALUES($turn,'assistant',$answer,$at) RETURNING id")?.id
+        let changed=tx.exec(sql"UPDATE fixture_session_meta SET updated_at=CASE WHEN updated_at<$at THEN $at ELSE updated_at END WHERE id=$session_id")?
+        if changed!=1 {fail sql.Error.Usage}
         TurnReceipt {user_id:user,assistant_id:assistant}
     })?
 }
