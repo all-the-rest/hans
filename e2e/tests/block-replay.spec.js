@@ -175,6 +175,8 @@ test('distinct unkeyed UI blocks survive both event and stored replay', async ({
 test('document revision downloads the selected UTF-8 content', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('#sessions .session').first()).toBeVisible();
+  await expect(page.locator('#title')).not.toHaveText('Hans');
+  await expect(page.locator('#wrap')).toBeVisible();
   const first = 'Grüße — first revision\n' + 'Long text '.repeat(100);
   const second = 'Second revision';
   await page.evaluate(({ first, second }) => window.hansRenderBlocks([
@@ -182,6 +184,8 @@ test('document revision downloads the selected UTF-8 content', async ({ page }) 
     { kind: 'document', id: 'download-proof', title: 'Notes', revision: 2, content: second },
   ]), { first, second });
   const card = page.locator('.doc-card[data-doc-id="download-proof"]');
+  await expect(card).toBeVisible();
+  await expect(card.getByLabel('Diff to revision').locator('option')).toHaveCount(2);
   await card.getByLabel('Diff to revision').selectOption('1');
   const event = page.waitForEvent('download');
   await card.getByRole('button', { name: 'Download r1 (.txt)' }).click();
