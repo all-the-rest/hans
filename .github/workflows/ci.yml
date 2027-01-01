@@ -102,10 +102,23 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  backend-variant:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build both shipped image variants
+        run: |
+          docker build -t hans:variant-web .
+          docker build --build-arg HANS_EMBEDDED_WEB_UI=0 -t hans:variant-backend .
+      - name: Verify binary separation and API smoke
+        run: bash scripts/check-image-variants.sh hans:variant-web hans:variant-backend
+
   # Preserve the existing required "test" check as a fail-closed result gate.
   test:
     if: always()
-    needs: [test-checks, test-shards, test-serial-fork]
+    needs: [test-checks, test-shards, test-serial-fork, backend-variant]
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -116,8 +129,10 @@ jobs:
           CHECKS: ${{ needs.test-checks.result }}
           SHARDS: ${{ needs.test-shards.result }}
           FORK: ${{ needs.test-serial-fork.result }}
+          BACKEND: ${{ needs.backend-variant.result }}
         run: |
           set -euo pipefail
+          test "$BACKEND" = success
           case "$IS_FORK" in
             true)
               test "$FORK" = success

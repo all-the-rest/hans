@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "embedded-web-ui")]
 const UI: &str = include_str!("../assets/ui.html");
 
 use crate::http_io::{
@@ -146,6 +147,7 @@ fn route(
     let public_allowed = app.config.sharing.enabled && app.config.sharing.allow_public;
     let grants_allowed = app.config.sharing.enabled;
 
+    #[cfg(feature = "embedded-web-ui")]
     if path == "/" && request.method == "GET" {
         let mut headers =
             response_headers(200, "text/html; charset=utf-8", UI.len(), cookie.as_deref());

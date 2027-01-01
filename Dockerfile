@@ -16,7 +16,12 @@ COPY plugins ./plugins
 # the manifest. Keep this list in sync with path dependencies in Cargo.toml.
 COPY ui-blocks ./ui-blocks
 COPY vendor/psychoscript ./vendor/psychoscript
-RUN cargo build --release --locked
+ARG HANS_EMBEDDED_WEB_UI=1
+RUN case "$HANS_EMBEDDED_WEB_UI" in \
+      1) cargo build --release --locked ;; \
+      0) cargo build --release --locked --no-default-features ;; \
+      *) echo "HANS_EMBEDDED_WEB_UI must be 0 or 1" >&2; exit 1 ;; \
+    esac
 
 FROM debian:bookworm-slim
 RUN apt-get update \

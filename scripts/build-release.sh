@@ -2,7 +2,7 @@
 # Build the Hans release artifacts:
 #   dist/hans-<version>-linux-<arch>.tar.gz  (single executable + docs)
 #   dist/hans-<version>-linux-<arch>.tar.gz.sha256
-#   docker image hans:<version> and hans:latest
+#   docker images hans:<version>, hans:latest and hans:<version>-backend
 #
 # The binary is extracted from the Docker image so the standalone tarball has
 # the same Debian bookworm/glibc 2.36 floor as the image on every build host.
@@ -25,6 +25,7 @@ bundle="dist/release/hans-$version-linux-$arch"
 
 echo "==> building the Docker image (also the source of the release binary)"
 docker build -t "hans:$version" -t hans:latest .
+docker build --build-arg HANS_EMBEDDED_WEB_UI=0 -t "hans:$version-backend" .
 
 echo "==> extracting the release binary"
 cid=$(docker create "hans:$version")
@@ -49,4 +50,4 @@ tar -C dist/release -czf "dist/hans-$version-linux-$arch.tar.gz" "hans-$version-
 echo
 echo "artifacts:"
 ls -lh "dist/hans-$version-linux-$arch.tar.gz" "dist/hans-$version-linux-$arch.tar.gz.sha256"
-echo "docker: hans:$version, hans:latest"
+echo "docker: hans:$version, hans:latest, hans:$version-backend"
