@@ -109,6 +109,8 @@ fn replace_invalidates_old_and_fails_pending() {
         .attach("alice", "ses_1", "browser", 4, json!({}))
         .unwrap();
     let old_id = first.attachment_id.clone();
+    // A live-only subscription must be in place before the worker can publish.
+    let sub = bus.subscribe("alice", None);
     let runner = {
         let registry = registry.clone();
         std::thread::spawn(move || {
@@ -123,7 +125,6 @@ fn replace_invalidates_old_and_fails_pending() {
         })
     };
     // Wait for the pending command to be queued (control event).
-    let sub = bus.subscribe("alice", None);
     let control = next_control(&sub);
     assert_eq!(control["type"], "attachment.control");
     let request_id = control["data"]["requestId"].as_str().unwrap().to_string();
