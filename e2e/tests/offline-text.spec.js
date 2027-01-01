@@ -119,6 +119,26 @@ test('pending text stays scoped to the current chat; explicit discard does not s
   expect(calls).toHaveLength(0);
 });
 
+test('failed local discard keeps the pending message available across reload', async ({ page, context }) => {
+  const calls = await fixture(page);
+  await retain(page, context);
+  await reconnectHidden(page, context);
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'sessionStorage', {
+      configurable: true,
+      get() { throw new DOMException('Synthetic storage denial', 'SecurityError'); },
+    });
+  });
+  await page.locator('#pending-text-discard').click();
+  await expect(page.locator('#status')).toContainText('Could not discard the local copy');
+  await expect(page.locator('#pending-text')).toBeVisible();
+  await expect(page.locator('#pending-text-discard')).toBeEnabled();
+  await page.reload();
+  await expect(page.locator('#pending-text')).toBeVisible();
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('hans-pending-text-v1')).text)).toBe(text);
+  expect(calls).toHaveLength(0);
+});
+
 test('a different verified account cannot inherit the tab-local pending text', async ({ page, context }) => {
   const options = {};
   const calls = await fixture(page, options);
