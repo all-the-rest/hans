@@ -2472,11 +2472,15 @@
       && (!value.autoEligible || value.stage === "pending");
   }
 
-  function clearPendingText() {
+  function clearPendingText(requireRemoval) {
+    try { sessionStorage.removeItem(pendingKey); } catch (error) {
+      // Explicit discard can be retried; account changes and expiry must still forget the item.
+      if (requireRemoval) return false;
+    }
     clearTimeout(pendingExpiryTimer);
     pendingExpiryTimer = null;
     pendingText = null;
-    try { sessionStorage.removeItem(pendingKey); } catch (error) {}
+    return true;
   }
 
   function expirePendingText() {
@@ -2665,7 +2669,10 @@
   pendingDiscard.addEventListener("click", function () {
     if (!pendingForAccount() || pendingSending) return;
     if (pendingText.stage !== "pending" && !window.confirm("Discard only the local copy? This does not cancel any server turn.")) return;
-    clearPendingText();
+    if (!clearPendingText(true)) {
+      setStatus("Could not discard the local copy. The message is still pending. Try again.");
+      return;
+    }
     syncComposer();
     setStatus("Local pending copy discarded.");
   });
