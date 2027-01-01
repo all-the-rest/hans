@@ -112,6 +112,7 @@
   }
   header h1 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #status { color: var(--muted); font-size: 12px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   /* Compact user chip in the chat header; the sidebar footer keeps its own
      username text, with the role exposed via its title. */
   #user-tile {
@@ -197,8 +198,8 @@
   .wrap { max-width: 860px; margin: 0 auto; display: grid; gap: 14px; }
   .wrap[hidden] { display: none; }
   #history-controls { display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
-  #history-controls[hidden], #history-load[hidden] { display: none; }
-  #history-load, .app-placeholder button { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+  #history-controls[hidden], #history-load[hidden], #history-refresh[hidden] { display: none; }
+  #history-load, #history-refresh, .app-placeholder button { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
   #history-load:disabled { opacity: .6; cursor: default; }
   .app-placeholder { display: grid; place-items: center; background: var(--panel-2); }
   .msg { display: grid; gap: 4px; }
@@ -292,6 +293,9 @@
   .progress-step { color: var(--muted); font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; }
   .progress-step.done { color: var(--ok); }
   .progress-step.error { color: var(--danger); }
+  #pending-text { padding: 8px 22px; background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; }
+  #pending-text button { margin: 4px 8px 0 0; font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+  #pending-text button:disabled { opacity: 0.5; }
   form#composer { display: flex; gap: 10px; align-items: stretch; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
     flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
@@ -387,7 +391,7 @@
   <main>
     <header>
       <button id="menu" type="button" aria-label="Toggle session list" aria-controls="sessions-panel" aria-expanded="false">☰</button>
-      <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span>
+      <h1 id="title">Hans</h1><span id="status" role="status" aria-live="polite" aria-atomic="true"></span><span id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
       <span id="user-tile" aria-label="Current user"><span id="user-avatar" aria-hidden="true"></span><span id="user-tile-name"></span><span id="user-tile-role"></span></span>
       <button id="share-button" type="button" aria-controls="sharing" aria-expanded="false" title="Session sharing" hidden>Share</button>
     </header>
@@ -442,9 +446,15 @@
     </section>
     <div id="history-controls" hidden>
       <button id="history-load" type="button">Load older messages</button>
-      <span id="history-status" role="status" aria-live="polite"></span>
+      <button id="history-refresh" type="button" hidden>Refresh recent messages</button>
+      <span id="history-status"></span>
     </div>
-    <section id="messages"></section>
+    <section id="messages" tabindex="-1"></section>
+    <section id="pending-text" hidden aria-label="Pending offline message">
+      <div id="pending-text-status"></div>
+      <button id="pending-text-retry" type="button">Retry same message</button>
+      <button id="pending-text-discard" type="button">Discard local copy</button>
+    </section>
     <form id="composer" aria-busy="false">
       <textarea id="input" placeholder="Ask Hans to inspect, build or change something in your workspace…"></textarea>
       <div class="composer-actions">
@@ -484,14 +494,18 @@
   var historyControls = $("history-controls");
   var historyLoad = $("history-load");
   var historyStatus = $("history-status");
+  var historyRefresh = $("history-refresh");
+  var snapshotTimer = null;
   messagesEl.addEventListener("scroll", function () {
     followTail = messagesEl.scrollHeight - messagesEl.clientHeight - messagesEl.scrollTop < 48;
+    if (followTail && history && history.refreshNeeded) scheduleSnapshot();
   });
   var inputEl = $("input");
   var sendEl = $("send");
   var stopEl = $("stop");
   var composerEl = $("composer");
   var statusEl = $("status");
+  var announcerEl = $("announcer");
   var agentEl = $("agent");
   var panelEl = $("sessions-panel");
   var menuEl = $("menu");
@@ -509,6 +523,23 @@
   var browserDetachEl = $("browser-detach");
   var eventStreamStarted = false;
   var eventStreamAbort = null;
+  var eventRetry = null;
+  // Set whenever an event-stream attempt ends without a healthy live stream.
+  // The next healthy handshake reconciles the gap exactly once; the initial
+  // healthy handshake never triggers a redundant snapshot.
+  var eventNeedsRecovery = false;
+  var eventActivity = 0;
+  var durableTextSupported = false;
+  var pendingText = null;
+  var pendingSending = false;
+  var pendingExpiryTimer = null;
+  var pendingKey = "hans-pending-text-v1";
+  var pendingWindow = 12 * 60 * 60 * 1000;
+  var pendingLimit = 128 * 1024;
+  var pendingPanel = $("pending-text");
+  var pendingStatus = $("pending-text-status");
+  var pendingRetry = $("pending-text-retry");
+  var pendingDiscard = $("pending-text-discard");
 
   function setDrawer(open) {
     panelEl.classList.toggle("open", open);
@@ -552,6 +583,7 @@
         if (!response.ok) {
           var error = new Error((data && data.message) || ("HTTP " + response.status));
           error.status = response.status;
+          error.tag = data && data._tag;
           throw error;
         }
         return data;
@@ -569,6 +601,14 @@
 
   function setStatus(text) { statusEl.textContent = text || ""; }
 
+  // `#history-status` and `#pending-text-status` live inside containers that are
+  // hidden while idle, so their own live regions are unreliable for assistive
+  // technology. Mirror their messages into this always-mounted polite region.
+  function announce(text) {
+    var next = text || "";
+    if (announcerEl.textContent !== next) announcerEl.textContent = next;
+  }
+
   // One place controls the single action button and the composer's busy
   // semantics: Send while idle, Stop while a turn runs. They never appear
   // together, so 390px users do not see a dead second action. No SSE exit
@@ -577,7 +617,8 @@
   function syncComposer() {
     sendEl.hidden = state.busy;
     stopEl.hidden = !state.busy;
-    sendEl.disabled = state.busy || state.opening;
+    sendEl.disabled = state.busy || state.opening || pendingForSession();
+    renderPendingText();
     stopEl.disabled = !state.busy || state.stopping;
     composerEl.setAttribute("aria-busy", String(state.busy));
     ["goal-pause", "goal-resume", "goal-verify", "goal-clear"].forEach(function (id) {
@@ -589,6 +630,10 @@
     state.busy = !!busy;
     if (!state.busy) state.stopping = false;
     syncComposer();
+    if (history && history.refreshNeeded) {
+      updateHistoryControls();
+      if (!state.busy) scheduleSnapshot();
+    }
   }
 
   function setStopStatus(text) {
@@ -1503,6 +1548,10 @@
           event.stopPropagation();
           if (!confirm("Delete this session and its messages?")) return;
           api("/api/sessions/" + encodeURIComponent(session.id), { method: "DELETE" }).then(function () {
+            if (pendingForAccount() && pendingText.session === session.id) {
+              clearPendingText();
+              syncComposer();
+            }
             if (state.session && state.session.id === session.id) {
               openSeq += 1;
               streamSeq += 1;
@@ -1834,6 +1883,13 @@
   function handleBusEvent(event) {
     if (!plainObject(event) || !plainObject(event.data)) return;
     var data = event.data;
+    if (event.type === "resync_required") { markSnapshotNeeded(); return; }
+    // Reconcile on terminal notifications, not token-by-token updates. The local turn owns its live rendering.
+    if (event.type === "run.finished" || event.type === "run.interrupted" || event.type === "run.failed") {
+      if (!state.busy && history && history.seq === openSeq && data.sessionId === history.id
+          && (state.opening || sessionCurrent(history.id, history.seq))) markSnapshotNeeded();
+      return;
+    }
     if (!state.session || data.sessionId !== state.session.id) return;
     if (event.type === "browser.frame") {
       browserFrame(data);
@@ -1851,13 +1907,14 @@
     }
   }
 
-  function consumeEventStream(body) {
+  function consumeEventStream(body, controller) {
     var reader = body.getReader();
     var decoder = new TextDecoder();
     var buffer = "";
     function pump() {
       return reader.read().then(function (result) {
-        if (result.done) return;
+        if (result.done || eventStreamAbort !== controller) { reader.cancel().catch(function () {}); return; }
+        eventActivity = Date.now();
         buffer += decoder.decode(result.value, { stream: true });
         var blocks = buffer.split("\n\n");
         buffer = blocks.pop();
@@ -1880,20 +1937,59 @@
   }
 
   function connectEventStream() {
-    if (eventStreamAbort) return;
+    if (eventStreamAbort || !navigator.onLine || !eventStreamStarted) return;
+    clearTimeout(eventRetry);
+    eventRetry = null;
     var controller = new AbortController();
     eventStreamAbort = controller;
     fetch("/api/events", { credentials: "same-origin", signal: controller.signal })
       .then(function (response) {
-        if (!response.ok || !response.body) return null;
-        return consumeEventStream(response.body);
+        if (eventStreamAbort !== controller) return null;
+        if (!response.ok || !response.body) {
+          eventNeedsRecovery = true;
+          return null;
+        }
+        eventActivity = Date.now();
+        // A fresh stream cannot prove that all events across the gap were seen.
+        if (eventNeedsRecovery) {
+          eventNeedsRecovery = false;
+          markSnapshotNeeded();
+        }
+        return consumeEventStream(response.body, controller).then(function () {
+          // A stream that ends or fails may have hidden events; reconcile on
+          // the next healthy handshake rather than on this EOF.
+          if (eventStreamAbort === controller) eventNeedsRecovery = true;
+        });
       })
-      .catch(function () {})
+      .catch(function () {
+        if (eventStreamAbort === controller) eventNeedsRecovery = true;
+      })
       .then(function () {
-        if (eventStreamAbort === controller) eventStreamAbort = null;
-        if (eventStreamStarted) setTimeout(connectEventStream, 5000);
+        if (eventStreamAbort !== controller) return;
+        eventStreamAbort = null;
+        if (eventStreamStarted && navigator.onLine) eventRetry = setTimeout(connectEventStream, 5000);
       });
   }
+
+  function restartEventStream() {
+    clearTimeout(eventRetry);
+    eventRetry = null;
+    var previous = eventStreamAbort;
+    eventStreamAbort = null;
+    if (previous) {
+      eventNeedsRecovery = true;
+      previous.abort();
+    }
+    connectEventStream();
+  }
+  window.addEventListener("offline", restartEventStream);
+  window.addEventListener("online", restartEventStream);
+  window.addEventListener("pageshow", function (event) {
+    if (event.persisted) restartEventStream();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && Date.now() - eventActivity >= 20000) restartEventStream();
+  });
 
   function browserOnSession() {
     browserDetach(true);
@@ -1971,11 +2067,14 @@
     if (sessionAbort) sessionAbort.abort();
     sessionAbort = null;
     history = null;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = null;
     updateHistoryControls();
   }
 
   function clearVisibleSession() {
     state.session = null;
+    renderPendingText();
     state.subagents = [];
     state.subagentStatus = {};
     renderSubagents();
@@ -2001,14 +2100,23 @@
   }
 
   function updateHistoryControls() {
-    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited);
+    var showRefresh = !!(history && history.refreshNeeded && isOwner());
+    historyControls.hidden = !history || !(history.pending || history.error || history.nextBefore || history.legacyLimited || showRefresh || history.refreshing);
+    historyRefresh.hidden = !showRefresh;
+    historyRefresh.disabled = !!(state.busy || state.opening || (history && (history.pending || history.refreshing)));
     historyLoad.hidden = !history || !(history.error || history.nextBefore);
-    historyLoad.disabled = !!(history && history.pending);
+    historyLoad.disabled = !!(history && (history.pending || history.refreshing));
     historyLoad.textContent = history && history.error
       ? (history.failedInitial ? "Retry transcript" : "Retry older messages") : "Load older messages";
     historyStatus.textContent = !history ? "" : history.pending === "initial" ? "Loading recent transcript…"
-      : history.pending === "older" ? "Loading older messages…" : history.error || (history.legacyLimited
+      : history.pending === "older" ? "Loading older messages…" : history.refreshing ? "Refreshing recent transcript…"
+      : showRefresh ? "New or recovered updates available. Refresh replaces the recent view; older messages can be loaded again and open widgets may reset." : history.error || (history.legacyLimited
         ? "Server does not support history paging; at most 1,000 messages are shown." : "");
+    announceStatus();
+  }
+
+  function announceStatus() {
+    announce([pendingStatus.textContent, historyStatus.textContent].filter(Boolean).join(" "));
   }
 
   function historyError(error) {
@@ -2052,6 +2160,83 @@
     });
   }
 
+  // Refresh only the recent idle transcript automatically. A reader who loaded older
+  // pages or has interactive output keeps their current view and an explicit refresh action.
+  function markSnapshotNeeded() {
+    if (!history || !state.pagedHistory) return;
+    // Invalidation during opening is retained on the target history object;
+    // ownership and session generation are verified before any snapshot fetch.
+    history.refreshNeeded = true;
+    updateHistoryControls();
+    if (state.opening || !sessionCurrent(history.id, history.seq)) return;
+    scheduleSnapshot();
+  }
+
+  function scheduleSnapshot() {
+    if (snapshotTimer !== null) return;
+    snapshotTimer = setTimeout(function () { snapshotTimer = null; refreshLatestSnapshot(); }, 80);
+  }
+
+  function refreshLatestSnapshot(explicit) {
+    var current = history;
+    function readerBusy() {
+      return current.loadedOlder || !followTail || Object.keys(state.apps).length || Object.keys(state.documents).length;
+    }
+    if (!current || !current.refreshNeeded || !state.pagedHistory || !state.session || !isOwner()
+        || state.busy || state.opening || current.pending || current.refreshing || (!explicit && readerBusy())) return;
+    var id = current.id;
+    var seq = current.seq;
+    var turn = streamSeq;
+    var goalSeq = goalEventSeq;
+    var refreshFocused = document.activeElement === historyRefresh;
+    current.refreshNeeded = false;
+    current.refreshing = true;
+    updateHistoryControls();
+    Promise.all([fetchMetadata(id, sessionAbort.signal), fetchTranscriptPage(id, null, sessionAbort.signal)])
+      .then(function (result) {
+        if (history !== current || !sessionCurrent(id, seq)) return;
+        current.refreshing = false;
+        // Never paint a snapshot over a newly launched turn, scrolled reader or widget.
+        if (state.busy || streamSeq !== turn || (!explicit && readerBusy())) {
+          current.refreshNeeded = true;
+          updateHistoryControls();
+          if (!state.busy) scheduleSnapshot();
+          return;
+        }
+        state.session = result[0];
+        syncComposer();
+        $("title").textContent = (state.session.agent && state.session.agent !== "general" ? "[" + state.session.agent + "] " : "") + (state.session.title || "Untitled session");
+        if (goalSeq === goalEventSeq) renderGoal(state.session.goal || null);
+        // Focus may have moved while the snapshot was loading.
+        var active = document.activeElement;
+        var activeId = active && active.id;
+        var activeInMessages = !!(active && messagesEl.contains(active));
+        var activePanelIndex = active && panelEl.contains(active)
+          ? Array.prototype.indexOf.call(panelEl.querySelectorAll("button"), active) : -1;
+        renderSessions();
+        renderStored(result[1].messages);
+        current.nextBefore = result[1].nextBefore;
+        current.loadedOlder = false;
+        current.error = "";
+        updateHistoryControls();
+        var focusNow = document.activeElement;
+        if (!focusNow || focusNow === document.body) {
+          var focusTarget = activeId ? $(activeId) : null;
+          if (!focusTarget && activePanelIndex >= 0) focusTarget = panelEl.querySelectorAll("button")[activePanelIndex];
+          if ((!focusTarget || focusTarget.disabled || focusTarget.hidden)
+              && (refreshFocused || activeInMessages || activePanelIndex >= 0)) focusTarget = messagesEl;
+          if (focusTarget && !focusTarget.disabled && !focusTarget.hidden) focusTarget.focus({ preventScroll: true });
+        }
+        if (current.refreshNeeded) scheduleSnapshot();
+      }).catch(function (error) {
+        if (history !== current || !sessionCurrent(id, seq)) return;
+        current.refreshing = false;
+        current.refreshNeeded = true;
+        if (accessLost(error)) { openSession(id, true); return; }
+        updateHistoryControls();
+      });
+  }
+
   function finishOpen(session, page) {
     state.session = session;
     state.opening = false;
@@ -2067,7 +2252,10 @@
     history.pending = null;
     history.nextBefore = page.nextBefore;
     history.legacyLimited = !state.pagedHistory && page.messages.length >= 1000;
+    // A non-owner must not keep a pending refresh action or announcement.
+    if (!isOwner()) history.refreshNeeded = false;
     updateHistoryControls();
+    if (history.refreshNeeded) scheduleSnapshot();
     loadSubagents(session.id);
     loadShares();
     browserOnSession();
@@ -2079,7 +2267,7 @@
     if (!preserveDrawer) setDrawer(false);
     var seq = beginSessionChange();
     $("title").textContent = "Hans";
-    history = { id: id, seq: seq, pending: "initial", nextBefore: null, error: "", failedInitial: false, legacyLimited: false };
+    history = { id: id, seq: seq, pending: "initial", nextBefore: null, error: "", failedInitial: false, legacyLimited: false, refreshNeeded: false };
     updateHistoryControls();
     var signal = sessionAbort.signal;
     var request = state.pagedHistory
@@ -2107,7 +2295,7 @@
 
   function loadOlder() {
     var current = history;
-    if (!current || current.pending) return;
+    if (!current || current.pending || current.refreshing) return;
     if (current.failedInitial) { openSession(current.id, true); return; }
     if (current.nextBefore === null || !sessionCurrent(current.id, current.seq)) return;
     var before = current.nextBefore;
@@ -2117,6 +2305,7 @@
     fetchTranscriptPage(current.id, before, sessionAbort.signal).then(function (page) {
       if (history !== current || !sessionCurrent(current.id, current.seq)) return;
       prependStored(page.messages);
+      current.loadedOlder = true;
       current.nextBefore = page.nextBefore;
       current.pending = null;
       updateHistoryControls();
@@ -2136,6 +2325,9 @@
     });
   }
   historyLoad.addEventListener("click", loadOlder);
+  // An explicit refresh replaces transcript rows, not the current session or
+  // browser attachment. It uses the same generation guard as a silent refresh.
+  historyRefresh.addEventListener("click", function () { refreshLatestSnapshot(true); });
 
   function newSession() {
     if (state.busy) return;
@@ -2146,6 +2338,8 @@
       if (seq !== openSeq) return;
       state.session = session;
       state.opening = false;
+      history = { id: session.id, seq: seq, pending: null, nextBefore: null, error: "", failedInitial: false, legacyLimited: false, refreshNeeded: false };
+      updateHistoryControls();
       composerEl.hidden = false;
       syncComposer();
       sharingEl.hidden = true;
@@ -2254,11 +2448,236 @@
     }
   }
 
+  // Tab-local, explicit submitted text only. A never-attempted submission
+  // may make one foreground reconnect attempt, never an automatic retry.
+  // Stable identity and consumed eligibility are persisted before any POST.
+  function pendingForAccount() {
+    return !!(pendingText && state.me && pendingText.owner === state.me.username);
+  }
+
+  function pendingForSession() {
+    return pendingForAccount() && isOwner() && pendingText.session === state.session.id;
+  }
+
+  function validPendingText(value) {
+    return plainObject(value) && typeof value.owner === "string" && typeof value.session === "string"
+      && typeof value.text === "string" && value.text.length > 0 && value.text.trim() === value.text && value.text.charAt(0) !== "/"
+      && new TextEncoder().encode(value.text).length <= pendingLimit
+      && Number.isSafeInteger(value.created) && value.created > 0 && value.created <= Date.now()
+      && typeof value.operationId === "string"
+      && value.operationId.indexOf("run-" + value.created + "-") === 0
+      && /^[a-zA-Z0-9_-]{1,128}$/.test(value.operationId)
+      && typeof value.autoEligible === "boolean"
+      && ["pending", "attempted", "accepted"].indexOf(value.stage) !== -1
+      && (!value.autoEligible || value.stage === "pending");
+  }
+
+  function clearPendingText() {
+    clearTimeout(pendingExpiryTimer);
+    pendingExpiryTimer = null;
+    pendingText = null;
+    try { sessionStorage.removeItem(pendingKey); } catch (error) {}
+  }
+
+  function expirePendingText() {
+    if (!pendingText) return;
+    if (Date.now() >= pendingText.created && Date.now() - pendingText.created < pendingWindow) { schedulePendingExpiry(); return; }
+    var visible = pendingForAccount();
+    clearPendingText();
+    syncComposer();
+    if (visible) setStatus("Offline message retry expired; local copy cleared. Review the transcript before sending again.");
+  }
+
+  function schedulePendingExpiry() {
+    clearTimeout(pendingExpiryTimer);
+    if (pendingText) pendingExpiryTimer = setTimeout(expirePendingText, Math.max(0, pendingText.created + pendingWindow - Date.now()));
+  }
+
+  function loadPendingText() {
+    try {
+      var raw = sessionStorage.getItem(pendingKey);
+      if (!raw) return;
+      if (raw.length > pendingLimit * 6 + 4096) { clearPendingText(); return; }
+      var value = JSON.parse(raw);
+      if (!validPendingText(value) || !state.me || value.owner !== state.me.username || !durableTextSupported) {
+        clearPendingText();
+        return;
+      }
+      if (Date.now() - value.created >= pendingWindow) {
+        clearPendingText();
+        setStatus("Offline message retry expired; local copy cleared. Review the transcript before sending again.");
+        return;
+      }
+      // Loading a prior tab record never arms automatic delivery. A user
+      // can still manually reconcile the same stable operation.
+      pendingText = Object.assign({}, value, { autoEligible: false });
+      storePendingText(pendingText);
+      schedulePendingExpiry();
+    } catch (error) { clearPendingText(); }
+  }
+
+  function storePendingText(value) {
+    try {
+      sessionStorage.setItem(pendingKey, JSON.stringify(value));
+      pendingText = value;
+      schedulePendingExpiry();
+      return true;
+    } catch (error) { return false; }
+  }
+
+  function renderPendingText() {
+    var visible = pendingForAccount();
+    var current = pendingForSession();
+    pendingPanel.hidden = !visible;
+    pendingRetry.hidden = !current;
+    pendingDiscard.disabled = pendingSending;
+    if (!visible) { pendingStatus.textContent = ""; announceStatus(); return; }
+    // Do not display another chat's text, title or identifier. Recovery is
+    // available to the same verified account even if the chat is unavailable.
+    if (!current) {
+      pendingStatus.textContent = "This tab has a pending message for another or unavailable chat. Reopen that chat to retry, or discard the local copy.";
+      pendingRetry.disabled = true;
+      announceStatus();
+      return;
+    }
+    pendingStatus.textContent = pendingText.stage === "accepted"
+      ? "Server accepted this message. The turn may be running or its outcome unknown. Check the same receipt manually."
+      : pendingText.stage === "attempted"
+      ? "Delivery not confirmed. Retry only this same operation, or review the transcript before discarding."
+      : pendingText.autoEligible
+      ? "Submitted offline. Retained in this tab for up to 12 hours. One foreground reconnect attempt in this open chat; otherwise retry manually."
+      : "Submitted offline. Retained in this tab for up to 12 hours; retry manually.";
+    pendingRetry.textContent = pendingText.stage === "accepted" ? "Check same receipt" : "Retry same message";
+    pendingRetry.disabled = pendingSending || !navigator.onLine || state.busy || state.opening;
+    announceStatus();
+  }
+
+  function retainOfflineText(text) {
+    expirePendingText();
+    if (!durableTextSupported || !isOwner() || text.charAt(0) === "/") {
+      setStatus("Offline retention requires an open owned chat and plain text; the input was not cleared.");
+      return;
+    }
+    if (pendingText) {
+      setStatus("This tab already has a pending message. Resolve it before retaining another.");
+      return;
+    }
+    if (new TextEncoder().encode(text).length > pendingLimit) {
+      setStatus("Offline text exceeds 128 KiB; the input was not cleared.");
+      return;
+    }
+    var created = Date.now();
+    try {
+      var nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+      if (!storePendingText({ owner: state.me.username, session: state.session.id, text: text,
+        created: created, operationId: "run-" + created + "-" + nonce, stage: "pending", autoEligible: true })) throw new Error("storage");
+    } catch (error) { setStatus("Could not retain offline text in this tab; the input was not cleared."); return; }
+    inputEl.value = "";
+    inputEl.style.height = "auto";
+    syncComposer();
+  }
+
+  function foreground() {
+    return document.visibilityState === "visible" && !document.hidden;
+  }
+
+  function consumeAutoEligibility() {
+    if (!pendingForAccount() || !pendingText.autoEligible || pendingText.stage !== "pending") return false;
+    var consumed = Object.assign({}, pendingText, { autoEligible: false });
+    if (storePendingText(consumed)) return true;
+    // Fail closed on storage errors. No automatic request without a recorded
+    // consumed flag; a reload also disarms any surviving record.
+    pendingText = consumed;
+    schedulePendingExpiry();
+    syncComposer();
+    return false;
+  }
+
+  function onPendingReconnect() {
+    expirePendingText();
+    if (!navigator.onLine || !consumeAutoEligibility()) { syncComposer(); return; }
+    syncComposer();
+    // Consume on the first observed reconnect, even if the chat is currently
+    // hidden, busy or unavailable. Never defer to a later/background event.
+    if (!foreground() || !pendingForSession() || state.busy || state.opening || pendingSending) return;
+    return retryPendingText(true);
+  }
+
+  function retryPendingText(automatic) {
+    expirePendingText();
+    if (!durableTextSupported || !pendingForSession() || !navigator.onLine || pendingSending || state.busy || state.opening) return;
+    if (automatic && (!foreground() || pendingText.stage !== "pending" || pendingText.autoEligible)) return;
+    if (pendingText.autoEligible && !consumeAutoEligibility()) return;
+    var item = pendingText;
+    var seq = openSeq;
+    function current() { return pendingText === item && pendingForSession() && sessionCurrent(item.session, seq); }
+    pendingSending = true;
+    syncComposer();
+    // Reconfirm the ordinary account/session before an explicit retry. The
+    // stored operation and browser scope are never credentials or authority.
+    return api("/api/me").then(function (me) {
+      // A verified account change invalidates this retained item even if the
+      // user selected another chat while the identity check was in flight.
+      if (pendingText !== item) return null;
+      if (!me || me.username !== item.owner) { durableTextSupported = false; clearPendingText(); syncComposer(); return null; }
+      if (!current()) return null;
+      return fetchMetadata(item.session);
+    }).then(function (session) {
+      // Async checks may span session selection, another turn, expiry or a
+      // background transition. Recheck all admission conditions immediately
+      // before persisting the attempt and submitting the existing operation.
+      expirePendingText();
+      if (!session || !current() || !durableTextSupported || state.busy || state.opening || !navigator.onLine
+          || (automatic && (!foreground() || item.stage !== "pending" || item.autoEligible))) return null;
+      if (session.username !== item.owner) { clearPendingText(); syncComposer(); return null; }
+      var attempted = Object.assign({}, item, { stage: item.stage === "accepted" ? "accepted" : "attempted", autoEligible: false });
+      if (!storePendingText(attempted)) throw new Error("Could not update local pending state; no request sent");
+      item = attempted;
+      return api("/api/sessions/" + encodeURIComponent(item.session) + "/messages", {
+        method: "POST", body: { delivery: "durable", operationId: item.operationId, content: item.text }
+      });
+    }).then(function (receipt) {
+      if (!receipt || pendingText !== item) return;
+      if (!plainObject(receipt) || receipt.delivery !== "durable" || receipt.operationId !== item.operationId
+          || typeof receipt.id !== "string" || !Number.isSafeInteger(receipt.messageId)
+          || ["started-or-unknown", "completed", "interrupted", "failed"].indexOf(receipt.status) === -1) {
+        throw new Error("Invalid delivery receipt; review the transcript or retry the same operation");
+      }
+      var visible = current();
+      if (receipt.status === "started-or-unknown") {
+        if (!storePendingText(Object.assign({}, item, { stage: "accepted" }))) throw new Error("Could not update local receipt state");
+      } else {
+        clearPendingText();
+        if (visible) setStatus("Offline message receipt: " + receipt.status + ".");
+      }
+      if (visible) markSnapshotNeeded();
+    }).catch(function (error) {
+      if (pendingText !== item) return;
+      var visible = current();
+      if (error && (accessLost(error) || error.tag === "ReceiptExpired" || error.tag === "ReceiptConflict")) {
+        clearPendingText();
+        if (visible) setStatus("Pending message cannot be retried. Review the transcript before sending again.");
+      } else if (visible) setStatus("Delivery not confirmed; the same operation is retained for manual retry.");
+    }).finally(function () { pendingSending = false; syncComposer(); });
+  }
+
+  pendingRetry.addEventListener("click", function () { retryPendingText(false); });
+  pendingDiscard.addEventListener("click", function () {
+    if (!pendingForAccount() || pendingSending) return;
+    if (pendingText.stage !== "pending" && !window.confirm("Discard only the local copy? This does not cancel any server turn.")) return;
+    clearPendingText();
+    syncComposer();
+    setStatus("Local pending copy discarded.");
+  });
+  window.addEventListener("online", onPendingReconnect);
+  window.addEventListener("offline", syncComposer);
+
   function send(event) {
     event.preventDefault();
     if (state.busy || state.opening) return;
     var text = inputEl.value.trim();
-    if (!text) return;
+    if (!text || pendingForSession()) return;
+    if (!navigator.onLine) { retainOfflineText(text); return; }
     if (!state.session) {
       userOpened = true;
       var seq = beginSessionChange();
@@ -2439,6 +2858,8 @@
     if (!plainObject(health) || health.ok !== true) throw new Error("Could not negotiate transcript capabilities");
     state.pagedHistory = health.transcriptPagination === true && health.sessionMetadata === true;
     state.me = me;
+    durableTextSupported = health.durableTextSubmission === true;
+    loadPendingText();
     syncShareButton();
     $("user").textContent = me.username;
     $("user").title = "Role: " + me.role;
@@ -2463,6 +2884,7 @@
     syncComposer();
     showEmpty();
   }).catch(function (error) {
+    if (accessLost(error)) clearPendingText();
     state.opening = false;
     syncComposer();
     showError(error);

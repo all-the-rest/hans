@@ -59,6 +59,7 @@ pub(crate) fn stream_step(
     cancel: &Arc<AtomicBool>,
     effective_model: Option<&str>,
     classify_native: bool,
+    vision: Option<&crate::provider::NativeVisionInput<'_>>,
     emit: &mut dyn FnMut(&Value) -> bool,
 ) -> Result<(Message, Vec<ToolCall>), StreamStepError> {
     let draft_meta = json!({"streaming": true, "model": effective_model});
@@ -123,7 +124,17 @@ pub(crate) fn stream_step(
                 cancel_flag.store(true, Ordering::Relaxed);
             }
         };
-        let result = if classify_native {
+        let result = if let Some(vision) = vision {
+            provider.chat_for_session_vision(
+                &session.id,
+                username,
+                messages,
+                tools,
+                cancel,
+                &mut on_delta,
+                vision,
+            )
+        } else if classify_native {
             provider.chat_for_session_classified(
                 &session.id,
                 username,

@@ -36,6 +36,38 @@ impl SandboxChild {
         self.child.stdout.take()
     }
 
+    /// Bounded exit confirmation for an internal, fixed one-shot operation.
+    /// Callers must never use it to treat the start of a child as success.
+    pub(super) fn finish_bounded(
+        &mut self,
+        timeout: std::time::Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<std::process::ExitStatus, String> {
+        use std::sync::atomic::Ordering;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || std::time::Instant::now() >= deadline
+            {
+                self.terminate();
+                return Err("one-shot sandbox operation interrupted".into());
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    // The internal one-shot operation has no descendants.
+                    // try_wait has reaped the direct child.
+                    self.terminated = true;
+                    return Ok(status);
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => {
+                    self.terminate();
+                    return Err("cannot confirm one-shot sandbox result".into());
+                }
+            }
+        }
+    }
+
     /// Kill the helper/command process group and reap the child. Idempotent.
     pub fn terminate(&mut self) {
         if self.terminated {

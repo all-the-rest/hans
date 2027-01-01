@@ -55,6 +55,62 @@ impl Agent {
         model_override: Option<String>,
         pins: &crate::run_pins::RunPins,
     ) -> Result<Message, String> {
+        self.run_unlocked_with_message(
+            session,
+            username,
+            text,
+            emit,
+            cancel,
+            depth,
+            model_override,
+            pins,
+            None,
+        )
+    }
+
+    /// The receipt consumer has already persisted the exact user row and
+    /// recorded the durable start. Reuse the normal event/turn lifecycle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_unlocked_with_message(
+        &self,
+        session: &Session,
+        username: &str,
+        text: &str,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        cancel: &Arc<AtomicBool>,
+        depth: u32,
+        model_override: Option<String>,
+        pins: &crate::run_pins::RunPins,
+        accepted_message: Option<crate::queue_run_store::AcceptedUserMessage>,
+    ) -> Result<Message, String> {
+        self.run_unlocked_with_assets(
+            session,
+            username,
+            text,
+            emit,
+            cancel,
+            depth,
+            model_override,
+            pins,
+            accepted_message,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_unlocked_with_assets(
+        &self,
+        session: &Session,
+        username: &str,
+        text: &str,
+        emit: &mut dyn FnMut(&Value) -> bool,
+        cancel: &Arc<AtomicBool>,
+        depth: u32,
+        model_override: Option<String>,
+        pins: &crate::run_pins::RunPins,
+        accepted_message: Option<crate::queue_run_store::AcceptedUserMessage>,
+        assets: Option<&crate::prepared_turn_assets::PreparedTurnAssets>,
+    ) -> Result<Message, String> {
         if text.trim().is_empty() {
             return Err("message must not be empty".to_string());
         }
@@ -79,6 +135,8 @@ impl Agent {
             depth,
             model_override,
             pins,
+            accepted_message,
+            assets,
         );
         match result {
             Ok(message) => {

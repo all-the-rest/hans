@@ -422,3 +422,6 @@ fn corrupt_goal_state_is_a_500_for_the_owner_not_a_masked_null() {
     .unwrap();
     assert_eq!(detail(&server, &admin, &id)["goal"], Value::Null);
 }
+
+#[path = "support/durable_goal_cases.rs"]
+mod durable_goal_cases;

@@ -1,7 +1,7 @@
 name: LLM Fixture consumer contract
 on:
   pull_request:
-    branches: [main]
+    # Path-filtered synthetic contract must also run on stacked PRs.
     paths:
       - tests/llm_fixture.rs
       - tests/fixtures/llm-fixture/**

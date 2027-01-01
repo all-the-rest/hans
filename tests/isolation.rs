@@ -792,3 +792,118 @@ fn concurrent_sandbox_ensure_first_start_is_serialized_per_user() {
 
 #[path = "isolation/browser_profile.rs"]
 mod browser_profile;
+
+#[test]
+fn confined_asset_writer_ordinary_lifecycle() {
+    use sha2::{Digest, Sha256};
+    use std::process::{Child, ExitStatus, Stdio};
+
+    fn worker(dirs: &hans::sandbox::Dirs, id: &str, size: usize) -> Child {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hans"));
+        command
+            .arg("sandbox-exec")
+            .arg("--workspace")
+            .arg(&dirs.workspace)
+            .arg("--tmp")
+            .arg(&dirs.tmp)
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string());
+        if dirs.uid > 0 {
+            command.arg("--uid").arg(dirs.uid.to_string());
+            command.arg("--gid").arg(dirs.gid.to_string());
+        }
+        command
+            .arg("--")
+            .arg("hans-internal-asset-writer")
+            .arg("write")
+            .arg(id)
+            .arg(size.to_string())
+            .current_dir(&dirs.workspace)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("ordinary confined asset worker")
+    }
+
+    fn finish(child: &mut Child) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ordinary asset worker timed out");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn submit(dirs: &hans::sandbox::Dirs, id: &str, bytes: &[u8]) -> ExitStatus {
+        let mut child = worker(dirs, id, bytes.len());
+        let mut input = child.stdin.take().unwrap();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        input.write_all(digest.as_bytes()).unwrap();
+        input.write_all(bytes).unwrap();
+        drop(input);
+        finish(&mut child)
+    }
+
+    let data = temp_dir("ordinary-asset-writer");
+    let sandbox = sandbox(data.clone());
+    let dirs = sandbox.ensure("assetfixture").unwrap();
+    let original = b"\x00\xff\x01original";
+    let id = "11111111111111111111111111111111";
+    let path = dirs
+        .workspace
+        .join(".hans-assets")
+        .join(format!("{id}.bin"));
+    assert!(submit(&dirs, id, original).success());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    // Lost result / ordinary explicit repeat must not overwrite an intact copy.
+    assert!(submit(&dirs, id, original).success());
+    assert_eq!(submit(&dirs, id, b"other").code(), Some(3));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let incomplete_id = "22222222222222222222222222222222";
+    let mut incomplete = worker(&dirs, incomplete_id, 4);
+    let mut input = incomplete.stdin.take().unwrap();
+    input
+        .write_all(format!("{:x}", Sha256::digest(b"abcd")).as_bytes())
+        .unwrap();
+    input.write_all(b"ab").unwrap();
+    drop(input);
+    assert!(!finish(&mut incomplete).success());
+    assert!(!dirs
+        .workspace
+        .join(".hans-assets")
+        .join(format!("{incomplete_id}.bin"))
+        .exists());
+
+    let cancelled_id = "33333333333333333333333333333333";
+    let mut cancelled = worker(&dirs, cancelled_id, 4);
+    let mut input = cancelled.stdin.take().unwrap();
+    input
+        .write_all(format!("{:x}", Sha256::digest(b"abcd")).as_bytes())
+        .unwrap();
+    input.write_all(b"ab").unwrap();
+    // Cancellation before the complete input: no successful publication.
+    cancelled.kill().unwrap();
+    drop(input);
+    assert!(!cancelled.wait().unwrap().success());
+    assert!(!dirs
+        .workspace
+        .join(".hans-assets")
+        .join(format!("{cancelled_id}.bin"))
+        .exists());
+    assert!(!dirs
+        .workspace
+        .join(".hans-assets")
+        .join(format!("{cancelled_id}.pending"))
+        .exists());
+    std::fs::remove_dir_all(data).unwrap();
+}

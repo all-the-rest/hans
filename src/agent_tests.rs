@@ -1,3 +1,4 @@
+use super::tool_recovery_impl::to_provider_messages;
 use super::*;
 use crate::db::ToolCall;
 

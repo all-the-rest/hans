@@ -102,6 +102,12 @@ Live use needs a real tunnel profile; that smoke test is tracked in
 issue #14 and stays an open gate on hosts without one. See
 [clients/tunnel/README.md](../../clients/tunnel/README.md).
 
+## Retained files and explicit image input
+
+Clients integrating file uploads and selected image analysis should use the
+[retained-file API contract](../retained-files.md). It distinguishes storing an
+original, making a workspace copy and sending an image to a model.
+
 ## Typed UI blocks
 
 Transcripts are structured, not just text. Every client renders the same

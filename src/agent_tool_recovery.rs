@@ -382,6 +382,15 @@ pub(super) fn older_interrupted_outcomes(history: &[Message], cutoff: i64) -> us
 /// them, even for repaired legacy transcripts. Unlinked results are never
 /// sent as orphan tool messages.
 pub(super) fn to_provider_messages(history: &[Message]) -> Result<Vec<Value>, String> {
+    to_provider_messages_indexed(history, None).map(|(messages, _)| messages)
+}
+
+/// Bind an explicitly accepted user row by its durable transcript ID, never
+/// by text or position in the stored history.
+pub(super) fn to_provider_messages_indexed(
+    history: &[Message],
+    current_id: Option<i64>,
+) -> Result<(Vec<Value>, Option<usize>), String> {
     let start = history
         .iter()
         .position(|message| message.role == "user")
@@ -393,9 +402,15 @@ pub(super) fn to_provider_messages(history: &[Message]) -> Result<Vec<Value>, St
         .map(|message| (message.id, message))
         .collect();
     let mut messages = Vec::new();
+    let mut current = None;
     for message in visible {
         match message.role.as_str() {
-            "user" => messages.push(json!({"role": "user", "content": message.content})),
+            "user" => {
+                if current_id == Some(message.id) {
+                    current = Some(messages.len());
+                }
+                messages.push(json!({"role": "user", "content": message.content}));
+            }
             "assistant" => {
                 let calls = message.tool_calls.as_deref().unwrap_or(&[]);
                 if calls.is_empty() {
@@ -443,5 +458,5 @@ pub(super) fn to_provider_messages(history: &[Message]) -> Result<Vec<Value>, St
             _ => {} // tool results already emitted adjacent to their declarations
         }
     }
-    Ok(messages)
+    Ok((messages, current))
 }

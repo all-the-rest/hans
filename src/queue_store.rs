@@ -43,6 +43,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|error| format!("cannot migrate session_queue.delivered_at: {error}"))?;
     }
+    crate::queue_receipt_store::ensure_schema(conn)?;
+    crate::queue_run_store::ensure_schema(conn)?;
     Ok(())
 }
 
