@@ -1,0 +1,48 @@
+namespace hans_blood_fixture
+const MAX_SEARCH_ROWS:u64 = 500
+@derive(std.Json,Eq)
+pub struct SearchHit {
+    sessionId:str
+    messageId:i64
+    role:str
+    snippet:str
+}
+@derive(std.Json,Eq)
+pub struct SearchResult {
+    chats:Vec<SearchHit> = []
+    truncated:bool = false
+}
+fn search_snippet(line:str)->str {
+    let clean=line.trim()
+    if std.text.char_count(clean)<=200u64 {return clean.clone()}
+    let end:u64=0
+    for _i in 0..200u64 {end += std.text.scalar_len(clean.byte(end))}
+    clean[0..end].clone()
+}
+// Explicit synthetic session only. A local read model, not an auth boundary.
+pub fn search_fixture_chat(session_id:str,raw:str,limit:i64)->SearchResult needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(session_id)||raw.len()>1024u64||limit<1||limit>200 {fail sql.Error.Usage}
+    let query=raw.trim()
+    if query.is_empty()||std.text.char_count(query)>200u64 {fail sql.Error.Usage}
+    let needle=std.text.lower(query)
+    sql.tx(|mut tx:sql.Tx| -> SearchResult {
+        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_sessions WHERE id=$session_id")? != 1 {fail sql.Error.NotFound}
+        let rows=tx.query_as<Message>(sql"SELECT m.id,m.role,m.content,m.created_at FROM fixture_messages m JOIN fixture_turns t ON m.turn_id=t.id WHERE t.session_id=$session_id ORDER BY m.id DESC LIMIT 501")?
+        let take=std.num.min(rows.len(),MAX_SEARCH_ROWS)
+        let result=SearchResult {truncated:rows.len()>take}
+        for offset in 0..take {
+            let row=rows[take-offset-1]
+            for line in row.content.lines() {
+                if !std.text.lower(line).contains(needle) {continue}
+                if result.chats.len()>=limit.to_u64() {result.truncated=true;return result}
+                result.chats.push(SearchHit {sessionId:session_id.clone(),messageId:row.id,role:row.role.clone(),snippet:search_snippet(line)})
+            }
+        }
+        result
+    })?
+}
+// A search reference is resolved by both stable IDs, never by text matching.
+pub fn fixture_message_reference(session_id:str,message_id:i64)->Message needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(session_id)||message_id<=0 {fail sql.Error.Usage}
+    sql"SELECT m.id,m.role,m.content,m.created_at FROM fixture_messages m JOIN fixture_turns t ON t.id=m.turn_id WHERE t.session_id=$session_id AND m.id=$message_id".query_one<Message>()?
+}

@@ -2,9 +2,19 @@ namespace hans_blood_fixture
 pub fn main()->u8 needs {std.sys.Env,std.sys.Stdio} fails {sql.Error,std.sys.IoError} {
     let args=std.os.args()
     let show_sessions=args.len()==1 && args[0]=="--sessions"
-    if !args.is_empty() && !show_sessions {return 2u8}
+    let show_search=args.len()==1 && args[0]=="--search"
+    if !args.is_empty() && !show_sessions && !show_search {return 2u8}
     provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
         ensure_fixture_schema()?
+        if show_search {
+            create_fixture_session("search-demo")?
+            let receipt=append_fixture_turn("search-demo","fixture-one","Hello from the local synthetic fixture",1)?
+            let result=search_fixture_chat("search-demo","hello",10)?
+            if fixture_message_reference("search-demo",receipt.user_id)?.content!="Hello from the local synthetic fixture" {return 1u8}
+            std.sys.Stdio.write_out(std.json.encode(result))?
+            std.sys.Stdio.write_out("\n")?
+            return 0u8
+        }
         if show_sessions {
             create_named_fixture_session("alpha","Alpha",10)?
             create_named_fixture_session("beta","Beta",20)?

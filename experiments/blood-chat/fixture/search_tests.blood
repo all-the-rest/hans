@@ -1,0 +1,45 @@
+namespace hans_blood_fixture
+
+test "synthetic chat search is case insensitive, line based and resolves stable references" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_fixture_session("fixture-a")?;create_fixture_session("fixture-b")?
+        let a=append_fixture_turn("fixture-a","client","  ÄPFEL  \nordinary second line",1)?
+        let b=append_fixture_turn("fixture-b","client","Äpfel elsewhere",2)?
+        let found=search_fixture_chat("fixture-a","  äpfel  ",200)?
+        assert found.chats.len()==2 && !found.truncated
+        assert found.chats[0].sessionId=="fixture-a" && found.chats[0].messageId==a.user_id && found.chats[0].snippet=="ÄPFEL"
+        assert found.chats[1].messageId==a.assistant_id
+        assert fixture_message_reference("fixture-a",a.user_id)?.content=="  ÄPFEL  \nordinary second line"
+        assert (try fixture_message_reference("fixture-a",b.user_id)) is .Err(sql.Error.NotFound)
+        assert search_fixture_chat("fixture-a","elsewhere",200)?.chats.is_empty()
+        let limited=search_fixture_chat("fixture-a","äpfel",1)?
+        assert limited.chats.len()==1 && limited.truncated
+        assert !search_fixture_chat("fixture-a","äpfel",2)?.truncated
+        assert get_fixture_session("fixture-a")?.updated_at==1
+        assert sql"SELECT count(*) FROM fixture_messages".scalar<i64>()?==4
+    }
+}
+test "search snippets retain whole Unicode scalars and validate ordinary query bounds" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?;create_fixture_session("fixture")?
+        let line=std.text.repeat("ä",201u64)
+        let _=append_fixture_turn("fixture","client",line,1)?
+        let found=search_fixture_chat("fixture","Ä",200)?
+        assert found.chats.len()==2 && std.text.char_count(found.chats[0].snippet)==200u64
+        assert found.chats[0].snippet==std.text.repeat("ä",200u64)
+        assert (try search_fixture_chat("fixture","  ",1)) is .Err(sql.Error.Usage)
+        assert (try search_fixture_chat("fixture",std.text.repeat("x",201u64),1)) is .Err(sql.Error.Usage)
+        assert (try search_fixture_chat("fixture","ä",0)) is .Err(sql.Error.Usage)
+        assert (try search_fixture_chat("missing","ä",1)) is .Err(sql.Error.NotFound)
+    }
+}
+test "search reports an incomplete recent window rather than claiming absence" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?;create_fixture_session("fixture")?
+        let _=append_fixture_turn("fixture","old","old marker",1)?
+        for i in 0..250u64 {let _=append_fixture_turn("fixture","item-${i}","newer filler",i.to_i64()+2)?}
+        let result=search_fixture_chat("fixture","old marker",200)?
+        assert result.chats.is_empty() && result.truncated
+    }
+}
