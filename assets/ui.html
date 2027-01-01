@@ -296,6 +296,7 @@
   #pending-text { padding: 8px 22px; background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; }
   #pending-text button { margin: 4px 8px 0 0; font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
   #pending-text button:disabled { opacity: 0.5; }
+  #pending-text-preview { max-height: 8em; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; }
   form#composer { display: flex; gap: 10px; align-items: stretch; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--panel); }
   #input {
     flex: 1; min-width: 0; resize: none; min-height: 46px; max-height: 210px;
@@ -452,6 +453,7 @@
     <section id="messages" tabindex="-1"></section>
     <section id="pending-text" hidden aria-label="Pending offline message">
       <div id="pending-text-status"></div>
+      <div id="pending-text-preview" hidden></div>
       <button id="pending-text-retry" type="button">Retry same message</button>
       <button id="pending-text-discard" type="button">Discard local copy</button>
     </section>
@@ -532,12 +534,11 @@
   var durableTextSupported = false;
   var pendingText = null;
   var pendingSending = false;
-  var pendingExpiryTimer = null;
   var pendingKey = "hans-pending-text-v1";
-  var pendingWindow = 12 * 60 * 60 * 1000;
   var pendingLimit = 128 * 1024;
   var pendingPanel = $("pending-text");
   var pendingStatus = $("pending-text-status");
+  var pendingPreview = $("pending-text-preview");
   var pendingRetry = $("pending-text-retry");
   var pendingDiscard = $("pending-text-discard");
 
@@ -2472,7 +2473,8 @@
 
   // Tab-local, explicit submitted text only. A never-attempted submission
   // may make one foreground reconnect attempt, never an automatic retry.
-  // Stable identity and consumed eligibility are persisted before any POST.
+  // The client nonce is assigned when queued. Its wire operation ID is
+  // timestamped at the first actual attempt and then never changed.
   function pendingForAccount() {
     return !!(pendingText && state.me && pendingText.owner === state.me.username);
   }
@@ -2481,42 +2483,35 @@
     return pendingForAccount() && isOwner() && pendingText.session === state.session.id;
   }
 
+  function pendingOperation(id) {
+    if (typeof id !== "string" || id.length > 128) return null;
+    var parts = /^run-([0-9]+)-([a-zA-Z0-9_-]+)$/.exec(id);
+    if (!parts) return null;
+    var issued = Number(parts[1]);
+    return Number.isSafeInteger(issued) && issued > 0 && String(issued) === parts[1] ? parts : null;
+  }
+
   function validPendingText(value) {
-    return plainObject(value) && typeof value.owner === "string" && typeof value.session === "string"
+    if (!plainObject(value)) return false;
+    var operation = pendingOperation(value.operationId);
+    return typeof value.owner === "string" && typeof value.session === "string"
       && typeof value.text === "string" && value.text.length > 0 && value.text.trim() === value.text && value.text.charAt(0) !== "/"
       && new TextEncoder().encode(value.text).length <= pendingLimit
-      && Number.isSafeInteger(value.created) && value.created > 0 && value.created <= Date.now()
-      && typeof value.operationId === "string"
-      && value.operationId.indexOf("run-" + value.created + "-") === 0
-      && /^[a-zA-Z0-9_-]{1,128}$/.test(value.operationId)
+      && Number.isSafeInteger(value.created) && value.created > 0
+      && operation !== null
+      && (value.stage !== "pending" || Number(operation[1]) === value.created)
       && typeof value.autoEligible === "boolean"
-      && ["pending", "attempted", "accepted"].indexOf(value.stage) !== -1
+      && ["pending", "attempted", "accepted", "blocked"].indexOf(value.stage) !== -1
       && (!value.autoEligible || value.stage === "pending");
   }
 
   function clearPendingText(requireRemoval) {
     try { sessionStorage.removeItem(pendingKey); } catch (error) {
-      // Explicit discard can be retried; account changes and expiry must still forget the item.
+      // Explicit discard can be retried; account changes must still forget the item.
       if (requireRemoval) return false;
     }
-    clearTimeout(pendingExpiryTimer);
-    pendingExpiryTimer = null;
     pendingText = null;
     return true;
-  }
-
-  function expirePendingText() {
-    if (!pendingText) return;
-    if (Date.now() >= pendingText.created && Date.now() - pendingText.created < pendingWindow) { schedulePendingExpiry(); return; }
-    var visible = pendingForAccount();
-    clearPendingText();
-    syncComposer();
-    if (visible) setStatus("Offline message retry expired; local copy cleared. Review the transcript before sending again.");
-  }
-
-  function schedulePendingExpiry() {
-    clearTimeout(pendingExpiryTimer);
-    if (pendingText) pendingExpiryTimer = setTimeout(expirePendingText, Math.max(0, pendingText.created + pendingWindow - Date.now()));
   }
 
   function loadPendingText() {
@@ -2529,16 +2524,10 @@
         clearPendingText();
         return;
       }
-      if (Date.now() - value.created >= pendingWindow) {
-        clearPendingText();
-        setStatus("Offline message retry expired; local copy cleared. Review the transcript before sending again.");
-        return;
-      }
       // Loading a prior tab record never arms automatic delivery. A user
       // can still manually reconcile the same stable operation.
       pendingText = Object.assign({}, value, { autoEligible: false });
       storePendingText(pendingText);
-      schedulePendingExpiry();
     } catch (error) { clearPendingText(); }
   }
 
@@ -2546,7 +2535,6 @@
     try {
       sessionStorage.setItem(pendingKey, JSON.stringify(value));
       pendingText = value;
-      schedulePendingExpiry();
       return true;
     } catch (error) { return false; }
   }
@@ -2554,6 +2542,8 @@
   function renderPendingText() {
     var visible = pendingForAccount();
     var current = pendingForSession();
+    pendingPreview.hidden = !current;
+    pendingPreview.textContent = current ? pendingText.text : "";
     pendingPanel.hidden = !visible;
     pendingRetry.hidden = !current;
     pendingDiscard.disabled = pendingSending;
@@ -2566,20 +2556,21 @@
       announceStatus();
       return;
     }
-    pendingStatus.textContent = pendingText.stage === "accepted"
+    pendingStatus.textContent = pendingText.stage === "blocked"
+      ? "The server could not reconcile this operation. The local text remains available. Review the transcript before deliberately sending a new message."
+      : pendingText.stage === "accepted"
       ? "Server accepted this message. The turn may be running or its outcome unknown. Check the same receipt manually."
       : pendingText.stage === "attempted"
       ? "Delivery not confirmed. Retry only this same operation, or review the transcript before discarding."
       : pendingText.autoEligible
-      ? "Submitted offline. Retained in this tab for up to 12 hours. One foreground reconnect attempt in this open chat; otherwise retry manually."
-      : "Submitted offline. Retained in this tab for up to 12 hours; retry manually.";
+      ? "Submitted offline. Retained in this tab. One foreground reconnect attempt in this open chat; otherwise retry manually."
+      : "Submitted offline. Retained in this tab; retry manually.";
     pendingRetry.textContent = pendingText.stage === "accepted" ? "Check same receipt" : "Retry same message";
-    pendingRetry.disabled = pendingSending || !navigator.onLine || state.busy || state.opening;
+    pendingRetry.disabled = pendingText.stage === "blocked" || pendingSending || !navigator.onLine || state.busy || state.opening;
     announceStatus();
   }
 
   function retainOfflineText(text) {
-    expirePendingText();
     if (!durableTextSupported || !isOwner() || text.charAt(0) === "/") {
       setStatus("Offline retention requires an open owned chat and plain text; the input was not cleared.");
       return;
@@ -2614,13 +2605,11 @@
     // Fail closed on storage errors. No automatic request without a recorded
     // consumed flag; a reload also disarms any surviving record.
     pendingText = consumed;
-    schedulePendingExpiry();
     syncComposer();
     return false;
   }
 
   function onPendingReconnect() {
-    expirePendingText();
     if (!navigator.onLine || !consumeAutoEligibility()) { syncComposer(); return; }
     syncComposer();
     // Consume on the first observed reconnect, even if the chat is currently
@@ -2630,8 +2619,8 @@
   }
 
   function retryPendingText(automatic) {
-    expirePendingText();
-    if (!durableTextSupported || !pendingForSession() || !navigator.onLine || pendingSending || state.busy || state.opening) return;
+    if (!durableTextSupported || !pendingForSession() || pendingText.stage === "blocked"
+        || !navigator.onLine || pendingSending || state.busy || state.opening) return;
     if (automatic && (!foreground() || pendingText.stage !== "pending" || pendingText.autoEligible)) return;
     if (pendingText.autoEligible && !consumeAutoEligibility()) return;
     var item = pendingText;
@@ -2649,14 +2638,21 @@
       if (!current()) return null;
       return fetchMetadata(item.session);
     }).then(function (session) {
-      // Async checks may span session selection, another turn, expiry or a
+      // Async checks may span session selection, another turn or a
       // background transition. Recheck all admission conditions immediately
-      // before persisting the attempt and submitting the existing operation.
-      expirePendingText();
+      // before persisting the attempt and submitting the operation.
       if (!session || !current() || !durableTextSupported || state.busy || state.opening || !navigator.onLine
           || (automatic && (!foreground() || item.stage !== "pending" || item.autoEligible))) return null;
       if (session.username !== item.owner) { clearPendingText(); syncComposer(); return null; }
-      var attempted = Object.assign({}, item, { stage: item.stage === "accepted" ? "accepted" : "attempted", autoEligible: false });
+      // A definitely never-sent item may have waited longer than the server's
+      // operation validity window. Start its wire timestamp now, keeping its
+      // unique local nonce. Any previously attempted ID is immutable.
+      var operationId = item.operationId;
+      if (item.stage === "pending") {
+        operationId = "run-" + Date.now() + "-" + pendingOperation(operationId)[2];
+        if (!pendingOperation(operationId)) throw new Error("Invalid local operation timestamp; no request sent");
+      }
+      var attempted = Object.assign({}, item, { operationId: operationId, stage: item.stage === "accepted" ? "accepted" : "attempted", autoEligible: false });
       if (!storePendingText(attempted)) throw new Error("Could not update local pending state; no request sent");
       item = attempted;
       return api("/api/sessions/" + encodeURIComponent(item.session) + "/messages", {
@@ -2680,9 +2676,15 @@
     }).catch(function (error) {
       if (pendingText !== item) return;
       var visible = current();
-      if (error && (accessLost(error) || error.tag === "ReceiptExpired" || error.tag === "ReceiptConflict")) {
+      if (error && accessLost(error)) {
         clearPendingText();
         if (visible) setStatus("Pending message cannot be retried. Review the transcript before sending again.");
+      } else if (error && (error.tag === "ReceiptExpired" || error.tag === "ReceiptConflict")) {
+        // The server can no longer reconcile this exact identity. Keep the
+        // text and disarm the retry instead of losing it or creating a new ID.
+        var blocked = Object.assign({}, item, { stage: "blocked", autoEligible: false });
+        if (!storePendingText(blocked)) pendingText = blocked;
+        if (visible) setStatus("Pending message cannot be retried. Local text retained; review the transcript before sending again.");
       } else if (visible) setStatus("Delivery not confirmed; the same operation is retained for manual retry.");
     }).finally(function () { pendingSending = false; syncComposer(); });
   }
