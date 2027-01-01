@@ -140,6 +140,10 @@ impl Drop for TestServer {
 }
 
 fn start_http(kind: &str) -> TestServer {
+    start_http_with_history(kind, 40)
+}
+
+fn start_http_with_history(kind: &str, history: u32) -> TestServer {
     let dir = std::env::temp_dir().join(format!(
         "hans-llm-fixture-{kind}-{}-{}",
         std::process::id(),
@@ -159,7 +163,7 @@ fn start_http(kind: &str) -> TestServer {
         // The asset scenario makes exactly eleven authenticated local requests.
         // Keep the normal production default untouched; this fixture tests provider wire behavior.
         "limits":{"loginPerMinute":11},
-        "agent":{"maxSteps":3,"promptProfile":{
+        "agent":{"maxSteps":3,"historyMessages":history,"promptProfile":{
             "base":{"mode":"replace","text":"You are FixtureChat."},
             "append":[{"id":"fixture.presentation","text":"Output plain synthetic text."}]
         }}
@@ -344,6 +348,103 @@ fn session_asset_turns(kind: &str) {
     }
 }
 
+fn session_compaction(kind: &str) {
+    let server = start_http_with_history(kind, 2);
+    let created: Value = serde_json::from_str(&api(
+        &server,
+        "POST",
+        "/api/sessions",
+        Some(json!({"title":"Synthetic compaction"})),
+    ))
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}");
+    let messages_path = format!("{path}/messages");
+    for (prompt, answer) in [
+        ("fixture compact one", "fixture first answer"),
+        ("fixture compact two", "fixture second answer"),
+    ] {
+        let wire = api(
+            &server,
+            "POST",
+            &messages_path,
+            Some(json!({"content":prompt})),
+        );
+        assert!(wire.contains(answer), "{wire}");
+    }
+    let before: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
+    let rows = before["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let compact_path = format!("{path}/compact");
+    let request = json!({"reason":"manual", "idempotencyKey":"fixture-compact"});
+    let compacted: Value =
+        serde_json::from_str(&api(&server, "POST", &compact_path, Some(request.clone()))).unwrap();
+    assert_eq!(compacted["status"], "compacted");
+    assert_eq!(compacted["summary"], "fixture conversation summary");
+    assert_eq!(compacted["uptoMessageId"], rows[1]["id"]);
+    assert_eq!(compacted["coverageVerified"], true);
+    let again: Value =
+        serde_json::from_str(&api(&server, "POST", &compact_path, Some(request))).unwrap();
+    assert_eq!(again, compacted);
+    let context: Value =
+        serde_json::from_str(&api(&server, "GET", &format!("{path}/context"), None)).unwrap();
+    assert_eq!(context["compaction"]["id"], compacted["id"]);
+    let wire = api(
+        &server,
+        "POST",
+        &messages_path,
+        Some(json!({"content":"fixture compact followup"})),
+    );
+    assert!(wire.contains("fixture compact final"), "{wire}");
+    let after: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
+    let after_rows = after["messages"].as_array().unwrap();
+    assert_eq!(after_rows.len(), 6);
+    assert_eq!(&after_rows[..4], rows.as_slice());
+    assert_eq!(after_rows[5]["content"], "fixture compact final");
+}
+
+fn session_interrupted_text(kind: &str) {
+    let server = start_http(kind);
+    let created: Value = serde_json::from_str(&api(
+        &server,
+        "POST",
+        "/api/sessions",
+        Some(json!({"title":"Synthetic interrupted text"})),
+    ))
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/api/sessions/{id}");
+    let messages_path = format!("{path}/messages");
+    let wire = api(
+        &server,
+        "POST",
+        &messages_path,
+        Some(json!({"content":"fixture incomplete text"})),
+    );
+    assert!(wire.contains("error"), "{wire}");
+    let before: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
+    let rows = before["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["role"], "user");
+    assert_eq!(rows[0]["content"], "fixture incomplete text");
+
+    // This is a new, explicit user message, not automatic replay of the failed turn.
+    let wire = api(
+        &server,
+        "POST",
+        &messages_path,
+        Some(json!({"content":"fixture next message"})),
+    );
+    assert!(wire.contains("fixture next answer"), "{wire}");
+    let after: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
+    let rows = after["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["content"], "fixture incomplete text");
+    assert_eq!(rows[1]["content"], "fixture next message");
+    assert_eq!(rows[2]["role"], "assistant");
+    assert_eq!(rows[2]["content"], "fixture next answer");
+}
+
 fn adapter_faults(provider: &dyn Provider) {
     let cancel = AtomicBool::new(false);
     let tools = [lookup_tool()];
@@ -369,13 +470,15 @@ fn actual_hans_adapters_and_session_tool_loop() {
         session_tool_loop(kind);
         adapter_faults(provider.as_ref());
         session_asset_turns(kind);
+        session_compaction(kind);
+        session_interrupted_text(kind);
         let res = ureq::get(&format!("{}/_fixture/state", fixture_url(kind)))
             .call()
             .unwrap()
             .into_string()
             .unwrap();
         let state: Value = serde_json::from_str(&res).unwrap();
-        assert_eq!(state, json!({"consumed":10,"remaining":0,"mismatches":0}));
-        eprintln!("{kind}: all ten synthetic requests consumed");
+        assert_eq!(state, json!({"consumed":16,"remaining":0,"mismatches":0}));
+        eprintln!("{kind}: all sixteen synthetic requests consumed");
     }
 }

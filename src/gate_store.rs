@@ -361,6 +361,58 @@ pub fn create_form(
     Ok(id)
 }
 
+/// Pending unexpired question definitions for one owner session; never reads answers.
+pub struct PendingForm {
+    pub id: String,
+    pub question: String,
+    pub fields: Vec<Value>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+pub fn list_pending_forms(
+    store: &Store,
+    username: &str,
+    session_id: &str,
+    now: i64,
+) -> Result<Vec<PendingForm>, String> {
+    let rows: Vec<(String, String, i64, Option<i64>)> = {
+        let conn = store.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT id, fields, created_at, expires_at FROM question_forms
+                 WHERE username = ?1 AND session_id = ?2 AND status = 'pending'
+                   AND (expires_at IS NULL OR expires_at > ?3)
+                 ORDER BY created_at, id LIMIT 101",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![username, session_id, now], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    if rows.len() > 100 {
+        return Err("too many pending forms".to_string());
+    }
+    rows.into_iter()
+        .map(|(id, sealed, created_at, expires_at)| {
+            let payload = open(store, username, &sealed)?;
+            let (question, fields) = crate::gates::parse_question_args(&payload)
+                .map_err(|_| "stored form schema is invalid".to_string())?;
+            Ok(PendingForm {
+                id,
+                question,
+                fields,
+                created_at,
+                expires_at,
+            })
+        })
+        .collect()
+}
+
 pub fn get_form(
     store: &Store,
     username: &str,
