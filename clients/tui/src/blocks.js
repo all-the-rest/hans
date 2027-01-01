@@ -609,6 +609,7 @@ export function planTranscript(blocks) {
           actions: [
             { id: "accept", label: "Accept", value: documentMessage(block.id, block.revision, "accept") },
             { id: "reject", label: "Reject", value: documentMessage(block.id, block.revision, "reject") },
+            { id: "copy", label: "Copy text", clipboardText: block.content },
           ],
         };
       default:

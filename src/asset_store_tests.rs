@@ -423,6 +423,76 @@ fn normal_list_remove_and_cancel_are_separate_operations() {
 }
 
 #[test]
+fn deleted_original_receipt_retires_after_reference_freshness() {
+    let fixture = Fixture::new();
+    let store = fixture.open(Crypto::new([9; 32]));
+    let session = store.create_session("fixture", "Asset").unwrap();
+    let issued = 100;
+    let nonce = asset_id().unwrap();
+    let receipt = store
+        .begin_asset_upload_at(
+            "fixture",
+            &session.id,
+            &nonce,
+            "example.bin",
+            1,
+            UploadClock::new(issued, issued),
+        )
+        .unwrap();
+    let original = store
+        .commit_asset_upload_at(
+            "fixture",
+            &session.id,
+            &receipt.id,
+            "example.bin",
+            b"x",
+            issued + 1,
+        )
+        .unwrap();
+    assert!(store
+        .remove_original_asset("fixture", &session.id, &original)
+        .unwrap());
+    let count = || {
+        store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM session_asset_receipts WHERE id=?1",
+                [&receipt.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    let boundary = issued + 15 * 60 * 1000;
+    let next = store
+        .begin_asset_upload_at(
+            "fixture",
+            &session.id,
+            &asset_id().unwrap(),
+            "next.bin",
+            1,
+            UploadClock::new(boundary, boundary),
+        )
+        .unwrap();
+    assert_eq!(count(), 1);
+    assert!(store
+        .cancel_asset_upload("fixture", &session.id, &next.id)
+        .unwrap());
+    let later = boundary + 1;
+    store
+        .begin_asset_upload_at(
+            "fixture",
+            &session.id,
+            &asset_id().unwrap(),
+            "later.bin",
+            1,
+            UploadClock::new(later, later),
+        )
+        .unwrap();
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn pending_receipt_count_bounds_normal_work() {
     let fixture = Fixture::new();
     let store = fixture.open(Crypto::new([9; 32]));

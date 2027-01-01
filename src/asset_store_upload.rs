@@ -125,6 +125,19 @@ impl Store {
             "DELETE FROM session_asset_receipts WHERE purge_at<=?1",
             [now],
         ))?;
+        // A deleted completed original has no content left to reconcile.
+        // Keep its receipt while its original client reference can be fresh;
+        // afterwards the ordinary freshness guard rejects the old operation.
+        // Keep the existing hard bounds on all receipt rows.
+        db(tx.execute(
+            "DELETE FROM session_asset_receipts
+             WHERE state='completed' AND asset_id IS NULL
+               AND instr(client_reference, ':') > 1
+               AND substr(client_reference, 1, instr(client_reference, ':') - 1)
+                   = CAST(CAST(substr(client_reference, 1, instr(client_reference, ':') - 1) AS INTEGER) AS TEXT)
+               AND CAST(substr(client_reference, 1, instr(client_reference, ':') - 1) AS INTEGER) < ?1",
+            [now.saturating_sub(PENDING_IDLE_MS)],
+        ))?;
         let existing: Option<(String, i64, i64, String, String, Option<String>)> = db(tx.query_row(
             "SELECT id,expires_at,purge_at,state,sealed_intent,asset_id FROM session_asset_receipts
              WHERE username=?1 AND session_id=?2 AND client_reference=?3",

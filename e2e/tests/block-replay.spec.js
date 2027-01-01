@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 // Issue #26: the DOM fallback used to render only applet/document blocks from
 // an SSE `ui` event; stored blocks were dropped. One renderer now serves both
@@ -168,4 +169,23 @@ test('distinct unkeyed UI blocks survive both event and stored replay', async ({
     'STORED BETA',
   ]);
   await expect(page.locator('.block-text .block-text-body')).toHaveCount(2);
+});
+
+// Selecting a revision exports the full text already present in the transcript.
+test('document revision downloads the selected UTF-8 content', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#sessions .session').first()).toBeVisible();
+  const first = 'Grüße — first revision\n' + 'Long text '.repeat(100);
+  const second = 'Second revision';
+  await page.evaluate(({ first, second }) => window.hansRenderBlocks([
+    { kind: 'document', id: 'download-proof', title: 'Notes', revision: 1, content: first },
+    { kind: 'document', id: 'download-proof', title: 'Notes', revision: 2, content: second },
+  ]), { first, second });
+  const card = page.locator('.doc-card[data-doc-id="download-proof"]');
+  await card.getByLabel('Diff to revision').selectOption('1');
+  const event = page.waitForEvent('download');
+  await card.getByRole('button', { name: 'Download r1 (.txt)' }).click();
+  const download = await event;
+  expect(download.suggestedFilename()).toBe('document-r1.txt');
+  expect(await readFile(await download.path(), 'utf8')).toBe(first);
 });
