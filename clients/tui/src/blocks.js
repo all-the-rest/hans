@@ -58,6 +58,18 @@ export function appletBadge(block) {
   return parts.length ? parts.join(" · ") : "";
 }
 
+/** Request a local clipboard copy of the exact selected document text. */
+export function copyDocumentText(renderer, text) {
+  try {
+    if (renderer.copyToClipboardOSC52(text)) {
+      return "Copy requested; paste the text in a clipboard-enabled app.";
+    }
+  } catch (_error) {
+    // Unsupported terminals and failed writes both need honest feedback.
+  }
+  return "Could not request clipboard copy.";
+}
+
 /** One accept/reject click is an ordinary user message, `document:<id> … r<n>`. */
 export function documentMessage(id, revision, decision) {
   if (decision !== "accept" && decision !== "reject") throw new Error("bad document decision");
