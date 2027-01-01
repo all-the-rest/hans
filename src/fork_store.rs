@@ -204,6 +204,9 @@ impl Store {
                         if role == "tool" {
                             let mut value: Value =
                                 serde_json::from_str(&plain).map_err(|error| error.to_string())?;
+                            if let Some(object) = value.as_object_mut() {
+                                object.remove("generatedOutput");
+                            }
                             if let Some(old_anchor) =
                                 value.get(TOOL_BATCH_ID_METADATA).and_then(Value::as_i64)
                             {

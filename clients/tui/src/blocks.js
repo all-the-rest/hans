@@ -1,3 +1,5 @@
+import { generatedFromMessage } from "./generated.js";
+
 //! Typed UI blocks for the Hans TUI — the JavaScript counterpart of the
 //! `ui-blocks` Rust crate. Pure data, no OpenTUI and no terminal, so it can be
 //! tested with `node --test` on a headless host.
@@ -358,6 +360,8 @@ export function blocksFromMessages(messages) {
         }
       }
       blocks.push(...parsed);
+      const generated = generatedFromMessage(message);
+      if (generated) blocks.push(generated);
       continue;
     }
     // A tool result's text belongs inside its tool card, not as a second line.
@@ -386,6 +390,8 @@ export function blocksFromMessages(messages) {
       };
       if (match) Object.assign(match, result);
       else blocks.push({ kind: "tool", id: String(message.tool_call_id || "tool"), name: message.name || "tool", ...result });
+      const generated = generatedFromMessage(message);
+      if (generated) blocks.push(generated);
     }
   }
   return blocks;
@@ -434,6 +440,8 @@ export function applyEvent(blocks, event) {
       const result = { status: failed ? "error" : "done", output: String(event.output || "") };
       if (at >= 0) Object.assign(next[at], result);
       else next.push({ kind: "tool", id: id || String(event.name || "tool"), name: String(event.name || "tool"), ...result });
+      const generated = generatedFromMessage(event.message);
+      if (!failed && generated) replaceByKey(generated);
       break;
     }
     case "subagent": {
@@ -609,6 +617,12 @@ export function planTranscript(blocks) {
           action: { type: "url", url: block.src },
         };
       }
+      case "generated-output":
+        return {
+          key, widget: "generated-output", source: block,
+          title: block.displayName,
+          lines: [`${block.mime} · ${block.byteLength} bytes`],
+        };
       case "document":
         return {
           key,

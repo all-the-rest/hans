@@ -325,7 +325,7 @@ pub(crate) fn handle(route: AssetRoute<'_>, action: &str) -> Result<(), HttpErro
             let _reservation = permit(owner)?;
             let original = app
                 .store
-                .original_asset(owner, session, id)
+                .download_asset(owner, session, id)
                 .map_err(store_error)?
                 .ok_or_else(|| HttpError::new(404, "Not found"))?;
             audit(app, owner, "asset.download", &format!("{session}:{id}"), ip);

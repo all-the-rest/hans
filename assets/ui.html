@@ -1710,6 +1710,74 @@
     wrap.appendChild(box);
   }
 
+  // Only server-created tool-result metadata can make an output card.
+  // Never interpret model text, a UI block, URL or a path as a file reference.
+  function renderGeneratedOutput(message) {
+    var output = message && message.role === "tool" && message.ok === true &&
+      message.metadata && message.metadata.generatedOutput;
+    if (!plainObject(output) || !state.session || typeof output.id !== "string" || !/^[0-9a-f]{32}$/.test(output.id) ||
+        typeof output.displayName !== "string" || !/^document-r[0-9]{1,10}\.txt$/.test(output.displayName) ||
+        output.mime !== "text/plain" || !Number.isSafeInteger(output.byteLength) ||
+        output.byteLength < 0 || output.byteLength > 16 * 1024 * 1024 ||
+        typeof output.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(output.sha256)) return;
+    var key = "generated-output:" + output.id;
+    if (state.blocks[key]) return;
+    var sessionId = state.session.id;
+    var card = el("div", "doc-card generated-output");
+    var head = el("div", "doc-head");
+    head.appendChild(el("b", "", output.displayName));
+    head.appendChild(el("span", "doc-badge", output.mime + " · " + output.byteLength + " bytes"));
+    card.appendChild(head);
+    var controls = el("div", "doc-controls");
+    var button = el("button", "", "Download file");
+    button.type = "button";
+    controls.appendChild(button);
+    card.appendChild(controls);
+    var errorEl = el("div", "doc-error");
+    card.appendChild(errorEl);
+    button.addEventListener("click", async function () {
+      if (!state.session || state.session.id !== sessionId || button.disabled) return;
+      button.disabled = true;
+      errorEl.textContent = "";
+      try {
+        var path = "/api/sessions/" + encodeURIComponent(sessionId) + "/assets/" + output.id + "/content";
+        var response = await fetch(path, { credentials: "same-origin", redirect: "error", cache: "no-store" });
+        if (!response.ok || response.headers.get("content-length") !== String(output.byteLength)) {
+          throw new Error("File unavailable");
+        }
+        var chunks = [], size = 0;
+        if (response.body) {
+          var reader = response.body.getReader();
+          try {
+            while (true) {
+              var next = await reader.read();
+              if (next.done) break;
+              size += next.value.byteLength;
+              if (size > output.byteLength) throw new Error("File size differs");
+              chunks.push(next.value);
+            }
+          } finally { await reader.cancel().catch(function () {}); }
+        }
+        if (size !== output.byteLength) throw new Error("File size differs");
+        if (!state.session || state.session.id !== sessionId || !card.isConnected) return;
+        var url = URL.createObjectURL(new Blob(chunks, { type: "application/octet-stream" }));
+        var anchor = el("a");
+        anchor.href = url;
+        anchor.download = output.displayName;
+        document.body.appendChild(anchor);
+        try { anchor.click(); } finally {
+          anchor.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        }
+      } catch (error) {
+        errorEl.textContent = "Could not download file.";
+        announce(errorEl.textContent);
+      } finally { button.disabled = false; }
+    });
+    wrapEl().appendChild(card);
+    state.blocks[key] = { node: card, kind: "generated-output", id: output.id };
+  }
+
   function renderStoredRows(messages) {
     messages.forEach(function (message, index) {
       if (!plainObject(message)) return;
@@ -1736,6 +1804,7 @@
           var output = typeof message.content === "string" ? message.content : "";
           finishToolCall(message.tool_call_id, !/^Error:/.test(output), output);
         }
+        renderGeneratedOutput(message);
         return;
       }
       if (message.role === "user" || message.role === "assistant" || message.role === "command") {
@@ -1752,6 +1821,7 @@
         if (!prependProtected || !prependProtected.tools.has(message.tool_call_id)) {
           finishToolCall(message.tool_call_id, !/^Error:/.test(message.content), message.content);
         }
+        renderGeneratedOutput(message);
       }
     });
   }
@@ -2415,6 +2485,7 @@
       addToolCall(event.id, event.name, event.arguments || {});
     } else if (event.type === "tool_result") {
       finishToolCall(event.id, event.ok !== false, event.output || "");
+      renderGeneratedOutput(event.message);
     } else if (event.type === "step") {
       setStatus("working · step " + event.step);
     } else if (event.type === "subagent") {

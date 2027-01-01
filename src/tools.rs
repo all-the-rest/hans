@@ -240,13 +240,14 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "document",
-                "description": "Store a revisionable document as a ui block in the session transcript. The revision is 1 + the number of earlier ui messages in this session containing a document with the same id (owner-scoped). There is no server-side widget state; accept/reject are ordinary user messages. Only `general` and `build` may call it.",
+                "description": "Store a revisionable document as a ui block in the session transcript. A direct tool call may explicitly publish the revision as a downloadable text file by setting publish=true. The revision is 1 + the number of earlier ui messages in this session containing a document with the same id (owner-scoped). There is no server-side widget state; accept/reject are ordinary user messages. Only `general` and `build` may call it.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "string", "description": "Stable document id, 1..128 characters."},
                         "title": {"type": "string", "description": "Document title, 1..200 characters."},
-                        "content": {"type": "string", "description": "Document text, at most 200000 characters."}
+                        "content": {"type": "string", "description": "Document text, at most 200000 characters."},
+                        "publish": {"type": "boolean", "description": "Explicitly publish this exact revision as a retained .txt download (direct document call only; default false)."}
                     },
                     "required": ["id", "title", "content"],
                     "additionalProperties": false

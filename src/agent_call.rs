@@ -94,6 +94,7 @@ impl Agent {
             .or_else(|| self.gate_denied_for(session, username, &call, cancel, &mut gate_emit));
         let started = Instant::now();
         let discovery_error = Arc::new(Mutex::new(None::<String>));
+        let mut generated = None;
         let result = if let Some(message) = gate_denied {
             Err(message)
         } else if crate::runtime_capability_privacy::private_tool(&call.name) {
@@ -241,7 +242,17 @@ impl Agent {
             } else if call.name == "app_bundle" {
                 self.app_bundle_tool(&session.id, username, &call.arguments, &mut *emit)
             } else {
-                self.document_tool(&session.id, username, &call.arguments, &mut *emit)
+                self.document_tool_with_publication(
+                    &session.id,
+                    username,
+                    &call.arguments,
+                    &mut *emit,
+                    true,
+                )
+                .map(|(text, publication)| {
+                    generated = publication;
+                    text
+                })
             }
         } else if call.name == "rename_session" {
             // Session metadata is outside the sandbox, but the store
@@ -357,7 +368,7 @@ impl Agent {
         } else {
             execute_tool(&self.sandbox, username, &call.name, &call.arguments, cancel)
         };
-        let (ok, output) = match result {
+        let (mut ok, mut output) = match result {
             Ok(output) => (true, output),
             Err(error) => (false, format!("Error: {error}")),
         };
@@ -368,6 +379,32 @@ impl Agent {
                 }
             }
         }
+        let tool_message = if let Some(publication) = generated {
+            let published = self.store.add_published_text_result(
+                username,
+                &session.id,
+                NewMessage {
+                    role: "tool",
+                    content: &output,
+                    tool_call_id: Some(&call.id),
+                    name: Some(&call.name),
+                    tool_ok: Some(ok),
+                    metadata: Some(&result_metadata),
+                    ..Default::default()
+                },
+                publication,
+            );
+            match published {
+                Ok(message) => Some(message),
+                Err(_) => {
+                    ok = false;
+                    output = "Error: document revision stored, file publication unavailable".into();
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let audit_detail = if let Some((server, tool)) = crate::mcp::parse_full_name(&call.name) {
             format!(
                 "mcp server={server} tool={tool} ok={ok} {}ms",
@@ -378,19 +415,22 @@ impl Agent {
         };
         self.store
             .audit_best_effort(username, "tool", &audit_detail, None);
-        let tool_message = self.store.add_message(
-            &session.id,
-            username,
-            NewMessage {
-                role: "tool",
-                content: &output,
-                tool_call_id: Some(&call.id),
-                name: Some(&call.name),
-                tool_ok: Some(ok),
-                metadata: Some(&result_metadata),
-                ..Default::default()
-            },
-        )?;
+        let tool_message = match tool_message {
+            Some(message) => message,
+            None => self.store.add_message(
+                &session.id,
+                username,
+                NewMessage {
+                    role: "tool",
+                    content: &output,
+                    tool_call_id: Some(&call.id),
+                    name: Some(&call.name),
+                    tool_ok: Some(ok),
+                    metadata: Some(&result_metadata),
+                    ..Default::default()
+                },
+            )?,
+        };
         self.publish_message_added(username, &session.id, &tool_message);
         if !emit(&json!({
             "type": "tool_result",
