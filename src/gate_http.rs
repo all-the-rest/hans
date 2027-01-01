@@ -77,6 +77,39 @@ pub(crate) fn list_permissions(
     }
 }
 
+/// `GET /api/sessions/:id/forms` — pending unexpired question forms, oldest first.
+pub(crate) fn list_forms(
+    app: &App,
+    stream: &mut TcpStream,
+    cookie: Option<&str>,
+    session_id: &str,
+    username: &str,
+    public_allowed: bool,
+    grants_allowed: bool,
+) -> GateResult {
+    if let Err(error) = scope_check(app, session_id, username, public_allowed, grants_allowed) {
+        return send_error(stream, cookie, error);
+    }
+    match gate_store::list_pending_forms(&app.store, username, session_id, now_ms()) {
+        Ok(rows) => {
+            let data: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "id": row.id,
+                        "question": row.question,
+                        "fields": row.fields,
+                        "createdAt": row.created_at,
+                        "expiresAt": row.expires_at,
+                    })
+                })
+                .collect();
+            json_response(stream, 200, &json!({"data": data}), cookie)
+        }
+        Err(_) => send_error(stream, cookie, (500, "cannot list pending forms".to_string())),
+    }
+}
+
 /// `POST /api/sessions/:id/permissions/:requestId/reply` `{decision}`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reply_permission(
