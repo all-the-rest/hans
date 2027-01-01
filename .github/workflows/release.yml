@@ -10,29 +10,39 @@ permissions:
   packages: write
 
 jobs:
+  verify-main-ci:
+    # Read-only metadata proof for the precise tag commit, not a second suite.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the exact successful Main-CI attempt
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_TYPE" = tag
+          commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+          test "$commit" = "$(git rev-parse HEAD)"
+          python3 scripts/verify_release_ci.py "$GITHUB_REPOSITORY" "$commit"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: verify-main-ci
     # Pin the runner: the standalone binary inherits this glibc floor.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - run: sudo apt-get update && sudo apt-get install -y mold
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --locked --all-targets
+          ref: ${{ needs.verify-main-ci.outputs.commit }}
 
       - name: Build tarball and Docker image
         run: ./scripts/build-release.sh
