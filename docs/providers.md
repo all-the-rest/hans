@@ -129,3 +129,13 @@ permissions or sandbox policy.
   until a new key is set.
 - OAuth is not implemented; client apps must not offer it against a Hans
   backend.
+
+### Installation default model
+
+`GET /api/admin/models/default` returns the installation default as `{modelId}`
+(or null). `PUT` accepts exactly `{modelId: string}` and selects an existing
+configured model available to the administrator. The default is persisted and
+applies to newly created sessions that do not explicitly select another model.
+Existing explicit session choices and per-user catalogue restrictions remain
+unchanged. A conflicting on-disk configuration requires a reload first. The
+endpoint is admin-only and does not discover models or change provider keys.

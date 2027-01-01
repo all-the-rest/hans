@@ -232,6 +232,25 @@ impl ModelRegistry {
             .unwrap_or_default()
     }
 
+    /// Installation default, distinct from a user's effective (filtered) default.
+    pub(crate) fn installation_default_id(&self) -> Option<String> {
+        self.read()
+            .entries
+            .iter()
+            .find(|entry| entry.is_default)
+            .map(|entry| entry.id.clone())
+    }
+
+    /// Called only after a validated durable config write under the shared
+    /// config writer lock. Provider objects and existing sessions are unchanged.
+    pub(crate) fn select_installation_default(&self, id: &str) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(inner.entries.iter().any(|entry| entry.id == id));
+        for entry in &mut inner.entries {
+            entry.is_default = entry.id == id;
+        }
+    }
+
     pub fn default_id(&self) -> String {
         let inner = self.read();
         Self::default_id_inner(&inner, None)

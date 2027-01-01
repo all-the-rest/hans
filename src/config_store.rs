@@ -161,6 +161,11 @@ impl ConfigStore {
         self.current().config.clone()
     }
 
+    /// Checks that an admin write starts from the last accepted config.
+    pub(crate) fn matches_raw(&self, raw: &Value) -> bool {
+        self.current().raw.as_ref() == raw
+    }
+
     pub fn generation(&self) -> u64 {
         self.current().generation
     }

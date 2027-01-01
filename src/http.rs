@@ -1191,6 +1191,14 @@ fn route(
                 ),
             }
         }
+        "/api/admin/models/default" => crate::admin_models::handle(
+            app,
+            request,
+            stream,
+            &username,
+            cookie.as_deref(),
+            ip_text.as_deref(),
+        ),
         "/api/admin/config/reload" => crate::config_http::handle_reload(
             app,
             stream,
