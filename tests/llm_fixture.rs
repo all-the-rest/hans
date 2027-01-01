@@ -364,7 +364,12 @@ fn session_compaction(kind: &str) {
         ("fixture compact one", "fixture first answer"),
         ("fixture compact two", "fixture second answer"),
     ] {
-        let wire = api(&server, "POST", &messages_path, Some(json!({"content":prompt})));
+        let wire = api(
+            &server,
+            "POST",
+            &messages_path,
+            Some(json!({"content":prompt})),
+        );
         assert!(wire.contains(answer), "{wire}");
     }
     let before: Value = serde_json::from_str(&api(&server, "GET", &path, None)).unwrap();
@@ -372,13 +377,8 @@ fn session_compaction(kind: &str) {
     assert_eq!(rows.len(), 4);
     let compact_path = format!("{path}/compact");
     let request = json!({"reason":"manual", "idempotencyKey":"fixture-compact"});
-    let compacted: Value = serde_json::from_str(&api(
-        &server,
-        "POST",
-        &compact_path,
-        Some(request.clone()),
-    ))
-    .unwrap();
+    let compacted: Value =
+        serde_json::from_str(&api(&server, "POST", &compact_path, Some(request.clone()))).unwrap();
     assert_eq!(compacted["status"], "compacted");
     assert_eq!(compacted["summary"], "fixture conversation summary");
     assert_eq!(compacted["uptoMessageId"], rows[1]["id"]);
