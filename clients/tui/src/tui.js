@@ -578,8 +578,21 @@ export async function run({ baseUrl, user, password, fetchImpl } = {}) {
               content: ` ${action.label} `,
               fg: action.id === "reject" ? COLORS.error : COLORS.accent,
             }));
-            const submit = () => sendValue(action.value, { document: true })
-              .catch((error) => setStatus(sendErrorMessage(error)));
+            const submit = () => {
+              if (action.id === "copy") {
+                try {
+                  // Explicit local copy of the exact document revision already
+                  // available in this transcript, never a message or file path.
+                  renderer.copyToClipboardOSC52(action.clipboardText);
+                  setStatus("Copy requested; paste the text in a clipboard-enabled app.");
+                } catch (_error) {
+                  setStatus("Could not request clipboard copy.");
+                }
+                return;
+              }
+              sendValue(action.value, { document: true })
+                .catch((error) => setStatus(sendErrorMessage(error)));
+            };
             button.onKeyDown = (key) => {
               if (key.name === "return" || key.name === "linefeed") {
                 submit();
