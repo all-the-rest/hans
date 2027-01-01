@@ -106,7 +106,11 @@ pub(crate) fn list_forms(
                 .collect();
             json_response(stream, 200, &json!({"data": data}), cookie)
         }
-        Err(_) => send_error(stream, cookie, (500, "cannot list pending forms".to_string())),
+        Err(_) => send_error(
+            stream,
+            cookie,
+            (500, "cannot list pending forms".to_string()),
+        ),
     }
 }
 
