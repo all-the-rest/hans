@@ -1,0 +1,14 @@
+namespace hans_blood_fixture
+pub fn main()->u8 needs {std.sys.Env,std.sys.Stdio} fails {sql.Error,std.sys.IoError} {
+    if !std.os.args().is_empty() {return 2u8}
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_fixture_session("synthetic-chat")?
+        let _=append_fixture_turn("synthetic-chat","fixture-one","Hello",1000)?
+        let _=append_fixture_turn("synthetic-chat","fixture-two","How are you?",1001)?
+        let page=transcript_page("synthetic-chat",1,.None)?
+        std.sys.Stdio.write_out(std.json.encode(page))?
+        std.sys.Stdio.write_out("\n")?
+    }
+    0u8
+}

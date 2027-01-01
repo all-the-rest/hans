@@ -1,0 +1,70 @@
+namespace hans_blood_fixture
+test "synthetic stable client id is idempotent and complete turns page oldest-to-newest" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_fixture_session("fixture-a")?
+        let first=append_fixture_turn("fixture-a","client-a","one",1)?
+        let second=append_fixture_turn("fixture-a","client-b","two",2)?
+        let third=append_fixture_turn("fixture-a","client-c","three",3)?
+        assert append_fixture_turn("fixture-a","client-a","one",99)?==first
+        assert (try append_fixture_turn("fixture-a","client-a","different",4)) is .Err(sql.Error.Usage)
+        let latest=transcript_page("fixture-a",2,.None)?
+        assert latest.messages.len()==4 && latest.messages[0].id==second.user_id && latest.messages[3].id==third.assistant_id
+        assert latest.nextBefore==.Some("${second.user_id}")
+        let oldest=transcript_page("fixture-a",2,.Some(second.user_id))?
+        assert oldest.messages.len()==2 && oldest.messages[0].id==first.user_id && oldest.messages[1].content=="Fixture reply: one"
+        assert oldest.nextBefore.is_none()
+        let full=transcript_page("fixture-a",3,.None)?
+        assert full.messages.len()==6 && full.nextBefore.is_none()
+        assert sql"SELECT count(*) FROM fixture_messages".scalar<i64>()?==6
+    }
+}
+test "empty page and cursor validation use session-local user boundaries" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_fixture_session("fixture-a")?
+        create_fixture_session("fixture-b")?
+        assert transcript_page("fixture-a",1,.None)?.messages.is_empty()
+        let a=append_fixture_turn("fixture-a","same-client","one",1)?
+        let b=append_fixture_turn("fixture-b","same-client","two",2)?
+        assert a.user_id!=b.user_id
+        assert (try transcript_page("fixture-a",1,.Some(a.assistant_id))) is .Err(sql.Error.Usage)
+        assert (try transcript_page("fixture-a",1,.Some(b.user_id))) is .Err(sql.Error.Usage)
+        assert (try transcript_page("fixture-a",0,.None)) is .Err(sql.Error.Usage)
+        assert (try transcript_page("fixture-a",101,.None)) is .Err(sql.Error.Usage)
+        assert (try transcript_page("missing",1,.None)) is .Err(sql.Error.NotFound)
+    }
+}
+test "ordinary rolled back fixture transaction leaves no partial transcript" {
+    provide {std.sys.Clock.Live,std.sys.Random.Live,sql.sqlite.Memory} {
+        ensure_fixture_schema()?
+        create_fixture_session("fixture")?
+        let aborted=try sql.tx_write(|mut tx:sql.Tx| -> () {
+            let id=tx.returning_one<IdRow>(sql"INSERT INTO fixture_turns(session_id,client_id) VALUES('fixture','rollback') RETURNING id")?.id
+            let _=tx.exec(sql"INSERT INTO fixture_messages(turn_id,role,content,created_at) VALUES($id,'user','synthetic',1)")?
+            fail sql.Error.Usage
+        })
+        assert aborted.is_err()
+        assert transcript_page("fixture",1,.None)?.messages.is_empty()
+        assert sql"SELECT count(*) FROM fixture_turns".scalar<i64>()?==0
+    }
+}
+test "native temporary SQLite persists synthetic turn and id across reopen" {
+    provide {std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,std.sys.Random.Live} {
+        let temp=std.r#test.TempDir.with_prefix("hans_blood_fixture")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("fixture.sqlite3")?
+        let receipt=provide {sql.sqlite.Open(path,.{})} {
+            ensure_fixture_schema()?
+            create_fixture_session("fixture")?
+            append_fixture_turn("fixture","client","Unicode € ä",42)?
+        }
+        provide {sql.sqlite.Open(path,.{})} {
+            ensure_fixture_schema()?
+            assert append_fixture_turn("fixture","client","Unicode € ä",99)?==receipt
+            let page=transcript_page("fixture",1,.None)?
+            assert page.messages.len()==2 && page.messages[0].content=="Unicode € ä" && page.messages[0].created_at==42
+            assert page.messages[1].content=="Fixture reply: Unicode € ä"
+        }
+    }
+}

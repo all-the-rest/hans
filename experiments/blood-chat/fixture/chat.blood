@@ -1,0 +1,94 @@
+namespace hans_blood_fixture
+
+const MAX_SESSIONS:i64 = 8
+const MAX_TURNS:i64 = 256
+const MAX_TEXT:u64 = 1024
+@derive(Copy,sql.Row)
+struct IdRow { id:i64 }
+@derive(Copy,sql.Row)
+struct TurnRef {
+    turn_id:i64
+    user_id:i64
+}
+@derive(sql.Row,std.Json,Eq)
+pub struct Message {
+    id:i64
+    role:str
+    content:str
+    created_at:i64
+}
+@derive(std.Json,Eq)
+pub struct Page {
+    messages:Vec<Message> = []
+    nextBefore:Option<str> = .None
+}
+@derive(Copy,Eq)
+pub struct TurnReceipt {
+    user_id:i64
+    assistant_id:i64
+}
+fn valid_fixture_id(value:str)->bool {
+    if value.is_empty() || value.len()>64 {return false}
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if !((c>=48u8&&c<=57u8)||(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||c==45u8||c==95u8) {return false}
+    }
+    true
+}
+pub fn ensure_fixture_schema() needs {sql.Db} fails {sql.Error} {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS fixture_sessions(id TEXT PRIMARY KEY NOT NULL); CREATE TABLE IF NOT EXISTS fixture_turns(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES fixture_sessions(id), client_id TEXT NOT NULL, UNIQUE(session_id,client_id)); CREATE TABLE IF NOT EXISTS fixture_messages(id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES fixture_turns(id), role TEXT NOT NULL CHECK(role IN ('user','assistant')), content TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(turn_id,role)); CREATE INDEX IF NOT EXISTS fixture_messages_turn ON fixture_messages(turn_id,id);")?
+}
+pub fn create_fixture_session(id:str) needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(id) {fail sql.Error.Usage}
+    sql.tx_write(|mut tx:sql.Tx| -> () {
+        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_sessions")? >= MAX_SESSIONS {fail sql.Error.Usage}
+        let _=tx.exec(sql"INSERT INTO fixture_sessions(id) VALUES($id)")?
+    })?
+}
+fn fixture_reply(content:str)->str { "Fixture reply: ${content}" }
+fn load_turn(tx:sql.Tx,turn_id:i64)->Vec<Message> needs {sql.Db} fails {sql.Error} {
+    let rows=tx.query_as<Message>(sql"SELECT id,role,content,created_at FROM fixture_messages WHERE turn_id=$turn_id ORDER BY id ASC LIMIT 3")?
+    if rows.len()!=2 || rows[0].role!="user" || rows[1].role!="assistant" || rows[0].id>=rows[1].id {fail sql.Error.Usage}
+    rows
+}
+pub fn append_fixture_turn(session_id:str,client_id:str,text:str,at:i64)->TurnReceipt needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(session_id)||!valid_fixture_id(client_id)||text.is_empty()||text.len()>MAX_TEXT||at<0 {fail sql.Error.Usage}
+    sql.tx_write(|mut tx:sql.Tx| -> TurnReceipt {
+        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_sessions WHERE id=$session_id")? != 1 {fail sql.Error.NotFound}
+        let previous=tx.query_opt<IdRow>(sql"SELECT id FROM fixture_turns WHERE session_id=$session_id AND client_id=$client_id")?
+        if previous is .Some(old) {
+            let rows=load_turn(tx,old.id)?
+            if rows[0].content!=text {fail sql.Error.Usage}
+            return TurnReceipt {user_id:rows[0].id,assistant_id:rows[1].id}
+        }
+        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_turns WHERE session_id=$session_id")? >= MAX_TURNS {fail sql.Error.Usage}
+        let turn=tx.returning_one<IdRow>(sql"INSERT INTO fixture_turns(session_id,client_id) VALUES($session_id,$client_id) RETURNING id")?.id
+        let user=tx.returning_one<IdRow>(sql"INSERT INTO fixture_messages(turn_id,role,content,created_at) VALUES($turn,'user',$text,$at) RETURNING id")?.id
+        let answer=fixture_reply(text)
+        let assistant=tx.returning_one<IdRow>(sql"INSERT INTO fixture_messages(turn_id,role,content,created_at) VALUES($turn,'assistant',$answer,$at) RETURNING id")?.id
+        TurnReceipt {user_id:user,assistant_id:assistant}
+    })?
+}
+pub fn transcript_page(session_id:str,limit:i64,before:Option<i64>)->Page needs {sql.Db} fails {sql.Error} {
+    if !valid_fixture_id(session_id)||limit<1||limit>100 {fail sql.Error.Usage}
+    sql.tx(|mut tx:sql.Tx| -> Page {
+        if tx.scalar<i64>(sql"SELECT count(*) FROM fixture_sessions WHERE id=$session_id")? != 1 {fail sql.Error.NotFound}
+        let boundary:i64 = if before is .Some(cursor) {
+            if cursor<=0 || tx.scalar<i64>(sql"SELECT count(*) FROM fixture_messages m JOIN fixture_turns t ON m.turn_id=t.id WHERE t.session_id=$session_id AND m.id=$cursor AND m.role='user'")? != 1 {fail sql.Error.Usage}
+            cursor
+        } else { std.i64.MAX }
+        let count=limit+1
+        let turns=tx.query_as<TurnRef>(sql"SELECT t.id AS turn_id,m.id AS user_id FROM fixture_turns t JOIN fixture_messages m ON m.turn_id=t.id WHERE t.session_id=$session_id AND m.role='user' AND m.id<$boundary ORDER BY m.id DESC LIMIT $count")?
+        let take=std.num.min(turns.len(),limit.to_u64())
+        let page=Page {}
+        for offset in 0..take {
+            let item=turns[take-offset-1]
+            let rows=load_turn(tx,item.turn_id)?
+            if rows[0].id!=item.user_id {fail sql.Error.Usage}
+            for row in rows {page.messages.push(row.clone())}
+        }
+        if turns.len()>take && take>0 {page.nextBefore=.Some("${turns[take-1].user_id}")}
+        if std.json.encode(page).len()>2097152u64 {fail sql.Error.Usage}
+        page
+    })?
+}
