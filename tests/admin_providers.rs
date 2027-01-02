@@ -647,3 +647,94 @@ fn admin_status_probe_is_rate_limited() {
     }
     assert!(saw_429, "repeated status probes must be rate limited");
 }
+
+#[test]
+fn installation_default_updates_persist_and_keep_existing_sessions() {
+    let server = start("model-default", true);
+    let admin = alice_cookie();
+    let user = bob();
+    let path = "/api/admin/models/default";
+    let original = std::fs::read_to_string(&server.config_file).unwrap();
+    assert_eq!(request(server.port, "GET", path, Some(&user), None).0, 403);
+    let (status, body) = request(server.port, "GET", path, Some(&admin), None);
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body), json!({"modelId":"m1"}));
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&user),
+        Some("{}"),
+    );
+    assert_eq!(status, 201, "{body}");
+    let session = json_body(&body);
+    let session_id = session["id"].as_str().unwrap();
+    assert_eq!(session["model"], "m1");
+    for (auth, candidate, expected) in [
+        (&user, "oc1", 403),
+        (&admin, "missing", 400),
+        (&admin, "m1", 400),
+    ] {
+        let (status, body) = request(
+            server.port,
+            "PUT",
+            path,
+            Some(auth),
+            Some(&json!({"modelId":candidate}).to_string()),
+        );
+        assert_eq!(status, expected, "{body}");
+        assert_no_secret(&[body]);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&server.config_file).unwrap(),
+        original
+    );
+    let (status, body) = request(
+        server.port,
+        "PUT",
+        path,
+        Some(&admin),
+        Some(r#"{"modelId":"oc1"}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body), json!({"modelId":"oc1"}));
+    let (status, body) = request(server.port, "GET", "/api/models", Some(&user), None);
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["default"], "oc1");
+    let (status, body) = request(
+        server.port,
+        "GET",
+        &format!("/api/sessions/{session_id}"),
+        Some(&user),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["model"], "m1");
+    let (status, body) = request(
+        server.port,
+        "POST",
+        "/api/sessions",
+        Some(&user),
+        Some("{}"),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(json_body(&body)["model"], "oc1");
+    let persisted = hans::config::load_config(&server.config_file).unwrap();
+    let registry = hans::models::ModelRegistry::from_config(&persisted).unwrap();
+    assert_eq!(registry.default_id_for_user("bob"), "oc1");
+    let mut external = hans::config::read_config_value(&server.config_file).unwrap();
+    external["operatorNote"] = json!("external edit");
+    hans::admin_providers::write_config_atomic(&server.config_file, &external).unwrap();
+    let (status, body) = request(
+        server.port,
+        "PUT",
+        path,
+        Some(&admin),
+        Some(r#"{"modelId":"oc1"}"#),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        hans::config::read_config_value(&server.config_file).unwrap(),
+        external
+    );
+}

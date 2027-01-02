@@ -6,6 +6,7 @@
 /// are outside this scope and keep ureq's default user agent.
 pub const USER_AGENT: &str = concat!("hans/", env!("CARGO_PKG_VERSION"));
 
+mod admin_models;
 pub mod admin_providers;
 pub mod agent;
 pub mod agent_events;
