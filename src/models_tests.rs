@@ -61,7 +61,10 @@ fn models_mode_catalogue_and_default_rules() {
     assert!(registry.has_api_key("smart"));
     assert_eq!(catalogue["data"][1]["configured"], true);
     registry.clear_key("smart");
-    assert_eq!(registry.catalogue_for_user("alice")["data"][1]["configured"], false);
+    assert_eq!(
+        registry.catalogue_for_user("alice")["data"][1]["configured"],
+        false
+    );
     assert!(registry.decision_provider().is_some());
     registry.replace_key("fast", "new-key".to_string()).unwrap();
     assert!(registry.has_api_key("fast"));
