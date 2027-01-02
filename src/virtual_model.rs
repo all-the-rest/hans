@@ -150,6 +150,19 @@ pub fn prepare_virtual_model_revision(
     nodes: Vec<ModelNode>,
     catalogue: &[EligibleModel],
 ) -> Result<VirtualModel, RevisionError> {
+    prepare_virtual_model_revision_pinned(current, expected_revision, name, nodes, catalogue, None)
+}
+
+/// The optional pin is trusted metadata retrieved from authenticated storage,
+/// never supplied by a model-editor request.
+pub(crate) fn prepare_virtual_model_revision_pinned(
+    current: &VirtualModel,
+    expected_revision: u64,
+    name: String,
+    nodes: Vec<ModelNode>,
+    catalogue: &[EligibleModel],
+    embedding_pin: Option<&str>,
+) -> Result<VirtualModel, RevisionError> {
     if current.revision == 0 || current.revision != expected_revision {
         return Err(RevisionError::StaleRevision);
     }
@@ -170,17 +183,43 @@ pub fn prepare_virtual_model_revision(
         nodes,
     };
     validate_virtual_model(&next, catalogue).map_err(RevisionError::Definition)?;
-    // The definition does not yet persist a verified embedding-space ID.
-    // Until it does, never silently change the membership of a stable
-    // embedding group (a rename or reorder of identical nodes is fine).
-    if current.purpose == ModelPurpose::Embeddings
-        && (current.nodes.len() != next.nodes.len()
+    if current.purpose == ModelPurpose::Embeddings {
+        if let Some(pin) = embedding_pin {
+            if verified_embedding_space(&next, catalogue).map_err(RevisionError::Definition)?
+                != Some(pin)
+            {
+                return Err(RevisionError::Definition(
+                    DefinitionError::IncompatibleEmbeddings,
+                ));
+            }
+        } else if current.nodes.len() != next.nodes.len()
             || current.nodes.iter().collect::<HashSet<_>>().len() != current.nodes.len()
-            || current.nodes.iter().any(|node| !next.nodes.contains(node)))
-    {
-        return Err(RevisionError::EmbeddingMembershipNeedsVerifiedSpace);
+            || current.nodes.iter().any(|node| !next.nodes.contains(node))
+        {
+            return Err(RevisionError::EmbeddingMembershipNeedsVerifiedSpace);
+        }
     }
     Ok(next)
+}
+
+/// Extract the shared, bounded embedding-space identity only from the
+/// supplied pre-filtered catalogue, after complete definition validation.
+pub(crate) fn verified_embedding_space<'a>(
+    definition: &VirtualModel,
+    catalogue: &'a [EligibleModel],
+) -> Result<Option<&'a str>, DefinitionError> {
+    validate_virtual_model(definition, catalogue)?;
+    if definition.purpose != ModelPurpose::Embeddings {
+        return Ok(None);
+    }
+    let first = catalogue
+        .iter()
+        .find(|entry| entry.node == definition.nodes[0]);
+    first
+        .and_then(|entry| entry.embedding_space.as_deref())
+        .filter(|space| bounded_text(space, 256))
+        .map(Some)
+        .ok_or(DefinitionError::IncompatibleEmbeddings)
 }
 
 #[cfg(test)]
