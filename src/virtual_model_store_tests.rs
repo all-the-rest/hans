@@ -305,3 +305,84 @@ fn encrypted_definition_survives_reopen_and_concurrent_edit_has_one_winner() {
     assert_eq!(actual.revision, 2);
     assert_eq!(outcomes.into_iter().find_map(Result::ok), Some(actual));
 }
+
+#[test]
+fn lifecycle_rekey_is_owner_scoped_and_preserves_metadata() {
+    let mut db = database();
+    let old = Crypto::new([12; 32]);
+    let new = Crypto::new([13; 32]);
+    let a = node("one");
+    let cat = [eligible(
+        a.clone(),
+        ModelPurpose::Embeddings,
+        Some("space-a"),
+    )];
+    let d = definition("chain-lifecycle", vec![a], ModelPurpose::Embeddings);
+    for owner in ["alice", "bob"] {
+        create(&mut db, &old, owner, d.clone(), &cat).unwrap();
+    }
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(rekey_owner(&mut tx, "alice", &old, &new), Ok(1));
+    tx.commit().unwrap();
+    assert_eq!(get(&db, &new, "alice", &d.id), Ok(d.clone()));
+    assert_eq!(
+        get(&db, &old, "alice", &d.id),
+        Err(Error::InvalidStoredData)
+    );
+    assert_eq!(
+        read(&db, "alice", &d.id, &new)
+            .unwrap()
+            .embedding_space
+            .as_deref(),
+        Some("space-a")
+    );
+    assert_eq!(get(&db, &old, "bob", &d.id), Ok(d.clone()));
+    let tx = db.transaction().unwrap();
+    assert_eq!(wipe_owner(&tx, "alice"), Ok(1));
+    tx.rollback().unwrap();
+    assert_eq!(get(&db, &new, "alice", &d.id), Ok(d.clone()));
+    let tx = db.transaction().unwrap();
+    assert_eq!(wipe_owner(&tx, "alice"), Ok(1));
+    assert_eq!(wipe_owner(&tx, "alice"), Ok(0));
+    tx.commit().unwrap();
+    assert_eq!(get(&db, &new, "alice", &d.id), Err(Error::NotFound));
+    assert_eq!(get(&db, &old, "bob", &d.id), Ok(d));
+}
+
+#[test]
+fn lifecycle_rekey_failure_cannot_partially_commit() {
+    let mut db = database();
+    let old = Crypto::new([14; 32]);
+    let new = Crypto::new([15; 32]);
+    let a = node("one");
+    let cat = [eligible(a.clone(), ModelPurpose::Chat, None)];
+    let first = definition("chain-a", vec![a.clone()], ModelPurpose::Chat);
+    let second = definition("chain-z", vec![a], ModelPurpose::Chat);
+    for d in [first.clone(), second] {
+        create(&mut db, &old, "alice", d, &cat).unwrap();
+    }
+    db.execute(
+        "UPDATE virtual_model_definitions SET sealed='corrupted' WHERE id='chain-z'",
+        [],
+    )
+    .unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(
+        rekey_owner(&mut tx, "alice", &old, &Crypto::disabled()),
+        Err(Error::EncryptionRequired)
+    );
+    assert_eq!(
+        rekey_owner(&mut tx, "alice", &old, &new),
+        Err(Error::InvalidStoredData)
+    );
+    tx.commit().unwrap();
+    assert_eq!(get(&db, &old, "alice", &first.id), Ok(first.clone()));
+    assert_eq!(
+        get(&db, &new, "alice", &first.id),
+        Err(Error::InvalidStoredData)
+    );
+    let tx = db.transaction().unwrap();
+    assert_eq!(wipe_owner(&tx, ""), Err(Error::InvalidOwner));
+    assert_eq!(wipe_owner(&tx, "alice"), Ok(2));
+    tx.commit().unwrap();
+}
