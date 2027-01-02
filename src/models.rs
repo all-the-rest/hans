@@ -192,6 +192,7 @@ impl ModelRegistry {
                     "label": entry.label,
                     "providerId": entry.provider_name,
                     "providerName": entry.kind,
+                    "configured": is_configured(&entry.kind, entry.key_present, &entry.config),
                     "default": entry.id == default_id,
                 });
                 if let Some(limit) = entry.context_limit {

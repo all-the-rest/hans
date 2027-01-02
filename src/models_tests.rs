@@ -24,6 +24,7 @@ fn legacy_provider_synthesizes_main_default() {
     assert_eq!(catalogue["default"], "m1");
     assert_eq!(catalogue["data"][0]["providerId"], "main");
     assert_eq!(catalogue["data"][0]["providerName"], "fake");
+    assert_eq!(catalogue["data"][0]["configured"], true);
     assert_eq!(registry.default_id(), "m1");
     assert!(registry.resolve(None).is_some());
     assert!(registry.resolve(Some("nope")).is_none());
@@ -58,6 +59,12 @@ fn models_mode_catalogue_and_default_rules() {
         2
     );
     assert!(registry.has_api_key("smart"));
+    assert_eq!(catalogue["data"][1]["configured"], true);
+    registry.clear_key("smart");
+    assert_eq!(
+        registry.catalogue_for_user("alice")["data"][1]["configured"],
+        false
+    );
     assert!(registry.decision_provider().is_some());
     registry.replace_key("fast", "new-key".to_string()).unwrap();
     assert!(registry.has_api_key("fast"));
