@@ -7,7 +7,7 @@ use crate::virtual_model::{
     prepare_virtual_model_revision_pinned, verified_embedding_space, DefinitionError,
     EligibleModel, ModelNode, ModelPurpose, RevisionError, VirtualModel,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_DEFINITIONS_PER_OWNER: i64 = 100;
@@ -252,6 +252,62 @@ pub fn revise(
     }
     tx.commit().map_err(|_| Error::Storage)?;
     Ok(updated.definition)
+}
+
+/// Removes only the identified owner's definitions in the caller's wipe
+/// transaction. The caller must be the existing authorized owner-wipe path.
+/// No decryption is required, so corrupted rows can still be removed.
+pub fn wipe_owner(tx: &Transaction<'_>, owner: &str) -> Result<usize, Error> {
+    if owner.trim().is_empty() || owner.len() > 256 || owner.chars().any(char::is_control) {
+        return Err(Error::InvalidOwner);
+    }
+    tx.execute(
+        "DELETE FROM virtual_model_definitions WHERE owner=?1",
+        [owner],
+    )
+    .map_err(|_| Error::Storage)
+}
+
+/// Rewraps a bounded owner's definitions without changing stable identity,
+/// revision or embedding compatibility. An inner savepoint ensures that even
+/// if the caller handles an error, a partially rewrapped owner cannot commit.
+/// The application must coordinate the wider key-rotation transaction.
+pub fn rekey_owner(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    old: &Crypto,
+    new: &Crypto,
+) -> Result<usize, Error> {
+    owner_check(owner, old)?;
+    owner_check(owner, new)?;
+    let savepoint = tx.savepoint().map_err(|_| Error::Storage)?;
+    let rows = {
+        let mut stmt = savepoint.prepare("SELECT id, revision, sealed FROM virtual_model_definitions WHERE owner=?1 ORDER BY id LIMIT 101").map_err(|_| Error::Storage)?;
+        let rows = stmt
+            .query_map([owner], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| Error::Storage)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::Storage)?
+    };
+    if rows.len() > MAX_DEFINITIONS_PER_OWNER as usize {
+        return Err(Error::Limit);
+    }
+    for (id, revision, sealed) in &rows {
+        let value = open(owner, id, *revision, old, sealed)?;
+        let replacement = seal(owner, new, &value)?;
+        let changed = savepoint.execute("UPDATE virtual_model_definitions SET sealed=?1 WHERE owner=?2 AND id=?3 AND revision=?4", params![replacement, owner, id, revision]).map_err(|_| Error::Storage)?;
+        if changed != 1 {
+            return Err(Error::Storage);
+        }
+    }
+    savepoint.commit().map_err(|_| Error::Storage)?;
+    Ok(rows.len())
 }
 
 #[cfg(test)]
