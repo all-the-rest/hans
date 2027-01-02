@@ -1,7 +1,7 @@
-//! Opt-in owner-scoped storage for virtual-model definitions (#264).
-//! Not wired into Store::open, HTTP, model selection or routing. The caller must
-//! supply the authenticated owner and pre-filtered eligible catalogue, and add
-//! owner-wipe/key-rotation integration before activating this table in production.
+//! Owner-scoped storage for virtual-model definitions (#264).
+//! The table participates in schema, rekey and owner-wipe lifecycle, but no HTTP,
+//! model selection or routing is connected. Future callers must supply the
+//! authenticated owner and pre-filtered eligible catalogue.
 use crate::crypto::{Crypto, PREFIX};
 use crate::virtual_model::{
     prepare_virtual_model_revision_pinned, verified_embedding_space, DefinitionError,
@@ -35,7 +35,7 @@ struct StoredDefinition {
     embedding_space: Option<String>,
 }
 
-/// Explicit migration helper only; intentionally not added to the live schema.
+/// Idempotent schema creation; definitions require encryption when written.
 pub fn ensure_schema(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS virtual_model_definitions (
@@ -310,6 +310,37 @@ pub fn rekey_owner(
     Ok(rows.len())
 }
 
+/// Whole-store key rotation inside the existing Store::rekey transaction.
+/// Iterate owner keys instead of collecting every sealed definition in memory.
+/// Empty tables need no key; a nonempty table requires old and new encryption.
+pub(crate) fn rekey_all(tx: &mut Transaction<'_>, old: &Crypto, new: &Crypto) -> Result<(), Error> {
+    let mut previous: Option<String> = None;
+    loop {
+        let owner: Option<String> = match previous.as_deref() {
+            None => tx.query_row(
+                "SELECT MIN(owner) FROM virtual_model_definitions",
+                [],
+                |row| row.get(0),
+            ),
+            Some(after) => tx.query_row(
+                "SELECT MIN(owner) FROM virtual_model_definitions WHERE owner > ?1",
+                [after],
+                |row| row.get(0),
+            ),
+        }
+        .map_err(|_| Error::Storage)?;
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        rekey_owner(tx, &owner, old, new)?;
+        previous = Some(owner);
+    }
+}
+
 #[cfg(test)]
 #[path = "virtual_model_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "virtual_model_store_integration_tests.rs"]
+mod integration_tests;

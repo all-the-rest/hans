@@ -417,6 +417,8 @@ impl Store {
         crate::asset_store::ensure_schema(&conn)?;
         crate::capability_store::ensure_schema(&conn)?;
         crate::capability_defaults::ensure_schema(&conn)?;
+        crate::virtual_model_store::ensure_schema(&conn)
+            .map_err(|error| format!("cannot initialise virtual model definitions: {error:?}"))?;
         // v0.3.0 databases have no agent/parent columns. Add them in place so
         // existing sessions stay readable as `general`.
         for (column, ddl) in [
@@ -1234,7 +1236,7 @@ impl Store {
     /// immediate transaction: either every row is migrated or none is.
     pub fn rekey(&self, old: &Crypto, new: &Crypto) -> Result<(u64, u64), String> {
         let mut conn = self.lock();
-        let transaction = conn
+        let mut transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         let sessions: Vec<(String, String, String, Option<String>)> = {
@@ -1328,6 +1330,8 @@ impl Store {
         crate::asset_store::rekey(&transaction, old, new)?;
         crate::capability_store::rekey(&transaction, old, new)?;
         crate::capability_defaults::rekey(&transaction, old, new)?;
+        crate::virtual_model_store::rekey_all(&mut transaction, old, new)
+            .map_err(|error| format!("cannot rekey virtual model definitions: {error:?}"))?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok((sessions.len() as u64, messages.len() as u64))
     }
