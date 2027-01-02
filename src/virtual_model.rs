@@ -130,6 +130,59 @@ pub fn validate_virtual_model(
     Ok(())
 }
 
+/// A caller supplies the currently loaded revision and its expected version.
+/// The result is a new definition only: no store write, catalogue publication,
+/// routing or funding authorization is performed here. The future store must
+/// compare-and-swap against the same revision in its own transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionError {
+    StaleRevision,
+    RevisionExhausted,
+    NoChange,
+    EmbeddingMembershipNeedsVerifiedSpace,
+    Definition(DefinitionError),
+}
+
+pub fn prepare_virtual_model_revision(
+    current: &VirtualModel,
+    expected_revision: u64,
+    name: String,
+    nodes: Vec<ModelNode>,
+    catalogue: &[EligibleModel],
+) -> Result<VirtualModel, RevisionError> {
+    if current.revision == 0 || current.revision != expected_revision {
+        return Err(RevisionError::StaleRevision);
+    }
+    let revision = current
+        .revision
+        .checked_add(1)
+        .ok_or(RevisionError::RevisionExhausted)?;
+    if current.name == name && current.nodes == nodes {
+        return Err(RevisionError::NoChange);
+    }
+    // Identity and purpose are inherited, not supplied by an editor. The
+    // definition is fully revalidated against today's eligible catalogue.
+    let next = VirtualModel {
+        id: current.id.clone(),
+        name,
+        revision,
+        purpose: current.purpose,
+        nodes,
+    };
+    validate_virtual_model(&next, catalogue).map_err(RevisionError::Definition)?;
+    // The definition does not yet persist a verified embedding-space ID.
+    // Until it does, never silently change the membership of a stable
+    // embedding group (a rename or reorder of identical nodes is fine).
+    if current.purpose == ModelPurpose::Embeddings
+        && (current.nodes.len() != next.nodes.len()
+            || current.nodes.iter().collect::<HashSet<_>>().len() != current.nodes.len()
+            || current.nodes.iter().any(|node| !next.nodes.contains(node)))
+    {
+        return Err(RevisionError::EmbeddingMembershipNeedsVerifiedSpace);
+    }
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +320,171 @@ mod tests {
         );
         let raw = serde_json::json!({"providerId":"p","modelId":"m","connectionId":"a","funding":"installation"});
         assert!(serde_json::from_value::<ModelNode>(raw).is_err());
+    }
+
+    #[test]
+    fn revisions_preserve_identity_and_purpose_without_mutating_previous_definition() {
+        let a = node("p", "one", "personal");
+        let b = node("q", "two", "host");
+        let cat = [
+            eligible(a.clone(), ModelPurpose::Chat, FundingScope::Personal, None),
+            eligible(
+                b.clone(),
+                ModelPurpose::Chat,
+                FundingScope::Installation,
+                None,
+            ),
+        ];
+        let current = chain(vec![a.clone(), b.clone()], ModelPurpose::Chat);
+        let next =
+            prepare_virtual_model_revision(&current, 1, "Renamed".into(), vec![b, a.clone()], &cat)
+                .unwrap();
+        assert_eq!(next.id, current.id);
+        assert_eq!(next.purpose, current.purpose);
+        assert_eq!(next.revision, 2);
+        assert_eq!(next.name, "Renamed");
+        assert_eq!(current.nodes[0], a);
+        assert_eq!(current.revision, 1);
+    }
+
+    #[test]
+    fn stale_noop_exhausted_and_invalid_revision_are_rejected() {
+        let a = node("p", "one", "personal");
+        let cat = [eligible(
+            a.clone(),
+            ModelPurpose::Chat,
+            FundingScope::Personal,
+            None,
+        )];
+        let mut current = chain(vec![a.clone()], ModelPurpose::Chat);
+        assert_eq!(
+            prepare_virtual_model_revision(&current, 0, "new".into(), vec![a.clone()], &cat),
+            Err(RevisionError::StaleRevision)
+        );
+        assert_eq!(
+            prepare_virtual_model_revision(
+                &current,
+                1,
+                current.name.clone(),
+                current.nodes.clone(),
+                &cat
+            ),
+            Err(RevisionError::NoChange)
+        );
+        current.revision = 0;
+        assert_eq!(
+            prepare_virtual_model_revision(&current, 0, "new".into(), vec![a.clone()], &cat),
+            Err(RevisionError::StaleRevision)
+        );
+        current.revision = u64::MAX;
+        assert_eq!(
+            prepare_virtual_model_revision(&current, u64::MAX, "new".into(), vec![a], &cat),
+            Err(RevisionError::RevisionExhausted)
+        );
+    }
+
+    #[test]
+    fn edited_definition_rechecks_available_nodes_and_embedding_space() {
+        let a = node("p", "one", "personal");
+        let b = node("q", "two", "host");
+        let current = chain(vec![a.clone()], ModelPurpose::Embeddings);
+        let cat = [
+            eligible(
+                a.clone(),
+                ModelPurpose::Embeddings,
+                FundingScope::Personal,
+                Some("space-a"),
+            ),
+            eligible(
+                b.clone(),
+                ModelPurpose::Embeddings,
+                FundingScope::Installation,
+                Some("space-b"),
+            ),
+        ];
+        assert_eq!(
+            prepare_virtual_model_revision(&current, 1, "changed".into(), vec![a.clone(), b], &cat),
+            Err(RevisionError::Definition(
+                DefinitionError::IncompatibleEmbeddings
+            ))
+        );
+        assert_eq!(
+            prepare_virtual_model_revision(&current, 1, "changed".into(), vec![a], &[]),
+            Err(RevisionError::Definition(DefinitionError::UnavailableNode))
+        );
+    }
+
+    #[test]
+    fn embedding_membership_cannot_silently_change_stable_vector_space() {
+        let a = node("p", "one", "personal");
+        let b = node("q", "two", "host");
+        let current = chain(vec![a.clone()], ModelPurpose::Embeddings);
+        let cat = [
+            eligible(
+                a.clone(),
+                ModelPurpose::Embeddings,
+                FundingScope::Personal,
+                Some("space-a"),
+            ),
+            eligible(
+                b.clone(),
+                ModelPurpose::Embeddings,
+                FundingScope::Installation,
+                Some("space-b"),
+            ),
+        ];
+        assert_eq!(
+            prepare_virtual_model_revision(&current, 1, "changed".into(), vec![b], &cat),
+            Err(RevisionError::EmbeddingMembershipNeedsVerifiedSpace)
+        );
+        assert_eq!(
+            prepare_virtual_model_revision(&current, 1, "renamed".into(), vec![a], &cat)
+                .unwrap()
+                .revision,
+            2
+        );
+    }
+
+    #[test]
+    fn embedding_reorder_is_allowed_but_unpinned_same_space_replacement_is_not() {
+        let a = node("p", "one", "personal");
+        let b = node("q", "two", "host");
+        let cat = [
+            eligible(
+                a.clone(),
+                ModelPurpose::Embeddings,
+                FundingScope::Personal,
+                Some("space-a"),
+            ),
+            eligible(
+                b.clone(),
+                ModelPurpose::Embeddings,
+                FundingScope::Installation,
+                Some("space-a"),
+            ),
+        ];
+        let single = chain(vec![a.clone()], ModelPurpose::Embeddings);
+        assert_eq!(
+            prepare_virtual_model_revision(&single, 1, "changed".into(), vec![b.clone()], &cat),
+            Err(RevisionError::EmbeddingMembershipNeedsVerifiedSpace)
+        );
+        let pair = chain(vec![a.clone(), b.clone()], ModelPurpose::Embeddings);
+        assert_eq!(
+            prepare_virtual_model_revision(
+                &pair,
+                1,
+                "changed".into(),
+                vec![b.clone(), a.clone()],
+                &cat
+            )
+            .unwrap()
+            .revision,
+            2
+        );
+        let malformed = chain(vec![a.clone(), a.clone()], ModelPurpose::Embeddings);
+        assert_eq!(
+            prepare_virtual_model_revision(&malformed, 1, "changed".into(), vec![a, b], &cat),
+            Err(RevisionError::EmbeddingMembershipNeedsVerifiedSpace)
+        );
     }
 }
